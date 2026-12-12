@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from passage_rabitq import VECTOR, prepare
+from passage_rabitq import VECTOR, prepare, gates, db_inputs
 
 
 class PrecisionFixture(unittest.TestCase):
@@ -50,6 +50,14 @@ class PrecisionFixture(unittest.TestCase):
             def build():
                 return prepare(manifest, questions, members, docs, [path], packed)
 
+            db_inputs(build(), questions, docs, Path(d) / "db")
+            self.assertEqual((Path(d) / "db/docids").stat().st_size, 64 * len(docs))
+            self.assertEqual(
+                json.loads((Path(d) / "db/scoped.json").read_text())["queries"][0][
+                    "tenant"
+                ],
+                "a",
+            )
             for q in build()["queries"]:
                 self.assertEqual(q["oracle"], list(range(5, 204, 2)))
                 self.assertEqual(q["eligible"], list(range(3, 204, 2)))
@@ -63,3 +71,27 @@ class PrecisionFixture(unittest.TestCase):
             members[0][1] = VECTOR.size
             with self.assertRaisesRegex(ValueError, "source vector"):
                 build()
+
+    def test_semantics_depend_on_precision(self):
+        def arm(bits):
+            result = dict(
+                ordered=[str(bits)],
+                overlap=[94 if bits == 1 else 97],
+                wave_s=12 / bits,
+                slowest_s=11 / bits,
+                physical_reads=5000 / bits,
+            )
+            return dict(bits=bits, cold=result, warm=result.copy())
+
+        trials = [arm(bits) for bits in (1, 4, 4, 1)]
+        self.assertTrue(all(gates(trials).values()))
+        for t in trials[1:3]:
+            for phase in ("warm", "cold"):
+                t[phase]["overlap"] = [93]
+        self.assertFalse(gates(trials)["recall_preserved"])
+        trials[2]["warm"]["ordered"] = ["changed"]
+        with self.assertRaisesRegex(ValueError, "warm ranking"):
+            gates(trials)
+        trials[2]["cold"]["ordered"] = ["changed"]
+        with self.assertRaisesRegex(ValueError, "same-precision"):
+            gates(trials)

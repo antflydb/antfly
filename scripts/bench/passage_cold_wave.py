@@ -149,7 +149,7 @@ def load_db_plan(path, input_receipt):
     return json.loads(raw)
 
 
-def db_wave(path, plan, width, *, warm=False):
+def db_wave(path, plan, width, *, warm=False, precision=None):
     """Read a Zig DB receipt whose successful test checked the source digest."""
     # Zig writes its progress prefix without a newline before the first event.
     lines = [
@@ -157,6 +157,11 @@ def db_wave(path, plan, width, *, warm=False):
         for line in path.read_text().splitlines()
     ]
     phase = str(warm).lower()
+    records_present = any(
+        line.startswith(("passage_db_recall ", "passage_db_rebuild ")) for line in lines
+    )
+    if records_present != (precision is not None):
+        raise ValueError("precision trials require their own scoped recall gate")
     if any(line.startswith("passage_shortlist ") for line in lines):
         raise ValueError(f"{path}: shortlist capture is an untimed diagnostic")
     if lines.count("1 passed; 0 skipped; 0 failed; 0 leaked.") != 1:
@@ -264,9 +269,21 @@ def db_wave(path, plan, width, *, warm=False):
     ):
         raise ValueError(f"{path}: frozen workload or result mismatch")
     by_id = {row["ordinal"]: row for row in expected}
+    fields = ("eligible", "candidates") if precision is None else ("eligible",)
     for row, ordinal in zip(profiled, profiled_ids):
-        if any(int(row[k]) != by_id[ordinal][k] for k in ("eligible", "candidates")):
+        if int(row["candidates"]) <= 0 or any(
+            int(row[k]) != by_id[ordinal][k] for k in fields
+        ):
             raise ValueError(f"{path}: profiled workload mismatch")
+    if precision is not None:
+        scoped = records("passage_db_recall")
+        if [int(r["ordinal"]) for r in scoped] != ordinals or any(
+            int(r["bits"]) != precision
+            or not 0 <= int(r["overlap"]) <= 100
+            or not re.fullmatch("[0-9a-f]{64}", r["digest"])
+            for r in scoped
+        ):
+            raise ValueError("missing or invalid precision oracle receipt")
     wave_ns = int(summary["wave_ns"])
     elapsed = [int(row["from_release_ns"]) for row in rows]
     if any(
@@ -337,6 +354,15 @@ def db_wave(path, plan, width, *, warm=False):
             slowest_service_s=int(slowest["db_ns"]) / 1e9,
             slowest_service_ordinal=int(slowest["ordinal"]),
             slowest_service_profile=profiles_by_ordinal.get(slowest["ordinal"]),
+            **(
+                dict(
+                    overlap=[int(r["overlap"]) for r in scoped],
+                    ordered=[r["digest"] for r in scoped],
+                    profiled_candidates=[int(r["candidates"]) for r in profiled],
+                )
+                if precision is not None
+                else {}
+            ),
             caller_timings=caller_timings,
             arrival_offsets_s=[offset / 1e9 for offset in offsets],
             completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
