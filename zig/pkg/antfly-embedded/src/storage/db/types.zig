@@ -2490,6 +2490,15 @@ pub const QueryInferenceBinding = struct {
     metadata_json: []const u8 = "",
 };
 
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;
