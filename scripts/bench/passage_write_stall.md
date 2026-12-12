@@ -2984,3 +2984,68 @@ faults to a single query. The first run had thirteen apply waits over
 write waited 872 ms for apply. The two slowest repeat writes spent
 731 and 1,067 ms respectively in the source WAL sync interval. The
 identity of the shared reader remains unverified.
+
+#### Cold source-vector admission
+
+From `zig/`, run the local negative controls with
+
+```sh
+zig test -lc --test-filter 'metadata admission fences' \
+  --dep vector_block -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
+  --dep antfly_hash -Mvector_block=lib/vectorindex/src/vector_block.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig
+```
+
+For the retained Linux fixture replace the filter with
+`'source block admission'` and add `-target aarch64-linux-musl -Ofast
+-fstrip --test-no-exec -femit-bin=/tmp/af-block-admit`. Set
+`ANTFLY_BENCH_BLOCK_DIR` to the read-only source-vectors directory,
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the cgroup device and
+`ANTFLY_BENCH_WAVE_RSS=1`. Use a private writable working directory on
+the same device for the temporary metadata image. The image contains
+private source keys. Allow at least one descriptor per block plus 32.
+The fixture caps each native file at 16 MiB and the image at 256 MiB.
+
+The control opens the reader on the original mappings. The candidate
+reads a sequential image in chunks of up to 1 MiB. It checks each
+block's SHA-256 against the in-memory preparation record and scatters
+its header, key spans, index and footer into one reusable scratch
+buffer per recovery lane. This accommodates interleaved keys. Both
+paths validate the resulting view with the ordinary vector block
+reader, check generation, shard, covered sequence and admission CRC,
+and compare a sampled vector location per nonempty vector block.
+After timing, the fixture verifies those payloads against the native
+files. No scratch reader is retained. The local test exercises both
+key layouts, tombstones, a changed generation, a damaged image and
+a damaged native payload.
+
+The same Linux executable built on both branches (SHA-256
+`ef54790e4c0520de149775accb7765ce7a9198c979f87daf6d92986c548bf7f9`).
+The 4-vCPU, 8-GiB VM capped device reads at 300 IOPS. Directory
+enumeration, file opens, mapping and image preparation together took
+2.001 s with zero device reads from an already cached source. Each
+subsequent cold pass verified eviction of 911,354 pages across the
+3,072 files (3,582,711,144 bytes) and image (143,962,496 bytes).
+Warm validation immediately followed each cold pass.
+
+| Layout | Cold s | Reads | Device MB | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 61.898 | 8,183 | 880.70 | 9.61 |
+| Sequential | 1.269 | 197 | 143.97 | 113.18 |
+| Sequential | 0.738 | 196 | 143.97 | 110.90 |
+| Native | 59.662 | 8,183 | 880.70 | 7.82 |
+
+All four warm passes issued zero device reads. All 3,072 sampled
+payloads verified. The process retained the same image buffer in both
+arms. RSS after eviction was about 148 MiB and lifetime peak RSS
+including preparation was 634 MiB. Warm sequential validation still
+copies and authenticates the image. Its extra cost argues for reusing
+validated metadata within a pinned generation.
+
+This isolates validation on existing mappings. The experiment excludes
+manifest and WAL processing, live query execution and publication.
+A new image built by scanning cold blocks would still pay the native
+read cost. A serving implementation would need to emit metadata at
+generation build time, bind it to the manifest, preserve lazy payload
+checks and retain a verified native fallback. No production format or
+readiness behavior changed.
