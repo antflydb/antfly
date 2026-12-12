@@ -2214,7 +2214,36 @@ pub const PassageFilter = struct {
     predicate: []const u8,
     value: ?NativeDenseConstraints = null,
     preparing: bool = true,
+    resolved: ?doc_set.ResolvedDocFilter = null,
+    identity: ?u64 = null,
+    owner: ?*const anyopaque = null,
     hits: std.atomic.Value(usize) = .init(0),
+
+    pub fn bind(self: *@This(), owner: *const anyopaque, req: types.SearchRequest) !void {
+        if (!std.mem.eql(u8, self.predicate, req.filter_query_json) or req.resolved_doc_filter != null or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.doc_filter_bindings.len != 0 or req.exclusion_query_json.len != 0 or req.filter_prefix.len != 0) return error.InvalidCoverPredicate;
+        if (self.preparing) {
+            self.owner = owner;
+            self.identity = req.identity_read_generation;
+        } else if (self.owner != owner or self.identity != req.identity_read_generation) return error.StaleCoverAuthority;
+    }
+
+    fn effectivePredicate(self: *@This(), req: types.SearchRequest) ![]const u8 {
+        // Algebraic lowering consumes the JSON and replaces it with a
+        // resolved include/exclude set. Reuse only the exact frozen binding.
+        if (req.filter_query_json.len != 0) return req.filter_query_json;
+        if (self.owner == null or self.identity != req.identity_read_generation) return error.UnboundCoverPredicate;
+        const ptr = req.resolved_doc_filter orelse return error.MissingResolvedSelection;
+        if (self.preparing) {
+            const src: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(ptr));
+            self.resolved = .{
+                .include = try doc_set.cloneAlloc(self.arena, &src.include),
+                .exclude = try doc_set.cloneAlloc(self.arena, &src.exclude),
+                .legacy_include = try doc_set.cloneAlloc(self.arena, &src.legacy_include),
+                .legacy_exclude = try doc_set.cloneAlloc(self.arena, &src.legacy_exclude),
+            };
+        } else if (self.resolved == null or ptr != @as(*const anyopaque, &self.resolved.?)) return error.ForeignResolvedSelection;
+        return self.predicate;
+    }
 
     fn copy(input: NativeDenseConstraints, a: Allocator) !NativeDenseConstraints {
         var result = input;
@@ -19328,12 +19357,16 @@ fn searchDenseInternal(
     const mapping_revision = entry.ordinal_vector_ids.revision();
     const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
     if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
-    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, req.filter_query_json) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
+    const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
+    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
     if (prepared) |snapshot| {
         if (snapshot.preparing) {
-            if (@as(*const anyopaque, entry.index) != snapshot.generation or !std.mem.eql(u8, snapshot.predicate, req.filter_query_json) or !native_constraints.positive_filter or native_constraints.filter_ids.len == 0 or entry.ordinal_vector_ids.revision() != mapping_revision) return error.UnstablePreparedFilter;
+            if (@as(*const anyopaque, entry.index) != snapshot.generation) return error.ForeignPreparedGeneration;
+            if (!std.mem.eql(u8, snapshot.predicate, cover_predicate)) return error.ChangedPreparedPredicate;
+            if (!native_constraints.positive_filter or native_constraints.filter_ids.len == 0) return error.EmptyPreparedSelection;
+            if (entry.ordinal_vector_ids.revision() != mapping_revision) return error.ChangedOrdinalEpoch;
             snapshot.value = try PassageFilter.copy(native_constraints, snapshot.arena);
             return error.PassageFilterPrepared;
         }
