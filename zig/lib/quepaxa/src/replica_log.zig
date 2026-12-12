@@ -205,6 +205,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         // Sorted cut positions for inherited epochs. Slot numbers never reset.
         inherited_cuts: std.ArrayList(u64) = .empty,
         activated: bool = true,
+        archive_cut: ?qp.membership.Anchor = null,
+        compacted_snapshot: ?qp.membership.Anchor = null,
+        compacted_application_confirmed: bool = false,
+        compacted_fingerprints: std.AutoHashMapUnmanaged(u256, ?RequestFingerprint) = .{},
 
         fn init(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
             const base = config.snapshot_base orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
@@ -225,6 +229,219 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try wal.sync(true);
             self.store.last_lsn = 1;
             return self;
+        }
+
+        const archive_header_size = 4 + 8 + 32;
+        const ArchiveManifest = [archive_header_size + @sizeOf(Config.Manifest) + 40 + Mac.mac_length]u8;
+        const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+
+        const HistoryFormat = struct {
+            cut: qp.membership.Anchor,
+            compaction: ?Compaction = null,
+            kind: enum { archive, successor } = .archive,
+
+            fn manifest(self: HistoryFormat, config: Config, out: *ArchiveManifest) []const u8 {
+                out[0..4].* = switch (self.kind) {
+                    .archive => if (self.compaction) |options|
+                        if (options.fingerprint == null) "QHA2".* else "QHA3".*
+                    else
+                        "QHA1".*,
+                    .successor => if (self.compaction.?.fingerprint == null) "QHS1".* else "QHS2".*,
+                };
+                writeAnchor(out[4..archive_header_size], self.cut);
+                var config_buffer: Config.Manifest = undefined;
+                const bytes = config.manifest(&config_buffer);
+                @memcpy(out[archive_header_size..][0..bytes.len], bytes);
+                const end = archive_header_size + bytes.len;
+                if (self.compaction) |compaction| {
+                    writeAnchor(out[end..][0..40], compaction.snapshot);
+                    var mac = Mac.init(&compaction.key);
+                    mac.update("QuePaxa snapshot-compacted history manifest v1");
+                    mac.update(out[0 .. end + 40]);
+                    out[end + 40 ..][0..Mac.mac_length].* = mac.finalResult();
+                    return out[0 .. end + 40 + Mac.mac_length];
+                }
+                return out[0..end];
+            }
+
+            fn writeAnchor(out: *[40]u8, anchor: qp.membership.Anchor) void {
+                std.mem.writeInt(u64, out[0..8], anchor.index, .little);
+                out[8..40].* = anchor.hash;
+            }
+
+            fn recordKey(self: HistoryFormat, config: Config) ?[Mac.mac_length]u8 {
+                const compaction = self.compaction orelse return null;
+                var buffer: ArchiveManifest = undefined;
+                var mac = Mac.init(&compaction.key);
+                mac.update("QuePaxa snapshot-compacted history archive v1");
+                mac.update(self.manifest(config, &buffer));
+                return mac.finalResult();
+            }
+        };
+
+        pub const RequestFingerprint = [32]u8;
+        pub const FingerprintExtractor = *const fn ([]const u8) anyerror!?RequestFingerprint;
+
+        pub const Compaction = struct {
+            /// The owner must independently verify and retain an application
+            /// snapshot with this exact committed prefix and durable outcomes.
+            snapshot: qp.membership.Anchor,
+            /// A secret provisioned by the host. Request IDs in compacted
+            /// payload records cannot be recomputed from command bytes.
+            key: [32]u8,
+            /// Extract the application's logical retry fingerprint before
+            /// discarding the admitted command. Also selects the archive format
+            /// and must be supplied when reopening that format.
+            fingerprint: ?FingerprintExtractor = null,
+        };
+
+        /// An archive can donate sealed history but cannot recover as a voter,
+        /// including on older binaries. The owner serializes the source and
+        /// keeps the destination private until verified recovery succeeds.
+        pub fn writeSealedArchive(self: *Self, a: std.mem.Allocator, destination: *Wal) !void {
+            return self.writeArchive(a, destination, .{ .cut = (try self.handoffInfo(a)).anchor });
+        }
+
+        /// Discard application command bytes covered by a durable snapshot.
+        /// Keep membership commands, receipts and the suffix needed for replay.
+        pub fn writeCompactedArchive(self: *Self, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !void {
+            return self.writeArchive(a, destination, .{
+                .cut = (try self.handoffInfo(a)).anchor,
+                .compaction = compaction,
+            });
+        }
+
+        fn writeArchive(self: *Self, a: std.mem.Allocator, destination: *Wal, archive: HistoryFormat) !void {
+            var target = try init(a, destination, self.config);
+            defer target.deinit();
+            if (destination.lastLsn() != 0) return error.ExistingReplicaLog;
+            if (self.compacted_snapshot) |prior| {
+                const compaction = archive.compaction orelse return error.SnapshotRequired;
+                if (compaction.snapshot.index < prior.index) return error.SnapshotRequired;
+                if (compaction.fingerprint == null and self.compacted_fingerprints.count() != 0)
+                    return error.ArchiveFingerprintRequired;
+            }
+            var suffix: std.AutoHashMapUnmanaged(u256, void) = .empty;
+            defer suffix.deinit(a);
+            if (archive.compaction) |compaction| {
+                try self.verifyArchiveSnapshot(compaction.snapshot, archive.cut);
+                var index = compaction.snapshot.index;
+                while (index < archive.cut.index) {
+                    index += 1;
+                    try suffix.put(a, self.decisions.get(index).?, {});
+                }
+            }
+
+            try target.writeHistoryManifest(archive);
+            const key = archive.recordKey(self.config);
+            while (target.committed < archive.cut.index) {
+                const index = target.committed + 1;
+                const value = self.decisions.get(index).?;
+                const payload = self.payloads.get(value).?;
+                const epoch = self.originalEpoch(index);
+                if (key != null and payload.successor_epoch == 0 and !suffix.contains(value)) {
+                    const extract = archive.compaction.?.fingerprint;
+                    const fingerprint = if (extract != null and !target.payloads.contains(value))
+                        try self.requestFingerprint(a, value, extract.?)
+                    else
+                        null;
+                    try target.copyCompactedDecision(.{ .index = index, .epoch = epoch, .value = value }, payload.request, &key.?, extract != null, fingerprint);
+                } else {
+                    const content = try self.fetch(a, value);
+                    defer content.deinit(a);
+                    if (target.activated) {
+                        try target.catchUp(target.config.node, try self.slot(index), value, content.request, content.bytes());
+                    } else {
+                        try target.copyInheritedDecision(.{ .index = index, .epoch = epoch, .value = value }, content.request, content.bytes());
+                    }
+                }
+                if (!target.activated and target.committed == target.config.parent.?.index) {
+                    try target.validateAnchor();
+                    _ = try target.store.appendFrame("QPA1");
+                    target.activated = true;
+                }
+            }
+            try target.verifySealedArchive(archive.cut);
+        }
+
+        fn writeHistoryManifest(self: *Self, format: HistoryFormat) !void {
+            var manifest: ArchiveManifest = undefined;
+            const wal = self.store.wal;
+            if (try wal.appendAt(1, format.manifest(self.config, &manifest)) != 1)
+                return error.WrongLogSequence;
+            try wal.sync(true);
+            self.store.last_lsn = 1;
+        }
+
+        const fingerprint_record_end = content_header + 1 + @sizeOf(RequestFingerprint);
+        const compact_frame_len = fingerprint_record_end + Mac.mac_length;
+
+        fn copyCompactedDecision(self: *Self, entry: InheritedDecision, request: u128, key: *const [Mac.mac_length]u8, record_fingerprint: bool, fingerprint: ?RequestFingerprint) !void {
+            // A zero LSN identifies an authenticated digest and request ID
+            // whose command bytes are supplied only by snapshot recovery.
+            const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0 };
+            const current = decisionFrame(entry.index, entry.value);
+            const inherited = entry.encode();
+            const decision_record: []const u8 = if (self.activated) &current else &inherited;
+            if (self.activated) {
+                try self.reserveDecision(request);
+            } else {
+                try self.reserveInheritedDecision(entry, payload);
+            }
+            if (self.payloads.contains(entry.value)) {
+                _ = try self.store.appendFrame(decision_record);
+            } else {
+                var frame: [compact_frame_len]u8 = undefined;
+                frame[0..4].* = if (record_fingerprint) "QPC2".* else "QPC1".*;
+                std.mem.writeInt(u256, frame[4..36], entry.value, .big);
+                std.mem.writeInt(u128, frame[36..content_header], request, .little);
+                if (record_fingerprint) {
+                    frame[content_header] = @intFromBool(fingerprint != null);
+                    frame[content_header + 1 .. fingerprint_record_end].* = fingerprint orelse @splat(0);
+                }
+                const end: usize = if (record_fingerprint) fingerprint_record_end else content_header;
+                Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
+                try self.payloads.ensureUnusedCapacity(self.store.a, 1);
+                if (record_fingerprint) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
+                _ = try self.store.appendFramePair(frame[0 .. end + Mac.mac_length], decision_record);
+                self.payloads.putAssumeCapacity(entry.value, payload);
+                if (record_fingerprint) self.compacted_fingerprints.putAssumeCapacity(entry.value, fingerprint);
+            }
+            if (self.activated) {
+                self.installDecision(entry.index, entry.value, request, entry.epoch);
+            } else {
+                self.installInheritedDecision(entry, payload);
+            }
+        }
+
+        /// Open a private archive using its independently pinned sealed cut.
+        /// A crash before that cut is durable leaves an unusable archive.
+        pub fn recoverSealedArchive(a: std.mem.Allocator, wal: *Wal, config: Config, cut: qp.membership.Anchor) !Self {
+            return recoverArchive(a, wal, config, .{ .cut = cut });
+        }
+
+        pub fn recoverCompactedArchive(a: std.mem.Allocator, wal: *Wal, config: Config, cut: qp.membership.Anchor, compaction: Compaction) !Self {
+            return recoverArchive(a, wal, config, .{ .cut = cut, .compaction = compaction });
+        }
+
+        fn recoverArchive(a: std.mem.Allocator, wal: *Wal, config: Config, archive: HistoryFormat) !Self {
+            var self = try recoverHistoryFrames(a, wal, config, archive);
+            errdefer self.deinit();
+            try self.verifySealedArchive(archive.cut);
+            if (archive.compaction) |compaction| try self.verifyArchiveSnapshot(compaction.snapshot, archive.cut);
+            return self;
+        }
+
+        fn verifyArchiveSnapshot(self: *const Self, snapshot: qp.membership.Anchor, cut: qp.membership.Anchor) !void {
+            if (snapshot.index <= self.baseIndex() or snapshot.index > cut.index)
+                return error.InvalidArchiveSnapshot;
+            if (!std.meta.eql(snapshot.hash, try self.prefixHash(snapshot.index))) return error.WrongPredecessorHistory;
+        }
+
+        fn verifySealedArchive(self: *const Self, cut: qp.membership.Anchor) !void {
+            if (!self.activated or self.sealed != cut.index or self.committed != cut.index)
+                return error.IncompleteHistoryArchive;
+            if (!std.meta.eql(cut.hash, self.prefix_hash)) return error.WrongPredecessorHistory;
         }
 
         pub fn recover(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
@@ -255,18 +472,45 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn recoverFrames(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
+            return recoverHistoryFrames(a, wal, config, null);
+        }
+
+        fn recoverHistoryFrames(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat) !Self {
             var self = try init(a, wal, config);
+            self.archive_cut = if (archive) |value| if (value.kind == .archive) value.cut else null else null;
+            self.compacted_snapshot = if (archive) |value| if (value.compaction) |compaction| compaction.snapshot else null else null;
+            const archive_key = if (archive) |value| value.recordKey(config) else null;
             errdefer self.deinit();
             try wal.sync(true);
             const last = wal.lastLsn();
             if (last == 0) return error.MissingReplicaLog;
-            while (self.store.last_lsn < last) {
-                const lsn = self.store.last_lsn + 1;
-                const row = try wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
-                defer a.free(row.data);
-                if (row.lsn != lsn) return error.WrongLogSequence;
-                try self.replay(lsn, row.data);
-                self.store.last_lsn = lsn;
+            if (@hasDecl(Wal, "replayFrom")) {
+                const Replay = struct {
+                    log: *Self,
+                    last: u64,
+                    archive: ?HistoryFormat,
+                    key: ?[Mac.mac_length]u8,
+
+                    fn visit(ctx: @This(), lsn: u64, frame: []const u8) anyerror!Wal.ScanAction {
+                        const expected = ctx.log.store.last_lsn + 1;
+                        if (lsn > expected) return error.MissingConsensusRecord;
+                        if (lsn != expected) return error.WrongLogSequence;
+                        try ctx.log.replay(lsn, frame, ctx.archive, ctx.key);
+                        ctx.log.store.last_lsn = lsn;
+                        return if (lsn == ctx.last) .stop else .@"continue";
+                    }
+                };
+                try wal.replayFrom(1, Replay{ .log = &self, .last = last, .archive = archive, .key = archive_key }, Replay.visit);
+                if (self.store.last_lsn != last) return error.MissingConsensusRecord;
+            } else {
+                while (self.store.last_lsn < last) {
+                    const lsn = self.store.last_lsn + 1;
+                    const row = try wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
+                    defer a.free(row.data);
+                    if (row.lsn != lsn) return error.WrongLogSequence;
+                    try self.replay(lsn, row.data, archive, archive_key);
+                    self.store.last_lsn = lsn;
+                }
             }
             return self;
         }
@@ -278,6 +522,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.first_requests.deinit(a);
             self.decisions.deinit(a);
             self.payloads.deinit(a);
+            self.compacted_fingerprints.deinit(a);
             self.store.deinit();
             self.* = undefined;
         }
@@ -295,6 +540,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn checkReady(self: *const Self) !void {
             if (self.store.poisoned) return error.RecoveryRequired;
+        }
+
+        fn checkVoting(self: *const Self) !void {
+            try self.checkReady();
+            if (self.archive_cut != null) return error.ConfigurationSealed;
+            if (self.compacted_snapshot != null and !self.compacted_application_confirmed) return error.SnapshotRequired;
         }
 
         pub fn isControl(value: u256, request: u128, data: []const u8) !bool {
@@ -320,6 +571,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn nativePayload(self: *const Self, value: u256, index: u64) !Payload {
             const payload = self.payloads.get(value) orelse return error.MissingPayload;
+            if (payload.lsn == 0 and self.archive_cut == null) return error.MissingPayload;
             try self.checkPayloadSlot(payload, index);
             return payload;
         }
@@ -331,17 +583,27 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         /// Retain fetched content independently of a proposal or vote.
         pub fn retain(self: *Self, expected: u256, request: u128, data: []const u8) !void {
-            try self.checkReady();
+            try self.checkVoting();
             var prepared = (try self.preparePayload(expected, request, data)) orelse return;
             defer self.store.a.free(prepared.frame);
             prepared.payload.lsn = try self.store.appendFrame(prepared.frame);
             self.payloads.putAssumeCapacity(expected, prepared.payload);
         }
 
+        fn mayRestoreCompactedPayload(self: *const Self) bool {
+            if (self.archive_cut != null) return false;
+            const snapshot = self.compacted_snapshot orelse return false;
+            return self.activated or self.committed >= snapshot.index;
+        }
+
         fn preparePayload(self: *Self, expected: u256, request: u128, data: []const u8) !?PreparedPayload {
             const control = try isControl(expected, request, data);
             const terminal = try self.terminalPayload(control, data);
-            if (self.payloads.contains(expected)) return null;
+            if (self.payloads.get(expected)) |existing| {
+                if (existing.lsn != 0) return null;
+                if (!self.mayRestoreCompactedPayload() or existing.request != request or control)
+                    return error.InvalidConsensusRecord;
+            }
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
             const frame = try a.alloc(u8, try std.math.add(usize, content_header, data.len));
@@ -358,6 +620,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
             try self.checkReady();
             const location = self.payloads.get(value) orelse return error.MissingPayload;
+            if (location.lsn == 0) return error.SnapshotRequired;
             const row = (self.store.wal.readAt(a, location.lsn) catch |err| {
                 switch (@as(anyerror, err)) {
                     error.Canceled, error.OutOfMemory => {},
@@ -390,7 +653,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         pub fn propose(self: *Self, index: u64, value: u256) !Proposal {
-            try self.checkReady();
+            try self.checkVoting();
             const id = try self.slot(index);
             try self.checkFrontier(index);
             _ = try self.nativePayload(value, index);
@@ -400,7 +663,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// Durably retain the bytes and bind a preferred proposal before it
         /// can be sent to any recorder.
         pub fn proposeWithPayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8) !Proposal {
-            try self.checkReady();
+            try self.checkVoting();
             const id = try self.slot(index);
             try self.checkFrontier(index);
             if (try self.preparePayload(value, request, data)) |pending| {
@@ -430,7 +693,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// holds the predecessor can publish its decision and the next vote
         /// together once their original WAL frames are durable.
         pub fn recordWithPredecessor(self: *Self, sender: u64, req: Request, content: ?PeerProtocol.Content, predecessor: ?u256) !Reply {
-            try self.checkReady();
+            try self.checkVoting();
             try self.checkSlot(req.slot);
             var pending_decision: ?PendingDecision = null;
             if (predecessor) |value| {
@@ -497,7 +760,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// decision before exposing it. If the chosen content needs fetching,
         /// retain it and retry this call on the same proposer.
         pub fn receive(self: *Self, proposer: *Proposal, from: u64, reply: Reply) !Action {
-            try self.checkReady();
+            try self.checkVoting();
             try self.checkSlot(proposer.slot);
             try self.checkFrontier(proposer.slot.index);
             if (!std.meta.eql(proposer.slot, reply.slot)) return error.WrongSlot;
@@ -518,7 +781,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn learn(self: *Self, id: qp.SlotId, value: u256) !void {
-            try self.checkReady();
+            try self.checkVoting();
             try self.checkSlot(id);
             try self.checkFrontier(id.index);
             if (self.decisions.get(id.index)) |prior| {
@@ -573,7 +836,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// decision, including entries above a gap. Recovery rebuilds it
         /// before the replica can take part in a read quorum.
         pub fn readUpperBound(self: *const Self) !u64 {
-            try self.checkReady();
+            try self.checkVoting();
             return self.highest_observed;
         }
 
@@ -602,6 +865,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const first = self.first_requests.get(request) orelse return null;
             if (first > self.committed) return null;
             return .{ .index = first, .value = self.decisions.get(first).? };
+        }
+
+        /// Resolve an application's logical retry identity from authenticated
+        /// archive metadata or the original payload. Missing legacy metadata
+        /// cannot be treated as evidence that a fingerprint was absent.
+        pub fn requestFingerprint(self: *Self, a: std.mem.Allocator, value: u256, extract: FingerprintExtractor) !?RequestFingerprint {
+            try self.checkReady();
+            if (self.compacted_fingerprints.get(value)) |fingerprint| return fingerprint;
+            const content = try self.fetch(a, value);
+            defer content.deinit(a);
+            return extract(content.bytes());
         }
 
         /// A client commit receipt covers its exact command and a contiguous
@@ -640,7 +914,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// Install an entry from the committed stream of a configured peer.
         /// Keep the source slot identity and verify the bytes before learning.
         pub fn catchUp(self: *Self, from: u64, id: qp.SlotId, value: u256, request: u128, data: []const u8) !void {
-            try self.checkReady();
+            try self.checkVoting();
             if (std.mem.indexOfScalar(u64, &self.config.members, from) == null) return error.UnknownVoter;
             try self.checkSlot(id);
             try self.checkFrontier(id.index);
@@ -649,8 +923,19 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 _ = try isControl(known, request, data);
                 return;
             }
-            try self.retain(value, request, data);
-            try self.learn(id, value);
+            const prepared = (try self.preparePayload(value, request, data)) orelse
+                return self.learn(id, value);
+            defer self.store.a.free(prepared.frame);
+            try self.checkPayloadSlot(prepared.payload, id.index);
+            try self.reserveDecision(request);
+            try self.appendPayloadAndDecision(value, prepared, &decisionFrame(id.index, value));
+            self.installDecision(id.index, value, request, id.configuration);
+        }
+
+        fn appendPayloadAndDecision(self: *Self, value: u256, prepared: PreparedPayload, decision_frame: []const u8) !void {
+            var payload = prepared.payload;
+            payload.lsn = try self.store.appendFramePair(prepared.frame, decision_frame);
+            self.payloads.putAssumeCapacity(value, payload);
         }
 
         /// applyEntry must durably consume the slot before publishing its cursor.
@@ -686,14 +971,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return hash;
         }
 
-        /// Walk a retained, committed prefix without reading the commands.
-        /// The supplied hash must be the preceding prefix in this walk.
-        pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
+        /// Return the original position and digest of a retained decision.
+        /// A snapshot anchor has a prefix hash but no local decision record.
+        pub fn committedPosition(self: *const Self, index: u64) !struct { epoch: u64, value: u256 } {
             try self.checkReady();
             if (index <= self.baseIndex()) return error.SnapshotRequired;
             if (index > self.committed) return error.AppliedIndexAheadOfLog;
-            const value = self.decisions.get(index).?;
-            return .{ .value = value, .hash = qp.membership.extend(prior, self.originalEpoch(index), value) };
+            return .{ .epoch = self.originalEpoch(index), .value = self.decisions.get(index).? };
+        }
+
+        /// Walk a retained, committed prefix without reading the commands.
+        /// The supplied hash must be the preceding prefix in this walk.
+        pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
+            const position = try self.committedPosition(index);
+            return .{ .value = position.value, .hash = qp.membership.extend(prior, position.epoch, position.value) };
         }
 
         fn originalEpoch(self: *const Self, index: u64) u64 {
@@ -806,6 +1097,47 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn installSuccessorWithConfig(a: std.mem.Allocator, wal: *Wal, old: anytype, node: u64, members: [voters]u64, expected: ?Config, expected_plan: ?[32]u8) !Self {
+            const cfg = try authorizeSuccessor(a, old, node, members, expected, expected_plan);
+            const cut = cfg.parent.?.index;
+            var self = if (wal.lastLsn() == 0) try createManifest(a, wal, cfg) else try recoverFrames(a, wal, cfg);
+            errdefer self.deinit();
+            if (self.activated) return self;
+            const Source = switch (@typeInfo(@TypeOf(old))) {
+                .pointer => |ptr| ptr.child,
+                else => @TypeOf(old),
+            };
+            var use_ranges = true;
+            while (self.committed < cut) {
+                if (comptime @hasDecl(Source, "historyRange")) {
+                    if (use_ranges) {
+                        if (old.historyRange(a, self.committed, cut)) |page| {
+                            var owned = page;
+                            defer owned.deinit(a);
+                            try self.copyInheritedPage(&owned.entries);
+                            continue;
+                        } else |err| switch (@as(anyerror, err)) {
+                            error.HandoffHistoryRangeUnsupported => use_ranges = false,
+                            error.HandoffHistoryEntryExceedsRange => {},
+                            else => return err,
+                        }
+                    }
+                }
+                const e = try old.next(a, self.committed) orelse return error.IncompleteHandoff;
+                defer e.content.deinit(a);
+                if (e.slot.group != cfg.group) return error.WrongSlot;
+                try self.copyInheritedDecision(
+                    .{ .index = e.slot.index, .epoch = e.slot.configuration, .value = e.value },
+                    e.content.request,
+                    e.content.bytes(),
+                );
+            }
+            try self.validateAnchor();
+            _ = try self.store.appendFrame("QPA1");
+            self.activated = true;
+            return self;
+        }
+
+        fn authorizeSuccessor(a: std.mem.Allocator, old: anytype, node: u64, members: [voters]u64, expected: ?Config, expected_plan: ?[32]u8) !Config {
             const history = try old.handoffInfo(a);
             const cut = history.anchor.index;
             if (cut == 0) return error.InvalidConfiguration;
@@ -822,22 +1154,101 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (expected_plan) |required| {
                 if (plan == null or !std.meta.eql(plan.?, required)) return error.WrongSuccessor;
             }
-            var self = if (wal.lastLsn() == 0) try createManifest(a, wal, cfg) else try recoverFrames(a, wal, cfg);
+            return cfg;
+        }
+
+        pub const CompactedHistoryEntry = struct {
+            slot: SlotId,
+            value: u256,
+            request: u128,
+            payload: union(enum) {
+                command: Content,
+                compacted: PeerProtocol.CompactedIdentity,
+            },
+
+            pub fn deinit(self: CompactedHistoryEntry, a: std.mem.Allocator) void {
+                if (self.payload == .command) self.payload.command.deinit(a);
+            }
+        };
+
+        /// Metadata-only entries are available only from an authenticated
+        /// sealed history source. The caller serializes access to the log.
+        pub fn compactedHistoryEntry(self: *Self, a: std.mem.Allocator, index: u64) !CompactedHistoryEntry {
+            return self.transferHistoryEntry(a, index, self.sealed orelse return error.ParentNotSealed);
+        }
+
+        /// A mounted successor can donate only its predecessor's sealed cut
+        /// under the inherited-history capability.
+        pub fn compactedInheritedHistoryEntry(self: *Self, a: std.mem.Allocator, index: u64) !CompactedHistoryEntry {
+            const history = try self.inheritedHistory();
+            return self.transferHistoryEntry(a, index, history.anchor.index);
+        }
+
+        fn transferHistoryEntry(self: *Self, a: std.mem.Allocator, index: u64, upper: u64) !CompactedHistoryEntry {
+            if (index > upper) return error.WrongSlot;
+            const position = try self.committedPosition(index);
+            const payload = self.payloads.get(position.value).?;
+            return .{
+                .slot = .{ .group = self.config.group, .configuration = position.epoch, .index = index },
+                .value = position.value,
+                .request = payload.request,
+                .payload = if (payload.lsn == 0)
+                    .{ .compacted = if (self.compacted_fingerprints.get(position.value)) |fingerprint|
+                        if (fingerprint) |known| .{ .fingerprint = known } else .absent
+                    else
+                        .unrecorded }
+                else
+                    .{ .command = try self.fetch(a, position.value) },
+            };
+        }
+
+        /// Import a pinned predecessor stream into a private successor WAL.
+        /// The owner authenticates the donor and independently pins the
+        /// snapshot cut. Resume uses the same cut and the same archive format.
+        pub fn installCompactedSuccessor(a: std.mem.Allocator, wal: *Wal, donor: anytype, expected: Config, plan: [32]u8, compaction: Compaction) !Self {
+            const parent = expected.parent orelse return error.ParentHistoryRequired;
+            _ = try expected.local();
+            const cfg = try authorizeSuccessor(a, donor, expected.node, expected.members, expected, plan);
+            const format: HistoryFormat = .{ .cut = parent, .compaction = compaction, .kind = .successor };
+            var self = if (wal.lastLsn() == 0) try init(a, wal, cfg) else try recoverHistoryFrames(a, wal, cfg, format);
             errdefer self.deinit();
             if (self.activated) return self;
-            while (self.committed < cut) {
-                const e = try old.next(a, self.committed) orelse return error.IncompleteHandoff;
-                defer e.content.deinit(a);
-                try self.retain(e.value, e.content.request, e.content.bytes());
-                var frame: [52]u8 = undefined;
-                @memcpy(frame[0..4], "QPH1");
-                std.mem.writeInt(u64, frame[4..12], e.slot.index, .little);
-                std.mem.writeInt(u64, frame[12..20], e.slot.configuration, .little);
-                std.mem.writeInt(u256, frame[20..52], e.value, .big);
-                // Reserve and validate before appending; after ambiguous I/O
-                // this private in-memory import is discarded and replayed.
-                try self.importDecision(&frame);
-                _ = try self.store.appendFrame(&frame);
+            if (compaction.snapshot.index <= self.baseIndex() or compaction.snapshot.index > parent.index)
+                return error.InvalidArchiveSnapshot;
+            if (wal.lastLsn() == 0) {
+                self.compacted_snapshot = compaction.snapshot;
+                try self.writeHistoryManifest(format);
+            }
+            const key = format.recordKey(cfg).?;
+            while (self.committed < parent.index) {
+                const index = self.committed + 1;
+                const next_entry = try donor.compactedHistoryEntry(a, index);
+                defer next_entry.deinit(a);
+                if (next_entry.slot.group != cfg.group or next_entry.slot.index != index) return error.WrongSlot;
+                const entry = InheritedDecision{ .index = index, .epoch = next_entry.slot.configuration, .value = next_entry.value };
+                switch (next_entry.payload) {
+                    .command => |content| {
+                        const bytes = content.bytes();
+                        if (index <= compaction.snapshot.index and !try isControl(entry.value, next_entry.request, bytes)) {
+                            const fingerprint = if (compaction.fingerprint) |extract| try extract(bytes) else null;
+                            try self.copyCompactedDecision(entry, next_entry.request, &key, compaction.fingerprint != null, fingerprint);
+                        } else {
+                            try self.copyInheritedDecision(entry, next_entry.request, bytes);
+                        }
+                    },
+                    .compacted => |identity| {
+                        if (index > compaction.snapshot.index) return error.SnapshotRequired;
+                        const recorded = identity != .unrecorded;
+                        if (recorded != (compaction.fingerprint != null)) return error.ArchiveFingerprintRequired;
+                        const fingerprint = if (identity == .fingerprint) identity.fingerprint else null;
+                        if (self.payloads.get(entry.value)) |payload| {
+                            if (payload.lsn != 0 or payload.request != next_entry.request or
+                                (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value).?, fingerprint)))
+                                return error.ConflictingDecision;
+                        }
+                        try self.copyCompactedDecision(entry, next_entry.request, &key, recorded, fingerprint);
+                    },
+                }
             }
             try self.validateAnchor();
             _ = try self.store.appendFrame("QPA1");
@@ -845,31 +1256,161 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return self;
         }
 
+        /// Select a recovery format from the local WAL. The returned cut is
+        /// a hint until recoverCompactedSuccessor authenticates the manifest.
+        pub fn compactedSuccessorSnapshot(a: std.mem.Allocator, wal: *Wal) !?qp.membership.Anchor {
+            if (wal.lastLsn() == 0) return null;
+            const row = try wal.readAt(a, 1) orelse return error.MissingConsensusRecord;
+            defer a.free(row.data);
+            if (row.lsn != 1) return error.WrongLogSequence;
+            const bytes = row.data;
+            if (!std.mem.startsWith(u8, bytes, "QHS2") and !std.mem.startsWith(u8, bytes, "QHS1")) return null;
+            if (bytes.len < archive_header_size + 40 + Mac.mac_length) return error.ReplicaManifestMismatch;
+            const cut = bytes[bytes.len - 40 - Mac.mac_length ..][0..40];
+            return .{ .index = std.mem.readInt(u64, cut[0..8], .little), .hash = cut[8..40].* };
+        }
+
+        pub fn recoverCompactedSuccessor(a: std.mem.Allocator, wal: *Wal, config: Config, plan: [32]u8, compaction: Compaction) !Self {
+            var self = try recoverCompactedSuccessorFrames(a, wal, config, compaction);
+            errdefer self.deinit();
+            try self.requirePredecessorPlan(a, plan);
+            return self;
+        }
+
+        /// Recover a retired successor against its independently authorized
+        /// terminal cut. The voting fence remains closed.
+        pub fn recoverSealedCompactedSuccessor(a: std.mem.Allocator, wal: *Wal, config: Config, seal: qp.membership.Anchor, compaction: Compaction) !Self {
+            var self = try recoverCompactedSuccessorFrames(a, wal, config, compaction);
+            errdefer self.deinit();
+            if (!std.meta.eql(seal, (try self.handoffInfo(a)).anchor)) return error.WrongPredecessorHistory;
+            return self;
+        }
+
+        fn recoverCompactedSuccessorFrames(a: std.mem.Allocator, wal: *Wal, config: Config, compaction: Compaction) !Self {
+            const parent = config.parent orelse return error.ParentHistoryRequired;
+            var self = try recoverHistoryFrames(a, wal, config, .{ .cut = parent, .compaction = compaction, .kind = .successor });
+            errdefer self.deinit();
+            if (!self.activated) return error.IncompleteHandoff;
+            return self;
+        }
+
+        /// The host supplies its durable application's checkpoint under the
+        /// replica root lock. Revalidate it on every process reopen before
+        /// exposing the consensus endpoints.
+        pub fn confirmCompactedApplication(self: *Self, applied: qp.membership.Anchor) !void {
+            try self.checkReady();
+            if (self.archive_cut != null) return error.ConfigurationSealed;
+            if (self.compacted_snapshot == null) return;
+            self.compacted_application_confirmed = false;
+            if (!self.activated or applied.index < self.config.parent.?.index) return error.SnapshotRequired;
+            if (!std.meta.eql(applied.hash, try self.prefixHash(applied.index))) return error.WrongPredecessorHistory;
+            self.compacted_application_confirmed = true;
+        }
+
         fn validateAnchor(self: *Self) !void {
             const anchor = self.config.parent orelse return error.InvalidConsensusRecord;
             if (self.activated or self.committed != anchor.index or
                 !std.meta.eql(anchor.hash, self.prefix_hash) or self.inherited_cuts.items.len != self.config.epoch - 1 or
                 self.inherited_cuts.getLast() != anchor.index) return error.InvalidConsensusRecord;
+            if (self.archive_cut == null) {
+                if (self.compacted_snapshot) |snapshot| try self.verifyArchiveSnapshot(snapshot, anchor);
+            }
             const final = try self.fetch(self.store.a, self.decisions.get(anchor.index).?);
             defer final.deinit(self.store.a);
             if (!qp.membership.matchesVoters(final.bytes(), self.config.epoch, &self.config.members)) return error.WrongSuccessor;
         }
 
-        fn importDecision(self: *Self, frame: []const u8) !void {
-            const anchor = self.config.parent orelse return error.InvalidConsensusRecord;
-            if (self.activated or frame.len != 52) return error.InvalidConsensusRecord;
-            const index = std.mem.readInt(u64, frame[4..12], .little);
-            const epoch = std.mem.readInt(u64, frame[12..20], .little);
-            const value = std.mem.readInt(u256, frame[20..52], .big);
-            if (index == 0 or index - 1 != self.committed or index > anchor.index or epoch >= self.config.epoch or
-                epoch != self.inherited_cuts.items.len + 1) return error.InvalidConsensusRecord;
-            const payload = self.payloads.get(value) orelse return error.MissingPayload;
-            try self.reserveDecision(payload.request);
-            if (payload.successor_epoch != 0) {
-                if (payload.raft_cut != null or payload.successor_epoch != epoch + 1) return error.InvalidConsensusRecord;
-                try self.inherited_cuts.append(self.store.a, index);
+        const InheritedDecision = struct {
+            index: u64,
+            epoch: u64,
+            value: u256,
+
+            const frame_len = 52;
+
+            fn encode(self: InheritedDecision) [frame_len]u8 {
+                var frame: [frame_len]u8 = undefined;
+                @memcpy(frame[0..4], "QPH1");
+                std.mem.writeInt(u64, frame[4..12], self.index, .little);
+                std.mem.writeInt(u64, frame[12..20], self.epoch, .little);
+                std.mem.writeInt(u256, frame[20..52], self.value, .big);
+                return frame;
             }
-            self.installDecision(index, value, payload.request, epoch);
+
+            fn decode(frame: []const u8) !InheritedDecision {
+                if (frame.len != frame_len) return error.InvalidConsensusRecord;
+                return .{
+                    .index = std.mem.readInt(u64, frame[4..12], .little),
+                    .epoch = std.mem.readInt(u64, frame[12..20], .little),
+                    .value = std.mem.readInt(u256, frame[20..52], .big),
+                };
+            }
+        };
+
+        // Only called on the private successor being installed. Any
+        // failure discards its in-memory state and replay resumes from disk.
+        fn copyInheritedPage(self: *Self, page: anytype) !void {
+            const limit = PeerProtocol.max_range_entries;
+            if (page.count == 0 or page.count > limit) return error.InvalidHistoryRange;
+            var decisions_buf: [limit][InheritedDecision.frame_len]u8 = undefined;
+            var frames: [2 * limit][]const u8 = undefined;
+            var owned: [limit][]u8 = undefined;
+            var n: usize = 0;
+            var payload_count: usize = 0;
+            var decision_count: usize = 0;
+            defer for (owned[0..payload_count]) |frame| self.store.a.free(frame);
+
+            while (try page.next()) |entry| {
+                const command = entry.content;
+                const inherited: InheritedDecision = .{ .index = self.committed + 1, .epoch = entry.epoch, .value = command.value };
+                if (try self.preparePayload(command.value, command.request, command.bytes)) |prepared| {
+                    owned[payload_count] = prepared.frame;
+                    payload_count += 1;
+                    var payload = prepared.payload;
+                    payload.lsn = try std.math.add(u64, self.store.last_lsn, n + 1);
+                    self.payloads.putAssumeCapacity(command.value, payload);
+                    frames[n] = prepared.frame;
+                    n += 1;
+                }
+                const payload = self.payloads.get(command.value).?;
+                try self.reserveInheritedDecision(inherited, payload);
+                decisions_buf[decision_count] = inherited.encode();
+                frames[n] = &decisions_buf[decision_count];
+                n += 1;
+                decision_count += 1;
+                self.installInheritedDecision(inherited, payload);
+            }
+            try self.store.appendHistoryFrames(frames[0..n]);
+        }
+
+        fn copyInheritedDecision(self: *Self, entry: InheritedDecision, request: u128, data: []const u8) !void {
+            const prepared = try self.preparePayload(entry.value, request, data);
+            defer if (prepared) |content| self.store.a.free(content.frame);
+            const payload = if (prepared) |content| content.payload else self.payloads.get(entry.value).?;
+            try self.reserveInheritedDecision(entry, payload);
+            const frame = entry.encode();
+            if (prepared) |content| {
+                try self.appendPayloadAndDecision(entry.value, content, &frame);
+            } else {
+                _ = try self.store.appendFrame(&frame);
+            }
+            self.installInheritedDecision(entry, payload);
+        }
+
+        fn reserveInheritedDecision(self: *Self, entry: InheritedDecision, payload: Payload) !void {
+            const anchor = self.config.parent orelse return error.InvalidConsensusRecord;
+            if (self.activated or entry.index == 0 or entry.index - 1 != self.committed or
+                entry.index > anchor.index or entry.epoch >= self.config.epoch or
+                entry.epoch != self.inherited_cuts.items.len + 1) return error.InvalidConsensusRecord;
+            if (payload.successor_epoch != 0) {
+                if (payload.raft_cut != null or payload.successor_epoch != entry.epoch + 1) return error.InvalidConsensusRecord;
+                try self.inherited_cuts.ensureUnusedCapacity(self.store.a, 1);
+            }
+            try self.reserveDecision(payload.request);
+        }
+
+        fn installInheritedDecision(self: *Self, entry: InheritedDecision, payload: Payload) void {
+            if (payload.successor_epoch != 0) self.inherited_cuts.appendAssumeCapacity(entry.index);
+            self.installDecision(entry.index, entry.value, payload.request, entry.epoch);
         }
 
         fn decodePayload(frame: []const u8) !struct { value: u256, request: u128, control: bool } {
@@ -882,19 +1423,63 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .value = value, .request = request, .control = control };
         }
 
-        fn replay(self: *Self, lsn: u64, frame: []const u8) !void {
+        fn checkCompactedDecision(self: *const Self, index: u64, payload: Payload) !void {
+            if (payload.lsn != 0) return;
+            const snapshot = self.compacted_snapshot orelse return error.InvalidConsensusRecord;
+            if (index > snapshot.index) return error.InvalidConsensusRecord;
+        }
+
+        fn replay(self: *Self, lsn: u64, frame: []const u8, archive: ?HistoryFormat, key: ?[Mac.mac_length]u8) !void {
             if (lsn == 1) {
                 var manifest: Config.Manifest = undefined;
-                if (!std.mem.eql(u8, frame, self.config.manifest(&manifest))) return error.ReplicaManifestMismatch;
+                var archived: ArchiveManifest = undefined;
+                const expected = if (archive) |options|
+                    options.manifest(self.config, &archived)
+                else
+                    self.config.manifest(&manifest);
+                if (!std.mem.eql(u8, frame, expected)) return error.ReplicaManifestMismatch;
                 return;
             }
+            if (self.archive_cut != null and self.sealed != null) return error.InvalidConsensusRecord;
             if (std.mem.startsWith(u8, frame, "QPB1") or std.mem.startsWith(u8, frame, "QPT1")) {
                 const content = try decodePayload(frame);
-                if (self.payloads.contains(content.value)) return error.InvalidConsensusRecord;
+                if (self.payloads.get(content.value)) |existing| {
+                    if (existing.lsn != 0 or !self.mayRestoreCompactedPayload() or
+                        existing.request != content.request or content.control) return error.InvalidConsensusRecord;
+                }
                 const terminal = try self.terminalPayload(content.control, frame[content_header..]);
                 try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut });
+            } else if (std.mem.startsWith(u8, frame, "QPC1") or std.mem.startsWith(u8, frame, "QPC2")) {
+                const record_key = key orelse return error.InvalidConsensusRecord;
+                const has_fingerprint = archive.?.compaction.?.fingerprint != null;
+                const marker = if (has_fingerprint) "QPC2" else "QPC1";
+                const end: usize = if (has_fingerprint) fingerprint_record_end else content_header;
+                if (frame.len != end + Mac.mac_length or !std.mem.eql(u8, frame[0..4], marker) or
+                    self.committed >= self.compacted_snapshot.?.index)
+                    return error.InvalidConsensusRecord;
+                var tag: [Mac.mac_length]u8 = undefined;
+                Mac.create(&tag, frame[0..end], &record_key);
+                if (!std.crypto.timing_safe.eql([Mac.mac_length]u8, tag, frame[end..][0..Mac.mac_length].*))
+                    return error.InvalidConsensusRecord;
+                const value = std.mem.readInt(u256, frame[4..36], .big);
+                if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
+                if (has_fingerprint) {
+                    const fingerprint: RequestFingerprint = frame[content_header + 1 .. fingerprint_record_end].*;
+                    const metadata: ?RequestFingerprint = switch (frame[content_header]) {
+                        0 => if (std.mem.allEqual(u8, &fingerprint, 0)) null else return error.InvalidConsensusRecord,
+                        1 => fingerprint,
+                        else => return error.InvalidConsensusRecord,
+                    };
+                    try self.compacted_fingerprints.put(self.store.a, value, metadata);
+                }
+                const request = std.mem.readInt(u128, frame[36..content_header], .little);
+                try self.payloads.put(self.store.a, value, .{ .lsn = 0, .request = request, .successor_epoch = 0 });
             } else if (std.mem.startsWith(u8, frame, "QPH1")) {
-                try self.importDecision(frame);
+                const entry = try InheritedDecision.decode(frame);
+                const payload = self.payloads.get(entry.value) orelse return error.MissingPayload;
+                try self.checkCompactedDecision(entry.index, payload);
+                try self.reserveInheritedDecision(entry, payload);
+                self.installInheritedDecision(entry, payload);
             } else if (std.mem.eql(u8, frame, "QPA1")) {
                 try self.validateAnchor();
                 self.activated = true;
@@ -905,9 +1490,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (index == 0 or self.decisions.contains(index)) return error.InvalidConsensusRecord;
                 try self.checkFrontier(index);
                 const payload = try self.nativePayload(value, index);
+                try self.checkCompactedDecision(index, payload);
                 try self.reserveDecision(payload.request);
                 self.installDecision(index, value, payload.request, self.config.epoch);
             } else {
+                if (self.archive_cut != null) return error.InvalidConsensusRecord;
                 const event = try self.store.replay(frame);
                 try self.checkSlot(event.slot);
                 try self.checkFrontier(event.slot.index);

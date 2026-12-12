@@ -125,7 +125,7 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
 
 def quepaxa_applied_index(checkpoint):
     encoded = checkpoint.read_bytes()
-    assert len(encoded) == 92 and encoded[:4] == b"QPC2", checkpoint
+    assert (len(encoded), encoded[:4]) in ((92, b"QPC2"), (132, b"QPC3")), checkpoint
     return int.from_bytes(encoded[20:28], "little")
 
 
@@ -2247,14 +2247,21 @@ def assert_initial_placement(
         split_after_replacement = voter_replacement == "split"
         outage_replacement = voter_replacement in ("outage", "split")
         automatic_replacement = voter_replacement == "automatic" or outage_replacement
+        bootstrap_compacted = voter_replacement == "bootstrap-compacted"
+        compacted = bootstrap_compacted or voter_replacement in (
+            "compacted",
+            "repeated-compacted",
+        )
         group = placed[0]["record"]["group_id"]
         predecessor = placed[0]["peer_node_ids"]
         donor, witness, retired = 100, 101, 102
         replacement = 103
+        fresh_joiner = 104
         quorum = (donor, replacement)
-        successor = [
-            replacement if voter == retired else voter for voter in predecessor
-        ]
+        replacements = {retired: replacement}
+        if bootstrap_compacted:
+            replacements[witness] = fresh_joiner
+        successor = [replacements.get(voter, voter) for voter in predecessor]
         table = next(table for table in snapshot["tables"] if table["name"] == "placed")
         root = cluster.root / f"data-{donor}"
         (checkpoint,) = (
@@ -2272,6 +2279,29 @@ def assert_initial_placement(
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
             return json.loads(body)
+
+        def assert_compacted_checkpoint(voter):
+            (checkpoint,) = (
+                path
+                for path in (cluster.root / f"data-{voter}").rglob("quepaxa-applied.v1")
+                if f"group-{group}" in path.parts
+                and path.parent.name.endswith("-quepaxa-epoch-2")
+            )
+            assert checkpoint.read_bytes()[:4] == b"QPC3", checkpoint
+            resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
+            assert resident.is_file(), resident
+            wal_root = checkpoint.parent / "wal"
+            frames = [
+                (segment.relative_to(wal_root), segment.read_bytes())
+                for segment in wal_root.rglob("*")
+                if segment.suffix in (".log", ".tbl")
+            ]
+            assert any(b"QHS2" in segment for _, segment in frames), (
+                checkpoint,
+                [(name, len(segment), b"QPL5" in segment) for name, segment in frames],
+                sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
+            )
+            assert any(b"QPC2" in segment for _, segment in frames), checkpoint
 
         def register_data_root(voter):
             start_data(voter)
@@ -2294,6 +2324,8 @@ def assert_initial_placement(
             )
 
         stores = register_data_root(replacement)
+        if bootstrap_compacted:
+            stores = register_data_root(fresh_joiner)
 
         def physical_root(voter):
             store = stores[voter]
@@ -2328,7 +2360,7 @@ def assert_initial_placement(
             assert observed == expected, (observed, expected)
             return observed
 
-        if voter_replacement in ("repeated", "coordinator"):
+        if voter_replacement in ("repeated", "coordinator", "repeated-compacted"):
             plan = catalog_repair_plan(retired, plan)
         approved = None
         if not automatic_replacement:
@@ -2493,7 +2525,21 @@ def assert_initial_placement(
             )
         elif not automatic_replacement:
             stage = {"stage": {"donor_node": donor, "cut": ready["cut"]}}
-            receipts = [control(voter, stage) for voter in quorum]
+            if compacted:
+                receipts = [
+                    control(donor, stage),
+                    control(
+                        replacement,
+                        {"stage": {**stage["stage"], "compacted_history": True}},
+                    ),
+                ]
+                assert_compacted_checkpoint(replacement)
+                print(
+                    "Staged a replacement with a native snapshot and compacted consensus history",
+                    flush=True,
+                )
+            else:
+                receipts = [control(voter, stage) for voter in quorum]
             assert [receipt["node_id"] for receipt in receipts] == list(quorum)
             assert receipts[0] == control(donor, stage)
             assert {
@@ -2502,6 +2548,9 @@ def assert_initial_placement(
             } == set(predecessor)
             processes[witness].kill()
             processes[witness].wait(timeout=15)
+            if bootstrap_compacted:
+                processes[fresh_joiner].kill()
+                processes[fresh_joiner].wait(timeout=15)
             activate_replacement(ready, receipts)
         if not automatic_replacement and voter_replacement != "coordinator":
             assert (
@@ -2845,6 +2894,8 @@ def assert_initial_placement(
             checkpoint = epoch_checkpoint(voter)
             return quepaxa_applied_index(checkpoint) if checkpoint else 0
 
+        if bootstrap_compacted:
+            witness = fresh_joiner
         target = epoch_applied(donor)
         assert target > ready["cut"]["index"]
         assert epoch_applied(witness) == 0
@@ -2874,6 +2925,13 @@ def assert_initial_placement(
             raise AssertionError(
                 "The unstaged voter did not apply the successor's writes"
             )
+        if bootstrap_compacted:
+            assert_compacted_checkpoint(witness)
+            assert_original_receipt(current_stores[witness]["api_url"])
+            print(
+                "A fresh voter bootstrapped from the only online compacted donor",
+                flush=True,
+            )
         status, body = json_request(
             current_stores[witness]["api_url"] + batch_path,
             "POST",
@@ -2897,7 +2955,21 @@ def assert_initial_placement(
             flush=True,
         )
 
-        if voter_replacement == "repeated":
+        if bootstrap_compacted:
+            current_stores = cold_open_data_majority(
+                current_stores, (replacement, witness), read_path
+            )
+            fresh = current_stores[replacement]["api_url"]
+            assert_original_receipt(current_stores[witness]["api_url"])
+            status, body = json_request(
+                current_stores[witness]["api_url"]
+                + read_path.replace("/first?", "/late?"),
+                "GET",
+            )
+            assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+            print("The two compacted voters reopened as a cold quorum", flush=True)
+
+        if voter_replacement in ("repeated", "repeated-compacted"):
             # The first use of the lineage decoder requires every metadata voter.
             returning_catalog_voter = next(
                 voter for voter in (1, 2, 3) if voter not in metadata_quorum
@@ -2908,15 +2980,17 @@ def assert_initial_placement(
             await_ready(cluster, (returning_catalog_voter,))
             second_replacement = 104
             stores = register_data_root(second_replacement)
+            retiring = replacement if compacted else donor
             second_successor = [
-                second_replacement if voter == donor else voter for voter in successor
+                second_replacement if voter == retiring else voter
+                for voter in successor
             ]
             second_plan = plan | {
                 "predecessor_epoch": 2,
                 "predecessor": [physical_root(voter) for voter in successor],
                 "successor": [physical_root(voter) for voter in second_successor],
             }
-            second_plan = catalog_repair_plan(donor, second_plan)
+            second_plan = catalog_repair_plan(retiring, second_plan)
             second_approval = catalog_call(
                 cluster, node, {"reserve_quepaxa_successor": second_plan}
             )
@@ -2929,10 +3003,61 @@ def assert_initial_placement(
             }
             second_quorum = (witness, second_replacement)
             second_receipts = [
-                control(voter, second_stage, epoch=2, approval=second_approval)
-                for voter in second_quorum
+                control(witness, second_stage, epoch=2, approval=second_approval)
             ]
+            if compacted:
+                second_stage = {
+                    "stage": {
+                        "donor_node": replacement,
+                        "cut": second_ready["cut"],
+                        "compacted_history": True,
+                    }
+                }
+            second_receipts.append(
+                control(
+                    second_replacement, second_stage, epoch=2, approval=second_approval
+                )
+            )
             activate_replacement(second_ready, second_receipts)
+
+            if compacted:
+                retired_root = cluster.root / f"data-{retiring}"
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    archives = [
+                        path
+                        for path in retired_root.rglob("archive.v1.json")
+                        if "quepaxa-history-archives" in path.parts
+                        and path.parent.name == f"{group}-2"
+                    ]
+                    if archives:
+                        (path,) = archives
+                        manifest = json.loads(path.read_bytes())
+                        assert manifest["cut"] == second_ready["cut"], manifest
+                        assert manifest["snapshot"]["index"] <= ready["cut"]["index"], (
+                            manifest
+                        )
+                        package = path.parent / "quepaxa-handoff-archive.v1"
+                        assert package.read_bytes()[:8] == b"AFQASNP2", package
+                        (checkpoint,) = (
+                            cursor
+                            for cursor in retired_root.rglob("quepaxa-applied.v1")
+                            if f"group-{group}" in cursor.parts
+                            and cursor.parent.name.endswith("-quepaxa-epoch-2")
+                        )
+                        if not (checkpoint.parent / "wal").exists() and not list(
+                            checkpoint.parent.glob("quepaxa-retired-wal-*")
+                        ):
+                            break
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError(
+                        "The retired compacted voter did not publish and reclaim its WAL"
+                    )
+                print(
+                    "Retired a compacted voter after persisting its snapshot and sealed archive",
+                    flush=True,
+                )
 
             cold_open_catalog()
             assert (
@@ -4574,11 +4699,32 @@ if __name__ == "__main__":
         help="Seal and replace a QuePaxa voter across hosted catalog and data processes",
     )
     qualification.add_argument(
+        "--compacted-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="compacted",
+        help="Stage a snapshot-backed compacted voter and verify cold quorum recovery",
+    )
+    qualification.add_argument(
+        "--bootstrap-from-compacted-voter",
+        dest="voter_replacement",
+        action="store_const",
+        const="bootstrap-compacted",
+        help="Bootstrap a fresh voter when only a compacted successor remains online",
+    )
+    qualification.add_argument(
         "--repeated-voter-replacement",
         dest="voter_replacement",
         action="store_const",
         const="repeated",
         help="Replace voters twice in one shard and verify historical activation receipts",
+    )
+    qualification.add_argument(
+        "--repeated-compacted-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="repeated-compacted",
+        help="Replace voters twice and verify retirement of a compacted voter",
     )
     qualification.add_argument(
         "--resume-voter-replacement",

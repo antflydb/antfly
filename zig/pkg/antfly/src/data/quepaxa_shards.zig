@@ -20,6 +20,7 @@ const replica = @import("quepaxa_replica.zig");
 const table = @import("quepaxa_table.zig");
 const transport = @import("../raft/transport/mod.zig");
 const resolver = @import("../replication/peer_resolver.zig");
+const history = @import("quepaxa_history_archives.zig");
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
 pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoch: u64) ![]const u8 {
@@ -43,6 +44,8 @@ pub const Host = struct {
     // Raft return targets also reserve a route before the listener starts.
     groups: std.AutoHashMapUnmanaged(u64, Mount) = .empty,
     next_mount_generation: u64 = 1,
+    history_archives: std.ArrayList(*history.Archive) = .empty,
+    history_catalog: ?CatalogIdentity = null,
 
     const Mount = struct {
         replica: ?*Replica = null,
@@ -269,15 +272,104 @@ pub const Host = struct {
         return groups.toOwnedSlice(a);
     }
 
-    pub fn retire(self: *Host, group: u64) void {
+    fn takeReplica(self: *Host, group: u64) ?*Replica {
         self.mutex.lockUncancelable(self.io);
-        const opened = if (self.groups.getPtr(group)) |entry| blk: {
-            const value = entry.replica;
-            entry.* = .{};
-            break :blk value;
-        } else null;
-        self.mutex.unlock(self.io);
-        if (opened) |value| value.deinit();
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.getPtr(group) orelse return null;
+        const opened = entry.replica;
+        entry.* = .{};
+        return opened;
+    }
+
+    pub fn retire(self: *Host, group: u64) void {
+        if (self.takeReplica(group)) |opened| opened.deinit();
+    }
+
+    /// Called under the data server's reconciliation lock after the catalog
+    /// has retired this placement. Old application routes drain before the
+    /// read-only history route opens.
+    pub fn retireWithHistory(self: *Host, group: u64, root: []const u8, catalog: CatalogIdentity) void {
+        const opened = self.takeReplica(group) orelse return;
+        var name_buf: [48]u8 = undefined;
+        const node = opened.log.config.node;
+        const name = history.publish(self.alloc, self.io, root, &opened.peer, catalog, &name_buf) catch |err| blk: {
+            std.log.warn("QuePaxa history archive publication failed group_id={d} err={s}", .{ group, @errorName(err) });
+            break :blk null;
+        };
+        opened.deinit();
+        if (name) |entry| self.mountHistory(root, entry, node, catalog) catch |err| {
+            std.log.warn("QuePaxa history archive mount failed group_id={d} err={s}", .{ group, @errorName(err) });
+        };
+    }
+
+    pub fn hasHistory(self: *const Host, group: u64, epoch: u64) bool {
+        for (self.history_archives.items) |archive|
+            if (archive.log.config.group == group and archive.log.config.epoch == epoch) return true;
+        return false;
+    }
+
+    pub fn recoverRetiredHistory(self: *Host, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Replica.LogConfig, ready: @import("../metadata/quepaxa_successor_plan.zig").ReadyCut) !void {
+        if (self.hasHistory(config.group, config.epoch)) return;
+        if (ready.group != config.group or ready.predecessor_epoch != config.epoch) return error.WrongPredecessorHistory;
+        var name_buf: [48]u8 = undefined;
+        const cut: @import("quepaxa").membership.Anchor = .{ .index = ready.cut.index, .hash = ready.cut.hash };
+        const name = (try history.publishRetired(self.alloc, self.io, root, source, catalog, config, cut, ready.plan_digest, self.peerConfig(), self.executor.executor(), &name_buf)) orelse return;
+        try self.mountHistory(root, name, config.node, catalog);
+    }
+
+    fn mountHistory(self: *Host, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity) !void {
+        const archive = (try history.open(self.alloc, self.io, root, name, node, catalog, self.peerConfig(), self.executor.executor())) orelse return;
+        errdefer archive.deinit(self.alloc);
+        try self.history_archives.ensureUnusedCapacity(self.alloc, 1);
+        archive.registration = self.router.mount(&archive.peer) catch |err| switch (err) {
+            error.PeerAlreadyMounted => {
+                archive.deinit(self.alloc);
+                return;
+            },
+            else => return err,
+        };
+        self.history_archives.appendAssumeCapacity(archive);
+        self.reclaimHistorySource(root, archive) catch |err| {
+            std.log.warn("QuePaxa retired WAL reclamation failed name={s} err={s}", .{ name, @errorName(err) });
+        };
+    }
+
+    fn reclaimHistorySource(self: *Host, root: []const u8, archive: *history.Archive) !void {
+        const cfg = archive.log.config;
+        var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(self.alloc, root, cfg.group, cfg.node);
+        defer layout.deinit(self.alloc);
+        if (cfg.epoch == 1) return archive.reclaimOriginalWal(self.alloc, layout.root_dir);
+        const source = try successorReplicaPath(self.alloc, layout.root_dir, cfg.epoch);
+        defer self.alloc.free(source);
+        try archive.reclaimOriginalWal(self.alloc, source);
+    }
+
+    pub fn restoreHistory(self: *Host, root: []const u8, node: u64, catalog: CatalogIdentity) !void {
+        if (std.meta.eql(self.history_catalog, @as(?CatalogIdentity, catalog))) return;
+        for (self.history_archives.items) |archive| archive.deinit(self.alloc);
+        self.history_archives.clearRetainingCapacity();
+        self.history_catalog = null;
+        const path = try history.catalogPath(self.alloc, root, catalog);
+        defer self.alloc.free(path);
+        const dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                self.history_catalog = catalog;
+                return;
+            },
+            else => return err,
+        };
+        defer dir.close(self.io);
+        const fs = @import("antfly_runtime_fs").fs_paths;
+        // Settle a published directory whose creator lost the rename response.
+        try fs.syncDirectoryHandlePortable(self.io, dir);
+        var entries = dir.iterate();
+        while (try entries.next(self.io)) |entry| {
+            if (entry.kind != .directory or std.mem.startsWith(u8, entry.name, ".")) continue;
+            self.mountHistory(root, entry.name, node, catalog) catch |err| {
+                std.log.warn("QuePaxa history archive recovery failed name={s} err={s}", .{ entry.name, @errorName(err) });
+            };
+        }
+        self.history_catalog = catalog;
     }
 
     /// Called after the guarded Raft replica has been durably admitted and
@@ -296,6 +388,8 @@ pub const Host = struct {
             if (entry.value_ptr.replica) |mounted| mounted.deinit();
         }
         self.followers.stop();
+        for (self.history_archives.items) |archive| archive.deinit(self.alloc);
+        self.history_archives.deinit(self.alloc);
         self.groups.deinit(self.alloc);
         if (self.table_host) |host| {
             host.deinit();

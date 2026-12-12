@@ -1,0 +1,333 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Durable read-only donors retained when a sealed table voter retires.
+const std = @import("std");
+const fs = @import("antfly_runtime_fs").fs_paths;
+const qp = @import("quepaxa");
+const replicas = @import("quepaxa_replica.zig");
+const replica_root = @import("../replication/replica_root.zig");
+const Replica = replicas.Replica(3);
+const Log = @FieldType(Replica, "log");
+const Wal = @FieldType(Replica, "journal");
+const WalOptions = @import("../storage/wal_runtime.zig").WalOptions;
+const Genesis = @import("../quepaxa/mod.zig").Genesis(Log);
+const Peer = @FieldType(Replica, "peer");
+const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
+const Results = @import("../quepaxa/results.zig").Results;
+const rejection = @import("runtime.zig").RaftTableApplyStateMachine.QuePaxaResults.rejection;
+const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
+
+const directory = "quepaxa-history-archives";
+const manifest_name = "archive.v1.json";
+const wal_name = "wal";
+
+const Manifest = struct {
+    catalog: CatalogIdentity,
+    config: Log.Config,
+    cut: qp.membership.Anchor,
+    snapshot: ?qp.membership.Anchor = null,
+};
+
+pub const Archive = struct {
+    dir: std.Io.Dir,
+    journal: Wal,
+    log: Log,
+    peer: Peer,
+    registration: ?replicas.Router.Registration = null,
+
+    /// Drop only the retired consensus journal. The source enrollment,
+    /// application checkpoint and result journal still belong to this root.
+    pub fn reclaimOriginalWal(self: *Archive, a: std.mem.Allocator, path: []const u8) !void {
+        const io = self.peer.io;
+        try self.peer.mutex.lock(io);
+        defer self.peer.mutex.unlock(io);
+        const cut = (try self.log.handoffInfo(a)).anchor;
+        const config = self.log.config;
+        const parent = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer parent.close(io);
+        const name = std.fs.path.basename(path);
+        var genesis = (if (config.parent == null)
+            Genesis.open(io, parent, name, config, .recover)
+        else
+            Genesis.openSuccessor(io, parent, name, config, .recover)) catch |err| switch (err) {
+            error.MissingReplicaLog => return,
+            else => return err,
+        };
+        defer genesis.deinit();
+        if (genesis.pending) return error.InvalidReplicaEnrollment;
+        const dir = genesis.dir;
+
+        var retired_buf: [96]u8 = undefined;
+        const retired = try retiredWalName(&retired_buf, cut);
+        const has_original = try directoryExists(io, dir, wal_name);
+        const has_retired = try directoryExists(io, dir, retired);
+        if (!has_original and !has_retired) return;
+        if (self.log.compacted_snapshot) |snapshot| {
+            const verified = try verifySnapshot(a, io, self.dir, &self.log, self.peer.config.key, cut);
+            if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
+        }
+        if (has_original) {
+            if (has_retired) return error.ConflictingRetiredWal;
+            const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, wal_name }, 0);
+            defer a.free(journal_path);
+            {
+                var original = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+                defer original.close();
+                var log = try recoverSource(a, &original, config, cut, self.peer.config.key);
+                defer log.deinit();
+                if (!std.meta.eql(cut, (try log.handoffInfo(a)).anchor)) return error.WrongPredecessorHistory;
+            }
+            try std.Io.Dir.renamePreserve(dir, wal_name, dir, retired, io);
+        }
+        // Settle the move before unlinking any segment. A restart can finish
+        // deleting a partially reclaimed directory without reopening its WAL.
+        try fs.syncDirectoryHandlePortable(io, dir);
+        try dir.deleteTree(io, retired);
+        try fs.syncDirectoryHandlePortable(io, dir);
+    }
+
+    pub fn deinit(self: *Archive, a: std.mem.Allocator) void {
+        if (self.registration) |registration| registration.unmount() catch unreachable;
+        self.log.deinit();
+        self.journal.close();
+        self.dir.close(self.peer.io);
+        a.destroy(self);
+    }
+};
+
+pub fn retiredWalName(buf: []u8, cut: qp.membership.Anchor) ![]const u8 {
+    const digest = std.fmt.bytesToHex(cut.hash, .lower);
+    return std.fmt.bufPrint(buf, "quepaxa-retired-wal-{s}", .{&digest});
+}
+
+fn directoryExists(io: std.Io, parent: std.Io.Dir, name: []const u8) !bool {
+    const dir = parent.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    dir.close(io);
+    return true;
+}
+
+pub fn catalogPath(a: std.mem.Allocator, root: []const u8, catalog: CatalogIdentity) ![]u8 {
+    const incarnation = std.fmt.bytesToHex(catalog.metadata_incarnation, .lower);
+    return std.fs.path.join(a, &.{ root, directory, &incarnation });
+}
+
+fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{d}-{d}", .{ group, epoch });
+}
+
+pub fn open(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity, peer: Peer.Config, executor: @import("../raft/transport/mod.zig").RequestExecutor) !?*Archive {
+    const base = try catalogPath(a, root, catalog);
+    defer a.free(base);
+    const path = try std.fs.path.join(a, &.{ base, name });
+    defer a.free(path);
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    errdefer dir.close(io);
+    const manifest_file = try dir.openFile(io, manifest_name, .{ .follow_symlinks = false });
+    defer manifest_file.close(io);
+    var buffer: [4096]u8 = undefined;
+    const len = try manifest_file.readPositionalAll(io, &buffer, 0);
+    if (len == buffer.len) return error.InvalidHistoryArchiveManifest;
+    const parsed = try std.json.parseFromSlice(Manifest, a, buffer[0..len], .{});
+    defer parsed.deinit();
+    const manifest = parsed.value;
+    if (manifest.config.node != node or !std.meta.eql(manifest.catalog, catalog)) {
+        dir.close(io);
+        return null;
+    }
+    if (!std.meta.eql(manifest.config.incarnation, @as(?[32]u8, catalog.metadata_incarnation)))
+        return error.InvalidHistoryArchiveManifest;
+    var expected_name: [48]u8 = undefined;
+    if (!std.mem.eql(u8, name, try nameFor(&expected_name, manifest.config.group, manifest.config.epoch)))
+        return error.InvalidHistoryArchiveManifest;
+    const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, wal_name }, 0);
+    defer a.free(journal_path);
+    const archive = try a.create(Archive);
+    errdefer a.destroy(archive);
+    archive.journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+    errdefer archive.journal.close();
+    archive.log = if (manifest.snapshot) |snapshot|
+        try Log.recoverCompactedArchive(a, &archive.journal, manifest.config, manifest.cut, Peer.archiveCompaction(snapshot, peer.key))
+    else
+        try Log.recoverSealedArchive(a, &archive.journal, manifest.config, manifest.cut);
+    errdefer archive.log.deinit();
+    if (manifest.snapshot) |snapshot| {
+        const verified = try verifySnapshot(a, io, dir, &archive.log, peer.key, manifest.cut);
+        if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
+    }
+    if (try archive.log.successorPlanDigest(a) == null) return error.WrongSuccessor;
+    archive.dir = dir;
+    archive.peer = .{ .io = io, .alloc = a, .log = &archive.log, .config = peer, .transport = executor, .handoff_archive_dir = dir };
+    archive.registration = null;
+    return archive;
+}
+
+/// Recover a sealed predecessor whose server stopped before retiring its
+/// live mount. The active catalog supplies both the cut and the plan digest.
+pub fn publishRetired(a: std.mem.Allocator, io: std.Io, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Log.Config, cut: qp.membership.Anchor, plan_digest: [32]u8, peer_config: Peer.Config, transport: @import("../raft/transport/mod.zig").RequestExecutor, name_buf: []u8) !?[]const u8 {
+    const parent = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(source) orelse ".", .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer parent.close(io);
+    const name = std.fs.path.basename(source);
+    var genesis = (if (config.parent == null)
+        Genesis.open(io, parent, name, config, .recover)
+    else
+        Genesis.openSuccessor(io, parent, name, config, .recover)) catch |err| switch (err) {
+        error.MissingReplicaLog => return null,
+        else => return err,
+    };
+    defer genesis.deinit();
+    if (genesis.pending or !try directoryExists(io, genesis.dir, wal_name)) return null;
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ source, wal_name }, 0);
+    defer a.free(path);
+    var journal = try Wal.open(path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+    defer journal.close();
+    var original = recoverSource(a, &journal, config, cut, peer_config.key) catch |err| switch (err) {
+        error.ParentNotSealed => return null,
+        else => return err,
+    };
+    defer original.deinit();
+    if (original.sealed == null) return null;
+    if (!std.meta.eql(cut, (try original.handoffInfo(a)).anchor) or
+        !std.meta.eql(@as(?[32]u8, plan_digest), try original.successorPlanDigest(a))) return error.WrongPredecessorHistory;
+    var peer: Peer = .{ .alloc = a, .io = io, .log = &original, .config = peer_config, .transport = transport };
+    return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, genesis.dir);
+}
+
+fn recoverSource(a: std.mem.Allocator, journal: *Wal, config: Log.Config, cut: qp.membership.Anchor, key: [32]u8) !Log {
+    const snapshot = (try Log.compactedSuccessorSnapshot(a, journal)) orelse return Log.recover(a, journal, config);
+    return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
+}
+
+fn verifySnapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor) !qp.membership.Anchor {
+    const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
+    const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const length = try file.length(io);
+    if (length > limit) return error.SnapshotTooLarge;
+    const bytes = try a.alloc(u8, @intCast(length));
+    defer a.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
+    const image = try Checkpoint.checkedNativeSnapshot(log, bytes, key, limit, seal.index);
+    try Results.verifySnapshot(log, image.cut.index, image.results, rejection);
+    return .{ .index = image.cut.index, .hash = image.cut.prefix };
+}
+
+pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8) !?[]const u8 {
+    return publishWithSnapshotSource(a, io, root, peer, catalog, name_buf, if (peer.handoff_application) |application| application.dir else null);
+}
+
+fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir) !?[]const u8 {
+    try peer.mutex.lock(io);
+    defer peer.mutex.unlock(io);
+    if (peer.log.sealed == null or try peer.log.successorPlanDigest(a) == null) return null;
+    if (!std.meta.eql(peer.log.config.incarnation, @as(?[32]u8, catalog.metadata_incarnation))) return error.WrongPredecessorIncarnation;
+    const history = try peer.log.handoffInfo(a);
+    var manifest: Manifest = .{
+        .catalog = catalog,
+        .config = peer.log.config,
+        .cut = history.anchor,
+    };
+    const name = try nameFor(name_buf, manifest.config.group, manifest.config.epoch);
+    const base = try catalogPath(a, root, manifest.catalog);
+    defer a.free(base);
+    try fs.createDirPathPortable(io, base);
+    const parent = try std.Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false });
+    defer parent.close(io);
+    const lock = try replica_root.lockReplica(io, parent);
+    defer lock.close(io);
+    if (parent.access(io, name, .{})) |_| {
+        try fs.syncDirectoryHandlePortable(io, parent);
+        return name;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    const staging = try std.fmt.allocPrint(a, ".pending-{s}", .{name});
+    defer a.free(staging);
+    // This name is reserved for this publisher while it holds the lock.
+    // A crash can leave an unpublished archive under it.
+    try parent.deleteTree(io, staging);
+    try parent.createDir(io, staging, .default_dir);
+    defer parent.deleteTree(io, staging) catch {};
+    const dir = try parent.openDir(io, staging, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    if (peer.log.compacted_snapshot != null) {
+        // The compacted WAL can only be published with a complete recovery
+        // package. The resident package survives a cold retirement.
+        const copied = if (source) |original|
+            try linkSnapshot(io, original, Peer.compaction_snapshot_name, dir)
+        else
+            false;
+        if (!copied) try preserveSnapshot(a, io, peer, source, dir);
+        manifest.snapshot = try verifySnapshot(a, io, dir, peer.log, peer.config.key, manifest.cut);
+    }
+    {
+        const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
+        defer a.free(journal_path);
+        var journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm });
+        defer journal.close();
+        if (manifest.snapshot) |snapshot| {
+            try peer.log.writeCompactedArchive(a, &journal, Peer.archiveCompaction(snapshot, peer.config.key));
+        } else {
+            try peer.log.writeSealedArchive(a, &journal);
+        }
+    }
+    if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir) catch |err| {
+        std.log.warn("QuePaxa retired snapshot publication failed group_id={d} err={s}", .{ manifest.config.group, @errorName(err) });
+    };
+    const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
+    defer a.free(encoded);
+    const file = try dir.createFile(io, manifest_name, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, encoded);
+    try file.sync(io);
+    try fs.syncDirectoryHandlePortable(io, dir);
+    try std.Io.Dir.renamePreserve(parent, staging, parent, name, io);
+    try fs.syncDirectoryHandlePortable(io, parent);
+    return name;
+}
+
+fn linkSnapshot(io: std.Io, source: std.Io.Dir, name: []const u8, destination: std.Io.Dir) !bool {
+    std.Io.Dir.hardLink(source, name, destination, Peer.archive_name, io, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Hand off custody of the immutable package along with the consensus history.
+fn preserveSnapshot(a: std.mem.Allocator, io: std.Io, peer: *Peer, source: ?std.Io.Dir, destination: std.Io.Dir) !void {
+    if (source) |dir| if (try linkSnapshot(io, dir, Peer.archive_name, destination)) return;
+    const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
+    const pin = (try peer.pinSealedApplication(a, limit)) orelse return;
+    defer pin.deinit();
+    const scratch_name = Peer.archive_name ++ ".partial";
+    const file = try destination.createFile(io, scratch_name, .{ .read = true, .exclusive = true });
+    defer file.close(io);
+    defer destination.deleteFile(io, scratch_name) catch {};
+    pin.writeFile(io, file, peer.config.key, limit) catch |err| switch (err) {
+        error.SnapshotTooLarge, error.ApplicationSnapshotUnavailable => return,
+        else => return err,
+    };
+    try file.sync(io);
+    try std.Io.Dir.renamePreserve(destination, scratch_name, destination, Peer.archive_name, io);
+}

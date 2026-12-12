@@ -623,8 +623,8 @@ zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe -- --trials 6 --v
 Run the hosted replacement scenario from `zig/` with both server binaries.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata
-zig build runtime-artifact -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
   python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --quepaxa-data --voter-replacement
@@ -638,6 +638,20 @@ configuration. It then stops the original donor and starts the unstaged voter.
 The two remaining voters must catch up and form a quorum for a new write.
 The scenario parks the newly admitted voter's WAL and checks that the same
 bootstrap path cannot recreate it or restore quorum.
+
+Use `--compacted-voter-replacement` to stage a fresh voter from an
+authenticated application snapshot with compacted history. The fixture checks
+the snapshot checkpoint and WAL format before activation.
+
+Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
+compacted successor online. The fresh voter must recover the original
+identified write, apply later decisions, and form a cold quorum with that
+successor after both restart.
+
+Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
+The retiring voter must publish the sealed archive and durable application
+snapshot before reclaiming its WAL. The next quorum must recover the original
+receipt and commit a new write after restart.
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through

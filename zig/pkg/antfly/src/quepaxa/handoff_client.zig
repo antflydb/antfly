@@ -54,7 +54,24 @@ pub fn Client(comptime Log: type) type {
             const timeout = @min(self.timeout_ms, (try self.context.remainingTimeoutMs()) orelse self.timeout_ms);
             var response = try self.transport.execute(a, .{ .method = .POST, .uri = uri, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = timeout, .cancellation = &cancellation });
             errdefer response.deinit(a);
-            if (response.status != 200) return error.HandoffUnavailable;
+            if (response.status != 200) {
+                if (message == .history_range) switch (response.status) {
+                    400, 403, 404 => return error.HandoffHistoryRangeUnsupported,
+                    413 => return error.HandoffHistoryEntryExceedsRange,
+                    else => {},
+                };
+                if (message == .compacted_history_lookup) switch (response.status) {
+                    400, 403, 404 => return error.HandoffCompactedHistoryUnsupported,
+                    else => {},
+                };
+                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk) switch (response.status) {
+                    // An older donor can reject the unknown kind before or
+                    // after it tries to authenticate the envelope.
+                    400, 403, 404, 413 => return error.HandoffSnapshotUnsupported,
+                    else => {},
+                };
+                return error.HandoffUnavailable;
+            }
             const reply = try Wire.decode(&self.key, self.max_bytes, response.body);
             try Wire.verifyResponse(request, try Wire.tag(frame), reply);
             return .{ .response = response, .message = reply.message };
@@ -66,6 +83,104 @@ pub fn Client(comptime Log: type) type {
             const b = r.message.history_bound;
             if (!std.meta.eql(b.incarnation, self.expected_incarnation)) return error.WrongPredecessorIncarnation;
             return .{ .group = self.group, .epoch = self.history_epoch orelse self.epoch, .application = b.application, .incarnation = b.incarnation, .anchor = .{ .index = b.index, .hash = b.hash }, .snapshot_base = b.snapshot_base };
+        }
+
+        pub const ApplicationImage = struct {
+            bytes: []const u8,
+            response: http.HttpResponse,
+
+            pub fn deinit(self: *ApplicationImage, a: std.mem.Allocator) void {
+                self.response.deinit(a);
+            }
+        };
+
+        /// A sealed donor can serve its application image. An active donor
+        /// serves only the installed snapshot for its inherited history.
+        pub fn applicationSnapshot(self: *const Self, a: std.mem.Allocator, terminal: u64) !?ApplicationImage {
+            if (self.max_bytes <= Wire.handoff_image_overhead) return null;
+            const limit: u32 = @intCast(@min(self.max_bytes - Wire.handoff_image_overhead, std.math.maxInt(u32)));
+            var received = self.call(a, terminal, .{ .handoff_snapshot = limit }) catch |err| switch (err) {
+                error.HandoffSnapshotUnsupported => return null,
+                else => return err,
+            };
+            if (received.message == .handoff_snapshot_unavailable) {
+                received.response.deinit(a);
+                return null;
+            }
+            return .{ .bytes = received.message.handoff_image, .response = received.response };
+        }
+
+        /// Assemble a package in a fresh spool. The caller validates the
+        /// native package against its own WAL before publishing it.
+        pub fn downloadApplicationSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64) !bool {
+            if (self.max_bytes >= Wire.handoff_chunk_request_max_size) {
+                if (self.downloadChunks(a, io, file, terminal)) |downloaded| return downloaded else |err| switch (err) {
+                    error.HandoffSnapshotUnsupported => {},
+                    else => return err,
+                }
+            }
+            var image = (try self.applicationSnapshot(a, terminal)) orelse return false;
+            defer image.deinit(a);
+            if (image.bytes.len > Wire.max_handoff_snapshot_bytes) return false;
+            try file.writePositionalAll(io, image.bytes, 0);
+            return true;
+        }
+
+        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64) !bool {
+            var chunk: Wire.SnapshotChunk = .{
+                .offset = 0,
+                .max_total = Wire.max_handoff_snapshot_bytes,
+                .limit = @intCast(@min(self.max_bytes - Wire.handoff_piece_overhead, Wire.max_handoff_snapshot_bytes)),
+            };
+            var total: u64 = 0;
+            while (true) {
+                var received = self.call(a, terminal, .{ .handoff_snapshot_chunk = chunk }) catch |err| {
+                    if (err == error.HandoffSnapshotUnsupported and chunk.offset != 0) return error.IncompleteApplicationSnapshot;
+                    return err;
+                };
+                defer received.response.deinit(a);
+                if (received.message == .handoff_snapshot_unavailable) {
+                    if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
+                    return false;
+                }
+                const piece = received.message.handoff_snapshot_piece;
+                if (chunk.offset == 0) {
+                    chunk.image_id = piece.image_id;
+                    total = piece.total;
+                } else if (total != piece.total) return error.InvalidApplicationSnapshot;
+                try file.writePositionalAll(io, piece.bytes, chunk.offset);
+                chunk.offset += piece.bytes.len;
+                if (chunk.offset == total) break;
+            }
+            var tag: @TypeOf(chunk.image_id.?) = undefined;
+            if (total < tag.len or try file.length(io) != total or
+                try file.readPositionalAll(io, &tag, total - tag.len) != tag.len or
+                !std.meta.eql(tag, chunk.image_id.?)) return error.InvalidApplicationSnapshot;
+            return true;
+        }
+
+        pub const HistoryPage = struct {
+            entries: Wire.HistoryRange,
+            response: http.HttpResponse,
+
+            pub fn deinit(self: *HistoryPage, a: std.mem.Allocator) void {
+                self.response.deinit(a);
+            }
+        };
+
+        pub fn historyRange(self: *const Self, a: std.mem.Allocator, after: u64, upper: u64) !HistoryPage {
+            if (after >= upper) return error.InvalidHistoryRange;
+            const limit: u8 = @intCast(@min(upper - after, Wire.max_range_entries));
+            const max_bytes: u32 = @intCast(@min(self.max_bytes, std.math.maxInt(u32)));
+            if (max_bytes < Wire.range_frame_overhead + 4) return error.HandoffHistoryRangeUnsupported;
+            var received = try self.call(a, after + 1, .{ .history_range = .{ .limit = limit, .max_bytes = max_bytes } });
+            errdefer received.response.deinit(a);
+            const range = received.message.history_entries;
+            var check = range;
+            while (try check.next()) |entry| {
+                if (entry.epoch > (self.history_epoch orelse self.epoch)) return error.InvalidHistoricalEpoch;
+            }
+            return .{ .entries = range, .response = received.response };
         }
 
         const Content = struct {
@@ -81,6 +196,48 @@ pub fn Client(comptime Log: type) type {
             }
         };
         const Entry = struct { slot: Log.SlotId, value: u256, disposition: enum { execute, reconfigure }, content: Content };
+        pub const CompactedEntry = struct {
+            slot: Log.SlotId,
+            value: u256,
+            request: u128,
+            payload: union(enum) {
+                command: Content,
+                compacted: Wire.CompactedIdentity,
+            },
+
+            pub fn deinit(self: CompactedEntry, a: std.mem.Allocator) void {
+                if (self.payload == .command) self.payload.command.deinit(a);
+            }
+        };
+
+        pub fn compactedHistoryEntry(self: *const Self, a: std.mem.Allocator, index: u64) !CompactedEntry {
+            var reply = try self.call(a, index, .compacted_history_lookup);
+            errdefer reply.response.deinit(a);
+            switch (reply.message) {
+                .history_entry => |entry| {
+                    if (entry.epoch == 0 or entry.epoch > (self.history_epoch orelse self.epoch)) return error.InvalidHistoricalEpoch;
+                    _ = try Log.isControl(entry.content.value, entry.content.request, entry.content.bytes);
+                    return .{
+                        .slot = .{ .group = self.group, .configuration = entry.epoch, .index = index },
+                        .value = entry.content.value,
+                        .request = entry.content.request,
+                        .payload = .{ .command = .{ .request = entry.content.request, .data = entry.content.bytes, .owned = reply.response } },
+                    };
+                },
+                .compacted_history_entry => |entry| {
+                    if (entry.epoch == 0 or entry.epoch > (self.history_epoch orelse self.epoch)) return error.InvalidHistoricalEpoch;
+                    reply.response.deinit(a);
+                    return .{
+                        .slot = .{ .group = self.group, .configuration = entry.epoch, .index = index },
+                        .value = entry.value,
+                        .request = entry.request,
+                        .payload = .{ .compacted = entry.identity },
+                    };
+                },
+                else => unreachable,
+            }
+        }
+
         pub fn next(self: *const Self, a: std.mem.Allocator, after: u64) !?Entry {
             const index = try std.math.add(u64, after, 1);
             var r = try self.call(a, index, .history_lookup);

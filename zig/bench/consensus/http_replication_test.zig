@@ -466,6 +466,114 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     try std.testing.expectEqual(@as(u64, 2), sink.index);
 }
 
+test "QuePaxa HTTP follower batches cold catch-up within the response budget and falls back for older peers" {
+    try exerciseColdCatchUp(.follow);
+}
+
+test "QuePaxa HTTP cold strong reads repair a learned range within a fresh quorum bound" {
+    try exerciseColdCatchUp(.strong_read);
+}
+
+fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
+    const qp = @import("quepaxa");
+    const FollowerLog = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    const Follower = antfly.quepaxa.Peer(FollowerLog);
+    const Wire = FollowerLog.PeerProtocol;
+    const Http = transport.http_common;
+    const Trace = struct {
+        inner: Http.RequestExecutor,
+        key: [32]u8,
+        legacy: bool,
+        online: bool = true,
+        ranges: usize = 0,
+        single: usize = 0,
+
+        fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&self.key, 1 << 20, req.body);
+            if (!self.online or frame.to != members[0]) return .{ .status = 503 };
+            switch (frame.message) {
+                .lookup_range, .candidate_range => {
+                    self.ranges += 1;
+                    if (self.legacy) return .{ .status = 400 };
+                },
+                .lookup, .candidate => self.single += 1,
+                .read_probe => {},
+                else => return error.UnexpectedPeerMessage,
+            }
+            return self.inner.execute(alloc, req);
+        }
+    };
+    const Sink = struct {
+        index: u64 = 0,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.expectEqual(group_id, group);
+            return self.index;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: FollowerLog.Entry) !void {
+            try std.testing.expectEqual(self.index + 1, entry.slot.index);
+            try std.testing.expectEqual(@as(u128, self.index + 1), entry.content.request);
+            try std.testing.expectEqualStrings("payload", entry.content.bytes());
+            self.index = entry.slot.index;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 48, true, members, null);
+    defer cluster.deinit();
+    const donor = &cluster.peers[0];
+    var rng = std.Random.DefaultPrng.init(7);
+    for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
+
+    const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
+    for ([_]enum { modern, limited, legacy }{ .modern, .limited, .legacy }) |mode| {
+        var wal = qp.testing.MemoryWal{ .allocator = a };
+        defer wal.deinit();
+        var log = try FollowerLog.create(a, &wal, cfg);
+        defer log.deinit();
+        var trace: Trace = .{ .inner = cluster.http.executor(), .key = cfg.peerKey(donor.config.key), .legacy = mode == .legacy };
+        var follower: Follower = .{
+            .alloc = a,
+            .io = std.testing.io,
+            .log = &log,
+            .transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange } },
+            .config = .{
+                .key = donor.config.key,
+                .endpoints = donor.config.endpoints,
+                .request_timeout_ms = 2000,
+                .max_frame_bytes = if (mode == .limited)
+                    Wire.range_frame_overhead + 2 * try Wire.Range.entrySize(.{ .value = 0, .request = 0, .bytes = "payload" })
+                else
+                    1 << 20,
+            },
+        };
+        var sink: Sink = .{};
+        switch (operation) {
+            .follow => try std.testing.expectEqual(.idle, try follower.followOnce(0, &sink, 12)),
+            .strong_read => {
+                try std.testing.expectEqual(5, try follower.readBarrier(&sink, rng.random(), 5, 0));
+                trace.online = false;
+                try std.testing.expectError(error.QuorumUnavailable, follower.readBarrier(&sink, rng.random(), 0, 0));
+            },
+        }
+        try std.testing.expectEqual(5, sink.index);
+        try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
+        const ranges: usize = switch (mode) {
+            .modern => if (operation == .follow) 2 else 1,
+            .limited => if (operation == .follow) 4 else 2,
+            .legacy => 1,
+        };
+        const singles: usize = switch (mode) {
+            .modern => 0,
+            .limited => if (operation == .follow) 0 else 1,
+            .legacy => if (operation == .follow) 6 else 5,
+        };
+        try std.testing.expectEqual(ranges, trace.ranges);
+        try std.testing.expectEqual(singles, trace.single);
+    }
+}
+
 test "QuePaxa HTTP overlapping register reads and writes admit a linearization with preferred replica down" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -1137,6 +1245,113 @@ fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
 }
 
+test "QuePaxa HTTP successor resumes bounded history transfer and accepts a legacy donor" {
+    const Wire = Log.PeerProtocol;
+    const http = transport.http_common;
+    const Link = struct {
+        upstream: http.RequestExecutor,
+        key: [32]u8,
+        ranges: usize = 0,
+        singles: usize = 0,
+        loses_second_page: bool = false,
+        legacy: bool = false,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&self.key, 1 << 20, req.body);
+            switch (frame.message) {
+                .history_range => {
+                    self.ranges += 1;
+                    if (self.legacy) return .{ .status = 403 };
+                    if (self.loses_second_page and self.ranges == 2) return .{ .status = 503 };
+                },
+                .history_lookup => self.singles += 1,
+                else => {},
+            }
+            return self.upstream.execute(alloc, req);
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group_id, 43, true, members, null, null, @splat(11));
+    defer cluster.deinit();
+    const old = &cluster.peers[0];
+    const roster: [3]u64 = .{ 81, 82, 83 };
+    var rng = std.Random.DefaultPrng.init(27);
+    const entries = Wire.max_range_entries + 3;
+    for (1..entries + 1) |i| try std.testing.expectEqual(i, try old.submit(i, "kept", rng.random(), 32));
+    const cut = try old.reconfigure(&roster, rng.random(), 32);
+
+    var source = cluster.source(old, roster[0]);
+    var link: Link = .{ .upstream = source.transport, .key = source.key, .loses_second_page = true };
+    source.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
+    var disk = std.testing.tmpDir(.{});
+    defer disk.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/voter/wal", .{disk.sub_path}, 0);
+    defer a.free(path);
+    {
+        var wal = try antfly.wal.WAL.open(path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        try std.testing.expectError(error.HandoffUnavailable, Log.installSuccessor(a, &wal, &source, roster[0], roster));
+        try std.testing.expectEqual(2, link.ranges);
+        try std.testing.expectEqual(1, link.singles); // Terminal certificate.
+    }
+    const sealed = (try old.log.handoffInfo(a)).anchor;
+    const donor_config = old.log.config;
+    const peer_config = old.config;
+    const archive_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/archive/wal", .{disk.sub_path}, 0);
+    defer a.free(archive_path);
+    {
+        var archive_wal = try antfly.wal.WAL.open(archive_path.ptr, .{ .backend = .lsm });
+        defer archive_wal.abandonAfterCrash();
+        try old.log.writeSealedArchive(a, &archive_wal);
+        try std.testing.expect(archive_wal.lastLsn() < old.log.store.last_lsn);
+    }
+    cluster.stop(0);
+    var archive_wal = try antfly.wal.WAL.open(archive_path.ptr, .{ .backend = .lsm });
+    defer archive_wal.abandonAfterCrash();
+    var archive = try Log.recoverSealedArchive(a, &archive_wal, donor_config, sealed);
+    defer archive.deinit();
+    var router: fixture.Router = .{ .alloc = a, .io = std.testing.io };
+    defer router.deinit();
+    var donor: Group = .{ .alloc = a, .io = std.testing.io, .log = &archive, .config = peer_config, .transport = router.executor() };
+    const registration = try router.mount(&donor);
+    defer registration.unmount() catch unreachable;
+    var archive_listener = transport.StdHttpListener.init(a, .{}, router.executor());
+    defer archive_listener.deinit();
+    try archive_listener.start();
+    const archive_base = try archive_listener.baseUri(a);
+    defer a.free(archive_base);
+    const archive_endpoint = try std.mem.concat(a, u8, &.{ archive_base, transport.Routes.quepaxa_peer });
+    defer a.free(archive_endpoint);
+    source.endpoint = archive_endpoint;
+
+    // Finish from the compacted donor, starting after the original donor's
+    // first durable page. The original process and WAL are closed.
+    {
+        var wal = try antfly.wal.WAL.open(path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        var installed = try Log.installSuccessor(a, &wal, &source, roster[0], roster);
+        defer installed.deinit();
+        try std.testing.expectEqual(3, link.ranges);
+        try std.testing.expectEqual(2, link.singles);
+        try std.testing.expectEqual(sealed.hash, try installed.prefixHash(cut));
+        try std.testing.expectEqual(@as(?u64, 1), try installed.receipt(1, Log.digest(1, "kept")));
+    }
+
+    const legacy_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/legacy/wal", .{disk.sub_path}, 0);
+    defer a.free(legacy_path);
+    var legacy_wal = try antfly.wal.WAL.open(legacy_path.ptr, .{ .backend = .lsm });
+    defer legacy_wal.abandonAfterCrash();
+    link.legacy = true;
+    link.ranges = 0;
+    link.singles = 0;
+    var installed = try Log.installSuccessor(a, &legacy_wal, &source, roster[0], roster);
+    defer installed.deinit();
+    try std.testing.expectEqual(1, link.ranges);
+    try std.testing.expectEqual(cut + 1, link.singles);
+    try std.testing.expectEqual(sealed.hash, try installed.prefixHash(cut));
+}
+
 test "QuePaxa HTTP successor disk requires an authorized cut and durable replay before enrollment" {
     var old: Cluster = undefined;
     try old.initScoped(group_id, 17, true, members, null, null, "11111111111111111111111111111111".*);
@@ -1322,6 +1537,10 @@ test "QuePaxa HTTP successor disk requires an authorized cut and durable replay 
             const inherited_history = try inherited.handoffInfo(a);
             try std.testing.expectEqual(1, inherited_history.epoch);
             try std.testing.expectEqual(config.parent.?, inherited_history.anchor);
+            var inherited_page = try inherited.historyRange(a, 0, cut + 1);
+            defer inherited_page.deinit(a);
+            try std.testing.expectEqual(cut, inherited_page.entries.count);
+            try std.testing.expectError(error.HandoffUnavailable, inherited.historyRange(a, cut, cut + 1));
             const terminal = (try inherited.next(a, cut - 1)) orelse return error.MissingTerminal;
             defer terminal.content.deinit(a);
             try std.testing.expect(terminal.disposition == .reconfigure);
@@ -1734,6 +1953,14 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
 }
 
 test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {
+    try exerciseTableSnapshot(null);
+}
+
+test "QuePaxa HTTP table snapshot fences earlier incarnations and accepts the same cut on another voter" {
+    try exerciseTableSnapshot(@splat(7));
+}
+
+fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
     const raft = @import("raft_engine");
     const Cursor = antfly.quepaxa.CheckpointedApply;
     const App = struct {
@@ -1767,7 +1994,7 @@ test "QuePaxa HTTP table snapshot restores one authenticated cut and original co
     };
 
     var cluster: Cluster = undefined;
-    try cluster.initWithApplication(group_id, 48);
+    try cluster.initScoped(group_id, 48, incarnation != null, members, null, null, incarnation);
     defer cluster.deinit();
     const peer = &cluster.peers[0];
     var random = std.Random.DefaultPrng.init(42);
@@ -1797,15 +2024,39 @@ test "QuePaxa HTTP table snapshot restores one authenticated cut and original co
     try std.testing.expectError(error.InvalidApplicationSnapshot, Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, @splat(14), limit, installer));
     {
         var crossed: Cluster = undefined;
-        try crossed.initWithApplication(group_id, 48);
+        try crossed.initScoped(group_id, 48, incarnation != null, members, null, null, incarnation);
         defer crossed.deinit();
         const other = &crossed.peers[0];
         _ = try other.submit(1, "different", random.random(), 32);
         _ = try other.submit(2, "reject", random.random(), 32);
         try std.testing.expectError(error.WrongApplicationHistory, Cursor.restoreSnapshot(io, target.dir, other.log, state, observer, bytes, key, limit, installer));
     }
+    {
+        // Recreate the group with an identical history but different enrollment.
+        const foreign_incarnation: ?[32]u8 = if (incarnation == null) @splat(8) else @splat(9);
+        var crossed: Cluster = undefined;
+        try crossed.initScoped(group_id, 48, true, members, null, null, foreign_incarnation);
+        defer crossed.deinit();
+        const other = &crossed.peers[0];
+        _ = try other.submit(1, "success", random.random(), 32);
+        _ = try other.submit(2, "reject", random.random(), 32);
+        try std.testing.expectEqual(try peer.log.prefixHash(2), try other.log.prefixHash(2));
+        try std.testing.expectError(error.WrongApplicationHistory, source.exportSnapshot(a, other.log, images, key, limit));
+        // Provision an empty destination using the new incarnation itself.
+        var foreign_target = std.testing.tmpDir(.{});
+        defer foreign_target.cleanup();
+        var foreign_empty = try Cursor.openWithResults(io, foreign_target.dir, other.log, state, .create, observer);
+        foreign_empty.deinit();
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Cursor.restoreSnapshot(io, foreign_target.dir, other.log, state, observer, bytes, key, limit, installer));
+        var foreign_open = try Cursor.openWithResults(io, foreign_target.dir, other.log, state, .recover, observer);
+        defer foreign_open.deinit();
+        try std.testing.expectEqual(0, try foreign_open.appliedIndex(group_id));
+    }
     try std.testing.expectEqual(0, app.installs);
-    try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer));
+    const receiver = &cluster.peers[1];
+    try std.testing.expect(try receiver.catchUp(0, 1));
+    try std.testing.expect(try receiver.catchUp(0, 2));
+    try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreSnapshot(io, target.dir, receiver.log, state, observer, bytes, key, limit, installer));
     var checkpoint_bytes: [132]u8 = undefined;
     const pending = try target.dir.readFile(io, App.checkpoint, &checkpoint_bytes);
     try std.testing.expectEqualStrings("QPR1", pending[0..4]);
@@ -1842,4 +2093,314 @@ test "QuePaxa HTTP table snapshot restores one authenticated cut and original co
     var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
     defer advanced.deinit();
     try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+}
+
+test "QuePaxa HTTP native snapshots resume installation against independently retained history" {
+    const storage = @import("raft_engine").runtime.storage_iface;
+    const core = @import("raft_engine").core;
+    const Cursor = antfly.quepaxa.CheckpointedApply;
+    const Machine = struct {
+        const native = "AFDS\x04physical image";
+        const manifest = "application manifest";
+        dir: std.Io.Dir,
+        fail_install: bool = true,
+        installs: usize = 0,
+
+        fn machine(self: *@This()) storage.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .prepare_snapshot = prepare, .apply_ready = applyReady } };
+        }
+
+        fn prepare(ptr: *anyopaque, group: u64, index: u64) !?storage.SnapshotSource {
+            try std.testing.expectEqual(group_id, group);
+            try std.testing.expectEqual(2, index);
+            return .{ .ptr = ptr, .vtable = &.{ .materialize = materialize, .deinit = release } };
+        }
+
+        fn materialize(ptr: *anyopaque, _: std.mem.Allocator) !storage.SnapshotMaterialization {
+            return .{ .artifact = .{ .ptr = ptr, .vtable = &.{
+                .len = len,
+                .application_manifest = applicationManifest,
+                .write_to = writeTo,
+                .read_all = readAll,
+                .deinit = release,
+            } } };
+        }
+
+        fn len(_: *anyopaque) u64 {
+            return native.len;
+        }
+
+        fn applicationManifest(_: *anyopaque) []const u8 {
+            return manifest;
+        }
+
+        fn writeTo(_: *anyopaque, writer: *std.Io.Writer) !void {
+            try writer.writeAll(native);
+        }
+
+        fn readAll(_: *anyopaque, _: std.mem.Allocator) ![]u8 {
+            return error.UnexpectedSnapshotRead;
+        }
+
+        fn release(_: *anyopaque) void {}
+
+        fn applyReady(ptr: *anyopaque, group: u64, snapshot: ?core.types.Snapshot, entries: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const install = snapshot orelse return;
+            try std.testing.expectEqual(group_id, group);
+            try std.testing.expectEqual(2, install.metadata.index);
+            try std.testing.expectEqual(1, install.metadata.term);
+            try std.testing.expectEqual(0, entries.len);
+            try std.testing.expectEqualStrings(native, install.data);
+            self.installs += 1;
+            try self.dir.writeFile(std.testing.io, .{ .sub_path = "physical-image", .data = install.data });
+            if (self.fail_install) return error.InterruptedSnapshot;
+        }
+
+        fn apply(_: *anyopaque, state: storage.StateMachine, group: u64, entry: core.Entry) !Cursor.Observation {
+            try state.applyReady(group, null, &.{entry}, &.{});
+            return if (std.mem.eql(u8, entry.data, "reject")) .{ .rejection = "intent_conflict" } else .{};
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "intent_conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group_id, 48, true, members, null, null, @splat(8));
+    defer cluster.deinit();
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    var app: Machine = .{ .dir = target.dir };
+    const observer: Cursor.Observer = .{ .ptr = &app, .apply = Machine.apply, .rejection = Machine.rejection };
+    const io = std.testing.io;
+    const donor = &cluster.peers[0];
+    const receiver = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(49);
+    var source = try Cursor.openWithResults(io, cluster.dir.dir, donor.log, app.machine(), .create, observer);
+    defer source.deinit();
+    const identity = antfly.replication.request_identity;
+    const fingerprint = identity.digest("canonical client request");
+    const admitted = try identity.addToBatch(a, fingerprint, "{\"table\":\"docs\"}");
+    defer a.free(admitted);
+    try std.testing.expectEqual(1, try donor.submitResult(1, admitted, rng.random(), 32, &source, 2));
+    try std.testing.expectError(error.IntentConflict, donor.submitResult(2, "reject", rng.random(), 32, &source, 2));
+    const limit = 8192;
+    const bytes = try source.captureNativeSnapshot(a, donor, rng.random(), 2, 32, limit);
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, Machine.manifest) != null);
+    try std.testing.expectError(error.SnapshotTooLarge, source.captureNativeSnapshot(a, donor, rng.random(), 2, 32, bytes.len - 1));
+    var empty = try Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .create, observer);
+    empty.deinit();
+
+    const restore = Cursor.restoreNativeSnapshot;
+    const key = receiver.config.key;
+    try std.testing.expect(try receiver.catchUp(0, 1));
+    try std.testing.expect(try receiver.catchUp(0, 2));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 1));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, @splat(19), limit, 2));
+    try std.testing.expectEqual(0, app.installs);
+    try std.testing.expectError(error.InterruptedSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2));
+    try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .recover, observer));
+    app.fail_install = false;
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
+    try std.testing.expectEqual(2, app.installs);
+    {
+        var restored = try Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .recover, observer);
+        defer restored.deinit();
+        try std.testing.expectEqual(2, try restored.appliedIndex(group_id));
+        try std.testing.expectEqual(1, try receiver.submitResult(1, admitted, rng.random(), 32, &restored, 0));
+        try std.testing.expectError(error.IntentConflict, receiver.submitResult(2, "reject", rng.random(), 32, &restored, 0));
+        try std.testing.expectEqual(3, try receiver.submitResult(3, "after restore", rng.random(), 32, &restored, 1));
+    }
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
+    try std.testing.expectEqual(2, app.installs);
+
+    const client = cluster.source(donor, members[2]);
+    try std.testing.expectError(error.HandoffUnavailable, client.applicationSnapshot(a, 4));
+    const terminal = try donor.reconfigurePlanned(&members, @splat(91), rng.random(), 128);
+    try std.testing.expectEqual(4, terminal);
+    try std.testing.expectEqual(null, try client.applicationSnapshot(a, terminal));
+    donor.handoff_application = &source;
+    defer donor.handoff_application = null;
+    try std.testing.expectError(error.HandoffUnavailable, client.applicationSnapshot(a, terminal - 1));
+    var tiny = client;
+    tiny.max_bytes = Log.PeerProtocol.handoff_image_overhead + 12;
+    try std.testing.expectEqual(null, try tiny.applicationSnapshot(a, terminal));
+    const outside = cluster.source(donor, 99);
+    try std.testing.expectEqual(null, try outside.applicationSnapshot(a, terminal));
+
+    // An older donor will reject the new request kind without serving data.
+    const Legacy = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: @import("antfly").raft.transport.http_common.HttpRequest) !@import("antfly").raft.transport.http_common.HttpResponse {
+            return .{ .status = 403 };
+        }
+    };
+    var legacy = client;
+    legacy.transport = .{ .ptr = &app, .vtable = &.{ .execute = Legacy.execute } };
+    try std.testing.expectEqual(null, try legacy.applicationSnapshot(a, terminal));
+
+    var transferred = (try client.applicationSnapshot(a, terminal)) orelse return error.MissingApplicationSnapshot;
+    defer transferred.deinit(a);
+    try std.testing.expectEqualSlices(u8, bytes, transferred.bytes);
+    var bounded = client;
+    bounded.max_bytes = Log.PeerProtocol.handoff_piece_overhead + 64;
+    try std.testing.expectEqual(null, try bounded.applicationSnapshot(a, terminal));
+    const spool = try target.dir.createFile(io, "chunked", .{ .read = true });
+    defer spool.close(io);
+    try std.testing.expect(try bounded.downloadApplicationSnapshot(a, io, spool, terminal));
+    const downloaded = try target.dir.readFileAlloc(io, "chunked", a, .limited(limit));
+    defer a.free(downloaded);
+    try std.testing.expectEqualSlices(u8, bytes, downloaded);
+    try std.testing.expectError(error.HandoffUnavailable, bounded.downloadApplicationSnapshot(a, io, spool, terminal - 1));
+    try std.testing.expect(!(try outside.downloadApplicationSnapshot(a, io, spool, terminal)));
+    try std.testing.expect(!(try legacy.downloadApplicationSnapshot(a, io, spool, terminal)));
+    var transferred_target = std.testing.tmpDir(.{});
+    defer transferred_target.cleanup();
+    app.dir = transferred_target.dir;
+    const recipient = &cluster.peers[2];
+    try std.testing.expect(try recipient.catchUp(0, 1));
+    try std.testing.expect(try recipient.catchUp(0, 2));
+    var recipient_empty = try Cursor.openWithResults(io, transferred_target.dir, recipient.log, app.machine(), .create, observer);
+    recipient_empty.deinit();
+    try restore(io, transferred_target.dir, recipient.log, app.machine(), observer, downloaded, key, limit, terminal);
+    var recipient_reopened = try Cursor.openWithResults(io, transferred_target.dir, recipient.log, app.machine(), .recover, observer);
+    defer recipient_reopened.deinit();
+    const restored_index = try recipient_reopened.appliedIndex(group_id);
+    try std.testing.expectEqual(2, restored_index);
+    const rejected = (try recipient.log.committedRequest(2)) orelse return error.MissingApplicationResult;
+    try std.testing.expectError(error.IntentConflict, recipient_reopened.checkResult(group_id, rejected.index, rejected.value, try recipient.log.prefixHash(rejected.index)));
+
+    // Recover the same application cut and outcomes after discarding its
+    // command bodies. The archive still carries the post-snapshot command.
+    var compacted = std.testing.tmpDir(.{});
+    defer compacted.cleanup();
+    const archive_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{compacted.sub_path}, 0);
+    defer a.free(archive_path);
+    const sealed = (try donor.log.handoffInfo(a)).anchor;
+    const image = try Cursor.checkedNativeSnapshot(donor.log, downloaded, key, limit, terminal);
+    const compaction = Group.archiveCompaction(.{ .index = image.cut.index, .hash = image.cut.prefix }, key);
+    {
+        var wal = try antfly.wal.WAL.open(archive_path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        try donor.log.writeCompactedArchive(a, &wal, compaction);
+    }
+    var archive_wal = try antfly.wal.WAL.open(archive_path.ptr, .{ .backend = .lsm });
+    defer archive_wal.close();
+    var archive = try Log.recoverCompactedArchive(a, &archive_wal, donor.log.config, sealed, compaction);
+    defer archive.deinit();
+    try std.testing.expectError(error.SnapshotRequired, archive.fetch(a, rejected.value));
+    var router: fixture.Router = .{ .alloc = a, .io = io };
+    defer router.deinit();
+    var retired: Group = .{
+        .io = io,
+        .alloc = a,
+        .log = &archive,
+        .config = donor.config,
+        .transport = router.executor(),
+        .handoff_archive_dir = cluster.dir.dir,
+    };
+    const registration = try router.mount(&retired);
+    defer registration.unmount() catch unreachable;
+    var listener = transport.StdHttpListener.init(a, .{}, router.executor());
+    defer listener.deinit();
+    try listener.start();
+    const base = try listener.baseUri(a);
+    defer a.free(base);
+    const endpoint = try std.mem.concat(a, u8, &.{ base, transport.Routes.quepaxa_peer });
+    defer a.free(endpoint);
+    var transfer_client = bounded;
+    transfer_client.endpoint = endpoint;
+    var old_decoder = legacy;
+    old_decoder.endpoint = endpoint;
+    try std.testing.expectError(error.HandoffCompactedHistoryUnsupported, old_decoder.compactedHistoryEntry(a, 1));
+    var unauthorized = outside;
+    unauthorized.endpoint = endpoint;
+    try std.testing.expectError(error.HandoffCompactedHistoryUnsupported, unauthorized.compactedHistoryEntry(a, 1));
+    const transferred_image = try compacted.dir.createFile(io, "transferred", .{ .read = true });
+    defer transferred_image.close(io);
+    try std.testing.expect(try transfer_client.downloadApplicationSnapshot(a, io, transferred_image, terminal));
+    const restore_bytes = try compacted.dir.readFileAlloc(io, "transferred", a, .limited(limit));
+    defer a.free(restore_bytes);
+    try std.testing.expectEqualSlices(u8, downloaded, restore_bytes);
+    transfer_client.max_bytes = client.max_bytes;
+
+    var staged = std.testing.tmpDir(.{});
+    defer staged.cleanup();
+    const successor_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{staged.sub_path}, 0);
+    defer a.free(successor_path);
+    var expected = donor.log.config;
+    expected.node = members[2];
+    expected.epoch += 1;
+    expected.parent = sealed;
+    const plan: [32]u8 = @splat(91);
+    {
+        var wal = try antfly.wal.WAL.open(successor_path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        var imported = try Log.installCompactedSuccessor(a, &wal, &transfer_client, expected, plan, compaction);
+        defer imported.deinit();
+        try std.testing.expectError(error.SnapshotRequired, imported.readUpperBound());
+    }
+    var successor_wal = try antfly.wal.WAL.open(successor_path.ptr, .{ .backend = .lsm });
+    defer successor_wal.close();
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &successor_wal, expected));
+    var successor = try Log.recoverCompactedSuccessor(a, &successor_wal, expected, plan, compaction);
+    defer successor.deinit();
+    try std.testing.expectError(error.SnapshotRequired, successor.readUpperBound());
+    app.dir = staged.dir;
+    var compacted_empty = try Cursor.openWithResults(io, staged.dir, &successor, app.machine(), .create, observer);
+    compacted_empty.deinit();
+    try restore(io, staged.dir, &successor, app.machine(), observer, restore_bytes, key, limit, terminal);
+    var from_archive = try Cursor.openWithResults(io, staged.dir, &successor, app.machine(), .recover, observer);
+    defer from_archive.deinit();
+    try std.testing.expectEqual(2, try from_archive.appliedIndex(group_id));
+    try std.testing.expectError(error.SnapshotRequired, from_archive.confirmCompactedVoting(&successor));
+    var replacement: Group = .{ .io = io, .alloc = a, .log = &successor, .config = donor.config, .transport = router.executor() };
+    const original = (try replacement.committedRequest(a, 1)) orelse return error.MissingApplicationResult;
+    try std.testing.expectEqual(Log.digest(1, admitted), original.value);
+    try std.testing.expectError(error.SnapshotRequired, successor.fetch(a, original.value));
+    try original.requireFingerprint(fingerprint);
+    try std.testing.expectError(error.RequestConflict, original.requireFingerprint(identity.digest("changed client request")));
+    const result = try replacement.commandResultByDigest(original.index, original.value, &from_archive);
+    _ = try result.requireSuccess();
+    const rejected_retry = (try replacement.committedRequest(a, 2)) orelse return error.MissingApplicationResult;
+    try std.testing.expectEqual(null, rejected_retry.fingerprint);
+    try std.testing.expectError(error.RequestConflict, rejected_retry.requireFingerprint(fingerprint));
+    const rejected_result = try replacement.commandResultByDigest(rejected_retry.index, rejected_retry.value, &from_archive);
+    try std.testing.expectError(error.IntentConflict, rejected_result.requireSuccess());
+    try std.testing.expect(try successor.applyOne(a, &from_archive));
+    try std.testing.expectEqual(3, try from_archive.appliedIndex(group_id));
+    try std.testing.expect(try successor.applyOne(a, &from_archive));
+    try from_archive.confirmCompactedVoting(&successor);
+    try std.testing.expectEqual(terminal, try successor.readUpperBound());
+    const new_value = Log.digest(90, "newly admitted");
+    try successor.catchUp(members[0], try successor.slot(terminal + 1), new_value, 90, "newly admitted");
+    try std.testing.expectEqual(@as(?u64, terminal + 1), try successor.receipt(90, new_value));
+
+    try staged.dir.writeFile(io, .{ .sub_path = Group.compaction_snapshot_name, .data = restore_bytes });
+    replacement.handoff_application = &from_archive;
+    const successor_route = try router.mount(&replacement);
+    defer successor_route.unmount() catch unreachable;
+    var inherited = transfer_client;
+    inherited.epoch = expected.epoch;
+    inherited.history_epoch = donor.log.config.epoch;
+    inherited.donor = expected.node;
+    inherited.receiver = members[1];
+    inherited.key = expected.inheritedHistoryKey(key, inherited.receiver);
+    const metadata = try inherited.compactedHistoryEntry(a, 1);
+    defer metadata.deinit(a);
+    try std.testing.expectEqual(fingerprint, metadata.payload.compacted.fingerprint);
+    try std.testing.expectError(error.HandoffUnavailable, inherited.compactedHistoryEntry(a, terminal + 1));
+    try std.testing.expectError(error.HandoffUnavailable, inherited.applicationSnapshot(a, terminal + 1));
+
+    const inherited_file = try staged.dir.createFile(io, "inherited-snapshot", .{ .read = true });
+    defer inherited_file.close(io);
+    try std.testing.expect(try inherited.downloadApplicationSnapshot(a, io, inherited_file, terminal));
+    const inherited_bytes = try staged.dir.readFileAlloc(io, "inherited-snapshot", a, .limited(limit));
+    defer a.free(inherited_bytes);
+    try std.testing.expectEqualSlices(u8, restore_bytes, inherited_bytes);
+    inherited.receiver = 99;
+    inherited.key = expected.inheritedHistoryKey(key, inherited.receiver);
+    try std.testing.expect(!(try inherited.downloadApplicationSnapshot(a, io, inherited_file, terminal)));
 }

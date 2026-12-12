@@ -555,6 +555,9 @@ test "membership handoff resumes every WAL boundary and preserves two generation
         const entry = (try restored.next(a, i)) orelse return error.MissingEntry;
         defer entry.content.deinit(a);
         try std.testing.expectEqual(epoch, entry.slot.configuration);
+        const position = try restored.committedPosition(entry.slot.index);
+        try std.testing.expectEqual(epoch, position.epoch);
+        try std.testing.expectEqual(entry.value, position.value);
         const disposition: @TypeOf(entry.disposition) = switch (i) {
             0, 5 => .execute,
             1, 3 => .duplicate,
@@ -955,6 +958,8 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     defer log.deinit();
     try std.testing.expectEqual(@as(?u64, base.index + 1), try log.receipt(90, value));
     try std.testing.expectError(error.SnapshotRequired, log.prefixHash(base.index - 1));
+    try std.testing.expectError(error.SnapshotRequired, log.committedPosition(base.index));
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, log.committedPosition(base.index + 514));
     var expected_hash = base.hash;
     for (0..514) |i| {
         try std.testing.expectEqual(expected_hash, try log.prefixHash(base.index + i));
@@ -966,6 +971,248 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     try std.testing.expect(!std.mem.eql(u8, &cfg.peerKey(@splat(1)), &other.peerKey(@splat(1))));
     other.snapshot_base = null;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, other));
+}
+
+test "sealed history archives discard recorder state and preserve inherited receipts" {
+    const a = std.testing.allocator;
+    const L = qp.ReplicaLog(1, TestWal);
+    const config: L.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{1}, .ordered_membership = true };
+    var first_wal: TestWal = .{ .allocator = a };
+    defer first_wal.deinit();
+    var first = try L.create(a, &first_wal, config);
+    defer first.deinit();
+    const value = L.digest(9, "retained");
+    try first.catchUp(1, try first.slot(1), value, 9, "retained");
+    const first_seal = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(first_seal);
+    try first.catchUp(1, try first.slot(2), L.sealDigest(first_seal), 0, first_seal);
+    var second_wal: TestWal = .{ .allocator = a };
+    defer second_wal.deinit();
+    var second = try L.installSuccessor(a, &second_wal, &first, 2, .{2});
+    defer second.deinit();
+    var archive: TestWal = .{ .allocator = a };
+    defer archive.deinit();
+    try std.testing.expectError(error.ParentNotSealed, second.writeSealedArchive(a, &archive));
+    try std.testing.expectEqual(0, archive.lastLsn());
+    const vote: L.Request = .{ .slot = try second.slot(3), .step = 4, .proposal = .{ .value = L.digest(7, "unchosen"), .priority = 17, .author = 0 } };
+    try second.retain(vote.proposal.value, 7, "unchosen");
+    _ = try second.record(vote);
+    // A repeated request from the inherited epoch retains its original
+    // receipt even when it also occupies a slot in the archived epoch.
+    try second.catchUp(2, vote.slot, value, 9, "retained");
+    const final_seal = try qp.membership.encode(a, 3, &.{3});
+    defer a.free(final_seal);
+    try second.catchUp(2, try second.slot(4), L.sealDigest(final_seal), 0, final_seal);
+    const sealed = (try second.handoffInfo(a)).anchor;
+    try second.writeSealedArchive(a, &archive);
+    try std.testing.expect(archive.lastLsn() < second_wal.lastLsn());
+
+    for (1..archive.lastLsn()) |count| {
+        var partial: TestWal = .{ .allocator = a };
+        defer partial.deinit();
+        for (archive.rows.items[0..count]) |frame| _ = try partial.append(frame);
+        try std.testing.expectError(error.IncompleteHistoryArchive, L.recoverSealedArchive(a, &partial, second.config, sealed));
+        try std.testing.expectError(error.ReplicaManifestMismatch, L.recover(a, &partial, second.config));
+    }
+    try std.testing.expectError(error.ExistingReplicaLog, second.writeSealedArchive(a, &archive));
+    try std.testing.expectError(error.ReplicaManifestMismatch, L.recover(a, &archive, second.config));
+    var wrong = sealed;
+    wrong.hash[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, L.recoverSealedArchive(a, &archive, second.config, wrong));
+
+    var reopened = try L.recoverSealedArchive(a, &archive, second.config, sealed);
+    defer reopened.deinit();
+    try std.testing.expectEqual(sealed, (try reopened.handoffInfo(a)).anchor);
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(9, value));
+    try std.testing.expectError(error.ConfigurationSealed, reopened.readUpperBound());
+    try std.testing.expectError(error.ConfigurationSealed, reopened.record(vote));
+    try std.testing.expectError(error.ConfigurationSealed, reopened.retain(vote.proposal.value, 7, "unchosen"));
+    try std.testing.expectError(error.MissingPayload, reopened.fetch(a, vote.proposal.value));
+    const repeated = (try reopened.next(a, 2)).?;
+    defer repeated.content.deinit(a);
+    try std.testing.expectEqual(2, repeated.slot.configuration);
+    try std.testing.expectEqual(.duplicate, repeated.disposition);
+    var new_wal: TestWal = .{ .allocator = a };
+    defer new_wal.deinit();
+    var successor = try L.installSuccessor(a, &new_wal, &reopened, 3, .{3});
+    defer successor.deinit();
+    try std.testing.expectEqual(sealed.hash, try successor.prefixHash(sealed.index));
+    try std.testing.expectEqual(@as(?u64, 1), try successor.receipt(9, value));
+}
+
+test "snapshot-compacted history authenticates receipts and retains replay after the cut" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{1}, .ordered_membership = true };
+    var first_wal: TestWal = .{ .allocator = a };
+    defer first_wal.deinit();
+    var first = try Log.create(a, &first_wal, config);
+    defer first.deinit();
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const pruned = Log.digest(9, command);
+    const repeated = Log.digest(12, "repeat in the suffix");
+    try first.catchUp(1, try first.slot(1), pruned, 9, command);
+    try first.catchUp(1, try first.slot(2), repeated, 12, "repeat in the suffix");
+    const first_seal = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(first_seal);
+    try first.catchUp(1, try first.slot(3), Log.sealDigest(first_seal), 0, first_seal);
+
+    var second_wal: TestWal = .{ .allocator = a };
+    defer second_wal.deinit();
+    var second = try Log.installSuccessor(a, &second_wal, &first, 2, .{2});
+    defer second.deinit();
+    const conflict = Log.digest(9, "conflicting identity");
+    try second.catchUp(2, try second.slot(4), conflict, 9, "conflicting identity");
+    try second.catchUp(2, try second.slot(5), repeated, 12, "repeat in the suffix");
+    const plan: [32]u8 = @splat(6);
+    const final_seal = try qp.membership.encodePlanned(a, 3, &.{3}, plan);
+    defer a.free(final_seal);
+    try second.catchUp(2, try second.slot(6), Log.sealDigest(final_seal), 0, final_seal);
+    const sealed = (try second.handoffInfo(a)).anchor;
+    const compaction: Log.Compaction = .{
+        .snapshot = .{ .index = 4, .hash = try second.prefixHash(4) },
+        .key = @splat(51),
+    };
+    var archive: TestWal = .{ .allocator = a };
+    defer archive.deinit();
+    var wrong = compaction;
+    wrong.snapshot.hash[0] ^= 1;
+    try std.testing.expectError(error.WrongPredecessorHistory, second.writeCompactedArchive(a, &archive, wrong));
+    try std.testing.expectEqual(0, archive.lastLsn());
+    try second.writeCompactedArchive(a, &archive, compaction);
+    var compact_records: usize = 0;
+    for (archive.rows.items) |row| {
+        try std.testing.expect(row.len < command.len);
+        if (std.mem.startsWith(u8, row, "QPC1")) compact_records += 1;
+    }
+    try std.testing.expectEqual(2, compact_records);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &archive, second.config));
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverSealedArchive(a, &archive, second.config, sealed));
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &archive, second.config, sealed, wrong));
+    wrong = compaction;
+    wrong.key[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &archive, second.config, sealed, wrong));
+
+    const tampered_record = archive.rows.items[1];
+    try std.testing.expect(std.mem.startsWith(u8, tampered_record, "QPC1"));
+    tampered_record[36] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &archive, second.config, sealed, compaction));
+    tampered_record[36] ^= 1;
+
+    var reopened = try Log.recoverCompactedArchive(a, &archive, second.config, sealed, compaction);
+    defer reopened.deinit();
+    try std.testing.expectEqual(sealed, (try reopened.handoffInfo(a)).anchor);
+    try std.testing.expectEqual(@as(?[32]u8, plan), try reopened.successorPlanDigest(a));
+    try reopened.authorizeHandoff(a, 3);
+    try std.testing.expectError(error.ConfigurationSealed, reopened.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(9, pruned));
+    try std.testing.expectError(error.RequestConflict, reopened.receipt(9, conflict));
+    try std.testing.expectError(error.SnapshotRequired, reopened.next(a, 0));
+    try std.testing.expectError(error.SnapshotRequired, reopened.next(a, 3));
+    try std.testing.expectEqual(compaction.snapshot.hash, try reopened.prefixHash(compaction.snapshot.index));
+    const Fingerprint = struct {
+        fn extract(bytes: []const u8) !?Log.RequestFingerprint {
+            return if (bytes.len == 8192) @as(Log.RequestFingerprint, @splat(0)) else null;
+        }
+        fn fail(_: []const u8) !?Log.RequestFingerprint {
+            return error.UnexpectedPayloadRead;
+        }
+    };
+    try std.testing.expectError(error.SnapshotRequired, reopened.requestFingerprint(a, pruned, Fingerprint.extract));
+    var richer = compaction;
+    richer.fingerprint = Fingerprint.extract;
+    var fingerprint_wal: TestWal = .{ .allocator = a };
+    defer fingerprint_wal.deinit();
+    try second.writeCompactedArchive(a, &fingerprint_wal, richer);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, compaction));
+    const signed_record = fingerprint_wal.rows.items[1];
+    try std.testing.expect(std.mem.startsWith(u8, signed_record, "QPC2"));
+    signed_record[53] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer));
+    signed_record[53] ^= 1;
+    var fingerprint_archive = try Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer);
+    defer fingerprint_archive.deinit();
+    try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try fingerprint_archive.requestFingerprint(a, pruned, Fingerprint.fail));
+    try std.testing.expectEqual(null, try fingerprint_archive.requestFingerprint(a, conflict, Fingerprint.fail));
+
+    var recopied: TestWal = .{ .allocator = a };
+    defer recopied.deinit();
+    try std.testing.expectError(error.ArchiveFingerprintRequired, fingerprint_archive.writeCompactedArchive(a, &recopied, compaction));
+    try std.testing.expectEqual(0, recopied.lastLsn());
+    try fingerprint_archive.writeCompactedArchive(a, &recopied, richer);
+    var recovered_copy = try Log.recoverCompactedArchive(a, &recopied, second.config, sealed, richer);
+    defer recovered_copy.deinit();
+    try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try recovered_copy.requestFingerprint(a, pruned, Fingerprint.fail));
+    const Link = struct {
+        log: *Log,
+        fail: bool = true,
+
+        pub fn handoffInfo(self: *@This(), alloc: std.mem.Allocator) !Log.History {
+            return self.log.handoffInfo(alloc);
+        }
+
+        pub fn next(self: *@This(), alloc: std.mem.Allocator, after: u64) !?Log.Entry {
+            return self.log.next(alloc, after);
+        }
+
+        pub fn compactedHistoryEntry(self: *@This(), alloc: std.mem.Allocator, index: u64) !Log.CompactedHistoryEntry {
+            if (self.fail and index == 3) return error.Disconnected;
+            return self.log.compactedHistoryEntry(alloc, index);
+        }
+    };
+    var link: Link = .{ .log = &fingerprint_archive };
+    var successor_wal: TestWal = .{ .allocator = a };
+    defer successor_wal.deinit();
+    var config3 = second.config;
+    config3.node = 3;
+    config3.members = .{3};
+    config3.epoch = 3;
+    config3.parent = sealed;
+    try std.testing.expectError(error.Disconnected, Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer));
+    try std.testing.expectError(error.IncompleteHandoff, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
+    link.fail = false;
+    {
+        var successor = try Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer);
+        defer successor.deinit();
+        try std.testing.expectError(error.SnapshotRequired, successor.readUpperBound());
+        try std.testing.expectError(error.SnapshotRequired, successor.confirmCompactedApplication(richer.snapshot));
+        var invalid = sealed;
+        invalid.hash[0] ^= 1;
+        try std.testing.expectError(error.WrongPredecessorHistory, successor.confirmCompactedApplication(invalid));
+        try successor.confirmCompactedApplication(sealed);
+        try std.testing.expectEqual(sealed.index, try successor.readUpperBound());
+        const next_slot = try successor.slot(sealed.index + 1);
+        try std.testing.expectError(error.MissingPayload, successor.propose(next_slot.index, pruned));
+        try successor.catchUp(3, next_slot, pruned, 9, command);
+        const rehydrated = (try successor.next(a, sealed.index)).?;
+        defer rehydrated.content.deinit(a);
+        try std.testing.expectEqual(.duplicate, rehydrated.disposition);
+        try std.testing.expectEqual(1, rehydrated.first_index);
+    }
+    try std.testing.expectError(error.WrongSuccessor, Log.recoverCompactedSuccessor(a, &successor_wal, config3, @splat(1), richer));
+    var recovered_successor = try Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer);
+    defer recovered_successor.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered_successor.readUpperBound());
+    try recovered_successor.confirmCompactedApplication(sealed);
+    try std.testing.expectEqual(sealed.index + 1, try recovered_successor.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try recovered_successor.receipt(9, pruned));
+    const duplicate = (try reopened.next(a, compaction.snapshot.index)).?;
+    defer duplicate.content.deinit(a);
+    try std.testing.expectEqual(.duplicate, duplicate.disposition);
+    try std.testing.expectEqual(2, duplicate.first_index);
+    try std.testing.expectEqualStrings("repeat in the suffix", duplicate.content.bytes());
+    const epoch_boundary = (try reopened.next(a, 2)).?;
+    defer epoch_boundary.content.deinit(a);
+    try std.testing.expectEqual(1, epoch_boundary.slot.configuration);
+    try std.testing.expectEqual(.reconfigure, epoch_boundary.disposition);
+    var prior: [32]u8 = @splat(0);
+    for (1..sealed.index + 1) |index| {
+        const position = try reopened.extendCommittedPrefix(index, prior);
+        const original = try second.committedPosition(index);
+        try std.testing.expectEqual(original.value, position.value);
+        try std.testing.expectEqual(try second.prefixHash(index), position.hash);
+        prior = position.hash;
+    }
 }
 
 test "a Raft return seals exactly its authorized slot and survives an ambiguous sync" {

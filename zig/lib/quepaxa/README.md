@@ -108,7 +108,9 @@ application replay through the inherited cut before mounting the peer and
 table routes together. The data-server root retains an epoch-specific
 admission marker so a later lost WAL cannot trigger another predecessor import.
 
-This protocol pauses new writes between the terminal decision and activation of a successor majority. Each new voter currently copies the full history. Keep predecessor WALs available until a successor majority has durably installed that history. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. Production routing, learner pre-copy, snapshot compaction and measured cutover downtime remain qualification work. Operators must provision a unique genesis per group and preserve the latest history when restoring it.
+This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and caps the complete handoff package at 256 MiB.
+
+When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. Learner pre-copy, general compaction for continuously active voters, and measured cutover downtime remain qualification work.
 
 ## Peer transport and application
 

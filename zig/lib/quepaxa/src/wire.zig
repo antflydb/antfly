@@ -47,13 +47,128 @@ pub fn Protocol(comptime voters: usize) type {
         pub const vote_frame_size = envelope_size + vote_payload_size;
         pub const record_with_content_overhead = envelope_size + 94;
         pub const Content = struct { value: u256, request: u128, bytes: []const u8 };
+        pub const max_range_entries = 16;
+        pub const range_frame_overhead = envelope_size + 1;
+        pub const handoff_image_overhead = envelope_size;
+        pub const handoff_piece_overhead = envelope_size + 48;
+        pub const handoff_chunk_request_max_size = envelope_size + 52;
+        pub const max_handoff_snapshot_bytes = 256 * 1024 * 1024;
+        pub const SnapshotChunk = struct {
+            offset: u64,
+            max_total: u64,
+            limit: u32,
+            image_id: ?Tag = null,
+
+            fn validate(self: SnapshotChunk) !void {
+                if (self.limit == 0 or self.max_total > max_handoff_snapshot_bytes or self.offset >= self.max_total or
+                    (self.offset == 0) != (self.image_id == null)) return error.InvalidFrame;
+            }
+        };
+        pub const SnapshotPiece = struct {
+            image_id: Tag,
+            total: u64,
+            offset: u64,
+            bytes: []const u8,
+
+            fn validate(self: SnapshotPiece) !void {
+                if (self.total > max_handoff_snapshot_bytes or self.offset >= self.total or
+                    self.bytes.len == 0 or self.bytes.len > self.total - self.offset) return error.InvalidFrame;
+            }
+        };
+        pub const content_frame_overhead = envelope_size + 48;
+        pub const RangeRequest = struct {
+            limit: u8,
+            max_bytes: u32,
+
+            fn validate(self: RangeRequest) !void {
+                if (self.limit == 0 or self.limit > max_range_entries or self.max_bytes < range_frame_overhead)
+                    return error.InvalidFrame;
+            }
+        };
+        pub const Range = struct {
+            count: u8,
+            bytes: []const u8,
+
+            pub fn entrySize(c: Content) !usize {
+                if (c.bytes.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+                return std.math.add(usize, 52, c.bytes.len);
+            }
+
+            pub fn writeEntry(w: *std.Io.Writer, c: Content) !void {
+                _ = try entrySize(c);
+                try w.writeInt(u32, @intCast(c.bytes.len), .little);
+                try content(w, c);
+            }
+
+            pub fn next(self: *Range) !?Content {
+                if (self.count == 0) return null;
+                var reader: Reader = .{ .bytes = self.bytes };
+                const len = try reader.int(u32);
+                const value = try reader.int(u256);
+                const request = try reader.int(u128);
+                if (reader.bytes.len < len) return error.InvalidFrame;
+                self.count -= 1;
+                self.bytes = reader.bytes[len..];
+                return .{ .value = value, .request = request, .bytes = reader.bytes[0..len] };
+            }
+
+            fn validate(self: Range, start: u64) !void {
+                if (self.count == 0 or self.count > max_range_entries or start > std.math.maxInt(u64) - (@as(u64, self.count) - 1))
+                    return error.InvalidFrame;
+                var range = self;
+                while (try range.next()) |_| {}
+                if (range.bytes.len != 0) return error.InvalidFrame;
+            }
+        };
+        pub const HistoryEntry = struct { epoch: u64, content: Content };
+        pub const HistoryRange = struct {
+            count: u8,
+            bytes: []const u8,
+
+            pub fn entrySize(entry: Content) !usize {
+                return std.math.add(usize, 8, try Range.entrySize(entry));
+            }
+
+            pub fn writeEntry(w: *std.Io.Writer, epoch: u64, entry: Content) !void {
+                try w.writeInt(u64, epoch, .little);
+                try Range.writeEntry(w, entry);
+            }
+
+            pub fn next(self: *HistoryRange) !?HistoryEntry {
+                if (self.count == 0) return null;
+                var r: Reader = .{ .bytes = self.bytes };
+                const epoch = try r.int(u64);
+                if (epoch == 0) return error.InvalidFrame;
+                var content_range: Range = .{ .count = self.count, .bytes = r.bytes };
+                const entry = (try content_range.next()).?;
+                self.count = content_range.count;
+                self.bytes = content_range.bytes;
+                return .{ .epoch = epoch, .content = entry };
+            }
+
+            fn validate(self: HistoryRange, slot: qp.SlotId) !void {
+                if (self.count == 0 or self.count > max_range_entries or slot.index > std.math.maxInt(u64) - (@as(u64, self.count) - 1))
+                    return error.InvalidFrame;
+                var range = self;
+                while (try range.next()) |entry| {
+                    if (entry.epoch > slot.configuration) return error.InvalidFrame;
+                }
+                if (range.bytes.len != 0) return error.InvalidFrame;
+            }
+        };
         pub const Record = struct {
             req: Q.Request,
             content: ?Content,
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry };
+        pub const CompactedIdentity = union(enum(u8)) {
+            unrecorded = 0,
+            absent = 1,
+            fingerprint: [32]u8 = 2,
+        };
+
         pub const Message = union(Kind) {
             record: Record,
             vote: Q.Reply,
@@ -72,14 +187,26 @@ pub fn Protocol(comptime voters: usize) type {
             handoff_info,
             history_bound: struct { index: u64, hash: [32]u8, application: u64, incarnation: ?[32]u8 = null, snapshot_base: ?qp.membership.Anchor = null },
             history_lookup,
-            history_entry: struct { epoch: u64, content: Content },
+            history_entry: HistoryEntry,
             decoder_probe: [32]u8,
             decoder_version: u16,
             successor_plan_probe: [32]u8,
+            lookup_range: RangeRequest,
+            learned_range: Range,
+            candidate_range: RangeRequest,
+            handoff_snapshot: u32,
+            handoff_image: []const u8,
+            handoff_snapshot_unavailable,
+            handoff_snapshot_chunk: SnapshotChunk,
+            handoff_snapshot_piece: SnapshotPiece,
+            history_range: RangeRequest,
+            history_entries: HistoryRange,
+            compacted_history_lookup,
+            compacted_history_entry: struct { epoch: u64, value: u256, request: u128, identity: CompactedIdentity },
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup => true,
                     else => false,
                 };
             }
@@ -104,7 +231,7 @@ pub fn Protocol(comptime voters: usize) type {
         }
 
         pub fn encode(a: std.mem.Allocator, key: *const [32]u8, max_bytes: usize, frame: Frame) ![]u8 {
-            const payload_size = switch (frame.message) {
+            const payload_size: usize = switch (frame.message) {
                 .record => |r| blk: {
                     const fixed: usize = if (r.predecessor != null) 46 + 32 else 46;
                     break :blk if (r.content) |c| try std.math.add(usize, fixed + 48, c.bytes.len) else fixed;
@@ -113,12 +240,20 @@ pub fn Protocol(comptime voters: usize) type {
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
                 .fetch, .read_probe, .decoder_probe, .successor_plan_probe => 32,
                 .decoder_version => 2,
+                .handoff_snapshot => 4,
+                .handoff_image => |bytes| bytes.len,
+                .handoff_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
+                .handoff_snapshot_piece => |piece| try std.math.add(usize, 48, piece.bytes.len),
+                .lookup_range, .candidate_range, .history_range => 5,
+                .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
+                .history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
                 .read_bound, .prefix_needed => 8,
                 .history_bound => |bound| blk: {
                     if (bound.snapshot_base != null and bound.incarnation == null) return error.InvalidFrame;
                     break :blk @as(usize, if (bound.snapshot_base != null) 120 else if (bound.incarnation != null) 80 else 48);
                 },
                 .history_entry => |v| try std.math.add(usize, 56, v.content.bytes.len),
+                .compacted_history_entry => |entry| 57 + @as(usize, if (entry.identity == .fingerprint) 32 else 0),
                 else => 0,
             };
             const total = try std.math.add(usize, envelope_size, payload_size);
@@ -153,6 +288,43 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => |value| try w.writeInt(u256, value, .big),
                 .read_probe, .decoder_probe, .successor_plan_probe => |nonce| try w.writeAll(&nonce),
                 .decoder_version => |version| try w.writeInt(u16, version, .little),
+                .handoff_snapshot => |limit| {
+                    if (limit == 0) return error.InvalidFrame;
+                    try w.writeInt(u32, limit, .little);
+                },
+                .handoff_snapshot_chunk => |chunk| {
+                    try chunk.validate();
+                    try w.writeInt(u64, chunk.offset, .little);
+                    try w.writeInt(u64, chunk.max_total, .little);
+                    try w.writeInt(u32, chunk.limit, .little);
+                    if (chunk.image_id) |image_id| try w.writeAll(&image_id);
+                },
+                .handoff_snapshot_piece => |piece| {
+                    try piece.validate();
+                    try w.writeAll(&piece.image_id);
+                    try w.writeInt(u64, piece.total, .little);
+                    try w.writeInt(u64, piece.offset, .little);
+                    try w.writeAll(piece.bytes);
+                },
+                .handoff_image => |bytes| {
+                    if (bytes.len == 0) return error.InvalidFrame;
+                    try w.writeAll(bytes);
+                },
+                .lookup_range, .candidate_range, .history_range => |range| {
+                    try range.validate();
+                    try w.writeByte(range.limit);
+                    try w.writeInt(u32, range.max_bytes, .little);
+                },
+                .learned_range => |range| {
+                    try range.validate(frame.slot.index);
+                    try w.writeByte(range.count);
+                    try w.writeAll(range.bytes);
+                },
+                .history_entries => |range| {
+                    try range.validate(frame.slot);
+                    try w.writeByte(range.count);
+                    try w.writeAll(range.bytes);
+                },
                 .history_bound => |b| {
                     try w.writeInt(u64, b.index, .little);
                     try w.writeAll(&b.hash);
@@ -166,6 +338,13 @@ pub fn Protocol(comptime voters: usize) type {
                 .history_entry => |e| {
                     try w.writeInt(u64, e.epoch, .little);
                     try content(&w, e.content);
+                },
+                .compacted_history_entry => |entry| {
+                    try w.writeInt(u64, entry.epoch, .little);
+                    try w.writeInt(u256, entry.value, .big);
+                    try w.writeInt(u128, entry.request, .little);
+                    try w.writeByte(@backingInt(entry.identity));
+                    if (entry.identity == .fingerprint) try w.writeAll(&entry.identity.fingerprint);
                 },
                 .read_bound, .prefix_needed => |index| try w.writeInt(u64, index, .little),
                 else => {},
@@ -202,8 +381,12 @@ pub fn Protocol(comptime voters: usize) type {
         /// Inspect only enough unauthenticated header to select a read-only
         /// receiver key. decode authenticates every field before dispatch.
         pub fn transferReceiver(bytes: []const u8) ?u64 {
-            if (bytes.len < 13 or (bytes[4] != @backingInt(Kind.handoff_info) and bytes[4] != @backingInt(Kind.history_lookup))) return null;
-            return std.mem.readInt(u64, bytes[5..13], .little);
+            if (bytes.len < 13) return null;
+            const kind = std.enums.fromInt(Kind, bytes[4]) orelse return null;
+            return switch (kind) {
+                .handoff_info, .history_lookup, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup => std.mem.readInt(u64, bytes[5..13], .little),
+                else => null,
+            };
         }
 
         pub fn tag(bytes: []const u8) !Tag {
@@ -240,6 +423,28 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => .{ .fetch = try r.int(u256) },
                 .content => .{ .content = try r.readContent() },
                 .lookup => .lookup,
+                .lookup_range, .candidate_range, .history_range => blk: {
+                    const range: RangeRequest = .{ .limit = try r.int(u8), .max_bytes = try r.int(u32) };
+                    try range.validate();
+                    break :blk switch (kind) {
+                        .lookup_range => .{ .lookup_range = range },
+                        .candidate_range => .{ .candidate_range = range },
+                        .history_range => .{ .history_range = range },
+                        else => unreachable,
+                    };
+                },
+                .learned_range => blk: {
+                    const range: Range = .{ .count = try r.int(u8), .bytes = r.bytes };
+                    try range.validate(slot.index);
+                    r.bytes = &.{};
+                    break :blk .{ .learned_range = range };
+                },
+                .history_entries => blk: {
+                    const range: HistoryRange = .{ .count = try r.int(u8), .bytes = r.bytes };
+                    try range.validate(slot);
+                    r.bytes = &.{};
+                    break :blk .{ .history_entries = range };
+                },
                 .learned => .{ .learned = try r.readContent() },
                 .ack => .ack,
                 .missing => .missing,
@@ -251,6 +456,40 @@ pub fn Protocol(comptime voters: usize) type {
                 .read_bound => .{ .read_bound = try r.int(u64) },
                 .candidate => .candidate,
                 .handoff_info => .handoff_info,
+                .handoff_snapshot => blk: {
+                    const limit = try r.int(u32);
+                    if (limit == 0) return error.InvalidFrame;
+                    break :blk .{ .handoff_snapshot = limit };
+                },
+                .handoff_image => blk: {
+                    const package = r.bytes;
+                    if (package.len == 0) return error.InvalidFrame;
+                    r.bytes = &.{};
+                    break :blk .{ .handoff_image = package };
+                },
+                .handoff_snapshot_unavailable => .handoff_snapshot_unavailable,
+                .handoff_snapshot_chunk => blk: {
+                    const offset = try r.int(u64);
+                    const chunk: SnapshotChunk = .{
+                        .offset = offset,
+                        .max_total = try r.int(u64),
+                        .limit = try r.int(u32),
+                        .image_id = if (offset == 0) null else (try r.take(Mac.mac_length)).*,
+                    };
+                    try chunk.validate();
+                    break :blk .{ .handoff_snapshot_chunk = chunk };
+                },
+                .handoff_snapshot_piece => blk: {
+                    const piece: SnapshotPiece = .{
+                        .image_id = (try r.take(Mac.mac_length)).*,
+                        .total = try r.int(u64),
+                        .offset = try r.int(u64),
+                        .bytes = r.bytes,
+                    };
+                    try piece.validate();
+                    r.bytes = &.{};
+                    break :blk .{ .handoff_snapshot_piece = piece };
+                },
                 .history_lookup => .history_lookup,
                 .history_bound => .{ .history_bound = .{
                     .index = try r.int(u64),
@@ -260,6 +499,19 @@ pub fn Protocol(comptime voters: usize) type {
                     .snapshot_base = if (r.bytes.len != 0) .{ .index = try r.int(u64), .hash = (try r.take(32)).* } else null,
                 } },
                 .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
+                .compacted_history_lookup => .compacted_history_lookup,
+                .compacted_history_entry => blk: {
+                    const epoch = try r.int(u64);
+                    const value = try r.int(u256);
+                    const request = try r.int(u128);
+                    const identity: CompactedIdentity = switch (try r.int(u8)) {
+                        0 => .unrecorded,
+                        1 => .absent,
+                        2 => .{ .fingerprint = (try r.take(32)).* },
+                        else => return error.InvalidFrame,
+                    };
+                    break :blk .{ .compacted_history_entry = .{ .epoch = epoch, .value = value, .request = request, .identity = identity } };
+                },
                 .prefix_needed => .{ .prefix_needed = try r.int(u64) },
             };
             if (r.bytes.len != 0 or (msg.isRequest() and !std.meta.eql(correlation, request_tag))) return error.InvalidFrame;
@@ -278,8 +530,27 @@ pub fn Protocol(comptime voters: usize) type {
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
                 .history_lookup => response.message == .history_entry,
+                .compacted_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
+                .history_range => |range| response.message == .history_entries and
+                    response.message.history_entries.count <= range.limit and
+                    response.message.history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
+                .handoff_snapshot => |limit| response.message == .handoff_snapshot_unavailable or
+                    (response.message == .handoff_image and response.message.handoff_image.len <= limit),
+                .handoff_snapshot_chunk => |chunk| switch (response.message) {
+                    .handoff_snapshot_unavailable => true,
+                    .handoff_snapshot_piece => |piece| piece.offset == chunk.offset and
+                        piece.total <= chunk.max_total and piece.bytes.len <= chunk.limit and
+                        (chunk.image_id == null or std.meta.eql(piece.image_id, chunk.image_id.?)),
+                    else => false,
+                },
                 .candidate => response.message == .learned or response.message == .content or response.message == .undecided,
                 .lookup => response.message == .learned or response.message == .undecided,
+                .lookup_range, .candidate_range => |range| response.message == .undecided or
+                    (req.message == .candidate_range and response.message == .content and
+                        range.max_bytes >= content_frame_overhead and
+                        response.message.content.bytes.len <= range.max_bytes - content_frame_overhead) or
+                    (response.message == .learned_range and response.message.learned_range.count <= range.limit and
+                        response.message.learned_range.bytes.len <= range.max_bytes -| range_frame_overhead),
                 .learn => response.message == .ack,
                 else => false,
             };
@@ -391,4 +662,105 @@ test "routing hints use authenticated wire identity across voter counts" {
         try std.testing.expectEqual(id.group ^ 1, (try routeHint(bytes)).group);
         try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, bytes));
     }
+}
+
+test "authenticated lookup ranges bind the requested count and byte budget" {
+    const W = Protocol(3);
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(83);
+    const start: qp.SlotId = .{ .group = 8, .configuration = 11, .index = 19 };
+    var body: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&body);
+    const first: W.Content = .{ .value = 92, .request = 71, .bytes = "first" };
+    const second: W.Content = .{ .value = 93, .request = 72, .bytes = "" };
+    try W.Range.writeEntry(&writer, first);
+    try W.Range.writeEntry(&writer, second);
+    const range: W.Range = .{ .count = 2, .bytes = writer.buffered() };
+    const max_bytes: u32 = @intCast(W.range_frame_overhead + range.bytes.len);
+    var request: W.Frame = .{ .from = 1, .to = 2, .slot = start, .message = .{
+        .lookup_range = .{ .limit = 2, .max_bytes = max_bytes },
+    } };
+    const encoded = try W.encode(a, &key, max_bytes, request);
+    defer a.free(encoded);
+    const tag_value = try W.tag(encoded);
+    try std.testing.expectEqualDeep(request, try W.decode(&key, max_bytes, encoded));
+    var response: W.Frame = .{
+        .from = 2,
+        .to = 1,
+        .slot = start,
+        .correlation = tag_value,
+        .message = .{ .learned_range = range },
+    };
+    const bytes = try W.encode(a, &key, max_bytes, response);
+    defer a.free(bytes);
+    const decoded = try W.decode(&key, max_bytes, bytes);
+    try W.verifyResponse(request, tag_value, decoded);
+    var parsed = decoded.message.learned_range;
+    try std.testing.expectEqualDeep(first, (try parsed.next()).?);
+    try std.testing.expectEqualDeep(second, (try parsed.next()).?);
+    try std.testing.expectEqual(null, try parsed.next());
+
+    request.message.lookup_range.limit -= 1;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, tag_value, decoded));
+    request.message.lookup_range.limit += 1;
+    request.message.lookup_range.max_bytes -= 1;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, tag_value, decoded));
+    response.slot.index = std.math.maxInt(u64);
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, max_bytes, response));
+    response.slot = start;
+    response.message.learned_range.bytes = range.bytes[0 .. range.bytes.len - 1];
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, max_bytes, response));
+    response.message.learned_range = .{ .count = 1, .bytes = range.bytes };
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, max_bytes, response));
+
+    request.message = .{ .candidate_range = .{ .limit = 2, .max_bytes = max_bytes } };
+    const candidate_bytes = try W.encode(a, &key, max_bytes, request);
+    defer a.free(candidate_bytes);
+    const candidate_tag = try W.tag(candidate_bytes);
+    const candidate = try W.decode(&key, max_bytes, candidate_bytes);
+    try std.testing.expectEqualDeep(request, candidate);
+    response.correlation = candidate_tag;
+    response.message = .{ .content = first };
+    try W.verifyResponse(candidate, candidate_tag, response);
+    request.message = .{ .lookup_range = .{ .limit = 2, .max_bytes = max_bytes } };
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, candidate_tag, response));
+}
+
+test "snapshot pieces bind the transfer identity offset and advertised limits" {
+    const W = Protocol(3);
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(29);
+    const request: W.Frame = .{
+        .from = 2,
+        .to = 1,
+        .slot = .{ .group = 1, .configuration = 1, .index = 10 },
+        .message = .{ .handoff_snapshot_chunk = .{ .offset = 8, .limit = 2, .max_total = 12, .image_id = @splat(8) } },
+    };
+    const encoded = try W.encode(a, &key, 256, request);
+    defer a.free(encoded);
+    try std.testing.expectEqual(request.from, W.transferReceiver(encoded).?);
+    const decoded = try W.decode(&key, 256, encoded);
+    try std.testing.expectEqualDeep(request, decoded);
+
+    const request_mac = try W.tag(encoded);
+    var response: W.Frame = .{
+        .from = request.to,
+        .to = request.from,
+        .slot = request.slot,
+        .correlation = request_mac,
+        .message = .{ .handoff_snapshot_piece = .{ .image_id = @splat(8), .total = 12, .offset = 8, .bytes = "ab" } },
+    };
+    const response_bytes = try W.encode(a, &key, 256, response);
+    defer a.free(response_bytes);
+    try W.verifyResponse(request, request_mac, try W.decode(&key, 256, response_bytes));
+    response.message.handoff_snapshot_piece.image_id = @splat(9);
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, response));
+    response.message.handoff_snapshot_piece.image_id = @splat(8);
+    response.message.handoff_snapshot_piece.total = 13;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, response));
+    response.message.handoff_snapshot_piece.total = 12;
+    response.message.handoff_snapshot_piece.offset = 7;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, response));
+    response.message.handoff_snapshot_piece.offset = 11;
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 256, response));
 }

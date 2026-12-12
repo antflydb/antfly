@@ -85,8 +85,12 @@ pub const Results = struct {
     }
 
     fn matches(self: Results, index: u64, frame: *const Frame) bool {
-        return std.mem.readInt(u64, frame[4..12], .little) == self.group and
-            std.mem.readInt(u64, frame[12..20], .little) == self.application and
+        return matchesScope(self.group, self.application, index, frame);
+    }
+
+    fn matchesScope(group: u64, application: u64, index: u64, frame: *const Frame) bool {
+        return std.mem.readInt(u64, frame[4..12], .little) == group and
+            std.mem.readInt(u64, frame[12..20], .little) == application and
             std.mem.readInt(u64, frame[20..28], .little) == index;
     }
 
@@ -100,18 +104,29 @@ pub const Results = struct {
     }
 
     pub fn validatePrefix(self: Results, log: anytype, index: u64, bytes: []const u8) !void {
-        if (bytes.len != try self.prefixBytes(index)) return error.InvalidApplicationResultsLength;
-        var hash = try log.prefixHash(self.base_index);
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (self.base_index != base or self.group != log.config.group or self.application != log.config.application)
+            return error.WrongApplicationHistory;
+        return verifySnapshot(log, index, bytes, self.observer.rejection);
+    }
+
+    /// Verify a stored package without opening or mutating a result journal.
+    pub fn verifySnapshot(log: anytype, index: u64, bytes: []const u8, rejection: *const fn ([]const u8) anyerror) !void {
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (index < base or bytes.len != try std.math.mul(u64, index - base, @sizeOf(Frame)))
+            return error.InvalidApplicationResultsLength;
+        var hash = try log.prefixHash(base);
         var frames = std.mem.window(u8, bytes, @sizeOf(Frame), @sizeOf(Frame));
-        var slot = self.base_index;
+        var slot = base;
         while (frames.next()) |raw| {
             slot += 1;
             const frame: *const Frame = raw[0..@sizeOf(Frame)];
-            if (!valid(frame) or !self.matches(slot, frame)) return error.InvalidApplicationResult;
+            if (!valid(frame) or !matchesScope(log.config.group, log.config.application, slot, frame))
+                return error.InvalidApplicationResult;
             const committed = try log.extendCommittedPrefix(slot, hash);
             if (std.mem.readInt(u256, frame[28..60], .big) != committed.value or
                 !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
-            if (frame[92] != 0 and self.observer.rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
+            if (frame[92] != 0 and rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
                 return error.UnsupportedApplicationResult;
             hash = committed.hash;
         }

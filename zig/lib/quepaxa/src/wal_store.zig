@@ -39,6 +39,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         images: std.AutoHashMapUnmanaged(SlotId, Image) = .{},
         last_lsn: u64 = 0,
         poisoned: bool = false,
+        batch_unsupported: bool = false,
 
         pub fn open(a: std.mem.Allocator, wal: *Wal, node: u64) !Self {
             var self: Self = .{ .a = a, .wal = wal, .node = node };
@@ -139,6 +140,38 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return lsn;
         }
 
+        /// Keep both records in replay order and use one durable append when
+        /// the WAL supports a synced pair.
+        pub fn appendFramePair(self: *Self, first: []const u8, second: []const u8) !u64 {
+            return self.appendFrames(&.{ first, second });
+        }
+
+        /// A history page contains existing logical records. A storage
+        /// owner predating grouped appends can write the same records in pairs.
+        pub fn appendHistoryFrames(self: *Self, frames: []const []const u8) !void {
+            if (frames.len <= 3) {
+                _ = try self.appendFrames(frames);
+                return;
+            }
+            if (self.poisoned) return error.RecoveryRequired;
+            if (@hasDecl(Wal, "appendSyncedEntries") and !self.batch_unsupported) {
+                const expected = try std.math.add(u64, self.last_lsn, 1);
+                const last = try std.math.add(u64, self.last_lsn, frames.len);
+                errdefer self.poisoned = true;
+                if (self.wal.appendSyncedEntries(frames)) |assigned| {
+                    if (assigned != expected) return error.WrongLogSequence;
+                    self.last_lsn = last;
+                    return;
+                } else |err| switch (@as(anyerror, err)) {
+                    error.SyncedBatchUnsupported => self.batch_unsupported = true,
+                    else => return err,
+                }
+            }
+            var rest = frames;
+            while (rest.len >= 2) : (rest = rest[2..]) _ = try self.appendFramePair(rest[0], rest[1]);
+            if (rest.len != 0) _ = try self.appendFrame(rest[0]);
+        }
+
         // Consecutive logical frames retain their original replay order.
         fn appendFrames(self: *Self, frames: []const []const u8) !u64 {
             if (frames.len == 1) return self.appendFrame(frames[0]);
@@ -203,4 +236,43 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             };
         }
     };
+}
+
+test "history WAL fallback preserves order and fences ambiguous batch failures" {
+    const a = std.testing.allocator;
+    const LegacyWal = struct {
+        memory: protocol.testing.MemoryWal = .{ .allocator = a },
+        attempts: usize = 0,
+        failure: anyerror = error.SyncedBatchUnsupported,
+
+        pub fn appendSyncedEntries(self: *@This(), _: []const []const u8) !u64 {
+            self.attempts += 1;
+            return self.failure;
+        }
+
+        pub fn appendSynced(self: *@This(), frame: []const u8) !u64 {
+            return self.memory.append(frame);
+        }
+    };
+    const Store = WalStore(u256, 3, LegacyWal);
+    var legacy: LegacyWal = .{};
+    defer legacy.memory.deinit();
+    var store: Store = .{ .a = a, .wal = &legacy, .node = 1 };
+    defer store.deinit();
+    try store.appendHistoryFrames(&.{ "one", "two", "three", "four" });
+    try store.appendHistoryFrames(&.{ "five", "six", "seven", "eight" });
+    try std.testing.expectEqual(1, legacy.attempts);
+    try std.testing.expectEqual(8, store.last_lsn);
+    for ([_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" }, legacy.memory.rows.items) |expected, frame|
+        try std.testing.expectEqualStrings(expected, frame);
+
+    var failing: LegacyWal = .{ .failure = error.SyncFailure };
+    defer failing.memory.deinit();
+    var poisoned: Store = .{ .a = a, .wal = &failing, .node = 1 };
+    defer poisoned.deinit();
+    const frames: []const []const u8 = &.{ "one", "two", "three", "four" };
+    try std.testing.expectError(error.SyncFailure, poisoned.appendHistoryFrames(frames));
+    try std.testing.expectError(error.RecoveryRequired, poisoned.appendHistoryFrames(frames));
+    try std.testing.expectEqual(1, failing.attempts);
+    try std.testing.expectEqual(0, failing.memory.rows.items.len);
 }

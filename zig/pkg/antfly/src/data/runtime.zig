@@ -2754,7 +2754,7 @@ pub const RaftTableApplyStateMachine = struct {
             };
         }
 
-        fn rejection(name: []const u8) anyerror {
+        pub fn rejection(name: []const u8) anyerror {
             const failure = std.meta.stringToEnum(ExpectedApplyFailure, name) orelse return error.UnsupportedApplicationResult;
             return failure.toError();
         }
@@ -29096,11 +29096,16 @@ pub const DataServer = struct {
             }
             _ = desired.remove(id);
         }
-        if (mounted.len == 0 and desired.count() == 0) return;
         const catalog: antfly.metadata_api.CatalogIdentity = .{
             .metadata_group_id = snapshot.status.metadata_group_id,
-            .metadata_incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataSnapshotUnavailable,
+            .metadata_incarnation = snapshot.status.metadata_incarnation orelse {
+                if (mounted.len == 0 and desired.count() == 0) return;
+                return error.MetadataSnapshotUnavailable;
+            },
         };
+        const root = self.write_source.replica_root_dir;
+        if (authority == .linearizable) try host.restoreHistory(root, registration.node_id, catalog);
+        if (mounted.len == 0 and desired.count() == 0) return;
         const changed = mounted.len != desired.count() or for (mounted) |id| {
             const intent = desired.get(id) orelse break true;
             const replica = host.servingReplica(id) orelse break true;
@@ -29122,7 +29127,7 @@ pub const DataServer = struct {
                     continue;
                 }
             }
-            host.retire(id);
+            host.retireWithHistory(id, root, catalog);
         }
 
         // Store endpoints can change across a cold restart even while the
@@ -29138,7 +29143,6 @@ pub const DataServer = struct {
         const remote = self.remote_metadata orelse return error.MissingMetadataApi;
         const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
         const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        const root = self.write_source.replica_root_dir;
         const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, host.io, root);
         var it = desired.iterator();
         while (it.next()) |entry| {
@@ -29281,13 +29285,14 @@ pub const DataServer = struct {
                 .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
                 .split_authority = self.status_source,
             };
-            const mount = if (successor) |active| mount: {
-                const predecessor_path = if (active.plan.predecessor_epoch == 1)
-                    layout.root_dir
-                else
-                    try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch);
-                break :mount openActiveQuePaxaReplica(host, table_host, options, active, predecessor_path);
-            } else local_host.Host.Replica.open(table_host, &host.router, options);
+            const predecessor_path = if (successor) |active|
+                if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
+            else
+                null;
+            const mount = if (successor) |active|
+                openActiveQuePaxaReplica(a, host, table_host, options, active, predecessor_path.?, remote, snapshot)
+            else
+                local_host.Host.Replica.open(table_host, &host.router, options);
             const opened = mount catch |err| switch (err) {
                 error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
                     // A missing or incomplete local WAL cannot vote. Leave
@@ -29315,24 +29320,86 @@ pub const DataServer = struct {
             }
             try opened.scheduleFollowing(&host.followers);
             host.publish(id.*, opened, retained_merge);
+            if (authority == .linearizable) if (successor) |active| {
+                recoverLocalRetiredHistory(a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
+                    std.log.warn("QuePaxa cold predecessor archive failed group_id={d} err={s}", .{ id.*, @errorName(err) });
+            };
             self.markStoreStatusDirtyImmediate();
         }
     }
 
     fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: *@import("quepaxa_shards.zig").Host.Replica, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
-        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (err) {
+        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,
         };
         self.markStoreStatusDirtyImmediate();
     }
 
+    fn recoverLocalRetiredHistory(
+        a: std.mem.Allocator,
+        host: *@import("quepaxa_shards.zig").Host,
+        root: []const u8,
+        source: []const u8,
+        remote: *RemoteMetadataSource,
+        catalog: antfly.metadata_api.CatalogIdentity,
+        local: @import("../metadata/initial_placement.zig").Genesis.Member,
+        active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
+    ) !void {
+        if (host.hasHistory(active.plan.group, active.plan.predecessor_epoch)) return;
+        for (active.plan.predecessor) |old| {
+            if (std.meta.eql(old, local)) break;
+        } else return;
+        const ctx: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
+        const config = try sealedPredecessorConfig(a, remote, catalog, active, local.node_id, ctx);
+        try host.recoverRetiredHistory(root, source, catalog, config, active.ready);
+    }
+
+    fn sealedPredecessorConfig(
+        a: std.mem.Allocator,
+        remote: *RemoteMetadataSource,
+        catalog: antfly.metadata_api.CatalogIdentity,
+        active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
+        node: u64,
+        ctx: antfly.public_api.operation.RequestContext,
+    ) !@import("quepaxa_shards.zig").Host.Replica.LogConfig {
+        const successor_plan = @import("../metadata/quepaxa_successor_plan.zig");
+        var members: [3]u64 = undefined;
+        if (active.plan.predecessor.len != members.len) return error.WrongReplicaPlacement;
+        for (&members, active.plan.predecessor) |*member, prior| member.* = prior.node_id;
+        const parent = if (active.plan.predecessor_epoch > 1) prior: {
+            const bytes = try remote.readSystemCatalogAtIdentity(a, ctx, .{ .quepaxa_successor_ready_cut = .{
+                .group = active.plan.group,
+                .predecessor_epoch = active.plan.predecessor_epoch - 1,
+                .active = true,
+            } }, catalog);
+            if (std.mem.eql(u8, bytes, "null")) return error.HandoffUnavailable;
+            const prior = try successor_plan.ReadyCut.decode(a, bytes);
+            if (prior.group != active.plan.group or prior.predecessor_epoch != active.plan.predecessor_epoch - 1)
+                return error.WrongPredecessorHistory;
+            break :prior prior.cut;
+        } else null;
+        return .{
+            .group = active.plan.group,
+            .node = node,
+            .members = members,
+            .epoch = active.plan.predecessor_epoch,
+            .application = active.plan.application,
+            .incarnation = active.plan.metadata_incarnation,
+            .ordered_membership = true,
+            .parent = if (parent) |cut| .{ .index = cut.index, .hash = cut.hash } else null,
+        };
+    }
+
     fn openActiveQuePaxaReplica(
+        a: std.mem.Allocator,
         host: *@import("quepaxa_shards.zig").Host,
         table_host: *@import("quepaxa_table.zig").TableHost,
         options: @import("quepaxa_shards.zig").Host.Replica.Options,
         active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
         predecessor_path: []const u8,
+        remote: *RemoteMetadataSource,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
     ) !*@import("quepaxa_shards.zig").Host.Replica {
         const Replica = @import("quepaxa_shards.zig").Host.Replica;
         var successor: Replica.Successor = .{
@@ -29382,6 +29449,51 @@ pub const DataServer = struct {
                 .key = config.inheritedHistoryKey(host.key, receiver.node_id),
                 .peer_resolver = options.peer.peer_resolver,
                 .transport = options.executor,
+                .max_bytes = options.peer.max_frame_bytes,
+                .timeout_ms = options.peer.request_timeout_ms,
+                .context = successor.context,
+            };
+            if (Replica.openSuccessor(table_host, &host.router, staging, successor)) |opened| {
+                return opened;
+            } else |err| switch (err) {
+                error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff => continue,
+                error.DeadlineExceeded => break,
+                else => if (isRetryableControlPlaneTransportError(err)) continue else return err,
+            }
+        }
+        if (successor.retained_root) |source| {
+            // The active donors may have compacted their inherited history.
+            // Recover a complete local predecessor under the same catalog
+            // cut before falling back to the predecessor's remote routes.
+            const root = options.admission_root orelse return error.MissingReplicaAdmissionRoot;
+            recoverLocalRetiredHistory(a, host, root, source, remote, options.authority.catalog, receiver, active) catch |err|
+                std.log.warn("QuePaxa local predecessor recovery deferred group_id={d} err={s}", .{ active.plan.group, @errorName(err) });
+        }
+        // A retired voter can still donate the exact sealed prefix through
+        // its archived route. The active catalog cut remains the admission
+        // authority and also supplies the receiver's expected plan digest.
+        successor.context = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
+        var config = try sealedPredecessorConfig(a, remote, options.authority.catalog, active, receiver.node_id, successor.context);
+        for (active.plan.predecessor) |donor| {
+            const local = std.meta.eql(donor, receiver);
+            const route = antfly.raft.transport.Routes.quepaxa_peer;
+            const endpoint = if (local) route else endpoint: {
+                const store = findSnapshotStore(snapshot.stores, donor.store_id) orelse continue;
+                if (store.node_id != donor.node_id or store.raft_url.len == 0 or
+                    store.replica_root_incarnation != donor.root_incarnation or
+                    !std.meta.eql(store.replica_root_public_key, donor.root_public_key)) continue;
+                break :endpoint try @import("../common/http/url_path.zig").join(a, store.raft_url, route);
+            };
+            config.node = donor.node_id;
+            successor.predecessor = .{
+                .group = config.group,
+                .epoch = config.epoch,
+                .donor = donor.node_id,
+                .receiver = receiver.node_id,
+                .expected_incarnation = active.plan.metadata_incarnation,
+                .key = config.handoffKey(host.key, receiver.node_id),
+                .endpoint = endpoint,
+                .transport = if (local) host.router.executor() else options.executor,
                 .max_bytes = options.peer.max_frame_bytes,
                 .timeout_ms = options.peer.request_timeout_ms,
                 .context = successor.context,
@@ -29539,6 +29651,7 @@ pub const DataServer = struct {
             .timeout_ms = peer.request_timeout_ms,
             .context = request,
         };
+        if (stage.compacted_history and retained != null) return error.WrongReplicaPlacement;
         if (retained) |old| {
             const history = try donor.handoffInfo(tmp);
             if (history.application != plan.application or history.snapshot_base != null or
@@ -29589,6 +29702,7 @@ pub const DataServer = struct {
             .max_replay_entries = 128,
             .context = request,
             .retained = retained,
+            .compacted_history = stage.compacted_history,
         });
         defer staged.deinit();
         return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signer), .{});

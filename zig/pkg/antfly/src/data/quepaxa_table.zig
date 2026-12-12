@@ -1843,13 +1843,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer if (owner) |*value| value.deinit(a);
                     if (work.identity) |identity| {
                         if (try self.peer.committedRequest(a, identity.id)) |original| {
-                            defer original.content.deinit(a);
                             if (original.index > prefix) continue;
-                            if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, identity.digest)))
-                                return error.RequestConflict;
+                            try original.requireFingerprint(identity.digest);
                             // The quorum read has already applied the original
                             // command through the same durable result sink.
-                            const result = self.peer.commandResult(original.index, id, original.content.bytes(), self.sink) catch
+                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
                                 return error.RaftBatchWriteOutcomeUnknown;
                             _ = try result.requireSuccess();
                             return;
