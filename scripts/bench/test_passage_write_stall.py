@@ -34,9 +34,43 @@ from passage_write_stall import (
     await_ack,
     check_budgets,
     probe_restart,
+    prepare,
     verify_replacement,
     write_trace,
 )
+
+
+class DistributionTest(unittest.TestCase):
+    def test_payload_distribution_only_changes_non_witness_vectors(self):
+        def rows(distribution):
+            with TemporaryDirectory() as directory:
+                paths = prepare(
+                    Path(directory), "build_vec", 1024, 32, 64, 721, True, distribution
+                )
+                return [
+                    r
+                    for path in paths
+                    for r in json.loads(path.read_bytes())["inserts"].values()
+                ]
+
+        original = rows("unique")
+        for shape, lo, hi in (
+            ("unique", 1024, 1024),
+            ("mixed", 800, 900),
+            ("duplicate", 96, 100),
+        ):
+            sample = rows(shape)
+            self.assertEqual(original[:32], sample[:32])
+            self.assertEqual(original[-1], sample[-1])
+            self.assertEqual(len({r["label"] for r in sample}), 1024)
+            groups = {}
+            for row in sample:
+                groups.setdefault(tuple(row["_embeddings"]["build_vec"]), set()).add(
+                    row["cohort"]
+                )
+            self.assertTrue(lo <= len(groups) <= hi)
+            if shape != "unique":
+                self.assertTrue(any(len(cohorts) == 2 for cohorts in groups.values()))
 
 
 class ReplacementTest(unittest.TestCase):

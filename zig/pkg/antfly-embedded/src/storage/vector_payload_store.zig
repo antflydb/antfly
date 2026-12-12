@@ -2634,6 +2634,8 @@ pub const Store = struct {
             reader.* = try native.validateStagedBlock(&input.store, block);
             validated_count += 1;
         }
+        const bind_start = time.monotonicNs();
+        const shared_bytes = if (capture) |c| c.attach(validated, &input, base_build != null) catch 0 else 0;
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;
@@ -2687,6 +2689,14 @@ pub const Store = struct {
         publication_owned = false;
         traceCheckpointStage(trace_id, "refresh_directory");
         self.refreshDirectory(false, false);
+        if (capture) |c| {
+            self.stats.sharing_rows +|= c.live;
+            self.stats.sharing_matches +|= c.hits.items.len;
+            self.stats.sharing_directory_bytes +|= shared_bytes;
+            self.stats.sharing_peak_scratch_bytes = @max(self.stats.sharing_peak_scratch_bytes, c.peak);
+            self.stats.sharing_bind_ns +|= staged_at -| bind_start;
+            if (c.pressure or c.disabled) self.stats.sharing_pressure_events +|= 1;
+        }
         self.stats.checkpoint_bytes_read += input_bytes;
         for (build.staged) |block| self.stats.checkpoint_bytes_written += block.bytes;
         const committed_at = time.monotonicNs();
@@ -2703,8 +2713,14 @@ pub const Store = struct {
         // Retain the builder reservation and validated leases until the
         // optional cache is installed. A failed cache write never changes
         // the outcome of an already durable checkpoint.
+        const metadata_start = time.monotonicNs();
         if (native.metadataEnabled() and !stage.cancelled())
             native.cacheCheckpoint(&input.store, validated, capture) catch {};
+        if (capture) |c| if (experimentEnabled("ANTFLY_BENCH_METRICS")) {
+            std.log.info("antfly_bench_source_sharing rows={} matches={} candidate_bytes={} directory_bytes={} peak_scratch={} pressure={} stopped={} disabled={} bind_ns={} metadata_ns={}", .{
+                c.live, c.hits.items.len, c.matched_bytes, shared_bytes, c.peak, c.pressure, c.stopped, c.disabled, staged_at -| bind_start, time.monotonicNs() -| metadata_start,
+            });
+        };
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
@@ -8521,8 +8537,80 @@ test "source vector payloads published readers and WAL suffix progress during me
     }
 }
 
-// Exercise a real incremental delta with a source WAL, metadata publication,
-// close and verified reopen. Only the checkpoint is in the timed interval.
+// Resolve through the ANN reference map, not a direct source lookup. A
+// duplicate physical vector must never replace the logical version or key.
+fn verifyLiveSharing(alloc: Allocator, source: *native.Opened, batch: []const payload.Prepared) !usize {
+    return measureLiveSharing(alloc, source, batch, false);
+}
+
+fn measureLiveSharing(alloc: Allocator, source: *native.Opened, batch: []const payload.Prepared, measure: bool) !usize {
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const path = "/logical-references";
+    const records = try alloc.alloc(native.BatchRecord, batch.len);
+    defer alloc.free(records);
+    for (records, batch, 0..) |*r, *item, i| r.* = .{
+        .kind = .upsert,
+        .key = &item.reference.digest,
+        .source_sequence = 1,
+        .revision = i + 101,
+        .reference = .{ .dims = item.reference.dims, .digest = item.reference.digest },
+    };
+    {
+        var store = try native.Store.open(alloc, memory.storage(), path);
+        defer store.deinit();
+        try store.publishEmptyBase(1, 0, .{ .shard_count = 16, .encoding = .artifact_reference });
+        try store.appendBatch(try store.nextBatchId(), records, 1, .{});
+    }
+    var logical = try native.Store.openWithBlocks(alloc, memory.storage(), path);
+    defer logical.deinit();
+    logical.external_payloads = source;
+    if (measure and @import("builtin").os.tag == .linux) {
+        const bench = @import("benchmark_device_io.zig");
+        const io = std.testing.io;
+        var pages: usize = 0;
+        for (source.blocks, source.readers) |block, reader| {
+            const path_name = try native.checkpointBlockPathAlloc(alloc, source.store.root_dir, reader.generation, reader.shard_id);
+            defer alloc.free(path_name);
+            const file = try std.Io.Dir.cwd().openFile(io, path_name, .{});
+            defer file.close(io);
+            pages += try bench.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+        }
+        // Same deterministic permutation in all arms. Include lookup of
+        // logical IDs, location validation, payload access and verification.
+        for ([_]bool{ false, true, true }) |warm| {
+            const before = (try bench.Device.baseline()) orelse return error.MissingBenchmarkDevice;
+            var hits: usize = 0;
+            const start = time.monotonicNs();
+            for (0..1334) |n| {
+                const k = (n * 7919) % batch.len;
+                const r = records[k];
+                const found = try logical.locateMatrixPayload(r.key, vector_block.keyHash(r.key), &hits);
+                if (found != .vector) return error.MissingCommittedVectorPayload;
+                const resolved = try logical.viewExact(found.vector);
+                if (resolved.revision != r.revision or resolved.source_sequence != r.source_sequence or
+                    !std.mem.eql(u8, batch[k].artifact[codec.header_len + 4 ..], resolved.bytes)) return error.VectorReferenceIdentityMismatch;
+            }
+            const elapsed = time.monotonicNs() - start;
+            const after = (try bench.Device.sample()).?;
+            std.debug.print("STREAM_PROBE warm={} pages={} redirects={} ns={} reads={} bytes={}\n", .{
+                warm, pages, hits, elapsed, after.reads - before.reads, after.bytes - before.bytes,
+            });
+        }
+        try bench.waveResidentMemory(false, true);
+    }
+    var redirects: usize = 0;
+    for (records, batch) |r, item| {
+        const found = try logical.locateMatrixPayload(r.key, vector_block.keyHash(r.key), &redirects);
+        try std.testing.expect(found == .vector);
+        const resolved = try logical.viewExact(found.vector);
+        try std.testing.expectEqual(r.revision, resolved.revision);
+        try std.testing.expectEqual(r.source_sequence, resolved.source_sequence);
+        try std.testing.expectEqualSlices(u8, item.artifact[codec.header_len + 4 ..], resolved.bytes);
+    }
+    return redirects;
+}
+
 const SharingDistribution = enum { unique, repeated, mixed };
 
 fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: SharingDistribution, sharing: bool, measure: bool) !void {
@@ -8566,6 +8654,22 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: Sharing
         while (pos < rows) : (pos += 128) try Store.prepare(&source, batch[pos..][0..128]);
         try std.testing.expect(source.opened.store.wal_has_mutations);
         try std.testing.expectEqual(starting_generation, source.opened.store.manifest.?.latest_generation);
+        if (!measure and distribution == .repeated and sharing) {
+            // Stop after all private aliases have been constructed, before
+            // manifest publication. A reopened reader must see the WAL.
+            const Fault = struct {
+                fn stop(_: *Store, phase: Store.CheckpointPhase) !void {
+                    if (phase == .publication) return error.InterruptedPublication;
+                }
+            };
+            source.checkpoint_test_hook = Fault.stop;
+            try std.testing.expectError(error.InterruptedPublication, source.checkpointOnline());
+            source.checkpoint_test_hook = null;
+            var rollback = try Store.open(alloc, disk.storage(), directory.path(), true);
+            defer rollback.deinit();
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &rollback.opened, batch));
+            try std.testing.expectEqual(starting_generation, rollback.opened.store.manifest.?.latest_generation);
+        }
         const before = if (measure) try Device.baseline() else null;
         const start = time.monotonicNs();
         try source.checkpointOnline();
@@ -8575,6 +8679,43 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: Sharing
         const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
         defer alloc.free(path);
         const image_size = try disk.storage().fileSize(path);
+        var live = try source.snapshot(alloc);
+        defer live.deinit();
+        const aliases = try measureLiveSharing(alloc, &live, batch, measure);
+        if (sharing and distribution != .unique) {
+            try std.testing.expect(aliases > 0);
+            try std.testing.expectEqual(source.stats.sharing_matches, aliases);
+        } else try std.testing.expectEqual(0, aliases);
+        if (!measure and distribution == .repeated and sharing) {
+            var restored_directory = try @import("../common/test_directory.zig").TestDirectory.init("restored-sharing");
+            defer restored_directory.cleanup();
+            var wal_budget: u64 = 0;
+            _ = try source.sealQuerySnapshot(std.testing.io, restored_directory.path(), &wal_budget, .none);
+            // Rebuild at a different shard count. Keep the old reader alive
+            // through retirement and compare both logical generations.
+            {
+                source.lock();
+                defer source.mutex.unlock();
+                try source.checkpointSnapshotLocked(256, false, null);
+            }
+            try std.testing.expect(source.opened.store.manifest.?.latest_generation > live.store.manifest.?.latest_generation);
+            try std.testing.expectEqual(aliases, try verifyLiveSharing(alloc, &live, batch));
+            try std.testing.expectEqual(aliases, try verifyLiveSharing(alloc, &source.opened, batch));
+            var restored = try Store.open(alloc, disk.storage(), restored_directory.path(), true);
+            defer restored.deinit();
+            // The portable snapshot intentionally contains no optional cache.
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &restored.opened, batch));
+            native.test_share_payloads = false;
+            defer native.test_share_payloads = true;
+            native.test_use_metadata = false;
+            defer native.test_use_metadata = true;
+            var legacy = try Store.open(alloc, disk.storage(), directory.path(), true);
+            defer legacy.deinit();
+            try std.testing.expectEqual(0, try verifyLiveSharing(alloc, &legacy.opened, batch));
+        }
+        if (measure) std.debug.print("LIVE_SHARING rows={} aliases={} directory_bytes={} peak_scratch={} bind_ns={} pressure={}\n", .{
+            rows, aliases, source.stats.sharing_directory_bytes, source.stats.sharing_peak_scratch_bytes, source.stats.sharing_bind_ns, source.stats.sharing_pressure_events,
+        });
         if (measure) {
             const io = before orelse return error.MissingBenchmarkDevice;
             const end = after orelse return error.MissingBenchmarkDevice;
@@ -8595,6 +8736,7 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: Sharing
             if (std.mem.readInt(u32, slot[4..8], .little) != 0) redirected += 1;
         }
     }
+    if (!measure) try std.testing.expectEqual(redirected, try verifyLiveSharing(alloc, &recovered.opened, batch));
     try std.testing.expectEqual(rows, mapped);
     if (sharing and distribution == .mixed) {
         try std.testing.expect(redirected > 0 and redirected <= rows / 4 - 64);
