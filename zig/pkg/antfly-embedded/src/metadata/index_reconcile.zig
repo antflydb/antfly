@@ -447,7 +447,7 @@ fn ensureIndexDefinitionScoped(
     storage_config: bool,
     replica_local_only: bool,
 ) !void {
-    if (replica_local_only and kind != .full_text) return;
+    if (replica_local_only and kind != .full_text and kind != .algebraic) return;
     const config_json = if (storage_config)
         try extractStoredIndexConfigJson(alloc, config_value)
     else

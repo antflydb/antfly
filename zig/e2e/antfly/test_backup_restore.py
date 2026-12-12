@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -55,6 +56,10 @@ from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 
 BACKUP_CONNECTION = "e2e-backups"
+_METADATA_WORK = re.compile(
+    r"QuePaxa metadata work (?:assigned node=(?P<node>\d+) generation=(?P<assigned>\d+)"
+    r"|suspended generation=(?P<suspended>\d+))"
+)
 
 
 def _file_location(path: str | Path) -> str:
@@ -876,8 +881,14 @@ def _precommit_batch_retry_delay(response) -> float | None:
         }
     ):
         return None
-    if payload.get("retryable") is not True or any(
-        payload.get(key) is not None for key in ("transaction_id", "status")
+    if (
+        payload.get("retryable") is not True
+        or payload.get("transaction_id") is not None
+    ):
+        return None
+    status = payload.get("status")
+    if status is not None and not (
+        payload["code"] == "transaction_precommit_aborted" and status == "aborted"
     ):
         return None
     delay_ms = payload.get("retry_after_ms", 1000)
@@ -895,6 +906,8 @@ def _batch_cluster_docs_when_writable(
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
     sync_level="write",
+    offline_data: tuple[int, ...] = (),
+    offline_metadata: int | None = None,
 ) -> dict | None:
     # Replication status is an observation, not a lease on the data leader or
     # its routing catalog. Mutate through the write API's admission contract.
@@ -911,13 +924,23 @@ def _batch_cluster_docs_when_writable(
         mutation["deletes"] = list(deletes)
     deadline = time.monotonic() + timeout_s
     last_response: requests.Response | None = None
+    health_check: dict[str, int | tuple[int, ...]] = {}
+    if offline_data:
+        health_check["offline_data"] = offline_data
+    if offline_metadata is not None:
+        health_check["offline_metadata"] = offline_metadata
+    api_url = next(
+        url
+        for index, url in enumerate(cluster.data_api_urls)
+        if index not in offline_data
+    )
 
     def attempt() -> dict | None:
         nonlocal last_response
-        cluster.assert_processes_alive()
+        cluster.assert_processes_alive(**health_check)
         try:
             last_response = session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table_name}/batch",
+                f"{api_url}/tables/{table_name}/batch",
                 json=mutation,
                 timeout=max(0.001, deadline - time.monotonic()),
             )
@@ -964,14 +987,14 @@ def _batch_cluster_docs_when_writable(
         if batch.get("code") == "transaction_outcome_unknown":
 
             def committed() -> bool:
-                cluster.assert_processes_alive()
+                cluster.assert_processes_alive(**health_check)
                 for key, expected in docs.items():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
                     actual = _lookup_doc_from_url(
                         session,
-                        cluster.data_api_urls[0],
+                        api_url,
                         table_name,
                         key,
                         timeout_s=min(10.0, remaining),
@@ -984,7 +1007,7 @@ def _batch_cluster_docs_when_writable(
                         return False
                     try:
                         response = session.get(
-                            f"{cluster.data_api_urls[0]}/tables/{table_name}/documents/{key}",
+                            f"{api_url}/tables/{table_name}/documents/{key}",
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
@@ -1218,10 +1241,13 @@ class ThreeByThreeBackupCluster:
         *,
         online_merge_enabled: bool | None = None,
         backend="raft",
+        data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
         cli_binary: str | None = None,
+        auth_enabled: bool | None = None,
+        data_voters: int = 3,
     ):
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
@@ -1229,7 +1255,15 @@ class ThreeByThreeBackupCluster:
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
         self.backend = backend
+        self.data_backend = backend if data_backend is None else data_backend
+        self.data_node_ids = range(4, 4 + data_voters)
+        if auth_enabled is not None:
+            self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
+        if self.auth_enabled:
+            self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
+                AUTH_BOOTSTRAP_PASSWORD
+            )
         if backend == "quepaxa":
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
             self.catalog_incarnation = secrets.token_hex(16)
@@ -1258,8 +1292,10 @@ class ThreeByThreeBackupCluster:
                 )
                 for port in self.metadata_admin_ports
             ]
-            self.data_ports = list(self.port_reservations.reserve_many(3))
-            self.data_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.data_ports = list(self.port_reservations.reserve_many(data_voters))
+            self.data_raft_ports = list(
+                self.port_reservations.reserve_many(data_voters)
+            )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
                 antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
@@ -1276,7 +1312,7 @@ class ThreeByThreeBackupCluster:
                 setup.enter_context(path.open("w")) for path in self.metadata_log_paths
             ]
             self.data_log_paths = [
-                self.root / f"data-{node_id}.log" for node_id in range(4, 7)
+                self.root / f"data-{node_id}.log" for node_id in self.data_node_ids
             ]
             self.data_log_files = [
                 setup.enter_context(path.open("w")) for path in self.data_log_paths
@@ -1389,7 +1425,12 @@ class ThreeByThreeBackupCluster:
                         "incarnation": self.catalog_incarnation,
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
-                        "initial_placement_backend": "quepaxa",
+                        "initial_placement_backend": self.data_backend,
+                        **(
+                            {"five_voter_shards": True}
+                            if len(self.data_node_ids) == 5
+                            else {}
+                        ),
                     }
                 )
             )
@@ -1435,7 +1476,9 @@ class ThreeByThreeBackupCluster:
         ]
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
-        if self.backend == "quepaxa":
+        if self.auth_enabled:
+            command.extend(["--auth", "true"])
+        if self.data_backend == "quepaxa":
             command.append("--quepaxa-data")
         return command
 
@@ -1445,7 +1488,7 @@ class ThreeByThreeBackupCluster:
 
         # Start after placement so participant RPCs leave this process even
         # when the same three voters host every shard.
-        node_id = 7
+        node_id = self.data_node_ids.stop
         ports = self.port_reservations.reserve_many(2)
         url = antfly_public_api_url(f"http://{self.host}:{ports[0]}")
         path = self.root / f"data-{node_id}.log"
@@ -1464,6 +1507,7 @@ class ThreeByThreeBackupCluster:
                 assert wait_for_server(
                     url,
                     timeout=30,
+                    allow_unauthorized=self.data_status_requires_auth,
                     processes=[(f"data-{node_id}", proc)],
                 ), _read_log_tail(path)
                 yield url, path, proc
@@ -1595,7 +1639,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in range(4, 7):
+        for node_id in self.data_node_ids:
             proof = subprocess.run(
                 [
                     self.cli_binary,
@@ -1735,7 +1779,7 @@ class ThreeByThreeBackupCluster:
 
     def all_data_nodes_registered(self) -> bool:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return False
@@ -1769,7 +1813,7 @@ class ThreeByThreeBackupCluster:
         self, table_name: str, *, shard_count: int = 3
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
@@ -1821,7 +1865,7 @@ class ThreeByThreeBackupCluster:
                 if isinstance(status, dict)
                 and int(status.get("group_id", 0)) in group_ids
             }
-            if self.backend == "quepaxa":
+            if self.data_backend == "quepaxa":
                 if not all(
                     (
                         self.root
@@ -1835,8 +1879,8 @@ class ThreeByThreeBackupCluster:
             elif set(statuses) != group_ids or any(
                 status.get("leader_known") is not True
                 or status.get("voter_count_known") is not True
-                or int(status.get("voter_count", 0)) != 3
-                or int(status.get("healthy_voter_reports", 0)) < 3
+                or int(status.get("voter_count", 0)) != len(expected_node_ids)
+                or int(status.get("healthy_voter_reports", 0)) < len(expected_node_ids)
                 for status in statuses.values()
             ):
                 return None
@@ -1897,16 +1941,18 @@ class ThreeByThreeBackupCluster:
             if snapshot is not None
         )
 
-    def assert_processes_alive(self, *, offline_metadata: int | None = None) -> None:
+    def assert_processes_alive(
+        self, *, offline_metadata: int | None = None, offline_data: tuple[int, ...] = ()
+    ) -> None:
         exited = [
             f"metadata-{index + 1}: exit={proc.poll()}"
             for index, proc in enumerate(self.metadata_procs)
             if index != offline_metadata and proc.poll() is not None
         ]
         exited.extend(
-            f"data-{index}: exit={proc.poll()}"
-            for index, proc in enumerate(self.data_procs, start=4)
-            if proc.poll() is not None
+            f"data-{index + 4}: exit={proc.poll()}"
+            for index, proc in enumerate(self.data_procs)
+            if index not in offline_data and proc.poll() is not None
         )
         if exited:
             raise AssertionError(
@@ -2008,6 +2054,22 @@ class ThreeByThreeBackupCluster:
         )
         self.last_metadata_statuses = statuses
         return statuses
+
+    def quepaxa_metadata_work_owner_once(self) -> int | None:
+        """Identify the live worker from its last committed assignment."""
+        newest = 0
+        owner = None
+        for index, path in enumerate(self.metadata_log_paths):
+            for event in _METADATA_WORK.finditer(path.read_text()):
+                generation = int(event["assigned"] or event["suspended"])
+                if generation < newest:
+                    continue
+                if event["assigned"] and int(event["node"]) == index + 1:
+                    owner = index if self.metadata_procs[index].poll() is None else None
+                elif generation > newest or owner == index:
+                    owner = None
+                newest = generation
+        return owner
 
     def metadata_leader_id_once(self, *, request_timeout_s: float) -> int | None:
         statuses = self.metadata_statuses(request_timeout_s=request_timeout_s)
@@ -2161,6 +2223,34 @@ class ThreeByThreeBackupCluster:
             self.tempdir.cleanup()
 
 
+def test_quepaxa_metadata_worker_discovery_ignores_stale_assignments(tmp_path):
+    from types import SimpleNamespace
+
+    logs = [tmp_path / f"node-{node}.log" for node in range(1, 4)]
+    logs[0].write_text("QuePaxa metadata work assigned node=1 generation=2\n")
+    logs[1].write_text("QuePaxa metadata work assigned node=2 generation=3\n")
+    logs[2].write_text("")
+    cluster = SimpleNamespace(
+        metadata_log_paths=logs,
+        metadata_procs=[SimpleNamespace(poll=lambda: None) for _ in logs],
+    )
+    observe = ThreeByThreeBackupCluster.quepaxa_metadata_work_owner_once
+    assert observe(cluster) == 1
+
+    with logs[1].open("a") as log:
+        log.write("QuePaxa metadata work suspended generation=3\n")
+    assert observe(cluster) is None
+
+    with logs[1].open("a") as log:
+        log.write("QuePaxa metadata work assigned node=2 generation=3\n")
+    assert observe(cluster) == 1
+
+    logs[2].write_text("QuePaxa metadata work assigned node=3 generation=4\n")
+    assert observe(cluster) == 2
+    cluster.metadata_procs[2].poll = lambda: -9
+    assert observe(cluster) is None
+
+
 class PgwireBackupCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
 
@@ -2189,14 +2279,13 @@ class PgwireBackupCluster(ThreeByThreeBackupCluster):
     def _data_command(self, index):
         command = super()._data_command(index)
         command[command.index("--config") + 1] = str(self.data_configs[index])
-        return [*command, "--auth", "true"]
+        return command
 
 
 @pytest.fixture
 @e2e_resource("antfly_process")
 def three_by_three_backup_cluster(
     request: pytest.FixtureRequest,
-    monkeypatch,
 ) -> ThreeByThreeBackupCluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     binaries = {}
@@ -2219,7 +2308,6 @@ def three_by_three_backup_cluster(
 
     options = getattr(request, "param", None)
     if isinstance(options, dict) and "pgwire" in options:
-        monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
         cluster = PgwireBackupCluster(binary, options["pgwire"], **binaries)
     elif isinstance(options, dict) and "backend" in options:
         cluster = ThreeByThreeBackupCluster(binary, **binaries, **options)
@@ -2620,20 +2708,23 @@ def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
 
 
 @pytest.mark.parametrize(
-    "code",
+    "code,status,offline_data",
     [
-        "transaction_precommit_read_unavailable",
-        "transaction_precommit_aborted",
-        "constraint_activation_pending",
+        ("transaction_precommit_read_unavailable", None, ()),
+        ("transaction_precommit_aborted", None, ()),
+        ("transaction_precommit_aborted", "aborted", (0,)),
+        ("constraint_activation_pending", None, ()),
     ],
 )
-def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code):
+def test_setup_batch_retries_explicit_precommit_rejection(
+    monkeypatch, code, status, offline_data
+):
     from types import SimpleNamespace
 
     unavailable = requests.Response()
     unavailable.status_code = 503
     unavailable._content = json.dumps(
-        {"code": code, "retryable": True, "retry_after_ms": 100}
+        {"code": code, "status": status, "retryable": True, "retry_after_ms": 100}
     ).encode()
     success = requests.Response()
     success.status_code = 200
@@ -2646,14 +2737,25 @@ def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code):
         return next(responses)
 
     monkeypatch.setattr(time, "sleep", lambda _: None)
+    health_checks = []
     cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None, data_api_urls=["http://fixture"]
+        assert_processes_alive=lambda **options: health_checks.append(options),
+        data_api_urls=["http://first", "http://second"],
     )
     result = _batch_cluster_docs_when_writable(
-        cluster, SimpleNamespace(post=post), "rows", inserts={"a": {"value": 1}}
+        cluster,
+        SimpleNamespace(post=post),
+        "rows",
+        inserts={"a": {"value": 1}},
+        offline_data=offline_data,
     )
     assert result == {"inserted": 1}
     assert len(calls) == 2 and calls[0] == calls[1]
+    host = "second" if 0 in offline_data else "first"
+    assert calls[0][0] == f"http://{host}/tables/rows/batch"
+    assert health_checks == (
+        [{"offline_data": offline_data}] * 2 if offline_data else [{}] * 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -2780,10 +2882,9 @@ def _admit_metadata_transition(
             ):
                 observation_only = True
                 continue
-            assert (
-                response.status_code == 503
-                and outcome == "not-proposed-v1"
-                and not_admitted
+            assert response.status_code == 503 and (
+                outcome == "not-applied-v1"
+                or (outcome == "not-proposed-v1" and not_admitted)
             ), last
         sleep(min(0.1, max(0, deadline - clock())))
     raise AssertionError(f"metadata transition admission deadline exceeded: {last}")
@@ -2799,6 +2900,7 @@ def _exercise_online_document_merge(
     schema=None,
     documents=None,
     timings=None,
+    offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
@@ -2809,7 +2911,7 @@ def _exercise_online_document_merge(
     }
     if schema is not None:
         table_config["schema"] = schema
-    _create_cluster_table_when_admitted(
+    _create_full_roster_table(
         cluster,
         session,
         table_name,
@@ -2860,10 +2962,11 @@ def _exercise_online_document_merge(
         before_merge(cluster, session, table_name, documents)
     metadata_count = len(cluster.metadata_admin_urls)
     next_probe = 0
+    offline_data = ()
 
     def current_topology():
         nonlocal next_probe
-        cluster.assert_processes_alive()
+        cluster.assert_processes_alive(offline_data=offline_data)
         if cluster.backend == "raft":
             leader = cluster.metadata_leader_id_once(request_timeout_s=1.0)
             if leader is None:
@@ -2952,6 +3055,7 @@ def _exercise_online_document_merge(
         observed_online = after_accept(
             cluster, table_id, donor, receiver, table_name, documents
         )
+        offline_data = offline_data_after_accept
     if timings:
         timings.mark("merge.fault_callback_complete")
     initial_scope = observed_online["scope"] if observed_online is not None else None
@@ -3030,6 +3134,13 @@ def _exercise_online_document_merge(
         if int(value["table_id"]) == table_id
     }
     assert donor not in remaining and receiver in remaining and len(remaining) == 2
+    if len(cluster.data_node_ids) == 5:
+        for group in remaining:
+            assert {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            } == set(cluster.data_node_ids)
     for key, expected in documents.items():
         actual = wait_until(
             lambda key=key: _lookup_doc_from_url(
@@ -3078,19 +3189,23 @@ def _exercise_online_document_merge(
     return table_name
 
 
+def _quepaxa_backend(*, test_id="quepaxa", **options):
+    return pytest.param(
+        {"backend": "quepaxa", **options},
+        id=test_id,
+        marks=pytest.mark.skipif(
+            os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+        ),
+    )
+
+
 def _replication_backends(**options):
     return pytest.mark.parametrize(
         "three_by_three_backup_cluster",
         [
             pytest.param({"backend": "raft", **options}, id="raft"),
-            pytest.param(
-                {"backend": "quepaxa", **options},
-                id="quepaxa",
-                marks=pytest.mark.skipif(
-                    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-                ),
-            ),
+            _quepaxa_backend(**options),
         ],
         indirect=True,
     )
@@ -3117,10 +3232,72 @@ def test_three_by_three_explicitly_enables_online_merge(
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    cluster = three_by_three_backup_cluster
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=True
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
+    indirect=True,
+)
+def test_oversized_split_accepts_first_cross_shard_write_after_cold_restart(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=False
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024, data_voters=5)],
+    indirect=True,
+)
+def test_five_voter_split_recovers_and_accepts_cross_shard_write(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=False
+    )
+
+
+def _create_full_roster_table(
+    cluster: ThreeByThreeBackupCluster,
+    session: requests.Session,
+    table: str,
+    definition: dict,
+) -> None:
+    if len(cluster.data_node_ids) == 3:
+        _create_cluster_table_when_admitted(cluster, session, table, definition)
+        return
+    tablespace = f"five_{time.time_ns()}"
+    api_url = cluster.data_api_urls[0]
+    space = session.post(
+        f"{api_url}/tablespaces/{tablespace}",
+        json={
+            "placement_policy_json": json.dumps(
+                {"desired_replica_count": len(cluster.data_node_ids)}
+            )
+        },
+        timeout=30,
+    )
+    assert space.status_code == 201, (space.status_code, space.text)
+    created = session.post(
+        f"{api_url}/tables/{table}",
+        json={**definition, "tablespace_name": tablespace},
+        timeout=30,
+    )
+    cluster.table_ids[table] = int(_check_response(created)["table_id"])
+
+
+def _exercise_cold_split_writes(
+    cluster: ThreeByThreeBackupCluster, *, write_before_restart: bool
+) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        _create_full_roster_table(cluster, session, table, {"num_shards": 1})
         initial = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90.0,
@@ -3153,20 +3330,56 @@ def test_three_by_three_automatically_splits_oversized_shard(
             ]
             pytest.fail(f"split did not publish: {details}\n{cluster.debug_logs()}")
         assert split[0] == initial[0] and initial[1] < split[1]
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        ranges = {
+            int(entry["group_id"]): entry
+            for entry in snapshot["ranges"]
+            if int(entry["table_id"]) == split[0]
+        }
+        assert set(ranges) == split[1]
+        update_keys = []
+        deletes = []
+        for entry in ranges.values():
+            shard_keys = [
+                key
+                for key in rows
+                if key >= entry["start_key"]
+                and (entry["end_key"] is None or key < entry["end_key"])
+            ]
+            assert len(shard_keys) >= 2, entry
+            update_key, delete_key = shard_keys[:2]
+            update_keys.append(update_key)
+            deletes.append(delete_key)
 
-        # Stop all voters before restarting either member of the recovery
-        # quorum. The restarted processes must serve both ranges on their own.
+        if write_before_restart:
+            # Activate cross-shard admission while every voter is reachable
+            # so this variant covers recovery of the durable protocol.
+            before_restart = {
+                key: {**rows[key], "updated_before_restart": True}
+                for key in update_keys
+            }
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts=before_restart
+            )
+            rows.update(before_restart)
+        changes = {
+            key: {**rows[key], "updated_after_restart": True} for key in update_keys
+        }
+
+        # Stop all voters before opening a cold majority. The restarted
+        # processes must serve both ranges on their own.
         for process in cluster.data_procs:
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
-        for index in range(2):
+        data_count = len(cluster.data_node_ids)
+        quorum = data_count // 2 + 1
+        for index in range(quorum):
             cluster.restart_crashed_node(metadata=False, index=index)
 
-        recovery_endpoints = cluster.data_api_urls[:2]
-        for index, (key, expected) in enumerate(rows.items()):
-            endpoint = recovery_endpoints[index % len(recovery_endpoints)]
+        recovery_endpoints = cluster.data_api_urls[:quorum]
 
+        def check_row(endpoint, key, expected):
             def row_matches():
                 try:
                     result = session.get(
@@ -3177,15 +3390,39 @@ def test_three_by_three_automatically_splits_oversized_shard(
                 except (requests.ConnectionError, requests.Timeout):
                     return False
                 if result.status_code in (404, 503):
-                    return False
+                    return result.status_code == 404 and expected is None
                 result.raise_for_status()
                 row = result.json()
-                return all(row.get(field) == value for field, value in expected.items())
+                return expected is not None and all(
+                    row.get(field) == value for field, value in expected.items()
+                )
 
             assert wait_until(row_matches, timeout_s=30.0, interval_s=0.5), (
-                f"split row {key!r} unavailable after restart through {endpoint}\n"
-                f"{cluster.debug_logs()}"
+                f"split row {key!r} did not match at {endpoint}\n{cluster.debug_logs()}"
             )
+
+        for index, (key, expected) in enumerate(rows.items()):
+            check_row(
+                recovery_endpoints[index % len(recovery_endpoints)], key, expected
+            )
+
+        # Update and delete one existing row in each range in a single
+        # write-level batch while the minority remains offline.
+        counts = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=changes,
+            deletes=tuple(deletes),
+            offline_data=tuple(range(quorum, data_count)),
+        )
+        assert counts is not None, "post-split batch did not return an acknowledgement"
+        assert counts["inserted"] == len(changes) and counts["deleted"] == len(deletes)
+        for endpoint in recovery_endpoints:
+            for key, expected in changes.items():
+                check_row(endpoint, key, expected)
+            for key in deletes:
+                check_row(endpoint, key, None)
 
 
 @both_replication_backends
@@ -3213,11 +3450,25 @@ def test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_sele
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=5)],
+    indirect=True,
+)
+def test_five_voter_cluster_backup_restore_overwrites_public_table(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster, overwrite=True
+    )
+
+
 def _three_by_three_cluster_backup_restore(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
+    overwrite: bool = False,
 ) -> None:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
@@ -3227,11 +3478,11 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    _create_cluster_table_when_admitted(
+    _create_full_roster_table(
         cluster,
         session,
         table_name,
-        {"num_shards": 3, "description": "3x3 backup and restore docs"},
+        {"num_shards": 3, "description": "backup and restore docs"},
     )
 
     original_topology = wait_until(
@@ -3240,7 +3491,7 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     )
     assert original_topology is not None, (
-        f"table did not reach 3x3 replication before backup\n{cluster.debug_logs()}"
+        f"table did not reach full replication before backup\n{cluster.debug_logs()}"
     )
     original_table_id, original_group_ids = original_topology
 
@@ -3364,7 +3615,7 @@ def _three_by_three_cluster_backup_restore(
         )
         routed_source_groups.add(int(matching_shards[0]["group_id"]))
     assert len(routed_source_groups) == len(source_docs), (
-        "3x3 acceptance documents must exercise a non-empty payload in every shard"
+        "backup acceptance documents must exercise a non-empty payload in every shard"
     )
     assert all(
         (Path(backup_dir) / shard["snapshot_path"]).is_file()
@@ -3375,9 +3626,27 @@ def _three_by_three_cluster_backup_restore(
         int(shard["group_id"]) for shard in table_manifest["shards"]
     } == original_group_ids
 
-    _delete_cluster_table_and_observe(
-        cluster, session, table_name, original_table_id, original_group_ids
-    )
+    if overwrite:
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table_name,
+            {key: {"title": "Changed after backup"} for key in source_docs},
+        )
+        assert wait_until(
+            lambda: all(
+                (doc := _lookup_doc_from_url(session, data_api_url, table_name, key))
+                is not None
+                and doc.get("title") == "Changed after backup"
+                for key in source_docs
+            ),
+            timeout_s=30.0,
+            interval_s=0.5,
+        ), cluster.debug_logs()
+    else:
+        _delete_cluster_table_and_observe(
+            cluster, session, table_name, original_table_id, original_group_ids
+        )
 
     if sibling_topology is not None:
         sibling_id, sibling_groups = sibling_topology
@@ -3401,6 +3670,15 @@ def _three_by_three_cluster_backup_restore(
         restore_headers = {"Idempotency-Key": f"restore-{backup_id}-{attempt}"}
         unknown_job_id = None
         next_voter = 0
+        if crash_coordinator and cluster.backend == "quepaxa":
+            worker = wait_until(
+                cluster.quepaxa_metadata_work_owner_once,
+                timeout_s=30,
+                ready_when=lambda index: index is not None,
+            )
+            assert worker is not None, cluster.debug_logs()
+            # Any voter can admit the restore, independently of who runs it.
+            next_voter = (worker + 1) % len(cluster.metadata_public_urls)
 
         def admit_restore() -> requests.Response | None:
             nonlocal last_response, restore_coordinator_url, unknown_job_id, next_voter
@@ -3502,6 +3780,13 @@ def _three_by_three_cluster_backup_restore(
                 before_crash = wait_until(started_restore, timeout_s=30, interval_s=0.1)
                 assert before_crash is not None, cluster.debug_logs()
                 previous_attempt = before_crash["attempt_id"]
+                if cluster.backend == "quepaxa":
+                    owner_index = wait_until(
+                        cluster.quepaxa_metadata_work_owner_once,
+                        timeout_s=30,
+                        ready_when=lambda index: index is not None,
+                    )
+                    assert owner_index is not None, cluster.debug_logs()
                 owner = cluster.metadata_procs[owner_index]
                 owner.kill()
                 owner.wait(timeout=10)
@@ -3528,7 +3813,10 @@ def _three_by_three_cluster_backup_restore(
                 ),
             ]
             for api_url in candidate_urls:
-                if offline_metadata is not None and api_url == restore_coordinator_url:
+                if (
+                    offline_metadata is not None
+                    and api_url == cluster.metadata_public_urls[offline_metadata]
+                ):
                     continue
                 job = poll_job(api_url)
                 if job is not None and job["phase"] in (
@@ -3556,7 +3844,7 @@ def _three_by_three_cluster_backup_restore(
         "backup_id": backup_id,
         "location": _file_location(backup_dir),
         "connection": BACKUP_CONNECTION,
-        "restore_mode": "fail_if_exists",
+        "restore_mode": "overwrite" if overwrite else "fail_if_exists",
     }
     if damage_sibling:
         damaged = run_restore(restore_payload, "damaged")
@@ -3580,11 +3868,11 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     )
     assert restored_topology is not None, (
-        f"restored table did not converge to 3x3 replication\n{cluster.debug_logs()}"
+        f"restored table did not reach full replication\n{cluster.debug_logs()}"
     )
     restored_table_id, restored_group_ids = restored_topology
-    # Drop removes the catalog binding. Restore allocates a new immutable
-    # destination so stale cleanup for the source cannot affect restored rows.
+    # The new physical owner fences cleanup from the previous table and
+    # remains distinct even when restore replaces an existing binding.
     assert restored_table_id != original_table_id
     assert len(restored_group_ids) == 3
     assert restored_group_ids.isdisjoint(original_group_ids), (
@@ -3841,21 +4129,8 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         # restore from completing between its 202 receipt and coordinator kill.
         # Metadata keeps quorum and the API request still crosses its real route.
         if cluster.backend == "quepaxa":
-
-            def active_restore_owner() -> int | None:
-                for index, base in enumerate(cluster.metadata_public_urls):
-                    try:
-                        response = session.get(f"{base}/restore/jobs", timeout=2)
-                    except requests.RequestException:
-                        continue
-                    if _is_metadata_not_leader_response(response):
-                        continue
-                    _check_response(response)
-                    return index
-                return None
-
             coordinator = wait_until(
-                active_restore_owner,
+                cluster.quepaxa_metadata_work_owner_once,
                 timeout_s=30,
                 interval_s=0.25,
                 ready_when=lambda index: index is not None,

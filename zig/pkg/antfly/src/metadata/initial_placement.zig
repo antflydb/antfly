@@ -158,11 +158,11 @@ pub const Genesis = struct {
         try validateReservation(self.table_id, self.fk_reservation);
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or self.members.len != 3) return error.InvalidInitialPlacement;
+            if (self.fk_reservation != null or !supportsHostedVoterCount(self.members.len)) return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
             try proof.validate(self.group_id);
-            if (self.fk_reservation != null or self.restore_reservation != null or self.members.len != 3)
+            if (self.fk_reservation != null or self.restore_reservation != null or !supportsHostedVoterCount(self.members.len))
                 return error.InvalidInitialPlacement;
         }
         for (self.members, 0..) |member, i| {
@@ -234,12 +234,12 @@ pub const Command = struct {
         if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+            if (self.fk_reservation != null or mode != .quepaxa_genesis or !supportsHostedVoterCount(self.placements.len))
                 return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
             try proof.validate(self.group_id);
-            if (self.fk_reservation != null or self.restore_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+            if (self.fk_reservation != null or self.restore_reservation != null or mode != .quepaxa_genesis or !supportsHostedVoterCount(self.placements.len))
                 return error.InvalidInitialPlacement;
         }
         if (mode == .quepaxa_genesis and self.placements.len > 255) return error.InvalidInitialPlacement;
@@ -291,7 +291,7 @@ pub fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []
 }
 
 pub fn splitEligible(table: manager.TableRecord, source: manager.RangeRecord) bool {
-    return eligible(table, source) and table.desired_replica_count == 3 and
+    return eligible(table, source) and supportsHostedVoterCount(table.desired_replica_count) and
         table.storage.engine == .local and table.storage_migration == null and table.sql_materialized_view_id == null;
 }
 
@@ -307,8 +307,14 @@ pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager
     };
 }
 
+pub const max_hosted_voters = 5;
+
+pub fn supportsHostedVoterCount(count: usize) bool {
+    return count == 3 or count == max_hosted_voters;
+}
+
 pub fn eligibleRestore(table: manager.TableRecord) bool {
-    return table.sql_persistence == null and table.desired_replica_count == 3;
+    return table.sql_persistence == null and supportsHostedVoterCount(table.desired_replica_count);
 }
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {

@@ -3505,7 +3505,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         const proof = try capture(barrier.ptr, group);
-        if (proof.incarnation == 0 or proof.term == 0 or proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.applied_index == 0) {
+            if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
+            // A quorum-confirmed empty QuePaxa prefix cannot contain a retained
+            // grant. A later grant activation still fences non-history BEGIN.
+            try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+            try self.validateRoutedRead(alloc, fence, group, table_name);
+            return error.ChangefeedCapabilityUnsupported;
+        }
+        if (proof.quepaxa != null) {
+            switch (kind) {
+                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication => {},
+                else => return error.ChangefeedCapabilityUnsupported,
+            }
+        } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
         if (comptime kind == .outcome) {
             if (request.entry.term == 0 or request.entry.index == 0) return error.InvalidOrderedApplyReceipt;
             if (request.minimum_applied_index < request.entry.index) return error.InvalidHistoryAdmission;
@@ -6205,6 +6218,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         owner_participant: abi.BorrowedBytes,
     ) callconv(.c) u8 {
         const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return 0));
+        if (source.scope_port) |port|
+            return @intFromBool(port.may_schedule(port.ptr, owner_participant.slice()));
         return @intFromBool(source.owns(owner_participant.slice()));
     }
 
@@ -6280,24 +6295,27 @@ pub const ProvisionedKernelOwnerSource = struct {
         const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
         if (!options.enabled) return .{};
+        // A scoped resolver is installed for distributed owners, including
+        // those opened before the write source has a Raft batcher.
+        const replicated = options.replicated_metadata or source.scope_port != null;
         return .{
             .enabled = 1,
-            .lease_owned = @intFromBool(options.lease_owned),
-            .replicated_metadata = @intFromBool(options.replicated_metadata),
+            .lease_owned = @intFromBool(options.lease_owned and !replicated),
+            .replicated_metadata = @intFromBool(replicated),
             .interval_ms = options.interval_ms,
             .cutoff_ns = options.cutoff_ns,
             .callback_ctx = source,
             .completion_ctx = self,
-            .open_scope_fn = if (source.scope_port != null and options.replicated_metadata) openTransactionRecoveryScope else null,
-            .close_scope_fn = if (source.scope_port != null and options.replicated_metadata) closeTransactionRecoveryScope else null,
+            .open_scope_fn = if (source.scope_port != null) openTransactionRecoveryScope else null,
+            .close_scope_fn = if (source.scope_port != null) closeTransactionRecoveryScope else null,
             .owner_id = .fromSlice(options.owner_id),
             .resolve_participant_fn = transactionRecoveryResolve,
             .resolve_external_participant_fn = transactionRecoveryResolveExternal,
-            .owns_recovery_fn = if (options.replicated_metadata) transactionRecoveryOwns else null,
-            .acknowledge_participant_fn = if (options.replicated_metadata) transactionRecoveryAcknowledge else null,
-            .acknowledge_participants_fn = if (options.replicated_metadata) transactionRecoveryAcknowledgeMany else null,
-            .cleanup_transaction_fn = if (options.replicated_metadata) transactionRecoveryCleanup else null,
-            .enqueue_completion_fn = if (options.replicated_metadata and self.completion_recovery != null) enqueueCompletionRecovery else null,
+            .owns_recovery_fn = if (replicated) transactionRecoveryOwns else null,
+            .acknowledge_participant_fn = if (replicated) transactionRecoveryAcknowledge else null,
+            .acknowledge_participants_fn = if (replicated) transactionRecoveryAcknowledgeMany else null,
+            .cleanup_transaction_fn = if (replicated) transactionRecoveryCleanup else null,
+            .enqueue_completion_fn = if (replicated and self.completion_recovery != null) enqueueCompletionRecovery else null,
         };
     }
 
@@ -6338,11 +6356,20 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     pub const RestoreDescriptorUse = enum { read, mutate, resolve, published_control };
     pub const RestoreDescriptorRecovery = struct {
-        const VTable = struct { recover: @FieldType(RestoreDescriptorRecovery, "recover_fn") };
+        const VTable = struct {
+            recover: @FieldType(RestoreDescriptorRecovery, "recover_fn"),
+            prove_read: @typeInfo(@FieldType(RestoreDescriptorRecovery, "prove_read_fn")).optional.child,
+        };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
         ptr: *anyopaque,
         recover_fn: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [32]u8, [16]u8, RestoreDescriptorUse, @import("antfly_local_sources").api_operation.RequestContext) anyerror!OwnedRestoreDescriptor,
+        prove_read_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, descriptor_contract.Descriptor, request_operation.RequestContext) anyerror!bool = null,
         boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+        fn proveRead(self: @This(), alloc: std.mem.Allocator, group_id: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, context: request_operation.RequestContext) !bool {
+            const callback = self.prove_read_fn orelse return false;
+            return Boundary.call("prove_read", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table, descriptor, context });
+        }
 
         fn recover(self: @This(), alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: RestoreDescriptorUse, context: @import("antfly_local_sources").api_operation.RequestContext) !OwnedRestoreDescriptor {
             return Boundary.call("recover", self.boundary_dispatch, self.recover_fn, .{ self.ptr, alloc, group_id, table_name, scope, plan_id, use, context });
@@ -11469,6 +11496,18 @@ pub const ProvisionedKernelOwnerSource = struct {
         return try ownerLookupResultAlloc(alloc, response, opts);
     }
 
+    fn proveReplicatedRestoreRead(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, context: request_operation.RequestContext) !void {
+        if (descriptor.sql_persistence != null) return;
+        if (self.restore_descriptor_recovery) |recovery| {
+            if (try recovery.proveRead(alloc, group, table, descriptor, context)) return;
+        }
+        try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group, "", .{
+            .execution_deadline_ns = context.deadline_ns,
+            .execution_io = context.deadline_io,
+            .cancellation = context.cancellation,
+        }, .read_index);
+    }
+
     fn lookupRestoreStaging(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !?table_read_source.LookupResponse {
         const scope = opts.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         const handoff_identity = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}");
@@ -11500,8 +11539,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Native owners have no data-Raft read index. The fresh canonical
         // Boot/initialized image above and actual lease Pin below provide this
         // private scope's authority; public serving reads stay unchanged.
-        if (descriptor.view().sql_persistence == null)
-            try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group_id, key, opts, .read_index);
+        try self.proveReplicatedRestoreRead(alloc, group_id, table_name, descriptor.view(), .{
+            .deadline_ns = opts.execution_deadline_ns,
+            .deadline_io = opts.execution_io,
+            .cancellation = opts.cancellation orelse .none,
+        });
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer alloc.free(path);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);
@@ -12844,8 +12886,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A coordinator may recover a durable decision after publication or
         // cancellation, but never infer abort from absence or readiness.
         const controls = try self.prepareDescriptorControls(descriptor.view(), .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation });
-        if (descriptor.view().sql_persistence == null)
-            try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group_id, "", .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation }, .read_index);
+        try self.proveReplicatedRestoreRead(alloc, group_id, table_name, descriptor.view(), context);
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer alloc.free(path);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);

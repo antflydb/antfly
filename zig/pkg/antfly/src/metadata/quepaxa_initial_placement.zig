@@ -241,17 +241,21 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
         } else continue;
         // Freeze a full initial voter set. Membership repair handles later
         // changes and can use the persisted per-replica generation.
-        var split_voters: [3]PlacementIntent = undefined;
+        var split_voters: [initial.max_hosted_voters]PlacementIntent = undefined;
         const selected = if (split) |reservation| selected: {
             // Split admission verified the source placement. A general pool
             // candidate can still have a live registration after its voter
             // was replaced for failed transport probes.
-            if (!splitDestinationPlacement(capture.placements, reservation.source_group_id, shard, &split_voters)) continue;
-            break :selected &split_voters;
+            const count = table.desired_replica_count;
+            if (!initial.supportsHostedVoterCount(count)) continue;
+            const roster = split_voters[0..count];
+            if (!splitDestinationPlacement(capture.placements, reservation.source_group_id, shard, roster)) continue;
+            break :selected roster;
         } else owned;
         if (selected.len != table.desired_replica_count) continue;
         if (backend == .quepaxa) {
-            if (selected.len != 3) continue;
+            if (selected.len != 3 and
+                (selected.len != 5 or proof != null or !group.allow_five_voter_shards)) continue;
             for (selected) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
         const command: initial.Command = .{
@@ -274,8 +278,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     return if (blocked_hidden) null else cut.index;
 }
 
-fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, destination: u64, output: *[3]PlacementIntent) bool {
-    var occupied: [3]bool = @splat(false);
+fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, destination: u64, output: []PlacementIntent) bool {
+    var occupied: [initial.max_hosted_voters]bool = @splat(false);
     for (placements) |intent| {
         const record = intent.record;
         if (record.group_id != source) continue;
@@ -297,7 +301,7 @@ fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, d
             .peer_node_ids = intent.peer_node_ids,
         };
     }
-    if (std.mem.indexOfScalar(bool, &occupied, false) != null) return false;
+    if (std.mem.indexOfScalar(bool, occupied[0..output.len], false) != null) return false;
     for (output) |intent| {
         for (intent.peer_node_ids, output) |node, voter| {
             if (node != voter.record.local_node_id) return false;

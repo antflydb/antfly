@@ -15,7 +15,9 @@
 
 """System catalog identity, placement, and qualified restore regressions."""
 
+import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -26,12 +28,87 @@ from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import E2E_BACKUP_CONNECTION
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    E2E_BACKUP_CONNECTION,
+    internal_service_headers,
+)
 from helpers import wait_until
-from test_backup_restore import both_replication_backends
+from test_backup_restore import (
+    _is_metadata_not_leader_response,
+    _quepaxa_backend,
+    _replication_backends,
+    both_replication_backends,
+)
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
+
+
+def _committed_sql_catalog_receipt(cluster, session, origin, token):
+    def outcome():
+        response = session.post(
+            origin + "/sql/operations/status",
+            json={"recovery_token": token},
+            timeout=5,
+        )
+        if response.status_code in (404, 503, 504):
+            return None
+        response.raise_for_status()
+        result = response.json()
+        assert result["state"] != "rejected", result
+        return result if result["state"] == "committed" else None
+
+    result = wait_until(outcome, timeout_s=45)
+    assert result, cluster.debug_logs()
+    return result
+
+
+def _execute_distributed_sql(cluster, session, origin, statement):
+    def submit_once():
+        response = session.post(
+            origin + "/sql", json={"statement": statement}, timeout=20
+        )
+        if response.status_code == 503:
+            diagnostic = response.json()
+            message = diagnostic.get("message", "")
+            unavailable_read = statement.startswith("SELECT ") and message.startswith(
+                "A consistent SQL statement read is temporarily unavailable."
+            )
+            unavailable_ddl = message.startswith(
+                "The relation catalog publication is not ready to authorize "
+                "this DDL. No schema change was admitted."
+            )
+            if (
+                diagnostic.get("code") == "53300"
+                and diagnostic.get("retryable") is True
+                and (unavailable_read or unavailable_ddl)
+            ):
+                return None
+        assert response.ok, (
+            f"{statement}: {response.status_code} {response.text}\n"
+            f"{cluster.debug_logs()}"
+        )
+        return response.json()
+
+    result = wait_until(submit_once, timeout_s=30)
+    assert result, (statement, cluster.debug_logs())
+    return result
+
+
+def _restart_cold_majority(cluster, *, metadata, voters=(1, 2)):
+    processes = cluster.metadata_procs if metadata else cluster.data_procs
+    for process in processes:
+        process.kill()
+    for process in processes:
+        process.wait(timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        restarts = [
+            pool.submit(cluster.restart_crashed_node, metadata=metadata, index=index)
+            for index in voters
+        ]
+        for restart in restarts:
+            restart.result()
 
 
 @both_replication_backends
@@ -172,6 +249,1044 @@ def test_distributed_catalog_renames_preserve_table_identity(
         assert wait_until(
             lambda: renamed_row_visible(cluster.data_api_urls[1]), timeout_s=30
         ), cluster.debug_logs()
+
+
+@both_replication_backends
+def test_distributed_sql_type_catalog_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            response = session.post(
+                origin + "/sql", json={"statement": statement}, timeout=20
+            )
+            assert response.ok, (
+                f"{statement}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json()
+
+        def committed_receipt(origin, token):
+            return _committed_sql_catalog_receipt(cluster, session, origin, token)
+
+        def created_identity(origin, token):
+            receipt = committed_receipt(origin, token)
+            return (
+                receipt["object_id"],
+                receipt.get("generation"),
+                receipt["catalog_revision"],
+            )
+
+        def ddl(origin, statement):
+            return sql(origin, statement)["catalog_receipt"]["recovery_token"]
+
+        receipts = {}
+        for statement in (
+            "CREATE TYPE task_phase AS ENUM ('queued','done')",
+            "CREATE DOMAIN task_label AS text DEFAULT 'queued' NOT NULL",
+            "CREATE FUNCTION type_catalog_jsonb_text(jsonb) RETURNS text "
+            "LANGUAGE sql AS $$SELECT coalesce($1->>'kind','unlabeled')$$",
+            "CREATE CAST (jsonb AS text) WITH FUNCTION type_catalog_jsonb_text(jsonb) "
+            "AS ASSIGNMENT",
+        ):
+            token = ddl(writer, statement)
+            receipts[token] = created_identity(writer, token)
+
+        def observe(origin):
+            result = sql(
+                origin,
+                """SELECT 'done'::task_phase AS phase, 'label'::task_label AS label,
+                   ('{"kind":"custom"}'::jsonb)::text AS converted""",
+            )
+            assert result["rows"] == [["done", "label", "custom"]], result
+            return tuple(
+                (
+                    result["columns"][index]["named_type"]["id"],
+                    result["columns"][index]["named_type"]["generation"],
+                )
+                for index in range(2)
+            )
+
+        original = observe(writer)
+        assert original[0][0] != original[1][0]
+        _restart_cold_majority(cluster, metadata=True)
+        for origin in cluster.data_api_urls[1:]:
+            assert observe(origin) == original
+            for token, receipt in receipts.items():
+                assert created_identity(origin, token) == receipt
+
+        origin = cluster.data_api_urls[2]
+        token = ddl(origin, "ALTER TYPE task_phase ADD VALUE 'verified'")
+        committed_receipt(cluster.data_api_urls[1], token)
+        assert sql(origin, "SELECT 'verified'::task_phase")["rows"] == [["verified"]]
+
+        token = ddl(origin, "DROP CAST (jsonb AS text)")
+        committed_receipt(cluster.data_api_urls[1], token)
+        result = sql(
+            cluster.data_api_urls[1], """SELECT ('{"kind":"custom"}'::jsonb)::text"""
+        )
+        assert json.loads(result["rows"][0][0]) == {"kind": "custom"}, result
+        assert cluster.metadata_procs[0].poll() is not None
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    origin = cluster.data_api_urls[0]
+    username = "catalog_reader"
+    password = uuid.uuid4().hex
+    with requests.Session() as admin, requests.Session() as reader:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader.auth = (username, password)
+        created = admin.post(
+            f"{cluster.data_urls[0]}/auth/v1/users/{username}",
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource": "*", "resource_type": "namespace", "type": "read"}
+                ],
+            },
+            timeout=10,
+        )
+        assert created.ok, (created.status_code, created.text, cluster.debug_logs())
+
+        def sql(session, statement):
+            return session.post(
+                origin + "/sql", json={"statement": statement}, timeout=20
+            )
+
+        def execute(statement):
+            return _execute_distributed_sql(cluster, admin, origin, statement)
+
+        def submit(statement):
+            receipt = execute(statement)["catalog_receipt"]
+            assert receipt["kind"] == "authorization", receipt
+            token = receipt["recovery_token"]
+            return token, _committed_sql_catalog_receipt(cluster, admin, origin, token)
+
+        def assert_denied():
+            response = sql(reader, "SELECT amount FROM acl_rows WHERE id = 1")
+            assert response.status_code == 403, (response.status_code, response.text)
+            assert response.json()["code"] == "42501", response.text
+
+        def assert_granted():
+            response = sql(reader, "SELECT amount FROM acl_rows WHERE id = 1")
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            assert response.json()["rows"] == [["17"]], response.text
+
+        table = execute("CREATE TABLE acl_rows (id BIGINT PRIMARY KEY, amount BIGINT)")
+        cluster.table_ids["acl_rows"] = int(table["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("acl_rows", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        execute("INSERT INTO acl_rows VALUES (1,17)")
+        assert_denied()
+
+        receipts = dict(
+            submit(statement)
+            for statement in (
+                "CREATE ROLE acl_select",
+                "GRANT SELECT ON acl_rows TO acl_select",
+                f"GRANT acl_select TO {username}",
+            )
+        )
+        assert_granted()
+
+        _restart_cold_majority(cluster, metadata=True)
+        assert_granted()
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, admin, origin, token) == receipt
+            )
+        foreign = reader.post(
+            origin + "/sql/operations/status",
+            json={"recovery_token": next(iter(receipts))},
+            timeout=10,
+        )
+        assert foreign.status_code == 403, (foreign.status_code, foreign.text)
+
+        token, revocation = submit(f"REVOKE acl_select FROM {username}")
+        assert_denied()
+        _restart_cold_majority(cluster, metadata=True)
+        assert_denied()
+        assert (
+            _committed_sql_catalog_receipt(cluster, admin, origin, token) == revocation
+        )
+        assert cluster.metadata_procs[0].poll() is not None
+
+
+@both_replication_backends
+def test_distributed_sql_native_indexes_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    table_path = "/tables/sql_index_rows"
+    text_index = "sql_index_title"
+    gin_index = "sql_index_details"
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def ddl(origin, statement):
+            result = sql(origin, statement)
+            token = result["catalog_receipt"]["recovery_token"]
+            return token, _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        def read_index(origin, name):
+            response = session.get(f"{origin}{table_path}/indexes/{name}", timeout=5)
+            if response.status_code in (404, 409, 503, 504):
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        def wait_for_backfill(origins, name, kind):
+            latest = {}
+
+            def completed():
+                for origin in origins:
+                    details = read_index(origin, name)
+                    if details is None:
+                        continue
+                    assert details["config"]["type"] == kind, details
+                    status = details.get("status") or {}
+                    complete = (status.get("milestones") or {}).get("complete", {})
+                    latest[origin] = {
+                        "complete": complete,
+                        "backfill_state": status.get("backfill_state"),
+                        "target_revision": status.get("target_revision"),
+                        "published_revision": status.get("published_revision"),
+                    }
+                    if complete.get("reached"):
+                        assert not status.get("error"), status
+                        assert not complete.get("blockers"), status
+                        return status
+                return None
+
+            assert wait_until(completed, timeout_s=45), (
+                name,
+                latest,
+                cluster.debug_logs(),
+            )
+
+        def expect_text(origin, word, title):
+            def search():
+                response = session.post(
+                    origin + table_path + "/query",
+                    json={
+                        "full_text_index": text_index,
+                        "full_text_search": {"match": word, "field": "title"},
+                        "fields": ["title"],
+                        "limit": 5,
+                    },
+                    timeout=5,
+                )
+                if response.status_code in (404, 409, 503, 504):
+                    return None
+                response.raise_for_status()
+                hits = response.json()["responses"][0]["hits"]
+                return hits if hits["total"]["value"] else None
+
+            hits = wait_until(search, timeout_s=30)
+            assert hits, cluster.debug_logs()
+            assert hits["total"]["value"] == 1, hits
+            assert [hit["_source"]["title"] for hit in hits["hits"]] == [title], hits
+
+        created = sql(
+            writer,
+            "CREATE TABLE sql_index_rows (id BIGINT PRIMARY KEY, title TEXT, details JSONB)",
+        )
+        cluster.table_ids["sql_index_rows"] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("sql_index_rows", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        sql(
+            writer,
+            """INSERT INTO sql_index_rows VALUES
+               (1,'amber notebook','{"kind":"paper"}'::jsonb),
+               (2,'green pen','{"kind":"ink"}'::jsonb)""",
+        )
+
+        receipts = dict(
+            ddl(writer, statement)
+            for statement in (
+                f"CREATE INDEX {text_index} ON sql_index_rows USING antfly_full_text (title)",
+                f"CREATE INDEX {gin_index} ON sql_index_rows USING gin (details jsonb_path_ops)",
+            )
+        )
+        for name, kind in ((text_index, "full_text"), (gin_index, "algebraic")):
+            wait_for_backfill((reader, observer, writer), name, kind)
+        expect_text(reader, "notebook", "amber notebook")
+
+        sql(writer, "UPDATE sql_index_rows SET title='amber journal' WHERE id=1")
+        expect_text(reader, "journal", "amber journal")
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, session, reader, token)
+                == receipt
+            )
+        for name, kind in ((text_index, "full_text"), (gin_index, "algebraic")):
+            wait_for_backfill((reader, observer), name, kind)
+        expect_text(observer, "journal", "amber journal")
+        result = sql(
+            observer,
+            """SELECT title FROM sql_index_rows WHERE details @> '{"kind":"paper"}'::jsonb""",
+        )
+        assert result["rows"] == [["amber journal"]], result
+
+        for name in (text_index, gin_index):
+            ddl(reader, f"DROP INDEX {name}")
+
+            def removed():
+                response = session.get(
+                    f"{observer}{table_path}/indexes/{name}", timeout=5
+                )
+                if response.status_code == 404:
+                    return True
+                if response.status_code not in (409, 503, 504):
+                    response.raise_for_status()
+                return False
+
+            assert wait_until(removed, timeout_s=30), cluster.debug_logs()
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
+
+
+@pytest.fixture
+def sql_extension_store(tmp_path, monkeypatch):
+    if not os.environ.get("ANTFLY_WASMTIME_LIB"):
+        pytest.skip("set ANTFLY_WASMTIME_LIB to run SQL extension lifecycle tests")
+    path = tmp_path / "extensions"
+    name = "catalog_marker"
+    # A core module with one memory page. The three ABI exports allocate at
+    # 4096, free as a no-op, and return a 31-byte SQL result at address zero.
+    module = bytes.fromhex(
+        "0061736d0100000001130360017f017f60027f7f0060047f7f7f7f017e030403000102"
+        "050401010101075f04066d656d6f7279020016616e74666c795f657874656e73696f6e5f"
+        "616c6c6f6300001c616e74666c795f657874656e73696f6e5f667265655f627566666572"
+        "00011a616e74666c795f657874656e73696f6e5f63616c6c5f746f6f6c00020a140305"
+        "004180200b02000b09004280808080f0030b0b25010041000b1f7b2273716c5f6e756c"
+        "6c223a66616c73652c2274657874223a22313031227d"
+    )
+
+    def publish_package(version, marker, updates_from=()):
+        assert len(marker) == 3 and module.count(b'"101"') == 1
+        wasm = module.replace(b'"101"', f'"{marker}"'.encode())
+        artifact_digest = hashlib.sha256(wasm).hexdigest()
+        digest = hashlib.sha256(f"{name}:{version}:{artifact_digest}".encode()).digest()
+        package = path / "sha256" / digest.hex()
+        package.mkdir(parents=True)
+        (package / "marker.wasm").write_bytes(wasm)
+        (package / "extension.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "version": version,
+                    "digest": f"sha256:{digest.hex()}",
+                    "artifacts": [
+                        {
+                            "kind": "wasm",
+                            "path": "marker.wasm",
+                            "digest": f"sha256:{artifact_digest}",
+                        }
+                    ],
+                    "install": {
+                        "scopes_supported": ["embedded_db"],
+                        "runtimes": [
+                            {"name": "sql", "mode": "wasm", "artifact": "marker.wasm"}
+                        ],
+                    },
+                    "sql": {
+                        "default_version": "1.0.0",
+                        "updates_from": list(updates_from),
+                        "exports": [
+                            {
+                                "name": "extension_marker",
+                                "runtime": "sql",
+                                "export_name": "extension_marker",
+                                "result": {"scalar": "int64"},
+                                "volatility": "immutable",
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        return digest
+
+    def publish_update():
+        digest = publish_package("2.0.0", "202", updates_from=("1.0.0",))
+        identity = hashlib.sha256(
+            f"antfly:sql-extension-package-control:v1:{name}".encode()
+        ).digest()
+        path.with_suffix(".sql-controls.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "name": name,
+                        "identity": list(identity),
+                        "expected_generation": 1,
+                        "version": "2.0.0",
+                        "package_digest": list(digest),
+                        "nonce": list(uuid.uuid4().bytes),
+                    }
+                ]
+            )
+        )
+
+    publish_package("1.0.0", "101")
+    monkeypatch.setenv("ANTFLY_EXTENSION_PACKAGE_STORE", str(path))
+    return publish_update
+
+
+@both_replication_backends
+def test_distributed_sql_extension_package_lifecycle(
+    sql_extension_store, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def ddl(origin, statement):
+            token = sql(origin, statement)["catalog_receipt"]["recovery_token"]
+            return token, _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        def assert_marker(origin, expected):
+            result = sql(origin, "SELECT extension_marker()")
+            assert result["rows"] == [[expected]], result
+
+        def package_sync_count(package_count):
+            return sum(
+                path.read_text().count(f" packages={package_count}\n")
+                for path in cluster.metadata_log_paths
+            )
+
+        def wait_for_package_sync(package_count, previous=0):
+            assert wait_until(
+                lambda: package_sync_count(package_count) > previous, timeout_s=30
+            ), (package_count, cluster.debug_logs())
+
+        wait_for_package_sync(1)
+        created, create_receipt = ddl(writer, "CREATE EXTENSION catalog_marker")
+        assert_marker(reader, "101")
+
+        sql_extension_store()
+        _restart_cold_majority(cluster, metadata=True)
+        wait_for_package_sync(2)
+        assert_marker(reader, "101")
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, created)
+            == create_receipt
+        )
+        updated, update_receipt = ddl(reader, "ALTER EXTENSION catalog_marker UPDATE")
+        assert_marker(observer, "202")
+
+        previous = package_sync_count(2)
+        _restart_cold_majority(cluster, metadata=True)
+        wait_for_package_sync(2, previous)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, updated)
+            == update_receipt
+        )
+        assert_marker(observer, "202")
+        ddl(observer, "DROP EXTENSION catalog_marker")
+        missing = session.post(
+            reader + "/sql", json={"statement": "SELECT extension_marker()"}, timeout=20
+        )
+        assert missing.json()["code"] == "42883", missing.text
+        _, recreated = ddl(reader, "CREATE EXTENSION catalog_marker")
+        assert recreated["object_id"] != create_receipt["object_id"]
+        assert_marker(writer, "202")
+        assert cluster.metadata_procs[0].poll() is not None
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="raft", test_id="quepaxa-metadata-raft-data"),
+        _quepaxa_backend(),
+    ],
+    indirect=True,
+)
+def test_distributed_sql_schema_evolution_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    name = "schema_evolution_rows"
+    table_path = "/tables/" + name
+    description = "title description retained through schema evolution"
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def column_state(voters, *, finalized_version=None):
+            def lookup():
+                for voter in voters:
+                    try:
+                        response = session.post(
+                            cluster.metadata_admin_urls[voter]
+                            + "/internal/v1/system-catalog",
+                            json={
+                                "resolve_many": {
+                                    "sql_sources": [{"name": {"table": name}}],
+                                    "include_query_definitions": True,
+                                }
+                            },
+                            headers={
+                                **internal_service_headers(),
+                                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                            },
+                            timeout=5,
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                    if response.status_code in (503, 504):
+                        continue
+                    assert response.ok, (response.status_code, response.text)
+                    source = response.json()["sql_sources"][0]
+                    if source is None:
+                        continue
+                    table = source["value"]["table"]
+                    encoded = table.get("column_identities_json")
+                    if encoded is None:
+                        continue
+                    state = json.loads(encoded)
+                    if finalized_version is not None:
+                        definition = table["binding"]["query_definition"]
+                        if (
+                            state["epoch"]["version"] != finalized_version
+                            or definition["read_schema_json"]
+                        ):
+                            continue
+                    return state
+                return None
+
+            state = wait_until(lookup, timeout_s=30)
+            if not state:
+                progress = [
+                    snapshot.get("schema_progresses")
+                    for snapshot in cluster.metadata_snapshots()
+                    if snapshot is not None
+                ]
+                pytest.fail(
+                    f"schema progress by voter: {progress!r}\n{cluster.debug_logs()}"
+                )
+            return state
+
+        def expect_rows(origin, expected):
+            result = sql(origin, f"SELECT id, title, note FROM {name} ORDER BY id")
+            assert result["rows"] == expected, result
+
+        created = sql(
+            writer,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT, obsolete TEXT)",
+        )
+        table_id = int(created["ddl_receipt"]["table_id"])
+        cluster.table_ids[name] = table_id
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+
+        sql(writer, f"INSERT INTO {name} VALUES (1,'original','old')")
+        receipts = {}
+
+        def mutate(origin, statement, tag):
+            result = sql(origin, statement)
+            assert result["command_tag"] == tag, result
+            token = result["catalog_receipt"]["recovery_token"]
+            receipts[token] = _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        mutate(
+            writer, f"COMMENT ON TABLE {name} IS 'schema evolution table'", "COMMENT"
+        )
+        mutate(writer, f"COMMENT ON COLUMN {name}.title IS '{description}'", "COMMENT")
+        before = column_state((0, 1, 2))
+        original = next(
+            column for column in before["columns"] if column["name"] == "title"
+        )
+        assert original["description"] == description
+        assert sql(writer, f"SELECT title FROM {name}")["rows"] == [["original"]]
+
+        mutate(writer, f"ALTER TABLE {name} ADD COLUMN note TEXT", "ALTER TABLE")
+        postimage = column_state((0, 1, 2))
+        columns = {column["name"]: column for column in postimage["columns"]}
+        assert postimage["table_id"] == before["table_id"] == table_id
+        assert postimage["epoch"]["version"] > before["epoch"]["version"]
+        assert set(columns) == {column["name"] for column in before["columns"]} | {
+            "note"
+        }
+        assert columns["title"]["id"] == original["id"]
+        assert columns["title"]["description"] == description
+        assert columns["note"]["id"] >= before["next_id"]
+
+        sql(writer, f"INSERT INTO {name} (id,title,note) VALUES (2,'new','added')")
+        column_state((0, 1, 2), finalized_version=postimage["epoch"]["version"])
+        mutate(writer, f"ALTER TABLE {name} DROP COLUMN obsolete", "ALTER TABLE")
+        postdrop = column_state((0, 1, 2))
+        assert postdrop["epoch"]["version"] > postimage["epoch"]["version"]
+        remaining = {column["name"]: column for column in postdrop["columns"]}
+        assert remaining == {
+            key: value for key, value in columns.items() if key != "obsolete"
+        }
+        expected = [["1", "original", None], ["2", "new", "added"]]
+        expect_rows(reader, expected)
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        assert column_state((1, 2)) == postdrop
+        response = session.get(observer + table_path, timeout=10)
+        response.raise_for_status()
+        assert int(response.json()["table_id"]) == table_id
+        assert response.json()["description"] == "schema evolution table"
+        expect_rows(observer, expected)
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, session, observer, token)
+                == receipt
+            )
+
+        sql(reader, f"COMMENT ON COLUMN {name}.title IS NULL")
+        cleared = column_state((1, 2))
+        title = next(
+            column for column in cleared["columns"] if column["name"] == "title"
+        )
+        assert title["id"] == original["id"]
+        assert title.get("description") is None
+        assert cleared["epoch"] == postdrop["epoch"]
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    origin = cluster.data_api_urls[0]
+    name = "rewrite_donor_rows"
+
+    with requests.Session() as session:
+        created = _execute_distributed_sql(
+            cluster,
+            session,
+            origin,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT)",
+        )
+        table_id = int(created["ddl_receipt"]["table_id"])
+        cluster.table_ids[name] = table_id
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        group = next(iter(topology[1]))
+        _execute_distributed_sql(
+            cluster, session, origin, f"INSERT INTO {name} VALUES (1, 'retained')"
+        )
+
+        snapshot = cluster.metadata_snapshot(0)
+        status = snapshot["status"]
+        table = next(
+            row for row in snapshot["tables"] if int(row["table_id"]) == table_id
+        )
+        source_range = next(
+            row for row in snapshot["ranges"] if int(row["group_id"]) == group
+        )
+        placements = {
+            int(row["record"]["local_node_id"]): row["record"]
+            for row in snapshot["placement_intents"]
+            if int(row["record"]["group_id"]) == group
+        }
+        namespace = {
+            "table_id": table_id,
+            "shard_id": int(source_range.get("doc_identity_shard_id") or group),
+            "range_id": int(
+                source_range.get("doc_identity_range_id") or source_range["range_id"]
+            ),
+        }
+        target_group = 1 if group != 1 else 2
+        scope = {
+            "fence": {
+                "role": "rewrite_source",
+                "transition_id": 1,
+                "attempt": 0,
+                "admission_epoch": 0,
+                "owner_group_id": group,
+                "peer_group_id": target_group,
+                "namespace": namespace,
+                "catalog_digest": [0] * 32,
+            },
+            "receiver_namespace": {
+                "table_id": 1 if table_id != 1 else 2,
+                "shard_id": target_group,
+                "range_id": target_group,
+            },
+            "consumer_epoch": 0,
+            "copy_attempt": {"donor_term": 0, "sequence": 0},
+        }
+
+        def fetch(
+            index, placement, token, operation, source=scope, *, authenticate=True
+        ):
+            headers = internal_service_headers() if authenticate else {}
+            headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
+            if token is not None:
+                headers["X-Antfly-Shard-Work"] = json.dumps(
+                    {"placement": placement, "token": list(token)}
+                )
+            return session.post(
+                cluster.data_urls[index]
+                + f"/internal/v1/groups/{group}/tables/{quote(table['name'], safe='')}/online-merge-io",
+                headers=headers,
+                json={"scope": source, "operation": operation},
+                timeout=8,
+            )
+
+        def observe(voters):
+            def current():
+                for index in voters:
+                    node = cluster.data_node_ids[index]
+                    placement = {
+                        "metadata_group": int(status["metadata_group_id"]),
+                        "metadata_incarnation": status["metadata_incarnation"],
+                        "table_id": table_id,
+                        "node": node,
+                        "placement_version": int(placements[node]["metadata_version"]),
+                    }
+                    owner = session.post(
+                        cluster.data_urls[index]
+                        + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                        headers=internal_service_headers(),
+                        json=placement,
+                        timeout=5,
+                    )
+                    if owner.status_code in (503, 504):
+                        continue
+                    assert owner.ok, owner.text
+                    encoded = owner.json()
+                    token = (
+                        encoded.encode() if isinstance(encoded, str) else bytes(encoded)
+                    )
+                    assert len(token) == 104, token
+                    facts = fetch(index, placement, token, {"admission": "donor"})
+                    if facts.status_code in (503, 504):
+                        continue
+                    assert facts.ok, facts.text
+                    result = facts.json()
+                    if result["eligible"]:
+                        return index, placement, token, result
+                return None
+
+            result = wait_until(current, timeout_s=45)
+            assert result, cluster.debug_logs()
+            return result
+
+        owner_index, placement, token, facts = observe(range(3))
+        assert facts["namespace"] == namespace
+        assert facts["donor_term"] == int.from_bytes(token[48:56], "big")
+        assert facts["generation_handoff"]["namespace"] == namespace
+        assert any(
+            "title" in document["schema"]["properties"]
+            for schema in facts["source_schemas"]
+            for document in json.loads(schema)["document_schemas"].values()
+        )
+
+        bound = {
+            **scope,
+            "fence": {
+                **scope["fence"],
+                "attempt": 1,
+                "admission_epoch": facts["next_topology_epoch"],
+                "catalog_digest": facts["catalog_digest"],
+            },
+            "consumer_epoch": facts["next_consumer_epoch"],
+            "copy_attempt": {
+                "donor_term": facts["donor_term"],
+                "sequence": facts["next_copy_sequence"],
+            },
+        }
+        donor_status = {"status": "donor"}
+        unsigned = fetch(
+            owner_index, placement, token, donor_status, bound, authenticate=False
+        )
+        assert unsigned.status_code in (401, 403), unsigned.text
+        unassigned = fetch(owner_index, placement, None, donor_status, bound)
+        assert unassigned.status_code == 409, unassigned.text
+        forged = token[:-1] + bytes([token[-1] ^ 1])
+        invalid = fetch(owner_index, placement, forged, donor_status, bound)
+        assert invalid.status_code == 409, invalid.text
+
+        worker = {
+            "group": placement["metadata_group"],
+            "node": 1,
+            "generation": 1,
+            "incarnation": placement["metadata_incarnation"],
+            "engine": "quepaxa",
+        }
+
+        def admit(index, placement, token, *, authenticate=True):
+            headers = internal_service_headers() if authenticate else {}
+            headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
+            return session.post(
+                cluster.data_urls[index]
+                + f"/internal/v1/groups/{group}/tables/{quote(table['name'], safe='')}/quepaxa/online-merge-write",
+                headers=headers,
+                json={
+                    "owner": {"placement": placement, "token": list(token)},
+                    "rewrite": {
+                        "scope": bound,
+                        "worker": worker,
+                    },
+                    "batch_json": json.dumps(
+                        {
+                            "_merge_checkpoint": {"kind": "online_source_v4"},
+                            "_online_source": {"admit": {"scope": bound}},
+                        }
+                    ),
+                },
+                timeout=8,
+            )
+
+        unsigned_write = admit(owner_index, placement, token, authenticate=False)
+        assert unsigned_write.status_code in (401, 403), unsigned_write.text
+        # Check the metadata denial separately from the data server's
+        # retryable response when it cannot obtain a current authority proof.
+        plan_id = bound["fence"]["transition_id"].to_bytes(8, "little") + bound[
+            "fence"
+        ]["attempt"].to_bytes(8, "little")
+        denied = session.post(
+            cluster.metadata_admin_urls[0]
+            + "/internal/v1/catalog/restore-staging-authority",
+            headers=internal_service_headers(),
+            json={
+                "node_id": placement["node"],
+                "plan_id": list(plan_id),
+                "owner_group": group,
+                "rewrite_donor": {
+                    "scope": bound,
+                    "worker": worker,
+                    "placement_version": placement["placement_version"],
+                    "action": "admit",
+                },
+            },
+            timeout=8,
+        )
+        assert denied.status_code == 403, denied.text
+        unplanned = admit(owner_index, placement, token)
+        assert unplanned.status_code in (409, 503, 504), unplanned.text
+
+        observed = fetch(owner_index, placement, token, donor_status, bound)
+        assert observed.ok, observed.text
+        assert observed.json().get("progress") is None, observed.text
+
+        survivors = tuple(index for index in range(3) if index != owner_index)
+        for index in survivors:
+            cluster.data_procs[index].kill()
+        for index in survivors:
+            cluster.data_procs[index].wait(timeout=10)
+        unavailable = fetch(owner_index, placement, token, donor_status, bound)
+        assert unavailable.status_code in (503, 504), unavailable.text
+
+        _restart_cold_majority(cluster, metadata=False, voters=survivors)
+        replacement, new_placement, new_token, recovered = observe(survivors)
+        assert int.from_bytes(new_token[64:72], "big") > int.from_bytes(
+            token[64:72], "big"
+        )
+        for field in (
+            "namespace",
+            "catalog_digest",
+            "source_schemas",
+            "generation_handoff",
+            "next_topology_epoch",
+            "next_consumer_epoch",
+            "next_copy_sequence",
+        ):
+            assert recovered[field] == facts[field], field
+        current = fetch(replacement, new_placement, new_token, donor_status, bound)
+        assert current.ok, current.text
+        assert current.json().get("progress") is None, current.text
+        stale_generation = token[:56] + new_token[56:64] + token[64:]
+        stale = fetch(replacement, new_placement, stale_generation, donor_status, bound)
+        assert stale.status_code == 409, stale.text
+
+        cluster.restart_crashed_node(metadata=False, index=owner_index)
+        stale = fetch(owner_index, placement, token, donor_status, bound)
+        assert stale.status_code == 409, stale.text
+
+
+@both_replication_backends
+def test_distributed_sql_schema_rewrite_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, _, observer = cluster.data_api_urls
+    name = "schema_rewrite_rows"
+
+    def owner_index():
+        if cluster.backend == "quepaxa":
+            return cluster.quepaxa_metadata_work_owner_once()
+        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+        return None if leader is None else leader - 1
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def rewrite(statement):
+            def admit():
+                owner = owner_index()
+                if owner is None:
+                    return None
+                origin = cluster.metadata_public_urls[owner]
+                response = session.post(
+                    origin + "/sql", json={"statement": statement}, timeout=20
+                )
+                if response.status_code == 503 and _is_metadata_not_leader_response(
+                    response
+                ):
+                    return None
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                result = response.json()
+                assert result["command_tag"] == "DDL PENDING", result
+                return result["ddl_receipt"]["restore_job_id"]
+
+            job_id = wait_until(admit, timeout_s=45)
+            assert job_id, cluster.debug_logs()
+            return job_id
+
+        def job_succeeded(job_id):
+            def lookup():
+                owner = owner_index()
+                if owner is None:
+                    return None
+                response = session.get(
+                    cluster.metadata_public_urls[owner] + "/restore/jobs/" + job_id,
+                    timeout=5,
+                )
+                if response.status_code == 503:
+                    return None
+                assert response.ok, (response.status_code, response.text)
+                job = response.json()
+                assert job["job_id"] == job_id, job
+                assert job["phase"] not in ("failed", "cancelled"), job
+                return job if job["phase"] == "succeeded" else None
+
+            result = wait_until(lookup, timeout_s=90)
+            assert result, cluster.debug_logs()
+            return result
+
+        created = sql(
+            writer,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT, obsolete TEXT)",
+        )
+        cluster.table_ids[name] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        sql(writer, f"INSERT INTO {name} VALUES (1,'original','remove me')")
+
+        owner = wait_until(
+            owner_index, timeout_s=45, ready_when=lambda i: i is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        rename = f"ALTER TABLE {name} RENAME COLUMN title TO headline"
+        anonymous = session.post(
+            cluster.metadata_admin_urls[owner] + "/db/v1/sql",
+            json={"statement": rename},
+            timeout=10,
+        )
+        assert anonymous.status_code in (401, 403), anonymous.text
+
+        rename_job = rewrite(rename)
+        job_succeeded(rename_job)
+        del cluster.table_ids[name]
+        replacement = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert replacement, cluster.debug_logs()
+        assert replacement[0] != topology[0]
+        assert replacement[1].isdisjoint(topology[1])
+        cluster.table_ids[name] = replacement[0]
+        assert sql(writer, f"SELECT id, headline FROM {name}")["rows"] == [
+            ["1", "original"]
+        ]
+        sql(writer, f"UPDATE {name} SET headline = 'updated' WHERE id = 1")
+        drop = sql(writer, f"ALTER TABLE {name} DROP COLUMN obsolete")
+        drop_token = drop["catalog_receipt"]["recovery_token"]
+        drop_receipt = _committed_sql_catalog_receipt(
+            cluster, session, writer, drop_token
+        )
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        job_succeeded(rename_job)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, drop_token)
+            == drop_receipt
+        )
+        assert sql(observer, f"SELECT id, headline FROM {name}")["rows"] == [
+            ["1", "updated"]
+        ]
+        absent = session.post(
+            observer + "/sql",
+            json={"statement": f"SELECT obsolete FROM {name}"},
+            timeout=10,
+        )
+        assert absent.json().get("code") == "42703", absent.text
 
 
 @both_replication_backends

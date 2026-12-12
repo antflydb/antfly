@@ -16,9 +16,11 @@
 //! An authenticated cut of the table's two application stores and outcomes.
 //! The receiver must independently have the matching retained consensus log.
 const std = @import("std");
+const storage = @import("raft_engine").runtime.storage_iface;
 
 pub const Snapshot = struct {
     const magic = "AFQASNP1";
+    const native_magic = "AFQASNP2";
     const header_len = 88;
     const tag_len = 32;
 
@@ -26,6 +28,7 @@ pub const Snapshot = struct {
         index: u64,
         projection: []const u8,
         native: []const u8,
+        native_manifest: ?[]const u8 = null,
     };
 
     pub const Cut = struct {
@@ -46,47 +49,126 @@ pub const Snapshot = struct {
         return std.math.add(usize, payload, header_len + tag_len);
     }
 
-    pub fn seal(a: std.mem.Allocator, cut: Cut, images: Images, results: []const u8, key: [32]u8) ![]u8 {
-        if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0)
+    pub fn seal(a: std.mem.Allocator, cut: Cut, images: Images, results: []const u8, key: [32]u8, incarnation: ?[32]u8) ![]u8 {
+        if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0 or results.len == 0)
             return error.InvalidApplicationSnapshot;
-        const bytes = try a.alloc(u8, try encodedSize(images.projection.len, images.native.len, results.len));
-        const header = bytes[0..header_len];
-        header[0..8].* = magic.*;
+        if (images.native_manifest != null) return error.InvalidApplicationSnapshot;
+        const parts = try encode(a, magic, cut, images.projection, images.native.len, results, std.math.maxInt(usize));
+        @memcpy(parts.native, images.native);
+        return parts.finish(key, incarnation);
+    }
+
+    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: storage.SnapshotArtifact, results: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
+        const manifest = image.applicationManifest();
+        if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
+            return error.InvalidApplicationSnapshot;
+        const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
+        const parts = try encode(a, native_magic, cut, manifest, size, results, limit);
+        errdefer a.free(parts.all);
+        var writer = std.Io.Writer.fixed(parts.native);
+        try image.writeTo(&writer);
+        if (writer.buffered().len != size or !@import("../replication/native_snapshot_delegate.zig").isNative(parts.native))
+            return error.InvalidApplicationSnapshot;
+        return parts.finish(key, incarnation);
+    }
+
+    /// Write a byte-identical native package without allocating the physical
+    /// image. The caller owns publication and durability of the fresh spool.
+    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: storage.SnapshotArtifact, results: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
+        const manifest = image.applicationManifest();
+        if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
+            return error.InvalidApplicationSnapshot;
+        const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
+        const total = try encodedSize(manifest.len, size, results.len);
+        if (total > limit) return error.SnapshotTooLarge;
+        const header = try encodeHeader(native_magic, cut, manifest.len, size, results.len);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try writer.interface.writeAll(&header);
+        try writer.interface.writeAll(manifest);
+        try image.writeTo(&writer.interface);
+        try writer.interface.writeAll(results);
+        try writer.interface.flush();
+
+        const payload_size = total - tag_len;
+        if (try file.length(io) != payload_size) return error.InvalidApplicationSnapshot;
+        var native_header: [5]u8 = undefined;
+        if (try file.readPositionalAll(io, &native_header, header.len + manifest.len) != native_header.len or
+            !@import("../replication/native_snapshot_delegate.zig").isNative(&native_header))
+            return error.InvalidApplicationSnapshot;
+
+        var mac = snapshotMac(key, incarnation);
+        var offset: usize = 0;
+        while (offset < payload_size) {
+            const slice = buffer[0..@min(buffer.len, payload_size - offset)];
+            if (try file.readPositionalAll(io, slice, offset) != slice.len) return error.InvalidApplicationSnapshot;
+            mac.update(slice);
+            offset += slice.len;
+        }
+        try file.writePositionalAll(io, &mac.finalResult(), payload_size);
+    }
+
+    const Parts = struct {
+        all: []u8,
+        native: []u8,
+
+        fn finish(self: Parts, key: [32]u8, incarnation: ?[32]u8) []u8 {
+            const tag_at = self.all.len - tag_len;
+            self.all[tag_at..][0..tag_len].* = authenticate(key, incarnation, self.all[0..tag_at]);
+            return self.all;
+        }
+    };
+
+    fn encode(a: std.mem.Allocator, version: *const [8]u8, cut: Cut, first: []const u8, native_len: usize, results: []const u8, limit: usize) !Parts {
+        const header = try encodeHeader(version, cut, first.len, native_len, results.len);
+        const total = try encodedSize(first.len, native_len, results.len);
+        if (total > limit) return error.SnapshotTooLarge;
+        const bytes = try a.alloc(u8, total);
+        @memcpy(bytes[0..header_len], &header);
+        const native_at = header_len + first.len;
+        const results_at = native_at + native_len;
+        @memcpy(bytes[header_len..native_at], first);
+        @memcpy(bytes[results_at .. total - tag_len], results);
+        return .{ .all = bytes, .native = bytes[native_at..results_at] };
+    }
+
+    fn encodeHeader(version: *const [8]u8, cut: Cut, first_len: usize, native_len: usize, results_len: usize) ![header_len]u8 {
+        if (cut.index == 0 or native_len == 0 or results_len == 0) return error.InvalidApplicationSnapshot;
+        var header: [header_len]u8 = undefined;
+        header[0..8].* = version.*;
         std.mem.writeInt(u64, header[8..16], cut.group, .big);
         std.mem.writeInt(u64, header[16..24], cut.application, .big);
         std.mem.writeInt(u64, header[24..32], cut.index, .big);
         header[32..64].* = cut.prefix;
-        std.mem.writeInt(u64, header[64..72], images.projection.len, .big);
-        std.mem.writeInt(u64, header[72..80], images.native.len, .big);
-        std.mem.writeInt(u64, header[80..88], results.len, .big);
-        const native_at = header_len + images.projection.len;
-        const results_at = native_at + images.native.len;
-        const tag_at = results_at + results.len;
-        @memcpy(bytes[header_len..native_at], images.projection);
-        @memcpy(bytes[native_at..results_at], images.native);
-        @memcpy(bytes[results_at..tag_at], results);
-        bytes[tag_at..][0..tag_len].* = authenticate(key, bytes[0..tag_at]);
-        return bytes;
+        std.mem.writeInt(u64, header[64..72], first_len, .big);
+        std.mem.writeInt(u64, header[72..80], native_len, .big);
+        std.mem.writeInt(u64, header[80..88], results_len, .big);
+        return header;
     }
 
-    pub fn open(bytes: []const u8, key: [32]u8, limit: usize) !Snapshot {
+    pub fn open(bytes: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) !Snapshot {
         if (bytes.len > limit) return error.SnapshotTooLarge;
         if (bytes.len <= header_len + tag_len) return error.InvalidApplicationSnapshot;
         const header = bytes[0..header_len];
-        if (!std.mem.eql(u8, header[0..8], magic)) return error.InvalidApplicationSnapshot;
+        const combined = std.mem.eql(u8, header[0..8], native_magic);
+        if (!combined and !std.mem.eql(u8, header[0..8], magic)) return error.InvalidApplicationSnapshot;
         const index = std.mem.readInt(u64, header[24..32], .big);
-        const projection_len = try sizeFrom(header[64..72]);
+        const first_len = try sizeFrom(header[64..72]);
+        if (combined and first_len > storage.SnapshotArtifact.max_application_manifest_bytes)
+            return error.InvalidApplicationSnapshot;
         const native_len = try sizeFrom(header[72..80]);
         const results_len = try sizeFrom(header[80..88]);
-        const total = encodedSize(projection_len, native_len, results_len) catch return error.InvalidApplicationSnapshot;
-        if (index == 0 or projection_len == 0 or native_len == 0 or bytes.len != total)
+        const total = encodedSize(first_len, native_len, results_len) catch return error.InvalidApplicationSnapshot;
+        if (index == 0 or (!combined and first_len == 0) or native_len == 0 or results_len == 0 or bytes.len != total)
             return error.InvalidApplicationSnapshot;
         const tag_at = total - tag_len;
         const tag = bytes[tag_at..][0..tag_len].*;
-        if (!std.crypto.timing_safe.eql([tag_len]u8, tag, authenticate(key, bytes[0..tag_at])))
+        if (!std.crypto.timing_safe.eql([tag_len]u8, tag, authenticate(key, incarnation, bytes[0..tag_at])))
             return error.InvalidApplicationSnapshot;
-        const native_at = header_len + projection_len;
+        const native_at = header_len + first_len;
         const results_at = native_at + native_len;
+        if (combined and !@import("../replication/native_snapshot_delegate.zig").isNative(bytes[native_at..results_at]))
+            return error.InvalidApplicationSnapshot;
         return .{
             .cut = .{
                 .group = std.mem.readInt(u64, header[8..16], .big),
@@ -94,7 +176,12 @@ pub const Snapshot = struct {
                 .index = index,
                 .prefix = header[32..64].*,
             },
-            .images = .{ .index = index, .projection = bytes[header_len..native_at], .native = bytes[native_at..results_at] },
+            .images = .{
+                .index = index,
+                .projection = if (combined) "" else bytes[header_len..native_at],
+                .native = bytes[native_at..results_at],
+                .native_manifest = if (combined) bytes[header_len..native_at] else null,
+            },
             .results = bytes[results_at..tag_at],
             .tag = tag,
         };
@@ -104,23 +191,22 @@ pub const Snapshot = struct {
         return std.math.cast(usize, std.mem.readInt(u64, bytes, .big)) orelse error.InvalidApplicationSnapshot;
     }
 
-    fn authenticate(key: [32]u8, bytes: []const u8) [tag_len]u8 {
-        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
-        mac.update("Antfly QuePaxa table application snapshot v1");
+    fn authenticate(key: [32]u8, incarnation: ?[32]u8, bytes: []const u8) [tag_len]u8 {
+        var mac = snapshotMac(key, incarnation);
         mac.update(bytes);
         return mac.finalResult();
     }
-};
 
-test "application snapshot at imported base has an empty post-import result journal" {
-    const a = std.testing.allocator;
-    const cut: Snapshot.Cut = .{ .group = 3, .application = 7, .index = 701, .prefix = @splat(4) };
-    const images: Snapshot.Images = .{ .index = cut.index, .projection = "metadata", .native = "rows" };
-    const key: [32]u8 = @splat(9);
-    const bytes = try Snapshot.seal(a, cut, images, &.{}, key);
-    defer a.free(bytes);
-    const opened = try Snapshot.open(bytes, key, bytes.len);
-    try std.testing.expectEqualDeep(cut, opened.cut);
-    try std.testing.expectEqualDeep(images, opened.images);
-    try std.testing.expectEqual(0, opened.results.len);
-}
+    fn snapshotMac(key: [32]u8, incarnation: ?[32]u8) std.crypto.auth.hmac.sha2.HmacSha256 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
+        if (incarnation) |id| {
+            // The command prefix can match across incarnations. Use the
+            // locally configured incarnation, stable across voter replacements.
+            mac.update("Antfly QuePaxa incarnation-bound table application snapshot v1");
+            mac.update(&id);
+        } else {
+            mac.update("Antfly QuePaxa table application snapshot v1");
+        }
+        return mac;
+    }
+};

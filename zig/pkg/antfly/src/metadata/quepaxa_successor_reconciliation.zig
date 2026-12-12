@@ -175,7 +175,7 @@ pub const Reconciler = struct {
             return;
         };
         if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
-            plan.predecessor.len != 3 or plan.successor.len != 3) return error.InvalidSuccessorPlan;
+            !@import("initial_placement.zig").supportsHostedVoterCount(plan.predecessor.len) or plan.successor.len != plan.predecessor.len) return error.InvalidSuccessorPlan;
 
         _ = try group.tryEnrollSuccessorDecoder(cut);
 
@@ -212,7 +212,8 @@ pub const Reconciler = struct {
 
         _ = try group.readWorkCut(work);
         request.action = .{ .stage = .{ .donor_node = sealed.donor, .cut = sealed.ready.cut } };
-        var receipts: [3]successor.ReadyReceipt = undefined;
+        const majority = plan.successor.len / 2 + 1;
+        var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
         var count: usize = 0;
         // Stage new roots first so a healthy spare is admitted before the
         // retained roots can form a majority by themselves.
@@ -227,7 +228,7 @@ pub const Reconciler = struct {
                 try receipt.verify(sealed.ready, member);
                 receipts[count] = receipt;
                 count += 1;
-                if (count == 2) {
+                if (count == majority) {
                     _ = try group.recordSuccessorReadinessWithWork(.{ .ready = sealed.ready, .receipts = receipts[0..count] }, work);
                     _ = try group.activateSuccessorWithWork(sealed.ready, work);
                     return;

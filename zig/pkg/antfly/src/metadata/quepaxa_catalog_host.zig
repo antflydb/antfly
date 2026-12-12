@@ -26,6 +26,8 @@ pub const Profile = struct {
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
+    /// Enable after the data voters run executables with five-voter shard hosting.
+    five_voter_shards: bool = false,
     reconcile_successors: bool = false,
     /// Discover and reserve replacements for committed drain/offline records.
     repair_placements: bool = false,
@@ -45,7 +47,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.quepaxa_online_merge_work_version;
+    pub const decoder_version = topology_protocol.quepaxa_five_voter_successor_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

@@ -1,0 +1,606 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import secrets
+import signal
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
+
+import pytest
+import requests
+import test_backup_restore as backups
+import test_online_merge_recovery as faults
+from conftest import internal_service_headers
+from helpers import wait_until
+from test_cdc import (
+    _changefeed_call,
+    _exercise_changefeed_pressure,
+    _exercise_partitioned_changefeed,
+)
+from test_standalone_trusted_principal import _token
+
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+owner_link_fault = faults.owner_link_fault
+
+
+@pytest.fixture
+def distributed_feed_principal(monkeypatch):
+    secret = secrets.token_hex(32)
+    issuer = "antfly-e2e-changefeed"
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", issuer)
+    return _token(secret, admin=True, issuer=issuer, subject="user:changefeed-reader")
+
+
+def _restart_data_voters(cluster):
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=10)
+    for index in range(len(cluster.data_procs)):
+        cluster.restart_crashed_node(metadata=False, index=index)
+
+
+@backups.both_replication_backends
+def test_distributed_changefeed_replays_snapshot_after_cold_voters(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"multi_partition_feed_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 3}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+
+        def cold_restart():
+            _restart_data_voters(cluster)
+            return cluster.data_api_urls[1]
+
+        _exercise_partitioned_changefeed(
+            client, cluster.data_api_urls[0], table, cluster.debug_logs, cold_restart
+        )
+
+
+def _changefeed_expiry_worker(cluster):
+    if cluster.backend == "raft":
+        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+        return None if leader is None else leader - 1
+    return cluster.quepaxa_metadata_work_owner_once()
+
+
+@backups.both_replication_backends
+def test_changefeed_expiry_survives_metadata_owner_loss(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    owner = wait_until(
+        lambda: _changefeed_expiry_worker(cluster),
+        timeout_s=30,
+        ready_when=lambda index: index is not None,
+    )
+    assert owner is not None, cluster.debug_logs()
+    survivor = (owner + 1) % len(cluster.metadata_procs)
+    admin = cluster.metadata_admin_urls[survivor]
+    table = f"expiry_feed_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        admission = _changefeed_call(
+            client,
+            "POST",
+            f"{cluster.data_api_urls[0]}/changefeeds",
+            headers={"Idempotency-Key": table},
+            json={"tables": [table], "lease_seconds": 12},
+        ).json()
+
+    read_state = _changefeed_state_reader(admin)
+
+    def persisted_state():
+        return read_state(admission["id"])
+
+    assert persisted_state()["phase"] == "streaming"
+    assert time.time() < admission["expires_at"] - 3
+    cluster.metadata_procs[owner].kill()
+    cluster.metadata_procs[owner].wait(timeout=10)
+
+    state = wait_until(
+        persisted_state,
+        timeout_s=40,
+        ready_when=lambda observed: observed.get("phase") == "reset_required",
+    )
+    assert state, cluster.debug_logs()
+    assert state["reset_reason"] == "lease_expired"
+    cluster.assert_processes_alive(offline_metadata=owner)
+
+
+@backups.both_replication_backends
+def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"handoff_feed_{time.time_ns()}"
+    origin = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        readers = [
+            _changefeed_state_reader(admin) for admin in cluster.metadata_admin_urls
+        ]
+        # Allow routing to converge before renewing while the second worker
+        # expires the short lease independently.
+        feeds = [
+            _changefeed_call(
+                client,
+                "POST",
+                origin + "/changefeeds",
+                headers={"Idempotency-Key": f"{table}-{kind}"},
+                json={
+                    "tables": [table],
+                    "include": "rows",
+                    "lease_seconds": lease_seconds,
+                },
+            ).json()
+            for kind, lease_seconds in (("expire", 36), ("renew", 90))
+        ]
+        expires, renews = feeds
+        assert expires["id"] != renews["id"]
+        owner = wait_until(
+            lambda: _changefeed_expiry_worker(cluster),
+            timeout_s=30,
+            ready_when=lambda index: index is not None,
+        )
+        assert owner is not None, cluster.debug_logs()
+        before = [readers[owner](feed["id"]) for feed in feeds]
+        assert all(state.get("phase") == "streaming" for state in before), before
+        assert time.time() < min(feed["expires_at"] for feed in feeds) - 5
+
+        renewed_until = renews["expires_at"] + 120
+        feed_path = f"/changefeeds/{renews['id']}"
+
+        def leases_at(voter):
+            try:
+                expired, renewed = [readers[voter](feed["id"]) for feed in feeds]
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if not expired or not renewed:
+                return None
+            assert expired["epoch"] == before[0]["epoch"], expired
+            assert renewed["epoch"] == before[1]["epoch"], renewed
+            assert renewed["phase"] == "streaming", renewed
+            assert renewed["expires_at"] == renewed_until, renewed
+            assert all(
+                root["renewed_through"] == renewed_until for root in renewed["roots"]
+            ), renewed
+            if expired["phase"] == "streaming":
+                return None
+            assert expired["phase"] == "reset_required", expired
+            assert expired["reset_reason"] == "lease_expired", expired
+            assert expired["revision"] > before[0]["revision"], expired
+            assert expired["expires_at"] == expires["expires_at"], expired
+            # Release of expired roots can advance its revision independently.
+            # Compare the lease decisions and the renewed feed's cursor.
+            return (
+                expired["epoch"],
+                expired["expires_at"],
+                expired["reset_reason"],
+                renewed["epoch"],
+                renewed["expires_at"],
+                renewed["acknowledged_cursor"],
+            )
+
+        assert _changefeed_expiry_worker(cluster) == owner, cluster.debug_logs()
+        previous = cluster.metadata_procs[owner]
+        previous.send_signal(signal.SIGSTOP)
+        try:
+            successor = wait_until(
+                lambda: _changefeed_expiry_worker(cluster),
+                timeout_s=20,
+                interval_s=0.1,
+                ready_when=lambda index: index is not None and index != owner,
+            )
+            assert successor is not None, cluster.debug_logs()
+            assert time.time() < renews["expires_at"] - 2
+            # An absolute expiry can resume after a lost reply, including
+            # when catalog renewal committed before the root lease advanced.
+            attempt = 0
+            while True:
+                remaining = renews["expires_at"] - time.time()
+                assert remaining > 0, cluster.debug_logs()
+                gateway = cluster.data_api_urls[attempt % len(cluster.data_api_urls)]
+                attempt += 1
+                try:
+                    response = client.post(
+                        gateway + feed_path + "/renew",
+                        json={"expires_at": renewed_until},
+                        timeout=min(5, remaining),
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    pass
+                else:
+                    if response.status_code == 200:
+                        assert response.json() == {"expires_at": renewed_until}, (
+                            response.text
+                        )
+                        break
+                    assert response.status_code in (408, 503, 504) or (
+                        response.status_code == 409
+                        and response.json().get("error") == "changefeed_retry_required"
+                    ), response.text
+                time.sleep(0.1)
+            observed = wait_until(
+                lambda: leases_at(successor),
+                timeout_s=40,
+                interval_s=0.2,
+            )
+            assert observed is not None, cluster.debug_logs()
+        finally:
+            if previous.poll() is None:
+                previous.send_signal(signal.SIGCONT)
+
+        caught_up = wait_until(lambda: leases_at(owner), timeout_s=30, interval_s=0.2)
+        assert caught_up == observed, cluster.debug_logs()
+        cluster.assert_processes_alive()
+
+        # Reopen just the former owner and its successor. Both must recover the
+        # lease decisions from their existing durable state.
+        for process in cluster.metadata_procs:
+            process.kill()
+        for process in cluster.metadata_procs:
+            process.wait(timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            restarts = [
+                executor.submit(
+                    cluster.restart_crashed_node, metadata=True, index=voter
+                )
+                for voter in (owner, successor)
+            ]
+            for restart in restarts:
+                restart.result()
+        for voter in (owner, successor):
+            state = wait_until(lambda: leases_at(voter), timeout_s=30, interval_s=0.2)
+            assert state == observed, cluster.debug_logs()
+
+        offline = next(
+            voter
+            for voter in range(len(cluster.metadata_procs))
+            if voter not in (owner, successor)
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            client,
+            table,
+            inserts={"after_handoff": {"count": 1}},
+            offline_metadata=offline,
+        )
+
+        def next_events():
+            page = _changefeed_call(
+                client,
+                "GET",
+                cluster.data_api_urls[1] + feed_path + "/events",
+                params={"after": renews["cursor"]},
+            )
+            return page.json()["events"]
+
+        events = wait_until(next_events, timeout_s=30, interval_s=0.2)
+        assert events is not None, cluster.debug_logs()
+        assert [event["operation"] for event in events] == ["insert"], events
+        assert events[0]["after"]["count"] == 1, events
+
+
+def _changefeed_state_reader(admin):
+    headers = {**internal_service_headers(), "X-Antfly-Routing-Remaining-Ms": "1000"}
+    response = requests.get(f"{admin}/metadata/v1/head", headers=headers, timeout=2)
+    response.raise_for_status()
+    head = response.json()
+    feed_request = {
+        "action": "read",
+        "metadata_group_id": head["metadata_group_id"],
+        "metadata_incarnation": head["metadata_incarnation"],
+    }
+
+    def read(feed_id):
+        # Inspect private state directly. A public request could itself drive expiry.
+        response = requests.post(
+            f"{admin}/internal/v1/catalog/changefeed-state-v1",
+            headers={
+                **internal_service_headers(),
+                "X-Antfly-Routing-Remaining-Ms": "1000",
+            },
+            json={**feed_request, "id": list(bytes.fromhex(feed_id))},
+            timeout=2,
+        )
+        if response.status_code in (408, 503, 504):
+            return {}
+        response.raise_for_status()
+        return json.loads(response.json()["state"])["state"]
+
+    return read
+
+
+@backups.both_replication_backends
+def test_distributed_changefeed_releases_history_pressure(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"history_pressure_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1, "indexes": {}}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _exercise_changefeed_pressure(
+            client,
+            cluster.data_api_urls[0],
+            table,
+            cluster.debug_logs,
+            _changefeed_state_reader(cluster.metadata_admin_urls[1]),
+        )
+
+
+def _cross_shard_feed(cluster, client):
+    table = f"completion_feed_{time.time_ns()}"
+    backups._create_cluster_table_when_admitted(
+        cluster, client, table, {"num_shards": 3}
+    )
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=90
+    )
+    assert topology, cluster.debug_logs()
+    table_id, groups = topology
+    if cluster.backend == "raft":
+        # Strong reads can succeed before the completion coordinator can
+        # resolve every Raft participant's leader from metadata.
+        for group in sorted(groups):
+            cluster.wait_for_group_leader(group)
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+    ranges = {
+        int(item["group_id"]): item
+        for item in snapshot["ranges"]
+        if int(item["table_id"]) == table_id
+    }
+    assert set(ranges) == groups
+    documents = {}
+    for ordinal, shard in enumerate(ranges.values()):
+        start = shard["start_key"]
+        end = shard.get("end_key")
+        key = start or "0"
+        assert key >= start and (not end or key < end), shard
+        documents[key] = {"participant": ordinal}
+    assert len(documents) == 3
+    created = _changefeed_call(
+        client,
+        "POST",
+        f"{cluster.data_api_urls[0]}/changefeeds",
+        headers={"Idempotency-Key": table},
+        json={"tables": [table], "include": "rows"},
+    ).json()
+    return table, documents, created
+
+
+def _completion_feed_page(client, url, cursor):
+    return _changefeed_call(
+        client,
+        "GET",
+        f"{url}/events",
+        params={"after": cursor, "limit": 10},
+    )
+
+
+def _next_completion_page(cluster, client, url, cursor):
+    reply = wait_until(
+        lambda: _completion_feed_page(client, url, cursor),
+        timeout_s=45,
+        ready_when=lambda reply: bool(reply.json()["events"]),
+    )
+    assert reply, cluster.debug_logs()
+    return reply
+
+
+def _assert_completion_transaction(
+    cluster, client, url, cursor, reply, documents, transaction_id
+):
+    seen = {}
+    for _ in range(len(documents)):
+        payload = reply.json()
+        transaction = payload["transaction"]
+        assert transaction["transaction_id"] == transaction_id
+        for event in payload["events"]:
+            assert event["kind"] == "document_committed"
+            assert event["transaction_id"] == transaction_id
+            key = event["key"]["value"]
+            assert key not in seen
+            seen[key] = event["after"]
+        cursor = reply.headers["Antfly-Changefeed-Cursor"]
+        _changefeed_call(client, "POST", f"{url}/ack", json={"cursor": cursor})
+        if transaction["complete"]:
+            break
+        reply = _next_completion_page(cluster, client, url, cursor)
+    else:
+        pytest.fail(cluster.debug_logs())
+    assert seen == documents
+    tail = _completion_feed_page(client, url, cursor)
+    assert tail.json()["events"] == [], tail.text
+
+
+@backups.both_replication_backends
+def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        table, documents, created = _cross_shard_feed(cluster, client)
+        origin = cluster.data_api_urls[0]
+        response = client.post(
+            f"{origin}/tables/{table}/batch",
+            json={"inserts": documents, "sync_level": "write"},
+            timeout=20,
+        )
+        assert response.ok, f"{response.text}\n{cluster.debug_logs()}"
+
+        cursor = created["cursor"]
+        suffix = f"/changefeeds/{created['id']}"
+        page = _next_completion_page(cluster, client, origin + suffix, cursor)
+        _restart_data_voters(cluster)
+
+        url = cluster.data_api_urls[1] + suffix
+        replay = _completion_feed_page(client, url, cursor)
+        assert replay.content == page.content
+        assert (
+            replay.headers["Antfly-Changefeed-Cursor"]
+            == page.headers["Antfly-Changefeed-Cursor"]
+        )
+        _assert_completion_transaction(
+            cluster,
+            client,
+            url,
+            cursor,
+            replay,
+            documents,
+            page.json()["transaction"]["transaction_id"],
+        )
+
+
+@pytest.mark.parametrize("owner_link_fault", ["completion_commit_reply"], indirect=True)
+@backups.both_replication_backends
+def test_changefeed_recovers_after_losing_durable_commit_reply(
+    distributed_feed_principal, owner_link_fault, three_by_three_backup_cluster
+):
+    cluster, fault = three_by_three_backup_cluster, owner_link_fault
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        table, documents, created = _cross_shard_feed(cluster, client)
+
+        # Route every completion phase through the proxy. Dropping the first
+        # successful COMMIT response interrupts the frontend before it starts
+        # resolving followers or publishing the certificate.
+        with (
+            cluster.additional_data_frontend() as (origin, frontend_log, frontend),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+
+            def routes_ready():
+                for key in documents:
+                    reply = client.get(
+                        f"{origin}/tables/{table}/documents/{quote(key, safe='')}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                    if reply.status_code in (503, 504):
+                        return False
+                    assert reply.status_code == 404, reply.text
+                return True
+
+            assert wait_until(routes_ready, timeout_s=30), (
+                f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
+            )
+
+            def submit_until_commit():
+                deadline = time.monotonic() + 40
+                response = None
+                while (remaining := deadline - time.monotonic()) > 0:
+                    response = requests.post(
+                        f"{origin}/tables/{table}/batch",
+                        headers={
+                            "X-Antfly-Trusted-Principal": distributed_feed_principal
+                        },
+                        json={"inserts": documents, "sync_level": "write"},
+                        timeout=remaining,
+                    )
+                    if fault.reply_dropped.is_set():
+                        return response
+                    # The routed table API can reject the write before
+                    # participant dispatch while the leader view converges.
+                    delay = (
+                        0.1
+                        if response.status_code == 503
+                        and response.text.strip() == "write unavailable"
+                        else backups._precommit_batch_retry_delay(response)
+                    )
+                    if delay is None or delay >= deadline - time.monotonic():
+                        break
+                    time.sleep(delay)
+                return response
+
+            fault.heal_with_lost_reply()
+            pending = executor.submit(submit_until_commit)
+            wait_until(
+                lambda: fault.reply_dropped.is_set() or pending.done(),
+                timeout_s=40,
+                interval_s=0.02,
+            )
+            if not fault.reply_dropped.is_set():
+                result = pending.result() if pending.done() else None
+                pytest.fail(
+                    f"commit reply not observed, public response: "
+                    f"{result.status_code if result is not None else None} "
+                    f"{result.text if result is not None else ''}\n"
+                    f"{fault.transaction_observations}\n"
+                    f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
+                )
+            coordinator, _ = fault.accepted_request
+            interrupted = [frontend, *cluster.data_procs]
+            for process in interrupted:
+                process.kill()
+            for process in interrupted:
+                process.wait(timeout=10)
+            try:
+                response = pending.result(timeout=25)
+                assert not response.ok, response.text
+            except requests.RequestException:
+                pass
+
+        # Leave the voter that accepted the COMMIT offline and reopen only
+        # the surviving majority. A retry of the original write could hide
+        # missing recovery, so the rest of the test only reads and acks.
+        survivors = [index for index in range(3) if index != coordinator]
+        for index in survivors:
+            cluster.restart_crashed_node(metadata=False, index=index)
+        url = f"{cluster.data_api_urls[survivors[0]]}/changefeeds/{created['id']}"
+        cursor = created["cursor"]
+        page = _next_completion_page(cluster, client, url, cursor)
+        _assert_completion_transaction(
+            cluster,
+            client,
+            url,
+            cursor,
+            page,
+            documents,
+            page.json()["transaction"]["transaction_id"],
+        )
+        assert cluster.data_procs[coordinator].poll() is not None

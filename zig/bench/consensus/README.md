@@ -72,7 +72,8 @@ responses encountered while the worker was suspended. Pass
 ### Production SQL reads
 
 From `zig/`, run the catalog recovery harness with `antfly-metadata` and
-`antfly-data` built in `zig-out/bin`.
+`antfly-data` built in `zig-out/bin`. Pass `--root` with an empty directory
+to retain both services' logs and replica files after the run.
 
 ```sh
 python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -102,6 +103,30 @@ python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --sql-session \
   --metadata-backend quepaxa --data-backend quepaxa
 ```
+
+On December 11, 2026, both stacks passed `--sql-ddl` and `--sql-session`
+with stripped Debug builds. The SQL session case previously failed on both
+stacks after the metadata restart. The HTTP server now translates API routing
+deadlines into the provider's clock and uses the runtime callback ABI for the
+hosted routing snapshots.
+
+Raft also passed `--sql-database-prepared-lost-reply`. QuePaxa passed
+`--sql-database-prepared-commit` and
+`--sql-database-prepared-rollback-lost-reply`. QuePaxa passed three of four
+lost-commit-reply trials with the final stripped binaries. In the failed
+trial, background recovery resolved the committed participants and the
+restarted cluster returned the committed rows. A subsequent SELECT on a
+fresh connection returned SQLSTATE `40003`, before the final database
+retirement checks. The data server logged `RaftBatchWriteOutcomeUnknown`.
+
+Eight further trials with phase logging all passed. The injected outage
+still produced `QuorumUnavailable` during conditional proposals. The shard
+HTTP suite now drops both remote vote replies after the voters have recorded
+them and verifies that QuePaxa retransmits the original proposal at the same
+slot, preserving each voter's priority. With bounded retransmission in the
+data executable, four more lost-commit-reply trials passed, as did the
+lost-rollback-reply control and the session test on each engine. The
+earlier fresh-connection failure did not recur in either campaign.
 
 Use `--sql-drop` with matching metadata and data engines to retire a populated
 SQL table with no foreign-key parents. Every catalog reader must report the
@@ -188,6 +213,9 @@ upgrades that voter, and then admits the same reservation.
 Run the hidden restore voter scenario with the production metadata and data
 binaries to check that the target stays out of public routing and that two
 restarted data voters recover the receipt after the proposer is stopped.
+Pass `--restore-voter-count 5` to commit with three of five data voters and
+recover the same receipt on a cold majority that shares one voter with the
+original majority.
 
 ```sh
 python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -247,6 +275,215 @@ also counts applied log slots during the timed interval. In either engine, the
 fixture stops all three data voters and reopens the two that did not originate
 the writes. The cold majority must recover every counter at its final
 acknowledged value before the harness deletes the keys.
+
+#### Indexed document lifecycles
+
+Add `--mixed-row-lifecycle` to the full-stack mixed workload. Each client
+increments its counter, inserts a separate document, and deletes that
+document. A different voter checks the result of each mutation through a
+strong point read. Before cleanup, both cold survivors must recover the
+counter, report the deleted document absent, and return no full-text
+postings for the deleted documents.
+
+On December 11, 2026, two interleaved pairs at each concurrency used the
+same stripped arm64 macOS Debug executables on a shared workstation.
+Both stacks ran with `--mixed-rows CLIENTS 12 --mixed-default-full-text
+--mixed-row-lifecycle --mixed-write-admission-limit 32 --mixed-read-voters 2
+--mixed-read-concurrency HALF_CLIENTS`. Each cycle measures three mutations
+and three strong reads. All eight runs passed cold recovery.
+[Per-trial results and executable digests](results/hosted-stack-row-lifecycle-2026-12-11-macos-arm64.jsonl)
+
+| Clients | Stack | Ops/s | Insert p99 | Update p99 | Delete p99 | First cold read |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | Raft | 246 | 226 ms | 200 ms | 158 ms | 3.66 s |
+| 16 | QuePaxa | 282 | 136 ms | 182 ms | 111 ms | 1.67 s |
+| 32 | Raft | 272 | 396 ms | 330 ms | 252 ms | 3.05 s |
+| 32 | QuePaxa | 393 | 202 ms | 168 ms | 187 ms | 2.12 s |
+
+The table shows medians of individual trial summaries. The median paired
+QuePaxa throughput gain was 15% at 16 clients and 44% at 32. The same
+results file includes three update/read pairs per concurrency with 25
+cycles per client and the lifecycle flag omitted. All 12 update/read
+trials passed. QuePaxa's paired throughput gains were 12% and 29%.
+At 32 clients its median update p99 was 414 ms versus 360 ms for Raft.
+
+#### Catalog writes during indexed updates
+
+Add `--mixed-catalog-creates 32` to schedule 32 public SQL
+`CREATE SEQUENCE` operations from one client alongside the indexed data
+workload. All clients start at the same barrier. The data throughput clock
+stops when the data clients finish. The catalog report includes DDL latency,
+admission and dispatch retries, and how many statements started and committed
+during that data interval. The admission retry count includes a separate
+count of replies that explicitly confirmed the statement was unapplied. If the catalog returns an uncertain receipt, the
+client observes its original recovery token through a second data voter.
+The lookup has its own 25-second budget and contributes to DDL latency.
+After both workloads finish, the harness checks that a committed receipt
+resolves and that a fresh nonce for the same statement remains unknown.
+After the cold data check, it stops all metadata voters, reopens two and
+checks each sequence's catalog identity on the cold majority.
+
+At 16 data clients, two interleaved pairs per condition ran 25 indexed
+update and strong-read cycles per client, with the writer admission limit set
+to 32 and up to eight concurrent reads per reader across two voters. The
+loaded runs added eight catalog creates, all of which committed during the
+timed data interval. All eight trials passed cold recovery. The table shows
+medians of per-trial measurements from stripped macOS arm64 Debug builds.
+
+| Stack | Catalog creates | Data ops/s | Update p99 | Strong read p99 | DDL p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | 0 | 364 | 93 ms | 93 ms | — |
+| Raft | 8 | 326 | 118 ms | 98 ms | 62 ms |
+| QuePaxa | 0 | 439 | 90 ms | 92 ms | — |
+| QuePaxa | 8 | 438 | 119 ms | 81 ms | 57 ms |
+
+At 32 clients with 32 catalog creates, the initial runs exposed request
+concurrency failures. Raft completed one of two control runs and neither
+loaded run. QuePaxa completed both controls and one of two loaded runs.
+The failed Raft batches reported `ConcurrencyUnavailable` during catalog
+refresh before proposal. The failed QuePaxa DDL returned an internal SQL
+error.
+
+The next runs mapped request concurrency failures before batch proposal and
+before sequence mutation to retryable admission errors. Three of four trials
+then timed out observing an uncertain DDL receipt on the writer. After moving
+receipt observation to a second voter, both QuePaxa runs passed at 338 and
+354 data ops/s. Each run confirmed all 32 creates during the data workload and
+verified them after cold recovery. Both Raft runs exhausted the lookup budget
+for an uncertain receipt.
+
+A diagnostic Raft run reproduced the failure and traced it to local
+concurrency saturation during metadata authority discovery, before the
+sequence mutation was sent. The client now receives a retryable SQL
+`55P03` for that definite non-admission. Errors after possible delivery
+still preserve the original recovery token.
+
+In two interleaved rerun pairs, QuePaxa completed both trials at 451.68 and
+452.20 data ops/s. One QuePaxa trial retried a `55P03` response and finished
+every catalog write. Raft completed the first trial at 326.10 data ops/s.
+All three passing trials confirmed 32 catalog creates during the timed data
+workload and verified them after a cold metadata restart. The second Raft
+trial still encountered an uncertain receipt, and all nine lookup attempts
+were unavailable. Only the first pair yielded a matched throughput comparison.
+
+The next build preserves the distinction between a successful lookup with
+no retained outcome and an unavailable lookup. In the 16-client probe,
+the previous Raft binaries resolved the committed receipt but timed out
+on the unsubmitted nonce. The rebuilt metadata server returned an unknown
+outcome for that nonce with both the previous and rebuilt data servers.
+Catalog forwarding also preserves the HTTP server's explicit dispatch
+rejection while keeping ambiguous transport failures eligible for observation.
+
+All four subsequent 32-client runs passed, including the exact receipt
+checks and cold recovery of all 32 creates per trial. Across the two
+interleaved pairs, median data throughput was 168 ops/s for Raft and
+263 ops/s for QuePaxa. The median per-trial p99s for update, strong read,
+and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
+and 657 ms on QuePaxa.
+[Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
+
+#### Indexed inserts during a data writer crash
+
+Run the same public API workload against either full stack by setting
+`engine` to `raft` or `quepaxa`. Build both server roles with `-Dstrip=true`
+and run from `zig/`.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" \
+  --mixed-rows 16 16 --mixed-default-full-text --mixed-voter-crash \
+  --root ".zig-cache/hosted-writer-crash-$engine"
+```
+
+Each client inserts a fresh indexed document through the public batch route
+with `sync_level=write` and follows it with a `read_index` point lookup from a
+surviving voter. After half the writes are acknowledged, the fixture kills the
+initial Raft leader or QuePaxa writer and redirects new requests across both
+surviving gateways. It measures the time from the kill to the first acknowledgement
+for a write dispatched after the kill. The acknowledgement gap starts at the last
+acknowledgement before the kill. It leaves writes with ambiguous outcomes
+unreplayed. After a cold restart, strong reads through both surviving gateways
+must agree on which documents exist and return the expected contents for every
+acknowledged insert.
+
+Four interleaved pairs on December 12, 2026 used the same stripped arm64 macOS
+Debug executables on a shared workstation. Each trial issued 256 inserts and
+256 strong reads. The table reports medians of trial measurements, including
+the p99 measured within each trial. Throughput counts acknowledged writes over
+the entire timed run, including the fault and strong reads.
+[Per-trial results and executable digests](results/hosted-stack-writer-crash-2026-12-12-macos-arm64.jsonl)
+
+| Stack | Acknowledged writes/s | First new acknowledgement | Acknowledgement gap | Acknowledged write p99 | Strong read p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | 40.50 | 3.807 s | 3.807 s | 753 ms | 3.879 s |
+| QuePaxa | 163.07 | 40.2 ms | 40.4 ms | 143 ms | 85.5 ms |
+
+The cold majorities recovered all 1,993 acknowledged writes. They also found
+nine of the 55 writes with unresolved outcomes. Both cold gateways agreed
+on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
+Raft and 29.0 to 51.6 ms for QuePaxa.
+
+#### A full disk on a QuePaxa data voter
+
+On macOS, run this scenario with both production server roles built with
+`-Dstrip=true`. The fixture creates a private 256 MiB APFS disk image for
+data voter 100 and ejects it on exit. Server logs stay in the worktree
+outside the image. Use a fresh root for each run.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend quepaxa --data-backend quepaxa --quepaxa-wal-disk-full \
+  --root .zig-cache/hosted-wal-disk-full
+```
+
+The fixture stops one healthy voter, fills the image, and checks that the
+mounted voter reports `NoSpaceLeft` in a consensus WAL append. With only
+one writable voter, public writes and strong reads through both gateways
+must report unavailability or an uncertain write outcome. The fixture
+restarts the other healthy voter and retries the same identified mutation.
+It checks the payload and the single increment on the healthy pair, frees
+space, and cold-restarts a majority that includes the formerly full voter.
+That majority must preserve the receipt and commit a fresh update whose
+result is visible through point reads, scans, and queries.
+
+Two runs on macOS 27.0.1 logged `NoSpaceLeft` while appending to the
+consensus WAL. During loss of a writable majority, both gateways returned
+HTTP 503 for strong reads. The healthy gateway reported HTTP 409 for the
+submitted write with an uncertain outcome. The full voter returned HTTP
+503 for its own write request, which failed before admission. Both cold
+majorities recovered the exact identified receipt and row contents. A
+fresh update succeeded with the formerly full voter in the majority.
+
+#### A full disk on a QuePaxa metadata voter
+
+On macOS, use the production metadata binary built with `-Dstrip=true`. The
+fixture mounts the same isolated APFS image for metadata voter 2 and keeps
+its logs outside the image.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --metadata-backend quepaxa --quepaxa-catalog-disk-full \
+  --root .zig-cache/hosted-catalog-disk-full
+```
+
+The fixture prepares a catalog table creation with a large description,
+stops the third voter, and leaves enough space on voter 2 for small
+background operations. It requires real `NoSpaceLeft` from the consensus
+WAL while voter 1 submits the prepared mutation. The submitting voter must
+report the outcome as unknown. After the failed append fences voter 2,
+both voters reject linearizable snapshots, and the fenced voter reports
+that its own later submission was rejected before proposal.
+
+After recovering the healthy pair, the fixture observes and retries the
+exact prepared command. It frees disk space and cold-restarts a majority
+that includes the formerly full voter. Both voters return the original
+receipt and exact catalog table contents. That majority then commits a
+fresh table creation. Both runs on macOS 27.0.1 completed this sequence
+with the same stripped metadata binary.
+
+#### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and
 400 strong reads per stack with 16 clients and the built-in full-text index.
@@ -565,8 +802,8 @@ zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe -- --trials 6 --v
 Run the hosted replacement scenario from `zig/` with both server binaries.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata
-zig build runtime-artifact -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
   python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --quepaxa-data --voter-replacement
@@ -580,6 +817,38 @@ configuration. It then stops the original donor and starts the unstaged voter.
 The two remaining voters must catch up and form a quorum for a new write.
 The scenario parks the newly admitted voter's WAL and checks that the same
 bootstrap path cannot recreate it or restore quorum.
+
+Use `--five-voter-replacement` to qualify a live five-voter drain with the same
+stripped binaries. The catalog worker reserves and activates the successor.
+The fixture checks the retired voter's work authority and the sealed archive,
+then reopens a metadata majority and a data majority that includes the spare.
+The data majority must recover the exact original receipt, reject a changed
+payload under the same key, and serve a fresh write.
+Use `--five-voter-outage-replacement` to trigger the same handoff by killing
+the old data process and waiting for automatic failure detection.
+
+Pass `--replacement-previous-metadata-binary` and
+`--replacement-previous-data-binary` with `--five-voter-replacement` to test a
+rolling upgrade from a build that hosts five voters. The test leaves one
+catalog voter on the previous binary and checks that reservation is refused.
+It then upgrades that voter and checks that the data seal waits for an
+upgraded majority of retained voters. Writes acknowledged during both checks
+must survive activation and cold recovery. Use stripped binaries for both
+versions.
+
+Use `--compacted-voter-replacement` to stage a fresh voter from an
+authenticated application snapshot with compacted history. The fixture checks
+the snapshot checkpoint and WAL format before activation.
+
+Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
+compacted successor online. The fresh voter must recover the original
+identified write, apply later decisions, and form a cold quorum with that
+successor after both restart.
+
+Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
+The retiring voter must publish the sealed archive and durable application
+snapshot before reclaiming its WAL. The next quorum must recover the original
+receipt and commit a new write after restart.
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through
@@ -600,12 +869,26 @@ endpoints with the former owner still offline. The test then verifies
 the original receipt and a fresh write on a cold data quorum.
 
 Use `--automatic-voter-replacement` to start metadata with
-`"repair_placements": true`. The fixture stops a data voter and records
-its drain using the shared node shutdown endpoint. The metadata work
-owner selects and reserves a successor at the catalog cut used for
-planning, then completes the cutover. The fixture sends no reserve,
-seal, stage, or activate requests and verifies the original receipt
-and a fresh write on a cold data quorum.
+`"repair_placements": true`. The fixture requests a drain through the
+shared node shutdown endpoint while the voter is serving. Four public
+clients send identified increments and read the resulting counters
+strongly from another voter during the drain. Each client must complete an
+update and strong read after activation. The fixture checks that the old
+placement cannot claim work, finalizes removal only after the drain is
+complete, and verifies the exact counter totals on both cold survivors.
+
+Use `--cross-shard-voter-replacement` to exercise the same drain on two
+shards. Each public transaction reads versions from both tables and writes a
+unique pair of documents. The fixture requires committed requests during
+the drain and a committed request after both shards activate their new
+rosters. It reconciles ambiguous responses through strong reads on both
+cold survivors and checks that every pair is either fully present or
+fully absent.
+
+Three runs with stripped production binaries on December 11, 2026 verified
+183 acknowledged commits and three explicit aborts across both shards. The
+cold survivors agreed on both rows for each of the 84 requests whose outcome
+was unconfirmed in the client response.
 
 Use `--outage-voter-replacement` to exercise
 `"repair_failed_stores": true`. The fixture kills a voter without

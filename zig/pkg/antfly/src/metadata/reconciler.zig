@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const group_ids = @import("antfly_local_sources").common_group_ids;
+const initial_placement = @import("initial_placement.zig");
 const placement_planner = @import("placement_planner.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const table_manager = @import("table_manager.zig");
@@ -1727,7 +1728,7 @@ const StoreEvidenceIndex = struct {
 
     const PlacementTopology = struct {
         member_count: usize = 0,
-        quepaxa_nodes: [3]u64 = @splat(0),
+        quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
         voter_count: usize = 0,
         voter_set_fingerprint: table_manager.VoterSetFingerprint = @as([table_manager.voter_set_fingerprint_len]u8, @splat(0)),
         initialized: bool = false,
@@ -1915,10 +1916,10 @@ const StoreEvidenceIndex = struct {
 
     fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
         const topology = self.placement_topology_by_group.get(group_id) orelse return false;
-        const nodes = topology.quepaxa_nodes;
-        if (topology.ambiguous or topology.member_count != nodes.len or topology.voter_count != nodes.len)
-            return false;
-        const fingerprint = table_manager.voterSetFingerprint(&nodes, null);
+        if (topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
+            topology.voter_count != topology.member_count) return false;
+        const nodes = topology.quepaxa_nodes[0..topology.member_count];
+        const fingerprint = table_manager.voterSetFingerprint(nodes, null);
         if (!std.mem.eql(u8, &fingerprint, &topology.voter_set_fingerprint)) return false;
         for (nodes) |node_id| {
             if (node_id == 0) return false;
@@ -3947,7 +3948,7 @@ fn tableRecordsEqual(a: table_manager.TableRecord, b: table_manager.TableRecord)
 
 /// One immutable readiness view per reconciliation round. Each placement and
 /// acknowledgement is visited once, independent of the number of migrations.
-const SchemaMigrationReadiness = struct {
+pub const SchemaMigrationReadiness = struct {
     arena: std.heap.ArenaAllocator,
     tables: std.AutoHashMapUnmanaged(u64, State) = .empty,
     const State = struct {
@@ -3961,7 +3962,12 @@ const SchemaMigrationReadiness = struct {
     pub fn deinit(self: *SchemaMigrationReadiness) void {
         self.arena.deinit();
     }
-    fn init(alloc: std.mem.Allocator, current: CurrentMetadataState, desired_tables: []const table_manager.TableRecord) !SchemaMigrationReadiness {
+    pub fn ready(self: *const SchemaMigrationReadiness, table_id: u64) bool {
+        const state = self.tables.get(table_id) orelse return false;
+        return state.ready();
+    }
+
+    pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState, desired_tables: []const table_manager.TableRecord) !SchemaMigrationReadiness {
         var result: SchemaMigrationReadiness = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
         errdefer result.deinit();
         const a = result.arena.allocator();
@@ -3996,8 +4002,7 @@ fn maybeFinalizeSchemaMigration(
 ) !void {
     if (desired.read_schema_json.len == 0) return;
 
-    const state = readiness.tables.get(desired.table_id) orelse return;
-    if (!state.ready()) return;
+    if (!readiness.ready(desired.table_id)) return;
     try @import("schema_migration_finalization.zig").apply(alloc, desired);
 }
 
@@ -6996,10 +7001,18 @@ test "metadata reconciler plans an automatic split from fresh group status" {
 }
 
 test "metadata reconciler requires fresh matching QuePaxa voters for automatic splits" {
+    try checkQuePaxaSplitPlacementEvidence(3);
+    try checkQuePaxaSplitPlacementEvidence(5);
+}
+
+fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
     const a = std.testing.allocator;
     const tables = [_]table_manager.TableRecord{.{ .table_id = 40, .name = "docs" }};
     const ranges = [_]table_manager.RangeRecord{.{ .group_id = 4001, .table_id = 40, .start_key = "doc:a", .end_key = "doc:z" }};
-    const nodes = [_]u64{ 1, 2, 3 };
+    var nodes: [count]u64 = undefined;
+    for (&nodes, 1..) |*node, i| node.* = i;
+    var wrong_roster = nodes;
+    wrong_roster[count - 1] = count + 1;
     const now_ms = platform_clock.Clock.real().nowRealtimeMs();
     var placements: [nodes.len]raft_reconciler.PlacementIntent = undefined;
     var reports: [nodes.len]table_manager.GroupStatusReport = undefined;
@@ -7025,11 +7038,11 @@ test "metadata reconciler requires fresh matching QuePaxa voters for automatic s
         store.* = .{ .store_id = node, .node_id = node, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[index..][0..1] };
     }
 
-    const original_report = reports[0];
+    const original_report = reports[count - 1];
     var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
     const Case = enum { stale, wrong_roster, original, replacement, unversioned };
     for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned }) |case| {
-        reports[0] = original_report;
+        reports[count - 1] = original_report;
         for (&placements, 0..) |*intent, index| {
             intent.record.metadata_version = switch (case) {
                 // Placement versions are per node and can differ within a roster.
@@ -7039,8 +7052,8 @@ test "metadata reconciler requires fresh matching QuePaxa voters for automatic s
             };
         }
         switch (case) {
-            .stale => reports[0].updated_at_millis = now_ms -| 120_000,
-            .wrong_roster => reports[0].voter_set_fingerprint = table_manager.voterSetFingerprint(&.{ 1, 2, 4 }, null),
+            .stale => reports[count - 1].updated_at_millis = now_ms -| 120_000,
+            .wrong_roster => reports[count - 1].voter_set_fingerprint = table_manager.voterSetFingerprint(&wrong_roster, null),
             .original, .replacement, .unversioned => {},
         }
         var manager = table_manager.TableManager.init(a);

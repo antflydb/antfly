@@ -1349,7 +1349,10 @@ pub fn runFromIterator(
         defer alloc.free(raw);
         const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
-        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
+        if (profile.value.group != group_ids.main_metadata_group_id or
+            (profile.value.five_voter_shards and
+                (!profile.value.initial_placement or profile.value.initial_placement_backend != .quepaxa)))
+            return error.InvalidConfiguration;
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
         const cfg = if (loaded_config) |*loaded| loaded else null;
         const node = cli.local_node_id orelse 1;
@@ -1363,24 +1366,30 @@ pub fn runFromIterator(
             .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
         });
         defer catalog_io.deinit();
-        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
-        defer host.deinit();
-        host.voter.catalog.allow_online_merge_admissions = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa;
-        const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
-        const restore = try Restore.open(alloc, &host.voter.catalog, resolved.replica_root_dir, api_cfg);
-        defer restore.close();
-        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
-            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
-            .verification_secret = internal_service_verification_secret,
-            .setting_authority_secret = setting_authority_secret,
-            .setting_authority_issuer = setting_authority_issuer,
-            .restore = restore.port(),
-        });
-        defer server.deinit(supervisor.deadline());
-        const admin_uri = try server.baseUri(alloc);
-        defer alloc.free(admin_uri);
-        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals, shardAllocationReconcilerConfig(cfg));
+        const catalog_options: CatalogOptions = .{
+            .profile = profile.value,
+            .node = node,
+            .peers = peers,
+            .root = resolved.replica_root_dir,
+            .key = key,
+            .storage_context = storageKernelContextHandle(storage_kernel_context),
+            .peer = peer,
+            .admin = admin,
+            .api = api_cfg,
+            .credentials = .{
+                .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
+                .verification_secret = internal_service_verification_secret,
+                .setting_authority_secret = setting_authority_secret,
+                .setting_authority_issuer = setting_authority_issuer,
+            },
+            .allow_online_merge = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa,
+            .allocation = shardAllocationReconcilerConfig(cfg),
+        };
+        return switch (peers.len) {
+            3 => mountCatalog(3, alloc, catalog_io.io(), &supervisor, &termination_signals, catalog_options),
+            5 => mountCatalog(5, alloc, catalog_io.io(), &supervisor, &termination_signals, catalog_options),
+            else => error.InvalidConfiguration,
+        };
     }
 
     var server = try Server.init(alloc, .{
@@ -1412,11 +1421,6 @@ pub fn runFromIterator(
     }
     try server.start();
     try server.bootstrapCluster(metadata_group_id, local_node_id, cluster_peers);
-    const synced_extension_packages = try server.server.svc.syncExtensionPackageStore(setup_io.io(), resolved.extension_package_store_dir);
-    if (synced_extension_packages > 0) {
-        std.log.info("metadata synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, synced_extension_packages });
-    }
-
     const base_uri = try server.baseUri(alloc);
     defer alloc.free(base_uri);
     std.debug.print("metadata raft api listening on {s}\n", .{base_uri});
@@ -1469,6 +1473,8 @@ pub fn runFromIterator(
     const preferred_bootstrap_campaigner = metadataClusterPreferredCampaigner(cluster_peers, local_node_id);
     const bootstrap_campaign_retry_interval_ns = metadataBootstrapCampaignRetryIntervalNs(cli.raft_tick_ms);
     var last_bootstrap_campaign_retry_ns = platform_time.monotonicNs();
+    var package_store_term: ?u64 = null;
+    var package_store_retry_at_ns: u64 = 0;
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
         const agent_failure = activation.failure.load(.acquire);
@@ -1484,6 +1490,23 @@ pub fn runFromIterator(
                 if (server.campaignMetadataGroupIfBootstrapLeaderless(metadata_group_id, local_node_id) catch |err| return supervisor.fail("metadata", "bootstrap-campaign", err)) {
                     std.log.warn("metadata bootstrap campaign retry node_id={}", .{local_node_id});
                     last_bootstrap_campaign_retry_ns = now_ns;
+                }
+            }
+        }
+        const now_ns = platform_time.monotonicNs();
+        if (now_ns >= package_store_retry_at_ns) {
+            if (server.server.svc.localMetadataLeadershipTerm()) |term| {
+                if (package_store_term != term) {
+                    // Package publication requires a live majority and a running
+                    // progress driver, including on first bootstrap.
+                    if (server.server.svc.syncExtensionPackageStore(setup_io.io(), resolved.extension_package_store_dir)) |count| {
+                        package_store_term = term;
+                        if (count != 0) std.log.info("metadata synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, count });
+                    } else |err| {
+                        if (!isExpectedControlRoundError(err)) return supervisor.fail("metadata", "extension-package-store", err);
+                        package_store_retry_at_ns = now_ns +| std.time.ns_per_s;
+                        std.log.warn("metadata extension package store deferred err={s}", .{@errorName(err)});
+                    }
                 }
             }
         }
@@ -1532,13 +1555,49 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
     return key;
 }
 
-fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+const CatalogOptions = struct {
+    profile: catalog_voter.Profile,
+    node: u64,
+    peers: []const MetadataClusterPeer,
+    root: []const u8,
+    key: [32]u8,
+    storage_context: ?*anyopaque,
+    peer: ListenerConfig,
+    admin: ListenerConfig,
+    api: antfly.public_api.http_server.ApiHttpServerConfig,
+    credentials: catalog_runtime.ServiceAuth,
+    allow_online_merge: bool,
+    allocation: antfly.metadata.reconciler.Reconciler.Config,
+};
+
+fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions) !void {
+    const Runtime = catalog_runtime.Server(voters);
+    const host = try Runtime.Host.open(alloc, io, options.profile, options.node, options.peers, options.root, options.key, options.storage_context);
+    defer host.deinit();
+    host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
+    host.voter.catalog.allow_five_voter_shards = options.profile.five_voter_shards;
+    const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
+    const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
+    defer restore.close();
+    var credentials = options.credentials;
+    credentials.restore = restore.port();
+    const server = try Runtime.start(alloc, io, host, .{ .host = options.peer.bind_host, .port = options.peer.bind_port }, .{ .host = options.admin.bind_host, .port = options.admin.bind_port }, credentials);
+    defer server.deinit(supervisor.deadline());
+    const admin_uri = try server.baseUri(alloc);
+    defer alloc.free(admin_uri);
+    std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
+    return runCatalog(server, io, supervisor, signals, options.allocation, options.api.extension_package_store_dir orelse unreachable);
+}
+
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config, package_store_path: []const u8) !void {
+    const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
     var prefer_relation_gc = false;
     var placement_cursor: ?u64 = null;
     var placement_at_ms: u64 = 0;
     var last_schema_error: ?anyerror = null;
+    var last_catalog_storage_error: ?anyerror = null;
     var scope_retirement_at_ns: u64 = 0;
     var last_scope_retirement_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
@@ -1546,19 +1605,20 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
-            server.activate() catch |err| switch (err) {
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending => {
+            server.activateWithExtensionPackages(io, package_store_path) catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending, error.MetadataSnapshotUnavailable, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.NotLeader => {
                     try std.Io.sleep(io, .fromSeconds(1), .awake);
                     continue;
                 },
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
-            try workers.concurrent(io, catalog_runtime.Server.runWorkOwnership, .{ server, io });
+            try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
+            try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
-                try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
+                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {
-                try workers.concurrent(io, catalog_runtime.Server.runSplitReconciliation, .{ server, io, allocation });
-                try workers.concurrent(io, catalog_runtime.Server.runOnlineMergeReconciliation, .{ server, io });
+                try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, allocation });
+                try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
             }
             try supervisor.publishReady();
             active = true;
@@ -1588,7 +1648,20 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
         }
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
-            const result = server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns) catch |err| switch (err) {
+            const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns)) |result| ready: {
+                last_catalog_storage_error = null;
+                break :ready result;
+            } else |err| switch (err) {
+                // The local WAL/apply fence remains authoritative. Keep the
+                // listeners available to report loss of catalog authority.
+                error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => deferred: {
+                    if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
+                        std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
+                        last_catalog_storage_error = err;
+                    }
+                    relation_at_ns = now_ns +| std.time.ns_per_s;
+                    break :deferred .working;
+                },
                 error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => .working,
                 else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
             };
@@ -1601,7 +1674,7 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
                 // A hidden placement requires every metadata voter to advertise
                 // the decoder. A missing voter delays placement without taking
                 // the serving quorum down.
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable => null,
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable, error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => null,
                 else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
             };
         }

@@ -9886,10 +9886,13 @@ pub const DB = struct {
     /// marker commit atomically on every replica. Receipt publication is a
     /// separate owner-local completion after old leases drain; no metadata ACK
     /// is available until that completion is durable.
-    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !row_policy_bundle_mod.Receipt {
+    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
         var key_buf: [128]u8 = undefined;
         const key = try expected.key(&key_buf);
-        const bytes = self.core.store.get(self.alloc, key) catch return error.InvalidRowPolicyReceipt;
+        const bytes = self.core.store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const stored = try row_policy_bundle_mod.Receipt.decode(bytes);
         var publication = expected;
@@ -9899,18 +9902,22 @@ pub const DB = struct {
         return stored;
     }
 
-    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
-        const receipt = self.readRowPolicyReceiptLocked(expected) catch |err| switch (err) {
-            error.InvalidRowPolicyReceipt => null,
-            else => return err,
-        };
-        if (receipt) |stored| return stored;
-        const pending = (try self.pendingRowPolicyReceipt()) orelse return error.InvalidRowPolicyReceipt;
-        var publication = expected;
-        publication.applied_term = pending.applied_term;
-        publication.applied_index = pending.applied_index;
-        if (pending.applied_index < expected.applied_index or !std.meta.eql(pending, publication)) return error.RowPolicyCatalogChanged;
-        return null;
+    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt, applied_through: u64) !?row_policy_bundle_mod.Receipt {
+        if (try self.readRowPolicyReceiptLocked(expected)) |stored| return stored;
+        if (try self.pendingRowPolicyReceipt()) |pending| {
+            if (pending.generation == expected.generation and pending.phase == expected.phase) {
+                var publication = expected;
+                publication.applied_term = pending.applied_term;
+                publication.applied_index = pending.applied_index;
+                if (pending.applied_index < expected.applied_index or !std.meta.eql(pending, publication)) return error.RowPolicyCatalogChanged;
+                return null;
+            }
+        }
+        // A later phase can replace a follower's pending intent before it
+        // ever produces an ACK. Its durable apply watermark still covers the
+        // older command. Only an exact receipt above can acknowledge it.
+        if (applied_through > expected.applied_index) return null;
+        return error.InvalidRowPolicyReceipt;
     }
 
     pub const pendingRowPolicyReceipt = local_mutation.pendingRowPolicyReceipt;
@@ -10116,14 +10123,15 @@ pub const DB = struct {
             .descriptor_digest = request.expected_descriptor_digest,
         };
         diagnostic_stage = "ordered_receipt";
-        const already_applied = checked: {
+        const replayed_through = checked: {
             lockApply(self);
             defer self.core.unlockApply();
-            break :checked (try orderedApplyDisposition(try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control), identity)) == .already_applied;
+            const marker = try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control);
+            break :checked if (try orderedApplyDisposition(marker, identity) == .already_applied) marker.?.index else null;
         };
-        if (already_applied) {
+        if (replayed_through) |index| {
             lockApply(self);
-            const already = self.readRowPolicyApplyResultLocked(expected_receipt) catch |err| {
+            const already = self.readRowPolicyApplyResultLocked(expected_receipt, index) catch |err| {
                 self.core.unlockApply();
                 return err;
             };
@@ -10136,11 +10144,9 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
-        if (switch (try orderedApplyDisposition(try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control), identity)) {
-            .already_applied => true,
-            .apply => false,
-        }) {
-            const already = try self.readRowPolicyApplyResultLocked(expected_receipt);
+        const applied_position = try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control);
+        if (try orderedApplyDisposition(applied_position, identity) == .already_applied) {
+            const already = try self.readRowPolicyApplyResultLocked(expected_receipt, applied_position.?.index);
             self.core.unlockApply();
             apply_held = false;
             if (replication_lsn) |lsn| try self.recordReplicationApplied(lsn);

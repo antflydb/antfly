@@ -8117,7 +8117,7 @@ pub fn storageOwnerSourceArtifactJson(owner: ?*anyopaque, request: *const kernel
     if (scope.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
     const control: backups_api.BackupOperationControl = .{ .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else std.math.maxInt(u64), .cancellation = ownerQueryCancellation(request) };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const response = transfer.executeJson(&handle.db, handle.alloc, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
+    const response = transfer.executeJson(&handle.db, std.heap.c_allocator, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
     out.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
 }
@@ -8136,7 +8136,7 @@ pub fn storageOwnerSourcePinPublicationJson(owner: ?*anyopaque, request: *const 
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
     const certificate = handle.db.prepareOnlineSourcePublication(parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const response = std.json.Stringify.valueAlloc(handle.alloc, certificate, .{}) catch |err| return storageOwnerStatusFromError(err);
+    const response = std.json.Stringify.valueAlloc(std.heap.c_allocator, certificate, .{}) catch |err| return storageOwnerStatusFromError(err);
     out.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
 }

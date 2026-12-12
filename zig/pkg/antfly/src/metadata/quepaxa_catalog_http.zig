@@ -24,6 +24,7 @@ const topology = @import("table_topology_mutations.zig");
 const topology_protocol = @import("topology_protocol.zig");
 const topology_projection = @import("table_topology_projection.zig");
 const Catalog = @import("quepaxa_catalog.zig");
+const initial_placement = @import("initial_placement.zig");
 const restore_staging = @import("restore_staging.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const tables = @import("../api/tables.zig");
@@ -35,6 +36,9 @@ const report_baseline = @import("store_report_baseline.zig");
 const report_update = @import("store_report_update.zig");
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
+const changefeed_metadata = @import("../api/changefeed_metadata.zig");
+const changefeed_control = @import("changefeed_control.zig");
+const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
@@ -104,11 +108,26 @@ fn AdapterFor(comptime Group: type) type {
             return runRequest(void, self, request, quorum, .{self});
         }
 
-        fn quorum(self: *Group) !void {
-            _ = self.readBarrier() catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                else => return err,
+        fn readAvailabilityError(err: anyerror) anyerror {
+            return switch (err) {
+                error.QuorumUnavailable,
+                error.ReadSlotUnavailable,
+                error.PayloadUnavailable,
+                error.ProposalBudgetExhausted,
+                error.ReadApplyBudgetExhausted,
+                error.ConfigurationSealed,
+                error.CatalogGenerationChanged,
+                error.CatalogPublicationProofPending,
+                error.RecoveryRequired,
+                error.ApplicationRecoveryRequired,
+                error.NoSpaceLeft,
+                => error.MetadataSnapshotUnavailable,
+                else => err,
             };
+        }
+
+        fn quorum(self: *Group) !void {
+            _ = self.readBarrier() catch |err| return readAvailabilityError(err);
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -259,6 +278,13 @@ fn AdapterFor(comptime Group: type) type {
             drop_table_id: ?u64 = null,
             restore_control: bool = false,
             restore_worker: ?WorkToken = null,
+            changefeed_worker: ?WorkToken = null,
+            pressure_guard: ?PressureGuard = null,
+
+            const PressureGuard = struct {
+                state: changefeed_control.State,
+                observation: changefeed_pressure.Observation,
+            };
 
             fn init(group: *Group, request: operation.RequestContext) @This() {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
@@ -302,14 +328,28 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.restore_worker) |owner|
+                const read_cut = if (self.changefeed_worker orelse self.restore_worker) |owner|
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
-                self.cut = read_cut catch |err| switch (err) {
-                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                    else => return err,
-                };
+                const observed = read_cut catch |err| return readAvailabilityError(err);
+                if (self.pressure_guard) |guard| {
+                    // The work read has applied the prefix used for conditional
+                    // submission. If the projection advances after this read,
+                    // publishWorkAfter will reject that prefix and retry.
+                    const source = @import("../api/table_catalog.zig").CatalogSource{
+                        .ptr = self.group,
+                        .vtable = &.{
+                            .admin_snapshot = Adapter.adminSnapshot,
+                            .free_admin_snapshot = Adapter.freeAdminSnapshot,
+                            .routing_snapshot = Adapter.observedRoutingSnapshot,
+                            .linearizable_routing_snapshot = Adapter.observedRoutingSnapshot,
+                            .free_routing_snapshot = Adapter.freeSnapshot,
+                        },
+                    };
+                    try guard.observation.validate(source, self.alloc, guard.state, request);
+                }
+                self.cut = observed;
             }
 
             pub fn ensureTableDefinitionReadWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -434,7 +474,12 @@ fn AdapterFor(comptime Group: type) type {
                     (activation != null and activation.?.version > Catalog.restore_topology_version)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command }) catch |err| switch (err) {
+                const proposed = if (self.changefeed_worker) |owner|
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
+                else
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
+                return proposed catch |err| switch (err) {
+                    error.NotLeader => return error.NotLeader,
                     error.PrefixChanged => return error.MetadataMutationNotApplied,
                     error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                     error.FrameTooLarge, error.MetadataTopologyCommandTooLarge => return error.MetadataTopologyCommandTooLarge,
@@ -585,11 +630,20 @@ fn AdapterFor(comptime Group: type) type {
                     .create, .rename, .comment, .drop => true,
                     else => false,
                 },
+                .tablespace => switch (mutation.action) {
+                    .create, .rename, .drop => true,
+                    else => false,
+                },
                 else => false,
             };
         }
 
-        fn supportsPreparedCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation, view: ?@import("../system_catalog/views.zig").Mutation) bool {
+        fn supportsPreparedCatalogMutation(
+            mutation: @import("antfly_local_sources").system_catalog_domain.Mutation,
+            view: ?@import("../system_catalog/views.zig").Mutation,
+            relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
+        ) bool {
+            if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
             if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
             const change = (view orelse return false).operation;
             return switch (change) {
@@ -701,6 +755,123 @@ fn AdapterFor(comptime Group: type) type {
             return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
         }
 
+        fn readChangefeed(raw: *anyopaque, a: std.mem.Allocator, id: changefeed_control.Id, request: operation.RequestContext) ![]u8 {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.Port.fromService(&session).read(a, id, request);
+        }
+
+        fn changefeedAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext) !?changefeed_control.Stamp {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.Port.fromService(&session).authority(a, request);
+        }
+
+        fn mutateChangefeed(raw: *anyopaque, a: std.mem.Allocator, write: changefeed_control.Write, request: operation.RequestContext) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return retryUnapplied(&session, request, changefeed_control.mutateOnService, .{ a, write, request });
+        }
+
+        fn scanChangefeeds(raw: *anyopaque, a: std.mem.Allocator, query: changefeed_metadata.ScanRequest, request: operation.RequestContext) !changefeed_control.MaintenanceScan {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.ScanPort.fromService(&session).scan(a, query, request);
+        }
+
+        fn probePressureForFeed(session: *CatalogMutation, credentials: @import("../api/internal_service_auth.zig").Config, id: changefeed_control.Id, now: u64) !void {
+            const a = session.alloc;
+            const request = session.request;
+            const bytes = try session.group.store.getChangefeedControl(a, session.metadata_group_id, id);
+            defer a.free(bytes);
+            var parsed = try changefeed_control.parse(a, bytes);
+            defer parsed.deinit();
+            const state = parsed.value;
+            if (!state.needsPressureProbe(now)) return;
+            if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
+
+            const source = catalogSource(session.group);
+            var admin_view = try adminSnapshotAtCut(session.group, request, null);
+            defer source.freeAdminSnapshot(&admin_view);
+            var peers: PressurePeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
+            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = PressurePeerSource.read }, &peers, a, state, now, request) orelse return;
+            session.pressure_guard = .{ .state = state, .observation = observation };
+            defer session.pressure_guard = null;
+            const definition = state.definition.?;
+            const write: changefeed_control.Write = .{
+                .id = id,
+                .authority = state.authority,
+                .owner = definition.owner,
+                .authorization = definition.authorization,
+                .expected_revision = state.revision,
+                .expected_epoch = state.epoch,
+                .mutation = .{ .reset = .quota },
+            };
+            try retryUnapplied(session, request, changefeed_control.mutateOnService, .{ a, write, request });
+        }
+
+        const ExtensionPublisher = struct {
+            const extensions = @import("../extensions/mod.zig");
+            group: *Group,
+
+            fn session(self: @This()) CatalogMutation {
+                const now = @import("antfly_platform").time.monotonicNs();
+                return CatalogMutation.init(self.group, .{ .deadline_ns = now +| 5 * std.time.ns_per_s });
+            }
+
+            pub fn upsertExtensionPackage(self: @This(), record: extensions.PackageManifest) !void {
+                var mutation = self.session();
+                return retryUnapplied(&mutation, mutation.request, register, .{record});
+            }
+
+            fn packageMatches(mutation: *CatalogMutation, arena: std.mem.Allocator, record: extensions.PackageManifest) !bool {
+                const store = mutation.group.store;
+                const packages = try store.listExtensionPackages(arena, mutation.metadata_group_id);
+                for (packages) |package| {
+                    if (!std.mem.eql(u8, package.name, record.name) or !std.mem.eql(u8, package.version, record.version)) continue;
+                    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(arena, package, .{}), try std.json.Stringify.valueAlloc(arena, record, .{}));
+                }
+                return false;
+            }
+
+            fn register(mutation: *CatalogMutation, record: extensions.PackageManifest) !void {
+                try mutation.ensureLinearizableReadWithContext(mutation.request);
+                var arena = std.heap.ArenaAllocator.init(mutation.alloc);
+                defer arena.deinit();
+                const a = arena.allocator();
+                if (try packageMatches(mutation, a, record)) return;
+                try mutation.group.store.prepareExtensionPackageRegistration(a, mutation.metadata_group_id, record);
+                if (record.sql != null) try mutation.ensureSubmissionDecoder(mutation.request, topology_protocol.sql_extension_version);
+                _ = try transition_commit.apply(mutation, mutation.request, .{ .upsert_extension_package = record });
+                if (!try packageMatches(mutation, a, record)) return error.MetadataMutationOutcomeUnknown;
+            }
+
+            pub fn promoteSqlExtensionDefault(self: @This(), a: std.mem.Allocator, request: extensions.sql_package.Promotion) !extensions.sql_package.PromotionReceipt {
+                var mutation = self.session();
+                return retryUnapplied(&mutation, mutation.request, promote, .{ a, request });
+            }
+
+            fn promotionReceipt(mutation: *CatalogMutation, a: std.mem.Allocator, scratch: std.mem.Allocator, request: extensions.sql_package.Promotion) !?extensions.sql_package.PromotionReceipt {
+                const control = (try mutation.group.store.getSqlExtensionControl(scratch, mutation.metadata_group_id, request.name)) orelse return null;
+                for (control.promotions) |receipt| {
+                    if (!std.mem.eql(u8, &receipt.nonce, &request.nonce)) continue;
+                    if (!std.mem.eql(u8, &receipt.request_digest, &(try request.digest(scratch)))) return error.SqlExtensionPromotionNonceConflict;
+                    var owned = receipt;
+                    owned.version = try a.dupe(u8, receipt.version);
+                    return owned;
+                }
+                return null;
+            }
+
+            fn promote(mutation: *CatalogMutation, a: std.mem.Allocator, request: extensions.sql_package.Promotion) !extensions.sql_package.PromotionReceipt {
+                try mutation.ensureLinearizableReadWithContext(mutation.request);
+                var arena = std.heap.ArenaAllocator.init(mutation.alloc);
+                defer arena.deinit();
+                const scratch = arena.allocator();
+                if (try promotionReceipt(mutation, a, scratch, request)) |receipt| return receipt;
+                _ = try mutation.group.store.prepareSqlExtensionDefault(scratch, mutation.metadata_group_id, request);
+                try mutation.ensureSubmissionDecoder(mutation.request, topology_protocol.sql_extension_version);
+                _ = try transition_commit.apply(mutation, mutation.request, .{ .promote_sql_extension_default = request });
+                return (try promotionReceipt(mutation, a, scratch, request)) orelse error.MetadataMutationOutcomeUnknown;
+            }
+        };
+
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
             const operations = @import("../system_catalog/operations.zig");
@@ -715,7 +886,15 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
+                .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
+                .policy_definition_read => |query| return operations.policyDefinitionReadJson(&session, a, request, query),
+                .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),
+                .policy_install_snapshot => |query| return operations.policyInstallSnapshotJson(&session, a, request, query),
+                .policy_publication_work => |cursor| return operations.policyPublicationWorkJson(&session, a, request, cursor),
+                .policy_definition_mutate => |command| return retryUnapplied(&session, request, operations.mutatePolicyDefinition, .{ a, request, command }),
+                .policy_publication_begin => |command| return retryUnapplied(&session, request, operations.beginPolicyPublication, .{ a, request, command }),
+                .policy_publication_mutate => |command| return retryUnapplied(&session, request, operations.mutatePolicyPublication, .{ a, request, command }),
                 .backup_cohort_read,
                 .backup_cohort_first,
                 .restore_coordinator_read,
@@ -731,13 +910,34 @@ fn AdapterFor(comptime Group: type) type {
                     return retryUnapplied(&session, request, operations.mutate, .{ a, request, mutation });
                 },
                 .sql_catalog_prepare => |prepare| {
-                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return operations.prepareSqlCatalog(&session, a, request, prepare);
                 },
                 .sql_catalog_mutate => |command| {
-                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
                 },
+                .sql_extension_mutate,
+                .sql_extension_snapshot,
+                => return retryUnapplied(&session, request, operations.callSqlExtension, .{ a, request, input }),
+                .sql_extension_outcome => return operations.callSqlExtension(&session, a, request, input),
+                .sql_native_index_mutate => return retryUnapplied(&session, request, operations.callSqlNativeIndex, .{ a, request, input }),
+                .sql_native_index_prepare, .sql_native_index_outcome => return operations.callSqlNativeIndex(&session, a, request, input),
+                .sql_authorization_mutate => return retryUnapplied(&session, request, operations.callSqlAuthorization, .{ a, request, input }),
+                .sql_authorization_read, .sql_authorization_outcome => return operations.callSqlAuthorization(&session, a, request, input),
+                .sql_type_mutate,
+                .sql_cast_mutate,
+                .sql_routine_mutate,
+                => return retryUnapplied(&session, request, operations.callSqlTypeCatalog, .{ a, request, input }),
+                .sql_type_snapshot,
+                .sql_type_bindings,
+                .sql_type_outcome,
+                .sql_collation_snapshot,
+                .sql_cast_snapshot,
+                .sql_cast_outcome,
+                .sql_routine_snapshot,
+                .sql_routine_outcome,
+                => return operations.callSqlTypeCatalog(&session, a, request, input),
                 .sql_sequence_prepare,
                 .sql_sequence_mutate,
                 .sql_sequence_counter_mutate,
@@ -920,7 +1120,8 @@ fn AdapterFor(comptime Group: type) type {
             if ((try store.getTableTransitionFence(session.metadata_group_id, table.table_id)).active()) return error.TableTransitionActive;
             for ([_]u64{ req.donor_group_id, req.receiver_group_id }) |group_id| {
                 for (admin_view.placement_intents) |intent| {
-                    if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving) break;
+                    if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
+                        intent.serving_state == .serving and initial_placement.supportsHostedVoterCount(intent.peer_node_ids.len)) break;
                 } else return error.UnsupportedOperation;
             }
 
@@ -942,7 +1143,8 @@ fn AdapterFor(comptime Group: type) type {
             try planner.requestMerge(normalized);
             const desired = try planner.listDesiredMergeTransitions(a);
             defer planner.freeMergeTransitions(a, desired);
-            const queued = desired[0];
+            var queued = desired[0];
+            try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
             try queued.table_contract.validateForMerge(queued.allow_doc_identity_reassignment);
             _ = try transition_commit.apply(session, session.request, .{ .upsert_merge_transition = queued });
             const stored = (try store.getMergeTransition(a, session.metadata_group_id, transition)) orelse
@@ -1141,6 +1343,8 @@ fn AdapterFor(comptime Group: type) type {
 
         fn restoreStagingAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
             const self: *Group = @ptrCast(@alignCast(raw));
+            if (input.rewrite_donor != null)
+                return runRequest(restore_staging.AuthorityResponse, self, request, Group.rewriteDonorAuthority, .{ self, a, input }) catch |err| return readAvailabilityError(err);
             var session = CatalogMutation.init(self, request);
             return http.AdminSource.captureRestoreStagingAuthorityFenced(&session, a, request, input, restoreAuthorityScope, restoreAuthorityHead);
         }
@@ -1236,10 +1440,7 @@ fn AdapterFor(comptime Group: type) type {
         };
 
         fn captureCatalog(self: *Group, capture: anytype) !Catalog.ReadCut {
-            return self.captureReadCut(capture) catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                else => return err,
-            };
+            return self.captureReadCut(capture) catch |err| return readAvailabilityError(err);
         }
 
         fn linearizableAdminSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.AdminSnapshot {
@@ -1320,7 +1521,120 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .mutate_index_with_context = Adapter.mutateIndex,
         };
     };
-    return .{ .ptr = group, .vtable = &Dispatch.methods };
+    return .{ .ptr = group, .vtable = &Dispatch.methods, .changefeeds = .{
+        .ptr = group,
+        .read_fn = Adapter.readChangefeed,
+        .mutate_fn = Adapter.mutateChangefeed,
+        .authority_fn = Adapter.changefeedAuthority,
+    } };
+}
+
+pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {
+    const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
+    var session = Mutation.init(group, request);
+    session.changefeed_worker = owner;
+    try session.ensureLinearizableReadWithContext(request);
+    const page = try group.store.scanChangefeedMaintenance(session.alloc, owner.group, now, after);
+    for (page.items()) |id| {
+        changefeed_control.expireOnService(&session, group.store, session.alloc, id, now, request) catch |err| switch (err) {
+            error.ChangefeedConflict => continue,
+            else => return err,
+        };
+    }
+    return page.next;
+}
+
+const PressurePeerSource = struct {
+    const grant = @import("../api/history_grant_operations.zig");
+    const Observation = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation;
+
+    snapshot: *const api.AdminSnapshot,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    transport: @import("../common/http/mod.zig").RequestExecutor,
+
+    pub fn probeGroup(self: *const @This(), group_id: u64) bool {
+        for (self.snapshot.placement_intents) |placement| {
+            if (servingPlacement(placement, group_id)) return true;
+        }
+        return false;
+    }
+
+    fn servingPlacement(intent: @import("../raft/reconciler.zig").PlacementIntent, group: u64) bool {
+        return intent.record.group_id == group and intent.record.bootstrap_mode == .quepaxa_genesis and
+            intent.serving_state == .serving and intent.record.metadata_version != 0;
+    }
+
+    fn read(raw: *anyopaque, a: std.mem.Allocator, fence: api.CatalogRouteFence, name: []const u8, input: grant.Request, request: operation.RequestContext) !Observation {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.transport);
+        _ = client.withInternalServiceAuth(self.credentials.secret, self.credentials.issuer);
+        const group = fence.route.group_id;
+        for (self.snapshot.placement_intents) |placement| {
+            if (!servingPlacement(placement, group)) continue;
+            for (self.snapshot.stores) |store| {
+                if (store.store_id != placement.store_id or store.node_id != placement.record.local_node_id) continue;
+                if (!store.live or store.api_url.len == 0) break;
+                try request.ensureActive();
+                const attempt = try request.platformDeadline();
+                var bounded = attempt;
+                const now = @import("antfly_platform").time.monotonicNs();
+                // Leave room for the other voters and the fenced reset when
+                // one data server is busy appending or compacting history.
+                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| std.time.ns_per_s);
+                return client.fetchGroupHistoryGrant(store.api_url, group, name, input, fence, bounded) catch |err| switch (err) {
+                    error.ReadUnavailable, error.DeadlineExceeded => break,
+                    else => return err,
+                };
+            }
+        }
+        return error.NoPressureReadTarget;
+    }
+};
+
+/// Poll one page of candidates. Recheck the observed physical route at the
+/// fenced catalog prefix used to publish a pressure reset.
+pub fn probeChangefeedPressure(
+    group: anytype,
+    owner: WorkToken,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    now: u64,
+    after: ?changefeed_control.Id,
+    request: operation.RequestContext,
+) !?changefeed_control.Id {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    var session = Adapter.CatalogMutation.init(group, request);
+    session.changefeed_worker = owner;
+    try session.ensureLinearizableReadWithContext(request);
+    const page = try group.store.scanChangefeedCandidates(session.alloc, session.metadata_group_id, now, after, true);
+    var visited = after;
+    for (page.items()) |id| {
+        request.ensureActive() catch |err| switch (err) {
+            error.DeadlineExceeded => return visited,
+            else => return err,
+        };
+        Adapter.probePressureForFeed(&session, credentials, id, now) catch |err| switch (err) {
+            error.ChangefeedConflict,
+            error.ChangefeedResynchronizationRequired,
+            error.HistoryResynchronizationRequired,
+            error.HistoryConsumerConflict,
+            error.MetadataMutationNotApplied,
+            error.TopologyChanged,
+            => {},
+            error.DeadlineExceeded => return visited,
+            else => return err,
+        };
+        visited = id;
+    }
+    return page.next;
+}
+
+pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {
+    const Publisher = AdapterFor(@TypeOf(group.*)).ExtensionPublisher;
+    return service.syncExtensionPackageStoreWith(Publisher{ .group = group }, group.peer.alloc, io, root_path);
+}
+
+pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {
+    return .{ .ptr = group, .scan_fn = AdapterFor(@TypeOf(group.*)).scanChangefeeds };
 }
 
 /// Execute a catalog operation within the caller's deadline and join its task
@@ -1364,6 +1678,7 @@ pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").Sta
         .status = Adapter.status,
         .system_catalog = Adapter.systemCatalog,
         .tracks_sql_submission = true,
+        .supports_query_definitions = true,
         .admin_snapshot = Adapter.adminSnapshot,
         .control_snapshot = Adapter.adminSnapshot,
         .linearizable_snapshot = Adapter.optionalAdminSnapshot,

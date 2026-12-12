@@ -231,6 +231,11 @@ test "storage.hot_standby resolution handoff fence rejects completion after dura
 }
 
 test "row-policy Raft apply persists fail-closed intent and finalizes after restart" {
+    try exerciseRowPolicyRestart(true);
+    try exerciseRowPolicyRestart(false);
+}
+
+fn exerciseRowPolicyRestart(acknowledge_pending: bool) !void {
     const alloc = std.testing.allocator;
     var test_tmp = try TestDirectory.init("row-policy-pending");
     defer test_tmp.cleanup();
@@ -313,10 +318,14 @@ test "row-policy Raft apply persists fail-closed intent and finalizes after rest
         defer db.close();
         try std.testing.expectEqual(table_catalog_mod.RowPolicyPhase.preparing, db.local_execution.row_policy_gate.currentPhase());
         try std.testing.expectError(error.RowPolicyAuthenticationRequired, db.local_execution.row_policy_gate.enterRaw());
-        const receipt = try db.loadRowPolicyReceipt(1, .pending_install);
-        try std.testing.expectEqual(@as(u64, 3), receipt.applied_term);
-        try std.testing.expectEqual(@as(u64, 11), receipt.applied_index);
-        try std.testing.expectEqualDeep(receipt, (try db.applyReplicatedRowPolicyPublication(bundle_bytes, request, .{ .term = 3, .index = 11 })).?);
+        if (acknowledge_pending) {
+            const receipt = try db.loadRowPolicyReceipt(1, .pending_install);
+            try std.testing.expectEqual(@as(u64, 3), receipt.applied_term);
+            try std.testing.expectEqual(@as(u64, 11), receipt.applied_index);
+            try std.testing.expectEqualDeep(receipt, (try db.applyReplicatedRowPolicyPublication(bundle_bytes, request, .{ .term = 3, .index = 11 })).?);
+        } else {
+            try std.testing.expect((try db.applyReplicatedRowPolicyPublication(bundle_bytes, request, .{ .term = 3, .index = 11 })) == null);
+        }
         var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").system_catalog_policies.InstallSnapshot, alloc, bundle_bytes, .{});
         defer parsed.deinit();
         parsed.value.phase = .serving_install;
@@ -336,6 +345,13 @@ test "row-policy Raft apply persists fail-closed intent and finalizes after rest
         try std.testing.expectEqual(table_catalog_mod.RowPolicyPhase.active, reopened.local_execution.row_policy_gate.currentPhase());
         try std.testing.expect(reopened.local_execution.row_policy_bundle != null);
         try std.testing.expectError(error.RowPolicyAuthenticationRequired, reopened.local_execution.row_policy_gate.enterRaw());
+        if (!acknowledge_pending) {
+            var pending_request = request;
+            pending_request.expected_phase = .pending_install;
+            try std.testing.expect((try reopened.applyReplicatedRowPolicyPublication(bundle_bytes, pending_request, .{ .term = 3, .index = 11 })) == null);
+            try std.testing.expectError(error.NotFound, reopened.loadRowPolicyReceipt(1, .pending_install));
+            try std.testing.expectEqual(table_catalog_mod.RowPolicyPhase.active, reopened.local_execution.row_policy_gate.currentPhase());
+        }
     }
     {
         // A serving policy must survive a primary reopen with the ordered

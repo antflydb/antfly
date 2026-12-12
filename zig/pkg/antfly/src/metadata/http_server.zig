@@ -994,6 +994,7 @@ pub const AdminSource = struct {
         comptime captureHead: anytype,
     ) !@import("restore_staging.zig").AuthorityResponse {
         try input.validate();
+        if (input.rewrite_donor != null) return error.RestoreStagingScopeChanged;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         const owner_group = input.owner_group orelse if (input.receipt) |receipt| receipt.owner_group else null;
         for (0..3) |_| {
@@ -2174,7 +2175,7 @@ pub const MetadataHttpServer = struct {
         try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
         const pg_publication = @import("pg_publication.zig");
         try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
-        try server.postWithBodyLimit(@import("../api/changefeed_metadata.zig").path, @import("../api/changefeed_metadata.zig").max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
+        try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
@@ -2739,7 +2740,7 @@ pub const MetadataHttpServer = struct {
     fn metadataRestoreStagingAuthority(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const callback = self.source.vtable.restore_staging_authority orelse return ctx.status(501).text("unsupported");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing staging owner");
-        if (body.len == 0 or body.len > 1024) return ctx.status(400).text("invalid staging owner");
+        if (body.len == 0 or body.len > 2048) return ctx.status(400).text("invalid staging owner");
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid staging owner");
@@ -2996,6 +2997,11 @@ pub const MetadataHttpServer = struct {
             if (observed) |record| reply.record = record.value;
         }
         return ctx.json(reply);
+    }
+
+    pub fn registerChangefeedState(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const feeds = @import("../api/changefeed_metadata.zig");
+        try server.postWithBodyLimit(feeds.path, feeds.max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
     }
 
     fn metadataChangefeedState(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {

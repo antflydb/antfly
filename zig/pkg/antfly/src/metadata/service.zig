@@ -5056,6 +5056,19 @@ pub fn ensureSqlTriggerFunctionCapabilityWithContext(service: anytype, context: 
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_trigger_function_version);
 }
 
+pub fn syncExtensionPackageStoreWith(publisher: anytype, alloc: std.mem.Allocator, io: std.Io, root_path: []const u8) !usize {
+    const entries = try extension_domain.scanPackageStoreAlloc(alloc, io, root_path);
+    defer extension_domain.freePackageStoreEntries(alloc, entries);
+    for (entries) |entry| try publisher.upsertExtensionPackage(entry.manifest);
+    const promotions = try extension_domain.scanSqlControlPromotionsAlloc(alloc, io, root_path);
+    defer extension_domain.freeSqlControlPromotions(alloc, promotions);
+    for (promotions) |request| {
+        const receipt = try publisher.promoteSqlExtensionDefault(alloc, request);
+        alloc.free(receipt.version);
+    }
+    return entries.len;
+}
+
 pub fn ensureSqlExtensionCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_extension_version);
 }
@@ -5935,34 +5948,13 @@ const ChangefeedExpiry = struct {
             .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
         };
         for (page_result.items()) |id| {
-            expire(svc, store, id, now, request) catch |err| switch (err) {
+            feed.expireOnService(svc, store, svc.alloc, id, now, request) catch |err| switch (err) {
                 error.ChangefeedConflict => continue,
                 error.NotLeader, error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown => return,
                 else => std.log.warn("changefeed expiry failed: {s}", .{@errorName(err)}),
             };
         }
         self.after = page_result.next;
-    }
-
-    fn expire(svc: anytype, store: anytype, id: feed.Id, now: u64, request: api_operation.RequestContext) !void {
-        try request.ensureActive();
-        const bytes = try store.getChangefeedControl(svc.alloc, svc.metadata_group_id, id);
-        defer svc.alloc.free(bytes);
-        var parsed = try feed.parse(svc.alloc, bytes);
-        defer parsed.deinit();
-        const state = parsed.value;
-        if (!state.expiryDue(now)) return;
-        if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
-        const definition = state.definition.?;
-        try feed.mutateOnService(svc, svc.alloc, .{
-            .id = id,
-            .authority = state.authority,
-            .owner = definition.owner,
-            .authorization = definition.authorization,
-            .expected_revision = state.revision,
-            .expected_epoch = state.epoch,
-            .mutation = .{ .expire = now },
-        }, request);
     }
 };
 
@@ -8921,16 +8913,7 @@ pub const MetadataService = struct {
     }
 
     pub fn syncExtensionPackageStore(self: *MetadataService, io: std.Io, root_path: []const u8) !usize {
-        const entries = try extension_domain.scanPackageStoreAlloc(self.alloc, io, root_path);
-        defer extension_domain.freePackageStoreEntries(self.alloc, entries);
-        for (entries) |entry| try self.upsertExtensionPackage(entry.manifest);
-        const promotions = try extension_domain.scanSqlControlPromotionsAlloc(self.alloc, io, root_path);
-        defer extension_domain.freeSqlControlPromotions(self.alloc, promotions);
-        for (promotions) |request| {
-            const receipt = try self.promoteSqlExtensionDefault(self.alloc, request);
-            self.alloc.free(receipt.version);
-        }
-        return entries.len;
+        return syncExtensionPackageStoreWith(self, self.alloc, io, root_path);
     }
 
     pub fn runRound(self: *MetadataService) !void {
@@ -13768,16 +13751,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn syncExtensionPackageStore(self: *MetadataHttpService, io: std.Io, root_path: []const u8) !usize {
-        const entries = try extension_domain.scanPackageStoreAlloc(self.alloc, io, root_path);
-        defer extension_domain.freePackageStoreEntries(self.alloc, entries);
-        for (entries) |entry| try self.upsertExtensionPackage(entry.manifest);
-        const promotions = try extension_domain.scanSqlControlPromotionsAlloc(self.alloc, io, root_path);
-        defer extension_domain.freeSqlControlPromotions(self.alloc, promotions);
-        for (promotions) |request| {
-            const receipt = try self.promoteSqlExtensionDefault(self.alloc, request);
-            self.alloc.free(receipt.version);
-        }
-        return entries.len;
+        return syncExtensionPackageStoreWith(self, self.alloc, io, root_path);
     }
 
     pub fn runRound(self: *MetadataHttpService) !void {
@@ -27360,12 +27334,13 @@ test "changefeed control expiry applies a fenced reset only when the lease is du
         .mutation = .{ .create = .{ .id = id, .definition = definition, .now = 100, .expires_at = 200 } },
     };
     var client: Client = .{ .alloc = arena.allocator(), .state = try command.apply(arena.allocator(), .{}, 1) };
-    try ChangefeedExpiry.expire(&client, &client, id, 199, .{});
+    const request: api_operation.RequestContext = .{};
+    try feed.expireOnService(&client, &client, client.alloc, id, 199, request);
     try std.testing.expectEqual(@as(usize, 0), client.applied);
-    try ChangefeedExpiry.expire(&client, &client, id, 200, .{});
+    try feed.expireOnService(&client, &client, client.alloc, id, 200, request);
     try std.testing.expectEqual(feed.Phase.reset_required, client.state.phase);
     try std.testing.expectEqual(feed.Reset.lease_expired, client.state.reset_reason);
-    try ChangefeedExpiry.expire(&client, &client, id, 201, .{});
+    try feed.expireOnService(&client, &client, client.alloc, id, 201, request);
     try std.testing.expectEqual(@as(usize, 1), client.applied);
 }
 

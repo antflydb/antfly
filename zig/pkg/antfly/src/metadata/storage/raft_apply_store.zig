@@ -11892,6 +11892,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
 
             peer: *const Peer,
             store: *RaftApplyStore,
+            allow_five_voter_shards: bool = false,
 
             pub fn captureReadCut(_: *@This(), capture: anytype) !Cut {
                 try capture.open(1);
@@ -55162,7 +55163,7 @@ pub const RaftApplyStore = struct {
         const group = if (role == .source) scope.reservation.source_group_id else scope.destination_group;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, scope.metadata_group, group)) orelse return false;
         defer genesis.deinit();
-        if (genesis.value.table_id != scope.table_id or genesis.value.members.len != 3 or
+        if (genesis.value.table_id != scope.table_id or
             (role == .destination and !std.meta.eql(genesis.value.split_reservation, @as(?initial_placement.SplitReservation, scope.reservation)))) return false;
 
         const epoch = scope.epochFor(role);
@@ -55184,7 +55185,7 @@ pub const RaftApplyStore = struct {
             if (epoch != 1) return false;
             break :original genesis.value;
         };
-        if (assignment.members.len != 3) return false;
+        if (!quorum.matchesVoterCount(assignment.members.len)) return false;
 
         for (quorum.receipts) |receipt| {
             const member = for (assignment.members) |candidate| {
@@ -55325,7 +55326,7 @@ pub const RaftApplyStore = struct {
             return (try successor_plan.Plan.decode(a, raw)).value;
         }
 
-        if (!initial_placement.eligible(table, range) or table.desired_replica_count != 3 or
+        if (!initial_placement.eligible(table, range) or !initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return null;
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key, metadata_group))) orelse return null;
         const incarnation = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
@@ -55340,12 +55341,13 @@ pub const RaftApplyStore = struct {
             if (prior.application != application or !std.meta.eql(prior.metadata_incarnation, incarnation)) return null;
             break :assignment serving.genesis();
         } else genesis.value;
-        if (current.members.len != 3) return null;
+        if (current.members.len != table.desired_replica_count) return null;
 
         var retired: ?usize = null;
         const planner = @import("../placement_planner.zig");
-        var survivor_domains: [2]planner.CandidateDomain = undefined;
-        var survivor_nodes: [2]u64 = undefined;
+        const surviving_count = current.members.len - 1;
+        var survivor_domains: [initial_placement.max_hosted_voters - 1]planner.CandidateDomain = undefined;
+        var survivor_nodes: [initial_placement.max_hosted_voters - 1]u64 = undefined;
         var survivors: usize = 0;
         for (current.members, 0..) |member, index| {
             const node = try self.loadNodeRecordTxn(txn, metadata_group, member.node_id);
@@ -55363,7 +55365,7 @@ pub const RaftApplyStore = struct {
             if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
                 !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
                 record.api_url.len == 0 or record.raft_url.len == 0) return null;
-            if (survivors == survivor_domains.len) return null;
+            if (survivors == surviving_count) return null;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -55373,7 +55375,7 @@ pub const RaftApplyStore = struct {
             survivors += 1;
         }
         const retire_index = retired orelse return null;
-        if (survivors != survivor_domains.len) return null;
+        if (survivors != surviving_count) return null;
 
         // A removed root can register under another node or store ID.
         // Its existing shard projection still belongs to its old epoch.
@@ -55418,8 +55420,8 @@ pub const RaftApplyStore = struct {
             node_id.* = candidate.node_id;
             domain.* = candidate.placementDomain(false);
         }
-        @memcpy(domains[candidates.len..], &survivor_domains);
-        const selected = planner.chooseNextRepairCandidate(ordered, &survivor_nodes, domains, table.placement_role) orelse return null;
+        @memcpy(domains[candidates.len..], survivor_domains[0..survivors]);
+        const selected = planner.chooseNextRepairCandidate(ordered, survivor_nodes[0..survivors], domains, table.placement_role) orelse return null;
         const store_id = for (candidates) |candidate| {
             if (candidate.node_id == selected) break candidate.store_id;
         } else unreachable;
@@ -63302,7 +63304,7 @@ fn validateQuePaxaPlacementSnapshot(
         for ([_]quepaxa_split_cutover.Role{ .source, .destination }) |role| {
             const group = if (role == .source) scope.reservation.source_group_id else scope.destination_group;
             const genesis = (registry.get(group) orelse return error.InvalidMetadataSnapshot).value;
-            if (genesis.table_id != scope.table_id or genesis.members.len != 3 or
+            if (genesis.table_id != scope.table_id or
                 (role == .destination and !std.meta.eql(genesis.split_reservation, @as(?initial_placement.SplitReservation, scope.reservation))))
                 return error.InvalidMetadataSnapshot;
             var successor: ?std.json.Parsed(successor_plan.Plan) = null;
@@ -63329,8 +63331,8 @@ fn validateQuePaxaPlacementSnapshot(
                 serving.validate() catch return error.InvalidMetadataSnapshot;
                 break :historical serving.genesis();
             } else genesis;
-            if (assignment.members.len != 3) return error.InvalidMetadataSnapshot;
             const quorum = if (role == .source) command.source else command.destination;
+            if (!quorum.matchesVoterCount(assignment.members.len)) return error.InvalidMetadataSnapshot;
             for (quorum.receipts) |receipt| {
                 const member = for (assignment.members) |candidate| {
                     if (candidate.node_id == receipt.node_id) break candidate;

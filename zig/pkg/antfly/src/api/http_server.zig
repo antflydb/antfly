@@ -13731,16 +13731,33 @@ pub const ApiHttpServer = struct {
         self.source.freeAdminSnapshot(snapshot);
     }
 
+    // This adapter accepts platform deadlines from API callers. Translate at
+    // the provider boundary, where routing may use a distinct awake clock.
+    fn catalogProviderDeadline(routing: table_catalog.CatalogRoutingSource, platform_deadline_ns: ?u64) ?u64 {
+        const budget: table_catalog.RoutingBudget = .{ .io = routing.io };
+        return budget.deadlineFrom(.{ .deadline_ns = platform_deadline_ns });
+    }
+
     fn apiHttpServerCatalogRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.projection.snapshot(routing.projection.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        // Use the stable callback ABI when the capability exposes the same
+        // provider through StatusSource. Keep its matching snapshot release.
+        if (routing.projection.ptr == self.source.ptr and
+            routing.projection.snapshot == self.source.vtable.routing_snapshot)
+            return self.source.routingSnapshot(provider_deadline);
+        return routing.projection.snapshot(routing.projection.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogLinearizableRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.authority.linearizable_snapshot(routing.authority.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        if (routing.authority.ptr == self.source.ptr and
+            routing.authority.linearizable_snapshot == self.source.vtable.linearizable_routing_snapshot)
+            return self.source.linearizableRoutingSnapshot(provider_deadline);
+        return routing.authority.linearizable_snapshot(routing.authority.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -13752,7 +13769,7 @@ pub const ApiHttpServer = struct {
     fn apiHttpServerCatalogWaitForRoutingChange(ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) !table_catalog.CatalogChangeWaitResult {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.waitForChange(observed_token, deadline_ns, probe_interval_ns);
+        return try routing.waitForChange(observed_token, catalogProviderDeadline(routing, deadline_ns).?, probe_interval_ns);
     }
 
     fn apiHttpServerCatalogAwaitRoute(
@@ -13770,7 +13787,7 @@ pub const ApiHttpServer = struct {
             routing,
             table_name,
             query,
-            deadline_ns,
+            catalogProviderDeadline(routing, deadline_ns).?,
             probe_interval_ns,
         );
     }
@@ -23638,11 +23655,63 @@ pub const ApiHttpServer = struct {
         job.* = parsed;
     }
 
-    pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, request: @import("antfly_local_sources").storage_db_types.BatchRequest, context: api_operation.RequestContext) !void {
+    const RewriteScope = @import("antfly_local_sources").storage_db_online_source_contract.Scope;
+    const ShardWork = @import("../metadata/quepaxa_shard_work.zig");
+
+    fn rewriteDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
+        var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        return client;
+    }
+
+    fn resolveRewriteShardWork(self: *ApiHttpServer, alloc: std.mem.Allocator, scope: RewriteScope, context: api_operation.RequestContext) !?ShardWork.Route {
+        if (self.cfg.deployment_mode == .standalone) return null;
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id == scope.fence.owner_group_id and intent.record.bootstrap_mode == .quepaxa_genesis) {
+                var client = try self.rewriteDataClient(alloc);
+                return ShardWork.resolvePublicOwner(alloc, &snapshot, scope.fence.namespace.table_id, scope.fence.owner_group_id, &client, context);
+            }
+        }
+        return null;
+    }
+
+    pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, scope: RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
+        const context = try input_context.platformDeadline();
         try context.ensureActive();
+        if (try self.resolveRewriteShardWork(self.alloc, scope, context)) |route| {
+            defer self.alloc.free(route.uri);
+            const worker = context.restore_work orelse return error.RestoreJobFenced;
+            const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(self.alloc, request);
+            defer self.alloc.free(body);
+            var client = try self.rewriteDataClient(self.alloc);
+            return client.submitOnlineMergeWrite(route.uri, scope.fence.owner_group_id, table, .{
+                .owner = route.work,
+                .rewrite = .{ .scope = scope, .worker = worker },
+                .batch_json = body,
+            }, context);
+        }
         _ = (try (self.table_writes orelse return error.UnsupportedOperation).batch(self.alloc, table, request)) orelse return error.RestoreValidationPending;
         try context.ensureActive();
     }
+
+    const RewriteTopologyWrites = struct {
+        server: *ApiHttpServer,
+        scope: ?RewriteScope,
+        context: api_operation.RequestContext,
+
+        fn source(self: *RewriteTopologyWrites) !table_writes.TableWriteSource {
+            if (self.scope == null) return self.server.table_writes orelse error.UnsupportedOperation;
+            return .{ .ptr = self, .vtable = &.{ .batch = batch } };
+        }
+
+        fn batch(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
+            const self: *RewriteTopologyWrites = @ptrCast(@alignCast(ptr));
+            try self.server.submitRewriteSource(table, self.scope.?, req, self.context);
+            return {};
+        }
+    };
 
     /// Same private authenticated donor transport as online topology. Rewrite
     /// requests have their own source role and reject all merge receiver arms.
@@ -23652,6 +23721,17 @@ pub const ApiHttpServer = struct {
         try request.validate();
         const group = request.ownerGroup();
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.online_merge_io orelse return error.RestoreValidationPending).execute(alloc, group, table, request, context);
+        if (try self.resolveRewriteShardWork(alloc, request.scope, context)) |route| {
+            defer alloc.free(route.uri);
+            var client = try self.rewriteDataClient(alloc);
+            var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+            const remaining_ms = (try context.remainingTimeoutMs()) orelse 30_000;
+            const response = client.fetchGroupOnlineMergeIoWithWork(route.uri, group, table, request, @min(remaining_ms, 30_000), &cancellation, route.work) catch |err| switch (err) {
+                error.OnlineMergeReceiptMismatch => return error.OnlineSourceScopeChanged,
+                else => return err,
+            };
+            return response.body;
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group, .prefer_leader)) orelse return error.RestoreValidationPending;
@@ -24055,6 +24135,9 @@ pub const ApiHttpServer = struct {
                         .fence = entry.fence,
                         .handoff = target.generation_handoffs[entry.range],
                         .graph_scope = entry.graph_scope,
+                        .rewrite_source = for (target.rewrite_sources) |scope| {
+                            if (scope.fence.owner_group_id == old.ranges[entry.range].group_id) break scope;
+                        } else null,
                     };
                 } else null;
                 if (pending_handoff) |selected| {
@@ -24073,12 +24156,13 @@ pub const ApiHttpServer = struct {
                         zig017_return_error = zig017_err;
                         return zig017_err;
                     });
+                    var topology = RewriteTopologyWrites{ .server = self, .scope = selected.rewrite_source, .context = context };
                     (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
                         zig017_return_error = error.UnsupportedOperation;
                         break :zig017_failure error.UnsupportedOperation;
-                    }, self.table_writes orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
+                    }, topology.source() catch |err| {
+                        zig017_return_error = err;
+                        return err;
                     }, selected.table_name, selected.range.start_key, selected.fence, selected.graph_scope, .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest }) catch |zig017_err| {
                         zig017_return_error = zig017_err;
                         return zig017_err;
@@ -24479,6 +24563,11 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .context = context };
+                        const topology_writes = topology.source() catch |err| {
+                            zig017_return_error = err;
+                            return err;
+                        };
                         if (phase == .cutover) {
                             if (old.handoff != null) (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
@@ -24490,18 +24579,12 @@ pub const ApiHttpServer = struct {
                             (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
                         } else {
-                            _ = (((self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }) catch |zig017_err| {
+                            _ = (((topology_writes).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })) orelse return zig017_failure: {
@@ -24525,7 +24608,7 @@ pub const ApiHttpServer = struct {
                                 return zig017_err;
                             });
                             defer source_status.deinit();
-                            if (source_status.value.progress != null) (self.submitRewriteSource(old.table.name, .{ .online_source = .{ .release = source_scope } }, context) catch |zig017_err| {
+                            if (source_status.value.progress != null) (self.submitRewriteSource(old.table.name, source_scope, .{ .online_source = .{ .release = source_scope } }, context) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
@@ -24534,10 +24617,7 @@ pub const ApiHttpServer = struct {
                             (waitForGenerationHandoffSeal(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })
@@ -24547,10 +24627,7 @@ pub const ApiHttpServer = struct {
                             (waitForGraphRetirementSeal(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.graph_scope.?) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.graph_scope.?) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })
@@ -25168,8 +25245,7 @@ pub const ApiHttpServer = struct {
     }
 
     /// The coordinator names only the immutable metadata publication. The
-    /// current owner leader independently fetches it and commits its receipt
-    /// through Raft; a stale route cannot install policy on a replacement.
+    /// serving shard independently fetches it and commits its receipt.
     pub fn executeRowPolicyInstall(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("row_policy_install.zig").Request, context: api_operation.RequestContext) !@import("row_policy_install.zig").Response {
         try context.ensureActive();
         try @import("row_policy_install.zig").validate(request, group_id);

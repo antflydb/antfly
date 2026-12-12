@@ -27,8 +27,10 @@ const Allocator = std.mem.Allocator;
 const ApiHttpClient = @import("../api/http_client.zig").ApiHttpClient;
 const http = @import("antfly_local_sources").common_http_http_common;
 const api = @import("api.zig");
+const data_protocol = @import("../common/data_raft_protocol.zig");
 
 pub const Routes = driver.Routes;
+const shard_work = @import("quepaxa_shard_work.zig");
 const work_routing = @import("../replication/shard_work_routing.zig");
 pub const WorkToken = work_routing.Token;
 
@@ -272,65 +274,21 @@ pub const Reconciler = struct {
     }
 };
 
-const Candidate = struct {
-    placement: @import("../raft/reconciler.zig").PlacementIntent,
-    endpoint: []const u8,
-};
-
-fn candidates(alloc: Allocator, snapshot: *const api.AdminSnapshot, group: u64) ![]Candidate {
-    var result: std.ArrayList(Candidate) = .empty;
-    defer result.deinit(alloc);
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.group_id != group or intent.record.bootstrap_mode != .quepaxa_genesis or
-            intent.serving_state != .serving or intent.record.metadata_version == 0 or intent.store_id == 0)
-            continue;
-        for (snapshot.stores) |store| {
-            if (store.store_id != intent.store_id) continue;
-            if (store.node_id == intent.record.local_node_id and store.live and store.api_url.len != 0)
-                try result.append(alloc, .{ .placement = intent, .endpoint = store.api_url });
-            break;
-        }
-    }
-    return result.toOwnedSlice(alloc);
-}
-
-fn findOwner(snapshot: *const api.AdminSnapshot, table_id: u64, group: u64, retained_merge: ?u64, peers: []const Candidate, client: anytype, context: operation.RequestContext) !struct { uri: []const u8, work: work_routing.Assignment } {
-    const incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataSnapshotUnavailable;
-    for (peers) |peer| {
-        try context.ensureActive();
-        const placement: work_routing.Request = .{
-            .metadata_group = snapshot.status.metadata_group_id,
-            .metadata_incarnation = incarnation,
-            .table_id = table_id,
-            .node = peer.placement.record.local_node_id,
-            .placement_version = peer.placement.record.metadata_version,
-            .retained_merge = retained_merge,
-        };
-        const token = client.fetchShardWorkOwner(peer.endpoint, group, placement, context) catch |err| switch (@as(anyerror, err)) {
-            error.Canceled, error.Cancelled, error.OutOfMemory, error.Forbidden, error.OnlineSourceScopeChanged => return err,
-            else => continue,
-        };
-        if (token.node != peer.placement.record.local_node_id or token.group != group) return error.OnlineSourceScopeChanged;
-        return .{ .uri = peer.endpoint, .work = .{ .placement = placement, .token = token.encode() } };
-    }
-    return error.GroupLeaderUnavailable;
-}
-
 pub fn resolveRoutes(alloc: Allocator, snapshot: *const api.AdminSnapshot, table_id: u64, donor: u64, receiver: ?u64, client: anytype, context: operation.RequestContext) !Routes {
     if (snapshot.peer_view or snapshot.planning_view) return error.MetadataSnapshotUnavailable;
     const retained_merge = for (snapshot.merge_transitions) |record| {
         if (record.donor_group_id == donor and record.table_contract.table_id == table_id and online.retainedDonor(snapshot, record))
             break record.transition_id;
     } else null;
-    const donor_candidates = try candidates(alloc, snapshot, donor);
+    const donor_candidates = try shard_work.candidates(alloc, snapshot, donor);
     defer alloc.free(donor_candidates);
-    const donor_owner = try findOwner(snapshot, table_id, donor, retained_merge, donor_candidates, client, context);
+    const donor_owner = try shard_work.findOwner(snapshot, table_id, donor, retained_merge, data_protocol.quepaxa_five_voter_merge_decoder_version, donor_candidates, client, context);
     const donor_uri = try alloc.dupe(u8, donor_owner.uri);
     errdefer alloc.free(donor_uri);
     const receiver_owner = if (receiver) |group| receiver_owner: {
-        const receiver_candidates = try candidates(alloc, snapshot, group);
+        const receiver_candidates = try shard_work.candidates(alloc, snapshot, group);
         defer alloc.free(receiver_candidates);
-        break :receiver_owner try findOwner(snapshot, table_id, group, null, receiver_candidates, client, context);
+        break :receiver_owner try shard_work.findOwner(snapshot, table_id, group, null, data_protocol.quepaxa_five_voter_merge_decoder_version, receiver_candidates, client, context);
     } else null;
     const receiver_uri = try alloc.dupe(u8, if (receiver_owner) |found| found.uri else "");
     errdefer alloc.free(receiver_uri);

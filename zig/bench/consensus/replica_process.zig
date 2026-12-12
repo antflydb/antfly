@@ -10,8 +10,15 @@ const txn = antfly.public_api.distributed_txn;
 const auth = antfly.public_api.internal_service_auth;
 const doc = @import("document_process.zig");
 const sm = antfly.raft.state_machine;
-const members = [3]u64{ 11, 12, 13 };
-const successor = [3]u64{ 21, 22, 23 };
+const voter_count = @import("quepaxa_process_options").voter_count;
+const members = voterIds(11);
+const successor = voterIds(21);
+
+fn voterIds(first: u64) [voter_count]u64 {
+    var ids: [voter_count]u64 = undefined;
+    for (&ids, 0..) |*id, index| id.* = first + index;
+    return ids;
+}
 const a = std.heap.c_allocator;
 
 const Mode = enum {
@@ -176,7 +183,7 @@ const CrashWal = struct {
     }
 };
 
-const Log = qp.ReplicaLog(3, CrashWal);
+const Log = qp.ReplicaLog(voter_count, CrashWal);
 const Peer = antfly.quepaxa.Peer(Log);
 const Sink = struct {
     machine: antfly.quepaxa.Apply,

@@ -22,12 +22,14 @@ case interrupts all advertised owner Raft links while leaving processes alive.
 """
 
 import json
+import os
 import subprocess
 import threading
 import time
 from collections import deque
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -224,6 +226,9 @@ class OwnerLinkFault:
         self.failed_owner_responses = deque(maxlen=128)
         self.owner_progress = deque(maxlen=32)
         self.merge_progress = deque(maxlen=32)
+        self.merge_work_discoveries = deque(maxlen=64)
+        self.merge_admission_responses = deque(maxlen=32)
+        self.previous_data_nodes = set()
         self.owner_timings = {}
         self.status_delay_s = 0.0
 
@@ -248,6 +253,10 @@ class OwnerLinkFault:
     def observe_response(self, index, body, response):
         with self.lock:
             path = body.get("_fault_path", "")
+            if path.endswith("/quepaxa/work-owner") and body.get(
+                "minimum_decoder_version"
+            ):
+                self.merge_work_discoveries.append((index, path, response.status_code))
             if "/internal/" in path and hasattr(response, "elapsed"):
                 operation = body.get("operation", {})
                 label = path.rsplit("/", 1)[-1]
@@ -288,6 +297,12 @@ class OwnerLinkFault:
                     pass
             operation = body.get("operation")
             if (
+                path.endswith("/online-merge-io")
+                and isinstance(operation, dict)
+                and "admission" in operation
+            ):
+                self.merge_admission_responses.append((path, response.status_code))
+            if (
                 response.status_code == 200
                 and path.endswith("/online-merge-io")
                 and isinstance(operation, dict)
@@ -320,6 +335,7 @@ class OwnerLinkFault:
                 (
                     "/restore-owner",
                     "/txn-prepare",
+                    "/txn-resolve",
                     "/batch-routed-v1",
                     "/online-merge-io",
                 )
@@ -327,6 +343,19 @@ class OwnerLinkFault:
                 self.failed_owner_responses.append(
                     (index, path, response.status_code, response.text[:256])
                 )
+            if self.window == "completion_commit_reply":
+                txn = body.get("_transaction", {})
+                if txn and len(self.transaction_observations) < 32:
+                    self.transaction_observations.append(
+                        (
+                            index,
+                            path,
+                            txn.get("phase"),
+                            response.status_code,
+                            response.text[:256],
+                        )
+                    )
+                return
             if self.healed or not self.require_durable_decision:
                 return
             identity = self.transaction_identity(body)
@@ -347,6 +376,14 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "completion_commit_reply":
+            txn = body.get("_transaction", {})
+            return (
+                body.get("_fault_path", "").endswith("/batch-routed-v1")
+                and txn.get("phase") == "resolve_completion_v1"
+                and txn.get("status") == "committed"
+                and txn.get("txn_id") is not None
+            )
         if self.window.startswith("transaction_"):
             transaction = body.get("_transaction", {})
             phase = self.window.removeprefix("transaction_")
@@ -429,8 +466,9 @@ class OwnerLinkFault:
             if not self.drop_next_reply or not self.matches(body):
                 return False
             self.drop_next_reply = False
-            if self.window == "accept":
+            if self.window in ("accept", "completion_commit_reply"):
                 self.accepted_request = (index, body.copy())
+            if self.window == "accept":
                 self.pause_after_accept = True
             self.hits.add(index)
             self.reply_dropped.set()
@@ -1077,10 +1115,25 @@ def test_cdc_accepted_fault_matches_committed_upload_without_forwarded_publish()
 def owner_link_fault(request, monkeypatch):
     fault_type = CdcUploadFault if request.param.startswith("cdc_") else OwnerLinkFault
     fault = fault_type(request.param)
-    proxy_raft = request.node.callspec.params.get("crash") == "raft_quorum"
-    upstreams = [None] * 6
+    params = request.node.callspec.params
+    proxy_raft = params.get("crash") == "raft_quorum"
+    options = params.get("three_by_three_backup_cluster")
+    data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
+    upstreams = [None] * (data_voters * (2 if proxy_raft else 1))
+    previous = None
+    if request.param == "rolling-release":
+        previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
+        if previous is None:
+            pytest.skip(
+                "set ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN to a stripped five-voter build before merge support"
+            )
+        previous = Path(previous).resolve()
+        assert previous.is_file(), previous
+        fault.previous_data_nodes.update(range(data_voters))
 
     def handler(index):
+        is_owner = index < data_voters
+
         class Proxy(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -1097,7 +1150,7 @@ def owner_link_fault(request, monkeypatch):
                 # Only inspect owner control traffic; Raft payloads pass
                 # through unchanged unless the quorum outage is active.
                 control = {}
-                if index < 3 and self.command == "POST" and "/internal/" in self.path:
+                if is_owner and self.command == "POST" and "/internal/" in self.path:
                     # Test-only metadata: the original wire bytes below
                     # are forwarded unchanged to the actual owner.
                     control = parse_owner_control(body, self.path)
@@ -1106,18 +1159,18 @@ def owner_link_fault(request, monkeypatch):
                             index,
                             self.headers.get("X-Antfly-Catalog-Route-Fence"),
                         )
-                raft_blocked = index >= 3 and fault.raft_cut.is_set()
-                if index < 3:
+                raft_blocked = not is_owner and fault.raft_cut.is_set()
+                if is_owner:
                     fault.observe_request(control)
                 if raft_blocked:
                     fault.raft_seen.set()
-                if raft_blocked or (index < 3 and fault.block(index, control)):
+                if raft_blocked or (is_owner and fault.block(index, control)):
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return
-                if index < 3 and "status" in control.get("operation", {}):
+                if is_owner and "status" in control.get("operation", {}):
                     # Explicit slow-owner case only: each probe fits the
                     # production turn budget, but two serial probes do not.
                     time.sleep(fault.status_delay_s)
@@ -1134,11 +1187,21 @@ def owner_link_fault(request, monkeypatch):
                         },
                         timeout=10,
                     ) as response:
-                        if index < 3:
+                        if is_owner:
                             fault.observe_response(index, control, response)
                         if (
-                            index < 3
+                            is_owner
                             and 200 <= response.status_code < 300
+                            and (
+                                fault.window != "completion_commit_reply"
+                                or (
+                                    response.status_code == 201
+                                    and response.headers.get(
+                                        "X-Antfly-Catalog-Route-Fence-Ack"
+                                    )
+                                    == "1"
+                                )
+                            )
                             and fault.drop_reply(index, control)
                         ):
                             # The owner accepted the effect. Close without its
@@ -1159,7 +1222,7 @@ def owner_link_fault(request, monkeypatch):
                                 if name == key and field == value:
                                     self.send_header(name, field)
                         self.send_header("Content-Length", str(len(response.content)))
-                        if index < 3:
+                        if is_owner:
                             self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(response.content)
@@ -1184,7 +1247,7 @@ def owner_link_fault(request, monkeypatch):
 
     with ExitStack() as cleanup:
         urls = []
-        for index in range(6 if proxy_raft else 3):
+        for index in range(len(upstreams)):
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler(index))
             server.daemon_threads = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1197,16 +1260,19 @@ def owner_link_fault(request, monkeypatch):
 
         def command(cluster, index):
             upstreams[index] = cluster.data_urls[index]
-            upstreams[index + 3] = (
-                f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
-            )
             result = [
                 *original(cluster, index),
                 "--api-advertise-url",
                 urls[index],
             ]
+            if index in fault.previous_data_nodes:
+                result[0] = str(previous)
             if proxy_raft:
-                result.extend(["--raft-advertise-url", urls[index + 3]])
+                raft_index = index + data_voters
+                upstreams[raft_index] = (
+                    f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
+                )
+                result.extend(["--raft-advertise-url", urls[raft_index]])
                 # Use a realistic heartbeat interval through the Python test
                 # proxy; 5ms stress ticks swamp scheduling and port budgets.
                 set_command_option(result, "--raft-tick-ms", "50")
@@ -1521,12 +1587,22 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             )
 
 
-@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        backups._quepaxa_backend(),
+        backups._quepaxa_backend(test_id="quepaxa-five", data_voters=5),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("owner_link_fault", ["release"], indirect=True)
 def test_online_merge_recovers_cold_donor_after_cutover(
     faulted_merge_cluster, owner_link_fault
 ):
     fault = owner_link_fault
+    data_voters = len(faulted_merge_cluster.data_procs)
+    restarted = 3 if data_voters == 5 else data_voters
 
     def interrupt(cluster, table_id, donor, receiver, _table_name, _documents):
         assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
@@ -1568,18 +1644,123 @@ def test_online_merge_recovers_cold_donor_after_cutover(
             process.wait(timeout=10)
         fault.clear_observed()
         try:
-            for index in range(len(cluster.data_procs)):
+            for index in range(restarted):
                 cluster.restart_crashed_node(metadata=False, index=index)
             assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
                 f"cold donor never resumed release\n{cluster.debug_logs()}"
+            )
+            # The restarted donor must make release durable. Withhold its
+            # successful reply so the controller has to recover that outcome
+            # before retiring the donor and completing the merge.
+            fault.heal_with_lost_reply()
+            assert fault.reply_dropped.wait(30), (
+                f"cold donor release never returned success: {fault.failed_responses()}\n"
+                f"{cluster.debug_logs()}"
             )
         finally:
             fault.heal()
         return online
 
     backups._exercise_online_document_merge(
-        faulted_merge_cluster, after_accept=interrupt
+        faulted_merge_cluster,
+        after_accept=interrupt,
+        offline_data_after_accept=tuple(range(restarted, data_voters)),
     )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(test_id="quepaxa-five", data_voters=5)],
+    indirect=True,
+)
+@pytest.mark.parametrize("owner_link_fault", ["rolling-release"], indirect=True)
+def test_five_voter_merge_waits_for_rolling_data_upgrade(
+    faulted_merge_cluster, owner_link_fault
+):
+    cluster = faulted_merge_cluster
+    fault = owner_link_fault
+
+    def after_accept(cluster, table_id, donor, receiver, table_name, documents):
+        def transition():
+            for view in cluster.metadata_snapshots(request_timeout_s=3):
+                if view is None:
+                    continue
+                for record in view["merge_transitions"]:
+                    if (
+                        int(record["table_contract"]["table_id"]) == table_id
+                        and int(record["donor_group_id"]) == donor
+                        and int(record["receiver_group_id"]) == receiver
+                    ):
+                        return record
+            return None
+
+        def old_work_rejected():
+            with fault.lock:
+                return any(
+                    status == 400
+                    and path.endswith(f"/groups/{donor}/quepaxa/work-owner")
+                    for _, path, status in fault.merge_work_discoveries
+                )
+
+        def require_queued():
+            record = wait_until(transition, timeout_s=15, interval_s=0.25)
+            assert (
+                record and record["phase"] == "prepare" and record.get("online") is None
+            ), record
+
+        def upgrade(index):
+            process = cluster.data_procs[index]
+            process.kill()
+            process.wait(timeout=10)
+            fault.previous_data_nodes.remove(index)
+            cluster.restart_crashed_node(metadata=False, index=index)
+
+        assert wait_until(old_work_rejected, timeout_s=30, interval_s=0.1), (
+            cluster.debug_logs()
+        )
+        require_queued()
+        for index in range(4):
+            upgrade(index)
+            require_queued()
+
+        # Observe a new attempt after the fourth upgraded mount is ready.
+        with fault.lock:
+            fault.merge_work_discoveries.clear()
+            fault.merge_admission_responses.clear()
+
+        def last_previous_voter_blocks_admission():
+            with fault.lock:
+                return any(
+                    index == 4 and status == 400 and f"/groups/{donor}/" in path
+                    for index, path, status in fault.merge_work_discoveries
+                ) or any(
+                    status == 503 and f"/groups/{donor}/" in path
+                    for path, status in fault.merge_admission_responses
+                )
+
+        assert wait_until(
+            last_previous_voter_blocks_admission, timeout_s=30, interval_s=0.1
+        ), cluster.debug_logs()
+        during_upgrade = {
+            "0:during-upgrade": {"title": "acknowledged during the upgrade"}
+        }
+        with requests.Session() as session:
+            response = backups._batch_cluster_docs_when_writable(
+                cluster, session, table_name, inserts=during_upgrade
+            )
+        assert response is not None and response["inserted"] == 1, response
+        documents.update(during_upgrade)
+        require_queued()
+        upgrade(4)
+        assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
+            cluster.debug_logs()
+        )
+        record = wait_until(transition, timeout_s=15, interval_s=0.25)
+        assert record and record["online"]["phase"] == "release", record
+        fault.heal()
+        return record["online"]
+
+    backups._exercise_online_document_merge(cluster, after_accept=after_accept)
 
 
 @pytest.mark.parametrize(
@@ -2081,7 +2262,10 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
 
 
 @pytest.mark.parametrize("lost_reply", [False, True])
-def test_merge_admission_observes_uncertain_submission_without_replaying(lost_reply):
+@pytest.mark.parametrize("first_outcome", ["not-proposed-v1", "not-applied-v1"])
+def test_merge_admission_observes_uncertain_submission_without_replaying(
+    lost_reply, first_outcome
+):
     attempts, observations = [], []
     now = [0.0]
 
@@ -2094,9 +2278,9 @@ def test_merge_admission_observes_uncertain_submission_without_replaying(lost_re
         result.status_code = 503
         result._content = b"metadata authority unavailable"
         result.headers["X-Antfly-Raft-Mutation-Outcome"] = (
-            "not-proposed-v1" if len(attempts) == 1 else "unknown-v1"
+            first_outcome if len(attempts) == 1 else "unknown-v1"
         )
-        if len(attempts) == 1:
+        if len(attempts) == 1 and first_outcome == "not-proposed-v1":
             result.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] = "true"
         return result
 

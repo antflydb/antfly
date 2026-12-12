@@ -221,6 +221,101 @@ test "QuePaxa commits the predecessor decision and next vote in one transaction"
     }
 }
 
+test "QuePaxa full or torn WAL rejects a grouped vote and preserves the acknowledged prefix" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const path = "/quepaxa/replicas/node-2/full-wal";
+    const Command = struct {
+        fn vote(index: u64, content: Log.PeerProtocol.Content) Log.Request {
+            return .{
+                .slot = .{ .group = config.group, .configuration = config.epoch, .index = index },
+                .step = 4,
+                .proposal = .{ .priority = 1, .author = 0, .value = content.value },
+            };
+        }
+
+        fn payload(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
+            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
+        }
+    };
+    const first = Command.payload(1, "insert");
+    const second = Command.payload(2, "update");
+    const third = Command.payload(3, "delete");
+    const second_vote = Command.vote(2, second);
+    const third_vote = Command.vote(3, third);
+
+    const Fault = enum { device_full, torn_write };
+    for ([_]Fault{ .device_full, .torn_write }) |fault| {
+        for ([_]bool{ false, true }) |no_sync| {
+            var device = @import("wal").storage_sim.ModeledDevice.init(a);
+            defer device.deinit();
+            const options: @import("wal").WalOptions = .{
+                .backend = .lsm,
+                .storage = device.storage(),
+                .no_sync = no_sync,
+                .lsm_options = .{ .wal_segment_bytes = 32 },
+            };
+            const acknowledged_lsn = faulted: {
+                var wal = try WAL.open(path, options);
+                defer wal.abandonAfterCrash();
+                var log = try Log.create(a, &wal, config);
+                defer log.deinit();
+
+                _ = try log.recordWithContent(Command.vote(1, first), first);
+                _ = try log.recordWithPredecessor(1, second_vote, second, first.value);
+                const last_lsn = wal.lastLsn();
+                const expected = switch (fault) {
+                    .device_full => full: {
+                        device.setCapacityBytes(device.usedBytes());
+                        break :full error.InjectedDeviceFull;
+                    },
+                    .torn_write => torn: {
+                        device.injectPartialWrite(11);
+                        break :torn error.InjectedPartialWriteFault;
+                    },
+                };
+                try std.testing.expectError(expected, log.recordWithPredecessor(1, third_vote, third, second.value));
+                const consumed = switch (fault) {
+                    .device_full => device.deviceFullFaultsConsumed(),
+                    .torn_write => device.partialWriteFaultsConsumed(),
+                };
+                try std.testing.expectEqual(@as(u64, 1), consumed);
+                try std.testing.expectEqual(@as(u64, 1), log.committed);
+                try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
+                try std.testing.expectError(error.RecoveryRequired, log.record(second_vote));
+                try device.device().crash();
+                break :faulted last_lsn;
+            };
+            device.setCapacityBytes(null);
+            {
+                var wal = try WAL.open(path, options);
+                defer wal.abandonAfterCrash();
+                try std.testing.expectEqual(acknowledged_lsn, wal.lastLsn());
+                var log = try Log.recover(a, &wal, config);
+                defer log.deinit();
+                try std.testing.expectEqual(@as(u64, 1), log.committed);
+                try std.testing.expectEqual(first.value, (try log.decision(try log.slot(1))).?);
+                try std.testing.expectEqual(second.value, (try log.recordedValue(second_vote.slot)).?);
+                try std.testing.expectEqual(@as(?u256, null), try log.recordedValue(third_vote.slot));
+                const reply = try log.recordWithPredecessor(1, third_vote, third, second.value);
+                try std.testing.expectEqualDeep(third_vote.proposal, reply.first);
+                try device.device().crash();
+            }
+            var wal = try WAL.open(path, options);
+            defer wal.close();
+            try std.testing.expectEqual(acknowledged_lsn + 3, wal.lastLsn());
+            var log = try Log.recover(a, &wal, config);
+            defer log.deinit();
+            try std.testing.expectEqual(second.value, (try log.decision(second_vote.slot)).?);
+            try std.testing.expectEqual(third.value, (try log.recordedValue(third_vote.slot)).?);
+            const recovered = try log.fetch(a, third.value);
+            defer recovered.deinit(a);
+            try std.testing.expectEqualStrings(third.bytes, recovered.bytes());
+        }
+    }
+}
+
 test "QuePaxa WAL retries a failed directory barrier on an asynchronous handle" {
     const a = std.testing.allocator;
     var device = @import("wal").storage_sim.ModeledDevice.init(a);

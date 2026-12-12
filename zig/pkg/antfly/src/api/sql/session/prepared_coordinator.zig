@@ -1256,7 +1256,10 @@ pub fn commitGraphMutation(
     const catalog = server.catalogSource();
     const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
     try context.ensureActive();
-    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline);
+    var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err| switch (err) {
+        error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => return error.PreDispatchDecisionAdmissionUnavailable,
+        else => return err,
+    };
     defer routes.deinit();
     var route_budget = catalog.budget(deadline);
     route_budget.cancellation = context.cancellation;

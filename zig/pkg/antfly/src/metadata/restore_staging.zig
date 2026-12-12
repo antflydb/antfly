@@ -2029,6 +2029,106 @@ pub const Progress = struct {
     }
 };
 
+/// Authorization for one effect on an existing schema-rewrite donor.
+pub const RewriteDonorAuthority = struct {
+    scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope,
+    worker: @import("antfly_local_sources").api_operation.GroupWorkToken,
+    placement_version: u64,
+    action: Action,
+    handoff_plan_digest: ?Digest = null,
+    handoff_seal: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.GenerationHandoffSeal = null,
+
+    pub const Action = enum {
+        admit,
+        publish_certificate,
+        acknowledge,
+        reclaim,
+        begin_fence,
+        final_fence,
+        cancel_fence,
+        seal_handoff,
+        release,
+
+        pub fn allows(self: Action, state: State) bool {
+            return switch (self) {
+                .admit, .publish_certificate => state == .preparing_sources,
+                .acknowledge, .reclaim, .final_fence => state == .importing,
+                .begin_fence => state == .importing or state == .cutover,
+                .cancel_fence => state == .canceling,
+                .seal_handoff => state == .cutover,
+                .release => state == .cutover or state == .canceling,
+            };
+        }
+    };
+
+    pub fn requireImportCheckpoint(self: RewriteDonorAuthority, alloc: std.mem.Allocator, bytes: []const u8, plan_id: Id) !void {
+        const jobs = @import("../api/restore_jobs.zig");
+        const Checkpoint = struct {
+            job_id: u64,
+            staging_attempt_id: u64,
+            source_kind: jobs.SourceKind,
+            phase: jobs.Phase,
+            cancel_requested: bool = false,
+            rewrite_progress: jobs.RewriteProgress = .{},
+        };
+        var parsed = try std.json.parseFromSlice(Checkpoint, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const worker = parsed.value;
+        const phase = worker.rewrite_progress.phase;
+        const allowed = switch (self.action) {
+            .acknowledge, .reclaim => phase == .catchup or phase == .tail,
+            .begin_fence => phase == .fencing,
+            .final_fence => phase == .tail,
+            else => false,
+        };
+        if (!allowed or worker.job_id != std.mem.readInt(u64, plan_id[0..8], .little) or
+            worker.staging_attempt_id != std.mem.readInt(u64, plan_id[8..16], .little) or
+            worker.source_kind != .schema_rewrite or worker.phase != .running or worker.cancel_requested)
+            return error.RestoreStagingScopeChanged;
+    }
+
+    fn validate(self: RewriteDonorAuthority, plan_id: Id) !void {
+        try self.scope.validate();
+        if ((self.handoff_plan_digest != null and self.action != .begin_fence) or
+            (self.handoff_seal != null) != (self.action == .seal_handoff)) return error.InvalidArgument;
+        const fence = self.scope.fence;
+        if (fence.role != .rewrite_source or self.scope.authority != .raft or
+            fence.transition_id != std.mem.readInt(u64, plan_id[0..8], .little) or
+            fence.attempt != std.mem.readInt(u64, plan_id[8..16], .little) or
+            self.worker.engine != .quepaxa or self.worker.group == 0 or
+            self.worker.node == 0 or self.worker.generation == 0 or self.placement_version == 0)
+            return error.InvalidArgument;
+    }
+
+    pub fn requireJob(self: RewriteDonorAuthority, job: Job, plan_id: Id) !void {
+        if (!self.action.allows(job.state) or job.revision == 0 or !std.mem.eql(u8, &job.plan.id, &plan_id))
+            return error.RestoreStagingScopeChanged;
+        for (job.plan.targets) |target| {
+            if (target.rewrite == null or target.source_table_id != self.scope.fence.namespace.table_id) continue;
+            for (target.rewrite_sources) |scope| {
+                if (!std.meta.eql(scope, self.scope)) continue;
+                if (self.action == .begin_fence) {
+                    const expected: ?Digest = if (target.generation_handoffs.len != 0) job.plan_digest else null;
+                    if (!std.meta.eql(expected, self.handoff_plan_digest)) return error.RestoreStagingScopeChanged;
+                }
+                if (self.handoff_seal) |seal| {
+                    const handoff = for (target.generation_handoffs) |entry| {
+                        if (entry.source_namespace.eql(scope.fence.namespace)) break entry;
+                    } else return error.RestoreStagingScopeChanged;
+                    if (!std.meta.eql(seal, @TypeOf(seal){
+                        .plan_digest = job.plan_digest,
+                        .admissions_digest = handoff.admissions_digest,
+                        .retired_digest = handoff.retired_digest,
+                        .retired_count = handoff.retired_count,
+                    })) return error.RestoreStagingScopeChanged;
+                }
+                return;
+            }
+        }
+        return error.RestoreStagingScopeChanged;
+    }
+};
+
 /// Private node-scoped authority reads are separate from the active-only
 /// provisioning projection: terminal publication/cancellation still needs an
 /// authoritative answer after its hidden placement has disappeared.
@@ -2040,6 +2140,7 @@ pub const AuthorityRequest = struct {
     /// target it has no hidden-placement authority row.
     owner_group: ?u64 = null,
     receipt: ?struct { state: State, owner_group: u64 } = null,
+    rewrite_donor: ?RewriteDonorAuthority = null,
 
     pub fn jsonStringify(self: AuthorityRequest, stream: anytype) @TypeOf(stream.*).Error!void {
         try writeAuthority(self, stream);
@@ -2048,6 +2149,11 @@ pub const AuthorityRequest = struct {
     pub fn validate(self: AuthorityRequest) !void {
         if (self.node_id == 0 or std.mem.allEqual(u8, &self.plan_id, 0)) return error.InvalidArgument;
         if (self.owner_group) |group| if (group == 0 or (self.receipt != null and self.receipt.?.owner_group != group)) return error.InvalidArgument;
+        if (self.rewrite_donor) |donor| {
+            if (self.include_plan or self.receipt != null or self.owner_group != donor.scope.fence.owner_group_id)
+                return error.InvalidArgument;
+            try donor.validate(self.plan_id);
+        }
         if (self.receipt) |receipt| {
             if (receipt.owner_group == 0) return error.InvalidArgument;
             switch (receipt.state) {
@@ -2080,6 +2186,12 @@ pub const AuthorityResponse = struct {
     pub fn validate(self: AuthorityResponse, request: AuthorityRequest) !void {
         try request.validate();
         if (self.node_id != request.node_id or !std.mem.eql(u8, &self.plan_id, &request.plan_id) or self.metadata_group_id == 0 or !@import("antfly_local_sources").metadata_incarnation.isValid(self.metadata_incarnation)) return error.InvalidRestoreStaging;
+        if (request.rewrite_donor) |donor| {
+            if (self.progress == null or !donor.action.allows(self.progress.?.state) or
+                self.metadata_group_id != donor.worker.group or
+                !std.mem.eql(u8, &self.metadata_incarnation, &donor.worker.incarnation))
+                return error.RestoreStagingScopeChanged;
+        }
         if (self.progress) |progress| {
             if (progress.revision == 0) return error.InvalidRestoreStaging;
         } else if (self.job_json != null or self.receipt != null) return error.InvalidRestoreStaging;
@@ -2162,10 +2274,13 @@ pub const ParentActivationDecision = struct {
 fn writeAuthority(value: anytype, stream: anytype) @TypeOf(stream.*).Error!void {
     try stream.beginObject();
     inline for (comptime std.meta.fieldNames(@TypeOf(value))) |reflected_name| {
-        try stream.objectField(reflected_name);
-        if (comptime std.mem.eql(u8, reflected_name, "plan_id") or std.mem.eql(u8, reflected_name, "receipt")) {
-            try @import("antfly_local_sources").storage_db_relational_integrity_json.write(@field(value, reflected_name), stream);
-        } else try stream.write(@field(value, reflected_name));
+        const omitted = if (comptime std.mem.eql(u8, reflected_name, "rewrite_donor")) @field(value, reflected_name) == null else false;
+        if (!omitted) {
+            try stream.objectField(reflected_name);
+            if (comptime std.mem.eql(u8, reflected_name, "plan_id") or std.mem.eql(u8, reflected_name, "receipt")) {
+                try @import("antfly_local_sources").storage_db_relational_integrity_json.write(@field(value, reflected_name), stream);
+            } else try stream.write(@field(value, reflected_name));
+        }
     }
     try stream.endObject();
 }

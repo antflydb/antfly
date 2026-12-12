@@ -30,6 +30,7 @@ pub const AddBenchmarksOptions = struct {
     vopr: *std.Build.Module,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
+    strip: bool,
     with_tla: bool,
     antfly_imports: AntflyRootImports,
     antfly_mod: *std.Build.Module,
@@ -42,6 +43,23 @@ pub const AddBenchmarksOptions = struct {
 pub const AddBenchmarksResult = struct {
     recall_ci_test_step: *std.Build.Step,
 };
+
+fn addQuePaxaReplica(b: *std.Build, options: AddBenchmarksOptions, voter_count: usize, name: []const u8) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/replica_process.zig"),
+        .target = options.antfly_imports.platform_target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+    });
+    module.addImport("antfly", options.antfly_mod);
+    module.addImport("raft_engine", options.antfly_imports.raft_engine);
+    module.addImport("quepaxa", options.quepaxa);
+    const fixture_options = b.addOptions();
+    fixture_options.addOption(usize, "voter_count", voter_count);
+    module.addOptions("quepaxa_process_options", fixture_options);
+    options.antfly_imports.build_info.link(module);
+    return b.addExecutable(.{ .name = name, .root_module = module });
+}
 
 pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarksResult {
     const api_bench_standalone = options.api_bench_standalone;
@@ -330,22 +348,23 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         quepaxa_http.dependOn(&run.step);
     }
 
-    const replica_process = b.createModule(.{
-        .root_source_file = b.path("bench/consensus/replica_process.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    replica_process.addImport("antfly", antfly_mod);
-    replica_process.addImport("raft_engine", raft_engine_mod);
-    replica_process.addImport("quepaxa", quepaxa_mod);
-    options.antfly_imports.build_info.link(replica_process);
-    const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
+    const replica_exe = addQuePaxaReplica(b, options, 3, "quepaxa-test-replica");
     const crash_test = b.addSystemCommand(&.{"python3"});
     crash_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
     crash_test.addArtifactArg(replica_exe);
     crash_test.setCwd(b.path("."));
     crash_test.has_side_effects = true;
-    b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
+    const five_voter_exe = addQuePaxaReplica(b, options, 5, "quepaxa-test-replica-five-voter");
+    const five_voter_test = b.addSystemCommand(&.{"python3"});
+    five_voter_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
+    five_voter_test.addArtifactArg(five_voter_exe);
+    five_voter_test.addArg("--five-voters");
+    five_voter_test.setCwd(b.path("."));
+    five_voter_test.has_side_effects = true;
+    b.step("quepaxa-five-voter-process-test", "Verify QuePaxa durability across cold five-voter quorums").dependOn(&five_voter_test.step);
+    const process_test = b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes");
+    process_test.dependOn(&crash_test.step);
+    process_test.dependOn(&five_voter_test.step);
 
     const local_batch_recovery = b.addSystemCommand(&.{"python3"});
     local_batch_recovery.addFileArg(b.path("bench/consensus/local_batch_recovery.py"));

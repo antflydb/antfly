@@ -28,9 +28,10 @@ pub const Request = struct {
     node: u64,
     placement_version: u64,
     retained_merge: ?u64 = null,
+    minimum_decoder_version: ?u16 = null,
 
     pub fn jsonStringify(self: Request, writer: anytype) !void {
-        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{"retained_merge"});
+        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{ "retained_merge", "minimum_decoder_version" });
     }
 };
 
