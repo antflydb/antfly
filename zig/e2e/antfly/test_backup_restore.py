@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -55,6 +56,10 @@ from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 
 BACKUP_CONNECTION = "e2e-backups"
+_METADATA_WORK = re.compile(
+    r"QuePaxa metadata work (?:assigned node=(?P<node>\d+) generation=(?P<assigned>\d+)"
+    r"|suspended generation=(?P<suspended>\d+))"
+)
 
 
 def _file_location(path: str | Path) -> str:
@@ -2025,6 +2030,22 @@ class ThreeByThreeBackupCluster:
         self.last_metadata_statuses = statuses
         return statuses
 
+    def quepaxa_metadata_work_owner_once(self) -> int | None:
+        """Identify the live worker from its last committed assignment."""
+        newest = 0
+        owner = None
+        for index, path in enumerate(self.metadata_log_paths):
+            for event in _METADATA_WORK.finditer(path.read_text()):
+                generation = int(event["assigned"] or event["suspended"])
+                if generation < newest:
+                    continue
+                if event["assigned"] and int(event["node"]) == index + 1:
+                    owner = index if self.metadata_procs[index].poll() is None else None
+                elif generation > newest or owner == index:
+                    owner = None
+                newest = generation
+        return owner
+
     def metadata_leader_id_once(self, *, request_timeout_s: float) -> int | None:
         statuses = self.metadata_statuses(request_timeout_s=request_timeout_s)
         return _metadata_quorum_leader_id(
@@ -2175,6 +2196,34 @@ class ThreeByThreeBackupCluster:
                 handle.close()
         if not maybe_preserve_tempdir(self.tempdir, failed=test_failed):
             self.tempdir.cleanup()
+
+
+def test_quepaxa_metadata_worker_discovery_ignores_stale_assignments(tmp_path):
+    from types import SimpleNamespace
+
+    logs = [tmp_path / f"node-{node}.log" for node in range(1, 4)]
+    logs[0].write_text("QuePaxa metadata work assigned node=1 generation=2\n")
+    logs[1].write_text("QuePaxa metadata work assigned node=2 generation=3\n")
+    logs[2].write_text("")
+    cluster = SimpleNamespace(
+        metadata_log_paths=logs,
+        metadata_procs=[SimpleNamespace(poll=lambda: None) for _ in logs],
+    )
+    observe = ThreeByThreeBackupCluster.quepaxa_metadata_work_owner_once
+    assert observe(cluster) == 1
+
+    with logs[1].open("a") as log:
+        log.write("QuePaxa metadata work suspended generation=3\n")
+    assert observe(cluster) is None
+
+    with logs[1].open("a") as log:
+        log.write("QuePaxa metadata work assigned node=2 generation=3\n")
+    assert observe(cluster) == 1
+
+    logs[2].write_text("QuePaxa metadata work assigned node=3 generation=4\n")
+    assert observe(cluster) == 2
+    cluster.metadata_procs[2].poll = lambda: -9
+    assert observe(cluster) is None
 
 
 class PgwireBackupCluster(ThreeByThreeBackupCluster):
@@ -3416,6 +3465,15 @@ def _three_by_three_cluster_backup_restore(
         restore_headers = {"Idempotency-Key": f"restore-{backup_id}-{attempt}"}
         unknown_job_id = None
         next_voter = 0
+        if crash_coordinator and cluster.backend == "quepaxa":
+            worker = wait_until(
+                cluster.quepaxa_metadata_work_owner_once,
+                timeout_s=30,
+                ready_when=lambda index: index is not None,
+            )
+            assert worker is not None, cluster.debug_logs()
+            # Any voter can admit the restore, independently of who runs it.
+            next_voter = (worker + 1) % len(cluster.metadata_public_urls)
 
         def admit_restore() -> requests.Response | None:
             nonlocal last_response, restore_coordinator_url, unknown_job_id, next_voter
@@ -3517,6 +3575,13 @@ def _three_by_three_cluster_backup_restore(
                 before_crash = wait_until(started_restore, timeout_s=30, interval_s=0.1)
                 assert before_crash is not None, cluster.debug_logs()
                 previous_attempt = before_crash["attempt_id"]
+                if cluster.backend == "quepaxa":
+                    owner_index = wait_until(
+                        cluster.quepaxa_metadata_work_owner_once,
+                        timeout_s=30,
+                        ready_when=lambda index: index is not None,
+                    )
+                    assert owner_index is not None, cluster.debug_logs()
                 owner = cluster.metadata_procs[owner_index]
                 owner.kill()
                 owner.wait(timeout=10)
@@ -3543,7 +3608,10 @@ def _three_by_three_cluster_backup_restore(
                 ),
             ]
             for api_url in candidate_urls:
-                if offline_metadata is not None and api_url == restore_coordinator_url:
+                if (
+                    offline_metadata is not None
+                    and api_url == cluster.metadata_public_urls[offline_metadata]
+                ):
                     continue
                 job = poll_job(api_url)
                 if job is not None and job["phase"] in (
@@ -3856,21 +3924,8 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         # restore from completing between its 202 receipt and coordinator kill.
         # Metadata keeps quorum and the API request still crosses its real route.
         if cluster.backend == "quepaxa":
-
-            def active_restore_owner() -> int | None:
-                for index, base in enumerate(cluster.metadata_public_urls):
-                    try:
-                        response = session.get(f"{base}/restore/jobs", timeout=2)
-                    except requests.RequestException:
-                        continue
-                    if _is_metadata_not_leader_response(response):
-                        continue
-                    _check_response(response)
-                    return index
-                return None
-
             coordinator = wait_until(
-                active_restore_owner,
+                cluster.quepaxa_metadata_work_owner_once,
                 timeout_s=30,
                 interval_s=0.25,
                 ready_when=lambda index: index is not None,

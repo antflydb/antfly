@@ -88,10 +88,7 @@ def test_changefeed_expiry_survives_metadata_owner_loss(
         if cluster.backend == "raft":
             leader = cluster.metadata_leader_id_once(request_timeout_s=1)
             return None if leader is None else leader - 1
-        for index, path in enumerate(cluster.metadata_log_paths):
-            if "QuePaxa metadata work assigned" in path.read_text():
-                return index
-        return None
+        return cluster.quepaxa_metadata_work_owner_once()
 
     owner = wait_until(
         expiry_worker, timeout_s=30, ready_when=lambda index: index is not None
