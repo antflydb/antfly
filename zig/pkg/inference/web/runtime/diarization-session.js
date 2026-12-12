@@ -43,7 +43,7 @@ async function bytesOf(source) {
 
 function profileId(profile = 'offline') {
   const id = PROFILES[profile];
-  if (id === undefined) throw new RangeError(`Unknown diarization profile ${profile}`);
+  if (!Number.isInteger(id)) throw new RangeError(`Unknown diarization profile ${profile}`);
   return id;
 }
 
@@ -144,7 +144,7 @@ function callJson(abi, name, args, inputs = []) {
 
 /** Diarize a whole recording of mono Float32 PCM at `sampleRate`. */
 export function diarize(abi, model, pcm, sampleRate, { profile = 'offline', maxSpeakers = 8 } = {}) {
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0) throw new RangeError('Invalid PCM sample rate');
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0xffffffff) throw new RangeError('Invalid PCM sample rate');
   return callJson(abi, 'diarization_run_alloc', [model.handle, pcm, abi.size(pcm.length), sampleRate, profileId(profile), speakerLimit(maxSpeakers)]);
 }
 

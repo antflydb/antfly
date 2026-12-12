@@ -1,9 +1,12 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { InferenceWeb } from "../../../../zig/pkg/inference/web/inference-web.js";
 import {
   blobReader,
+  diarize,
   loadDiarizer,
+  openDiarizationStream,
 } from "../../../../zig/pkg/inference/web/runtime/diarization-session.js";
 
 test("unloading during the last tensor read releases the unfinished diarizer", async () => {
@@ -37,4 +40,52 @@ test("unloading during the last tensor read releases the unfinished diarizer", a
     name: "AbortError",
   });
   assert.deepEqual(calls, ["diarization_create", 7]);
+});
+
+test("replacing the diarizer during browser decoding cancels the old recording", async () => {
+  const runtime = new InferenceWeb();
+  runtime._worker = {};
+  let finish;
+  runtime._decodeAudioSource = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  const calls = [];
+  runtime._workerCall = async (type) => {
+    calls.push(type);
+    return { model: {} };
+  };
+  const pending = runtime.diarize({ audio: new Blob() });
+  await runtime.loadDiarizationBundle({ "model.gguf": new Blob() });
+  finish({ samples: new Float32Array(4), sampleRate: 16000, channels: 1 });
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(calls, ["diarization-load"]);
+});
+
+test("old streams cannot push, finish or close a reused worker stream ID", async () => {
+  const runtime = new InferenceWeb();
+  runtime._worker = { terminate() {} };
+  const calls = [];
+  runtime._workerCall = async (type) => {
+    calls.push(type);
+    return { stream: 1 };
+  };
+  const old = await runtime.openDiarizationStream();
+  runtime.destroy();
+  runtime._worker = {};
+  const current = await runtime.openDiarizationStream();
+  await assert.rejects(old.push([0]), { name: "AbortError" });
+  await assert.rejects(old.finish(), { name: "AbortError" });
+  await old.close();
+  await current.close();
+  assert.deepEqual(calls, [
+    "diarization-stream-open",
+    "diarization-stream-open",
+    "diarization-stream-close",
+  ]);
+});
+
+test("invalid profiles and sample rates cannot alias valid WASM arguments", () => {
+  assert.throws(() => openDiarizationStream({}, {}, { profile: "constructor" }), RangeError);
+  assert.throws(() => diarize({}, {}, new Float32Array(1), 2 ** 32 + 16000), RangeError);
 });
