@@ -22857,7 +22857,7 @@ pub const ApiHttpServer = struct {
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
         native_capture_token: ?[]const u8 = null,
-        readiness: @import("query_readiness.zig").Readiness = .{},
+        readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
         arena: std.mem.Allocator,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery = null,

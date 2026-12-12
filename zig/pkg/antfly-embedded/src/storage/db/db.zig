@@ -155747,6 +155747,39 @@ fn textQueryHasLogicalValues(query: types.TextQuery) bool {
     };
 }
 
+test "logical query primary retained readiness retry preserves admission budget" {
+    const cuts = @import("native_query_cut.zig");
+    const io = std.testing.io;
+    var dir = try TestDirectory.init("retained-admission");
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}/db", .{dir.path()});
+    const first: [64]u8 = @splat('a');
+    const second: [64]u8 = @splat('b');
+    var guard = try cuts.lock(a, io, path, .none);
+    defer guard.deinit();
+    var readiness: types.QueryReadiness = .{};
+    try std.testing.expect(readiness.canRetry(5000));
+    try std.testing.expect(!readiness.canRetry(0));
+    // A shard has already persisted a cut when another shard reports
+    // IndexRebuilding. Re-dispatching would mint a different ID.
+    try cuts.admit(a, io, path, &first, .{ .max_cuts = 1 }, .none);
+    const root = try cuts.pathAlloc(a, path, &first);
+    try fs_paths.createDirPathPortable(io, root);
+    try cuts.writeManifest(a, io, root, .{
+        .request = .{ .id = &first, .table_id = 7, .expires_ms = cuts.nowMs() + 30_000 },
+        .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .sequence = 1,
+        .files = &.{},
+    });
+    readiness.captured = true;
+    if (readiness.canRetry(5000)) try cuts.admit(a, io, path, &second, .{ .max_cuts = 1 }, .none);
+    // An independent request must still respect the hard limit.
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, cuts.admit(a, io, path, &second, .{ .max_cuts = 1 }, .none));
+}
+
 test "logical query primary lexical planning takes one analysis lease" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("single-analysis-lease");

@@ -1987,6 +1987,15 @@ pub const GraphQueryDiagnosticSink = struct {
     record_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) void,
 };
 
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
 pub const SearchRequest = struct {
     pub fn hasHitEvaluation(self: @This()) bool {
