@@ -303,10 +303,14 @@ pub const CheckpointedApply = struct {
 
     pub fn checkedNativeSnapshot(log: anytype, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !Snapshot {
         const snapshot = try Snapshot.open(encoded, key, log.config.incarnation, limit);
+        try verifyNativeSnapshotCut(log, snapshot, max_index);
+        return snapshot;
+    }
+
+    pub fn verifyNativeSnapshotCut(log: anytype, snapshot: Snapshot, max_index: u64) !void {
         if (snapshot.images.native_manifest == null or snapshot.cut.index > max_index)
             return error.InvalidApplicationSnapshot;
         try validateRestoreCut(log, snapshot.cut);
-        return snapshot;
     }
 
     fn validateRestoreCut(log: anytype, cut: Snapshot.Cut) !void {

@@ -434,6 +434,27 @@ pub const Host = struct {
         self.snapshot_repair = null;
     }
 
+    /// Consumes the private stage. The caller holds reconciliation ownership
+    /// and supplies fresh placement admission for the mounted source.
+    pub fn publishMountedCompaction(self: *Host, comptime R: type, stage: *R.MountedCompaction, authority: replica.PlacementAuthority) !void {
+        var detached: ?MountedReplica = null;
+        defer if (detached) |mounted| mounted.deinit();
+        defer stage.deinit();
+        const pinned = stage.source;
+        const group = pinned.log.config.group;
+        const mounted = self.mountedReplica(group) orelse return error.WrongReplicaPlacement;
+        if (mounted.as(R) != pinned or !mounted.publicServing() or
+            mounted.placementVersion() != authority.assignment.intent.record.metadata_version or
+            group != authority.assignment.genesis.group_id or
+            pinned.mount.binding.metadata_group != authority.catalog.metadata_group_id or
+            !std.meta.eql(pinned.mount.binding.metadata_incarnation, authority.catalog.metadata_incarnation))
+            return error.WrongReplicaPlacement;
+        try authority.requireLocalRoot(pinned.log.config.node);
+        detached = self.takeReplica(group).?;
+        pinned.drainRoutes();
+        try stage.publish();
+    }
+
     pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {
         switch (mounted) {
             .three => |opened| try opened.scheduleFollowing(&self.followers),

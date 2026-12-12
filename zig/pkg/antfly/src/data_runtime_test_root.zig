@@ -2582,23 +2582,42 @@ const QuePaxaWorkHandoff = struct {
         const image = try lagging.replica.captureApplicationSnapshot(a, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes);
         defer a.free(image);
         const image_cut = try lagging.replica.appliedIndex();
-        const post_capture: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "after-capture", .value = "{\"count\":5}" }}, .sync_level = .write };
-        try lagging.table_host.batchIdentified(a, fence, binding.table, post_capture, .none, 45);
-        const recompaction_cut = try lagging.replica.appliedIndex();
-        try std.testing.expectEqual(image_cut + 1, recompaction_cut);
-
         var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
         reopened_options.mode = .recover;
-        lagging.host.retire(group);
+
         image[image.len - 1] ^= 1;
-        try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.compactOfflineFromSnapshot(lagging.table_host, reopened_options, image));
+        try std.testing.expectError(error.InvalidApplicationSnapshot, lagging.replica.prepareMountedCompaction(image));
         image[image.len - 1] ^= 1;
+        const stale = try lagging.replica.prepareMountedCompaction(image);
+        try std.testing.expectError(error.CompactionInProgress, lagging.replica.prepareMountedCompaction(image));
+        try std.testing.expectError(error.ReplicaStillServing, stale.publish());
+        var changed = reopened_options.authority;
+        changed.assignment.intent.record.metadata_version += 1;
+        try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.publishMountedCompaction(Replica, stale, changed));
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
-        try Replica.compactOfflineFromSnapshot(lagging.table_host, reopened_options, image);
+
+        // A WAL reader can stage a rewrite while this voter accepts writes.
+        var staging = try io.concurrent(Replica.prepareMountedCompaction, .{ lagging.replica, image });
+        const post_capture: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "after-capture", .value = "{\"count\":5}" }}, .sync_level = .write };
+        const write = lagging.table_host.batchIdentified(a, fence, binding.table, post_capture, .none, 45);
+        var prepared: ?*Replica.MountedCompaction = try staging.await(io);
+        defer if (prepared) |stage| stage.deinit();
+        try write;
+        const staged_cut = prepared.?.generation.cut.index;
+        const post_stage: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "after-stage", .value = "{\"count\":6}" }}, .sync_level = .write };
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        const recompaction_cut = try lagging.replica.appliedIndex();
+        try std.testing.expectEqual(image_cut + 2, recompaction_cut);
+        try std.testing.expect(staged_cut < recompaction_cut);
+        try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
+
+        const stage = prepared.?;
+        prepared = null;
+        try lagging.host.publishMountedCompaction(Replica, stage, reopened_options.authority);
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
         try std.testing.expectEqual(image_cut, compacted.snapshot.index);
-        try std.testing.expectEqual(recompaction_cut, compacted.cut.index);
+        try std.testing.expectEqual(staged_cut, compacted.cut.index);
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
         const cursor = "quepaxa-applied.v1";
@@ -2613,13 +2632,19 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &restored.name(), .{}));
         const suffix = (try lagging.replica.log.next(a, image_cut)) orelse return error.MissingConsensusRecord;
         defer suffix.content.deinit(a);
-        try std.testing.expectEqual(recompaction_cut, suffix.slot.index);
+        try std.testing.expectEqual(image_cut + 1, suffix.slot.index);
         try std.testing.expectEqual(45, suffix.content.request);
+        const tail = (try lagging.replica.log.next(a, suffix.slot.index)) orelse return error.MissingConsensusRecord;
+        defer tail.content.deinit(a);
+        try std.testing.expectEqual(recompaction_cut, tail.slot.index);
+        try std.testing.expectEqual(46, tail.content.request);
         try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
         try lagging.table_host.batchIdentified(a, fence, binding.table, post_capture, .none, 45);
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
         try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
         try lagging.expectRow(io, "{\"count\":4}");
         try lagging.expectRowInGroup(io, group, "after-capture", "{\"count\":5}");
+        try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

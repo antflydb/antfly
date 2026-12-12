@@ -176,7 +176,11 @@ copies the later decisions, payloads, and unresolved votes into the private WAL.
 It restores pruned payloads when a later vote or decision needs them and keeps
 the replacement fenced until the application checkpoint is confirmed. An
 incomplete stage can be discarded because the source remains authoritative.
-The data host still uses the offline WAL rewrite path.
+The data host can stage a replacement while the voter serves and consume
+the stage under fresh placement admission. Cutover drains the source routes,
+copies the tail and current checkpoint, and durably selects the replacement
+generation. Normal startup verifies the generation before reopening the
+voter. Periodic scheduling of compaction is still open.
 
 ## Peer transport and application
 

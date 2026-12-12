@@ -121,6 +121,8 @@ pub fn Replica(comptime voters: usize) type {
         };
 
         alloc: std.mem.Allocator,
+        root_path: []const u8,
+        compaction_active: std.atomic.Value(bool),
         genesis: Genesis,
         journal: wal.WAL,
         log: Log,
@@ -295,15 +297,116 @@ pub fn Replica(comptime voters: usize) type {
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
                 a.free(try readVoterSnapshot(a, io, dir, &log, generation, key));
-                if (generation.checkpoint == .copied) {
-                    try self.checkpoint.copyForCompaction(dir, &log);
-                    var checkpoint = try Checkpoint.openWithResults(io, dir, &log, self.machine.stateMachine(), .recover, self.results.observer());
-                    defer checkpoint.deinit();
-                    try checkpoint.confirmCompactedVoting(&log);
-                } else try self.checkpoint.confirmCompactedVoting(&log);
+                try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
             publishing = true;
             try generation.publish(io, root);
+        }
+
+        fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
+            if (generation.checkpoint == .copied) {
+                try self.checkpoint.copyForCompaction(dir, log);
+                var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
+                defer checkpoint.deinit();
+                try checkpoint.confirmCompactedVoting(log);
+            } else try self.checkpoint.confirmCompactedVoting(log);
+        }
+
+        pub const MountedCompaction = struct {
+            source: *Self,
+            generation: voter_wal.Generation,
+            journal: wal.WAL,
+            rewrite: Log.PreparedVoterRewrite,
+            publishing: bool = false,
+
+            pub fn deinit(self: *MountedCompaction) void {
+                const source = self.source;
+                self.rewrite.deinit();
+                self.journal.close();
+                if (!self.publishing) source.discardGeneration(self.generation);
+                source.alloc.destroy(self);
+                source.compaction_active.store(false, .release);
+            }
+
+            /// Reopen through normal startup after publication, including
+            /// an error that may have occurred after selector replacement.
+            pub fn publish(self: *MountedCompaction) !void {
+                const source = self.source;
+                if (source.registration != null) return error.ReplicaStillServing;
+                const io = source.genesis.io;
+                const root = source.genesis.dir;
+                try self.rewrite.finish(&source.log);
+                const dir = try self.generation.openDir(io, root);
+                defer dir.close(io);
+                try source.verifyCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
+                try self.journal.sync(true);
+                self.publishing = true;
+                try self.generation.publish(io, root);
+            }
+        };
+
+        /// Keep the source mount and its root lock alive until the stage is
+        /// discarded or published. Normal traffic can append during staging.
+        pub fn prepareMountedCompaction(self: *Self, image: []const u8) !*MountedCompaction {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            if (self.registration == null or self.application_quiesced or !self.mount.publicServing())
+                return error.ReplicaNotServing;
+            const projection = self.mount.apply.topology_apply_store orelse return error.DurableCompactionRequired;
+            if (projection.no_sync or !projection.native_source_delegate)
+                return error.DurableCompactionRequired;
+            if (self.compaction_active.swap(true, .acq_rel)) return error.CompactionInProgress;
+            errdefer self.compaction_active.store(false, .release);
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            const key = self.peer.config.key;
+            const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
+            const snapshot = try Snapshot.open(image, key, self.log.config.incarnation, staged_snapshot_limit);
+            const anchor: qp.membership.Anchor = .{ .index = snapshot.cut.index, .hash = snapshot.cut.prefix };
+            const pinned = pinned: {
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                const applied = try self.checkpoint.appliedIndex(self.log.config.group);
+                try Checkpoint.verifyNativeSnapshotCut(&self.log, snapshot, applied);
+                const prior = if (self.log.compacted_snapshot) |previous| Peer.archiveCompaction(previous, key) else null;
+                break :pinned try self.log.pinVoterRewrite(prior);
+            };
+
+            const generation = if (self.checkpoint.dir.handle == root.handle)
+                try voter_wal.Generation.stage(io, root, pinned.cut, anchor)
+            else
+                try voter_wal.Generation.stageCheckpointCopy(io, root, pinned.cut, anchor);
+            errdefer self.discardGeneration(generation);
+            const dir = try generation.openDir(io, root);
+            defer dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                defer file.close(io);
+                try file.writeStreamingAll(io, image);
+                try file.sync(io);
+            }
+            const path = try generation.walPath(a, self.root_path);
+            defer a.free(path);
+            const stage = try a.create(MountedCompaction);
+            errdefer a.destroy(stage);
+            stage.* = .{
+                .source = self,
+                .generation = generation,
+                .journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm }),
+                .rewrite = undefined,
+            };
+            errdefer stage.journal.close();
+            stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
+            errdefer stage.rewrite.deinit();
+            a.free(try readVoterSnapshot(a, io, dir, &stage.rewrite.log, generation, key));
+            return stage;
+        }
+
+        fn discardGeneration(self: *Self, generation: voter_wal.Generation) void {
+            const io = self.genesis.io;
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            self.genesis.dir.deleteTree(io, &generation.name()) catch {};
         }
 
         /// Stage a verified replacement under the detached replica's root
@@ -319,11 +422,7 @@ pub fn Replica(comptime voters: usize) type {
             const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
             if (donor.snapshot.index <= self.log.committed) return null;
             const generation = try voter_wal.Generation.stageSnapshotInstall(io, root, donor.snapshot);
-            errdefer {
-                const protection = io.swapCancelProtection(.blocked);
-                defer _ = io.swapCancelProtection(protection);
-                root.deleteTree(io, &generation.name()) catch {};
-            }
+            errdefer self.discardGeneration(generation);
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
@@ -542,6 +641,9 @@ pub fn Replica(comptime voters: usize) type {
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.alloc = a;
+            self.compaction_active = .init(false);
+            self.root_path = try a.dupe(u8, options.root);
+            errdefer a.free(self.root_path);
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
             var peer_config = options.peer;
@@ -1060,6 +1162,7 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         pub fn deinit(self: *Self) void {
+            std.debug.assert(!self.compaction_active.load(.acquire));
             self.drainRoutes();
             self.checkpoint.deinit();
             if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
@@ -1069,6 +1172,7 @@ pub fn Replica(comptime voters: usize) type {
             self.genesis.deinit();
             for (self.peer.config.endpoints) |endpoint| self.alloc.free(endpoint);
             self.alloc.free(self.mount.binding.table);
+            self.alloc.free(self.root_path);
             self.alloc.destroy(self);
         }
     };
