@@ -70,11 +70,13 @@ try {
     const upload = (data) => {
       const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       const id = gpu.createBuffer(Math.max(4, Math.ceil(bytes.length / 4) * 4));
-      gpu.device.queue.writeBuffer(gpu.buffers.get(id), 0, data.buffer, data.byteOffset, Math.ceil(data.byteLength / 4) * 4);
+      gpu.writeBufferAtOffset(id, 0, new Uint8Array(data.buffer, data.byteOffset, Math.ceil(data.byteLength / 4) * 4));
       return id;
     };
     const download = async (id, count) => {
       const staging = gpu.device.createBuffer({ size: count * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      // Recorded kernels run first.
+      gpu.submitBatch();
       const encoder = gpu.device.createCommandEncoder();
       encoder.copyBufferToBuffer(gpu.buffers.get(id), 0, staging, 0, count * 4);
       gpu.device.queue.submit([encoder.finish()]);
@@ -182,6 +184,29 @@ try {
         expected.push(silu(acc));
       }
       await check('tile_gated_depthwise_silu', o, expected, 1e-5);
+    }
+    // 2-D convolution: dense strided, depthwise strided and pointwise, as in
+    // the FastConformer subsampling stem.
+    for (const [label, batch, inCh, outCh, groupCount, h, w, k, stride, padding] of [
+      ['dense', 2, 3, 5, 1, 11, 9, 3, 2, 1],
+      ['depthwise', 1, 6, 6, 6, 10, 7, 3, 2, 1],
+      ['pointwise', 1, 8, 4, 1, 5, 6, 1, 1, 0],
+    ]) {
+      const outH = Math.floor((h + 2 * padding - k) / stride) + 1, outW = Math.floor((w + 2 * padding - k) / stride) + 1;
+      const perGroup = inCh / groupCount, x = floats(batch * inCh * h * w), wt = floats(outCh * perGroup * k * k), bias = floats(outCh);
+      const len = batch * outCh * outH * outW, o = gpu.createBuffer(len * 4);
+      run('tile_conv2d', [upload(x), upload(wt), upload(bias), o], [batch, inCh, outCh, groupCount, h, w, outH, outW, k, k, stride, stride, padding, padding, 0, 0], groups(len));
+      const expected = [];
+      for (let n = 0; n < batch; n++) for (let oc = 0; oc < outCh; oc++) for (let oy = 0; oy < outH; oy++) for (let ox = 0; ox < outW; ox++) {
+        let acc = bias[oc];
+        const first = Math.floor(oc / (outCh / groupCount)) * perGroup;
+        for (let ic = 0; ic < perGroup; ic++) for (let ky = 0; ky < k; ky++) for (let kx = 0; kx < k; kx++) {
+          const iy = oy * stride + ky - padding, ix = ox * stride + kx - padding;
+          if (iy >= 0 && iy < h && ix >= 0 && ix < w) acc += wt[((oc * perGroup + ic) * k + ky) * k + kx] * x[((n * inCh + first + ic) * h + iy) * w + ix];
+        }
+        expected.push(acc);
+      }
+      await check(`tile_conv2d ${label}`, o, expected, 1e-5);
     }
     // Row reductions; 70000 rows split the grid over y.
     for (const [rows, dim] of [[70000, 3], [5, 1000]]) {

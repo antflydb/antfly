@@ -441,10 +441,11 @@ Once a tensor lives on the GPU, activations, norms, slices, transposes, reductio
   - `tile_add_layer_norm` (residual add then LayerNorm, keeping the sum) and `tile_gated_depthwise_silu` (the Conformer convolution module's GLU, depthwise convolution with folded batch norm, and SiLU in one pass);
   - row reductions `tile_softmax`, `tile_log_softmax`, `tile_row_sum`, `tile_row_max`, `tile_row_mean` (other axes are permuted last with `tile_copy` first);
   - `tile_rope` (interleaved or half-split pairs), `tile_embed` (embedding lookup) and `tile_argmax` (greedy decoding reads back one index).
+  - `tile_conv2d`, a direct NCHW convolution with groups (dense, depthwise and pointwise), for the FastConformer subsampling stem.
 - Every GEMM, f32 and quantized, ends in a runtime epilogue selected by a uniform: bias, bias+ReLU, bias+GELU, bias+SiLU, bias then scale, or bias plus a residual. The fused `linearRelu`, `linearGelu`, `linearSilu`, `linearScaled` and `linearAdd` ops use it.
 - `zig build quant-kernel-codegen -- --write` wraps each quant block recipe (`src/graph/quant_recipe.zig`, the arithmetic the Metal and CUDA quant kernels lower) in the tile `QuantGemm` and `QuantMmv` schedules, giving q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k.
 
-Generated kernels dispatch through one import, `gpu_kernel(name, buffers, params, groups)`: storage buffers bind in order and the params words form the uniform after them. The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention and the binary/unary elementwise shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-kernel-conformance.mjs` checks the elementwise, copy, normalization, reduction, rope, embedding and argmax kernels and every GEMM epilogue.
+Generated kernels dispatch through one import, `gpu_kernel(name, buffers, params, groups)`: storage buffers bind in order and the params words form the uniform after them. The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention and the binary/unary elementwise shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-kernel-conformance.mjs` checks the elementwise, copy, normalization, convolution, reduction, rope, embedding and argmax kernels and every GEMM epilogue.
 
 ### Synchronous GPU Downloads
 Worker-based architecture for correct synchronous GPU buffer reads.
@@ -470,6 +471,21 @@ gpu_download(id, ptr, size)
   ← copies SAB → WASM memory
   ← returns to Zig code
 ```
+
+**Batching.** Everything except a readback is fire-and-forget, so neither side submits per operation:
+
+- The worker queues fire-and-forget commands (dispatches, buffer creates and frees, uploads) and posts them as one `gpu-batch` message. It posts before any synchronous command, when the queue holds 256 commands or 64 MiB of uploads, at a frame boundary (`gpu_flush`), and when it finishes a request.
+- `WebGPUOps` records dispatches and copies into one command encoder, with consecutive dispatches in one compute pass. Their parameters go into one uniform arena with 256-byte slots, written once per batch. The batch is submitted when a readback needs it, when it holds 1024 commands, or at the end of the task that recorded it.
+- A `writeBuffer` into a buffer the open batch uses submits the batch first, because queue writes would otherwise overtake recorded commands. A buffer the batch uses is destroyed only after submission.
+- `WasmCompute` maps command frames (`decoderRuntimeBeginFrame` and its submit, flush and cancel) to `gpu_flush`. Parakeet's encoder opens one frame per group of up to four layers.
+
+**Buffer reuse.** Op outputs come from size-keyed pools rather than fresh allocations:
+
+- `wasm_extern.createBuffer` reuses a freed buffer of the same size (up to 192 MiB pooled). Generated-kernel outputs and temporary uploads record their exact size and are recycled on release, so a streaming step that frees and recreates the same sizes every chunk sends no create or free message.
+- `WebGPUOps` keeps its own pool (256 MiB) for frees that reach it, including those from direct mode.
+- Reused buffers keep their old contents, and every kernel writes its whole output.
+- A GPU result allocates its host copy only when something reads it back.
+- `ensureDeviceResident` uploads a plain F32 host tensor once. Sortformer's step input and Parakeet's folded convolution parameters use it.
 
 **Requirements for worker mode:**
 - Page must be cross-origin isolated (COOP/COEP headers) for `SharedArrayBuffer`

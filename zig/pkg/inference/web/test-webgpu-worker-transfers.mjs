@@ -29,16 +29,20 @@ function workerBridge(payloadBytes = 22, responder) {
   const control = new Int32Array(shared, 0, 16);
   const memory = { buffer: new ArrayBuffer(160) };
   new Uint8Array(memory.buffer).fill(0xee);
-  const state = { messages: [], posted: [], waits: 0, failOffset: null, uploaded: new Uint8Array(128) };
+  const state = { messages: [], posted: [], order: [], waits: 0, failOffset: null, uploaded: new Uint8Array(128) };
   const context = {
     TextEncoder, TextDecoder, performance,
     shared, memory,
     self: {
       postMessage(msg) {
-        // Creates and uploads post without waiting; messages keep their order.
-        if (msg.type === 'gpu') {
-          state.posted.push({ ...msg });
-          if (msg.cmd === 'write_buffer') state.uploaded.set(msg.data, msg.offsetBytes);
+        // Creates and uploads are queued and posted in batches, in order.
+        state.order.push(msg.type === 'gpu-batch' ? msg.msgs.map(m => m.cmd).join() : msg.cmd);
+        if (msg.type === 'gpu-batch') {
+          for (const queued of msg.msgs) {
+            assert.equal(queued.type, 'gpu');
+            state.posted.push({ ...queued });
+            if (queued.cmd === 'write_buffer') state.uploaded.set(queued.data, queued.offsetBytes);
+          }
           return;
         }
         assert.equal(msg.type, 'gpu-sync');
@@ -103,7 +107,18 @@ test('buffer ids come from the worker without waiting', () => {
   const fixture = workerBridge(0, { post() { throw new Error('create must not wait'); }, wait() { throw new Error('create must not wait'); } });
   const first = fixture.imports.gpu_create_buffer(256);
   assert.equal(fixture.imports.gpu_create_buffer(128), first + 1);
+  // Queued until a flush, a synchronous command or a full queue.
+  assert.equal(fixture.state.posted.length, 0);
+  fixture.imports.gpu_flush();
   assert.deepEqual(fixture.state.posted.map(m => [m.cmd, m.id - first, m.size]), [['create_buffer_id', 0, 256], ['create_buffer_id', 1, 128]]);
+});
+
+test('queued commands are posted before a synchronous command', () => {
+  const fixture = workerBridge();
+  const id = fixture.imports.gpu_create_buffer(8);
+  fixture.imports.gpu_free_buffer(id);
+  fixture.imports.gpu_download(7, 0, 4);
+  assert.deepEqual(fixture.state.order, ['create_buffer_id,free_buffer', 'download']);
 });
 
 test('worker GPU downloads chunk by aligned actual SAB capacity; uploads post copies at exact offsets', () => {
@@ -118,6 +133,7 @@ test('worker GPU downloads chunk by aligned actual SAB capacity; uploads post co
   fixture.state.messages.length = 0;
   fixture.imports.gpu_write_buffer_at_offset(7, 4, 12n, 68);
   fixture.imports.gpu_upload(8, 12n, 68);
+  fixture.imports.gpu_flush();
   // Uploads never use the shared region or wait.
   assert.equal(fixture.state.messages.length, 0);
   assert.equal(fixture.state.waits, 4);

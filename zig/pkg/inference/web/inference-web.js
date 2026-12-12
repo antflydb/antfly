@@ -249,6 +249,21 @@ export class InferenceWeb {
     const { type, id } = e.data;
 
     // GPU command from worker — route to WebGPUOps on main thread
+    if (type === 'gpu-batch') {
+      // Queued fire-and-forget commands, in order; none waits, so each
+      // finishes recording before the next starts.
+      if (this.gpu) {
+        for (const msg of e.data.msgs) {
+          Promise.resolve(this.gpu.handleWorkerCommand(msg, this._sab)).catch(error => {
+            this._rejectPending(error);
+            this.gpu?.onFatalError?.(error);
+            this.destroy();
+          });
+        }
+      }
+      return;
+    }
+
     if (type === 'gpu-sync' || type === 'gpu') {
       if (this.gpu) {
         // For gpu-sync, handleWorkerCommand signals the worker when done
@@ -3744,6 +3759,7 @@ function _gpuStubs() {
     gpu_attention_local: () => {},
     gpu_matmul_transb_f16: () => {},
     gpu_kernel: () => {},
+    gpu_flush: () => {},
     gpu_conv1d_im2col: () => {},
     gpu_relative_attention: () => {},
     gpu_deberta_disentangled_attention: () => {},

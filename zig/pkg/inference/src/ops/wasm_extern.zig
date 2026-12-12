@@ -223,6 +223,7 @@ extern "webgpu" fn gpu_layer_norm(input: GpuBufferId, gamma: GpuBufferId, beta: 
 
 /// A generated WGSL kernel (`web/shaders/generated/<name>.wgsl`): `buffers`
 /// bind in order as storage, `params` binds after them as the uniform.
+extern "webgpu" fn gpu_flush() void;
 extern "webgpu" fn gpu_kernel(name: [*]const u8, name_len: u32, buffers: [*]const GpuBufferId, buffer_count: u32, params: [*]const u32, param_count: u32, groups_x: u32, groups_y: u32, groups_z: u32) void;
 
 pub fn kernel(name: []const u8, buffers: []const GpuBufferId, params: []const u32, groups: [3]u32) void {
@@ -233,12 +234,56 @@ pub fn isAvailable() bool {
     return gpu_is_available() != 0;
 }
 
+/// Freed buffers kept for reuse by exact size, so an op's output costs no
+/// bridge message once a step has run: a streaming step frees and recreates
+/// the same sizes every chunk. Commands run in queue order, so a reused
+/// buffer's earlier readers finish first. The WASM build is single-threaded.
+const pool_capacity = 1024;
+const pool_limit_bytes: u64 = 192 << 20;
+var pool_ids: [pool_capacity]GpuBufferId = undefined;
+var pool_sizes: [pool_capacity]u32 = undefined;
+var pool_len: usize = 0;
+var pool_bytes: u64 = 0;
+
 pub fn createBuffer(size_bytes: u32) GpuBufferId {
+    var i = pool_len;
+    while (i > 0) {
+        i -= 1;
+        if (pool_sizes[i] != size_bytes) continue;
+        const id = pool_ids[i];
+        pool_len -= 1;
+        pool_ids[i] = pool_ids[pool_len];
+        pool_sizes[i] = pool_sizes[pool_len];
+        pool_bytes -= size_bytes;
+        return id;
+    }
     return gpu_create_buffer(size_bytes);
+}
+
+/// Pool `id` (a buffer of `size_bytes`) for reuse, or release it.
+pub fn recycleBuffer(id: GpuBufferId, size_bytes: u32) void {
+    if (size_bytes == 0 or pool_len == pool_capacity or pool_bytes + size_bytes > pool_limit_bytes) return gpu_free_buffer(id);
+    pool_ids[pool_len] = id;
+    pool_sizes[pool_len] = size_bytes;
+    pool_len += 1;
+    pool_bytes += size_bytes;
 }
 
 pub fn freeBuffer(id: GpuBufferId) void {
     gpu_free_buffer(id);
+}
+
+/// Release every pooled buffer (a model unload).
+pub fn trimPool() void {
+    for (pool_ids[0..pool_len]) |id| gpu_free_buffer(id);
+    pool_len = 0;
+    pool_bytes = 0;
+}
+
+/// Submit queued commands now (a frame boundary) instead of at the next
+/// readback or when the queue fills.
+pub fn flush() void {
+    gpu_flush();
 }
 
 pub fn upload(id: GpuBufferId, data: []const u8) void {

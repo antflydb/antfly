@@ -454,10 +454,11 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
 
     // 3. Conformer blocks.
     // Keep several layers in flight on Metal without retaining the scratch for
-    // the full encoder. The first run fills the immutable convolution cache
-    // outside a frame because folding needs host readback.
+    // the full encoder; on WebGPU each frame's end submits its layers. The
+    // first run fills the immutable convolution cache outside a frame because
+    // folding needs host readback.
     const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
-    const batch_commands = cb.kind() == .metal and unprofiled and
+    const batch_commands = (cb.kind() == .metal or cb.kind() == .wasm) and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
         try positions.ensureTable(cb, allocator);

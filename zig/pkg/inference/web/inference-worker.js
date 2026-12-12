@@ -67,6 +67,8 @@ const TEXT_DECODER = new TextDecoder();
 // --- GPU command helpers ---
 
 function gpuSync(msg) {
+  // Queued commands run first; the main thread handles messages in order.
+  flushGpu();
   Atomics.store(ctrl, 0, 0);   // response not ready
   self.postMessage({ type: 'gpu-sync', ...msg });
   const deadline = performance.now() + 30000;
@@ -83,8 +85,34 @@ function gpuSync(msg) {
   }
 }
 
+// Fire-and-forget commands are queued and posted as one 'gpu-batch' message:
+// before any synchronous command, when the queue fills, at a frame boundary
+// (`gpu_flush`), and when the worker finishes handling a request. The main
+// thread records a batch into one command buffer.
+const GPU_BATCH_COMMANDS = 256;
+const GPU_BATCH_TRANSFER_BYTES = 64 << 20;
+let gpuQueue = [];
+let gpuQueueTransfers = [];
+let gpuQueueBytes = 0;
+
 function gpuAsync(msg, transfer) {
-  self.postMessage({ type: 'gpu', ...msg }, transfer || []);
+  gpuQueue.push({ type: 'gpu', ...msg });
+  if (transfer) {
+    for (const buffer of transfer) {
+      gpuQueueTransfers.push(buffer);
+      gpuQueueBytes += buffer.byteLength;
+    }
+  }
+  if (gpuQueue.length >= GPU_BATCH_COMMANDS || gpuQueueBytes >= GPU_BATCH_TRANSFER_BYTES) flushGpu();
+}
+
+function flushGpu() {
+  if (gpuQueue.length === 0) return;
+  const msgs = gpuQueue, transfer = gpuQueueTransfers;
+  gpuQueue = [];
+  gpuQueueTransfers = [];
+  gpuQueueBytes = 0;
+  self.postMessage({ type: 'gpu-batch', msgs }, transfer);
 }
 
 function gpuTransferChunkSize(byteLength) {
@@ -151,6 +179,8 @@ function toJsIndex(value, label) {
 function getGpuImports(memoryFn) {
   return {
     gpu_is_available: () => gpuSync({ cmd: 'is_available' }),
+
+    gpu_flush: () => flushGpu(),
 
     gpu_create_buffer: (size) => gpuCreateBuffer(size),
 
@@ -589,6 +619,7 @@ self.onmessage = async (e) => {
             gpu_attention_local: () => {},
             gpu_matmul_transb_f16: () => {},
             gpu_kernel: () => {},
+            gpu_flush: () => {},
             gpu_conv1d_im2col: () => {},
             gpu_relative_attention: () => {},
             gpu_deberta_disentangled_attention: () => {},
@@ -2099,5 +2130,7 @@ self.onmessage = async (e) => {
   } catch (err) {
     const failure = abi?.error(err) ?? err;
     self.postMessage({ type: 'error', id, ...serializeWasmError(failure) });
+  } finally {
+    flushGpu();
   }
 };

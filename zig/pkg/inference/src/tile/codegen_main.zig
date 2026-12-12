@@ -55,6 +55,7 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_copy.wgsl", .data = wgsl.renderCopy("tile_copy") },
     .{ .path = "web/shaders/generated/tile_add_layer_norm.wgsl", .data = wgsl.renderAddLayerNorm(.{ .name = "tile_add_layer_norm", .threads = 256 }) },
     .{ .path = "web/shaders/generated/tile_gated_depthwise_silu.wgsl", .data = wgsl.renderGatedDepthwiseSilu("tile_gated_depthwise_silu") },
+    .{ .path = "web/shaders/generated/tile_conv2d.wgsl", .data = wgsl.renderConv2d("tile_conv2d") },
     .{ .path = "web/shaders/generated/tile_softmax.wgsl", .data = wgsl.renderRowReduce("tile_softmax", .softmax) },
     .{ .path = "web/shaders/generated/tile_log_softmax.wgsl", .data = wgsl.renderRowReduce("tile_log_softmax", .log_softmax) },
     .{ .path = "web/shaders/generated/tile_row_sum.wgsl", .data = wgsl.renderRowReduce("tile_row_sum", .sum) },

@@ -77,11 +77,13 @@ try {
     const u32 = () => { const value = view.getUint32(at, true); at += 4; return value; };
     const upload = (data) => {
       const id = gpu.createBuffer(Math.max(4, Math.ceil(data.byteLength / 4) * 4));
-      gpu.device.queue.writeBuffer(gpu.buffers.get(id), 0, data.buffer, data.byteOffset, data.byteLength);
+      gpu.writeBufferAtOffset(id, 0, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
       return id;
     };
     const download = async (id, count) => {
       const staging = gpu.device.createBuffer({ size: count * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      // Recorded kernels run first.
+      gpu.submitBatch();
       const encoder = gpu.device.createCommandEncoder();
       encoder.copyBufferToBuffer(gpu.buffers.get(id), 0, staging, 0, count * 4);
       gpu.device.queue.submit([encoder.finish()]);

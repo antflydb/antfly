@@ -62,6 +62,9 @@ const wasm_extern = if (build_options.enable_webgpu) @import("wasm_extern.zig") 
 
     pub fn freeBuffer(_: GpuBufferId) void {}
     pub fn copyBufferToBuffer(_: GpuBufferId, _: u32, _: GpuBufferId, _: u32, _: u32) void {}
+    pub fn recycleBuffer(_: GpuBufferId, _: u32) void {}
+    pub fn trimPool() void {}
+    pub fn flush() void {}
 
     pub fn add(_: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: u32) void {}
 
@@ -144,6 +147,9 @@ const WasmBuf = struct {
     quant_type: ?tensor_types.TensorType = null,
     gpu_tensor: ?wasm_extern.GpuBufferId = null,
     gpu_tensor_owned: bool = false,
+    /// The owned GPU buffer's exact size when known, so `deinit` can pool it
+    /// for reuse (`wasm_extern.recycleBuffer`); zero releases it instead.
+    gpu_bytes: u32 = 0,
     host_data_valid: bool = true,
     /// A registered F32 weight keeps the GPU copy its first GPU use uploads.
     cache_gpu_copy: bool = false,
@@ -244,7 +250,7 @@ const WasmBuf = struct {
         }
         if (self.gpu_tensor_owned) {
             if (self.gpu_tensor) |gpu_tensor| {
-                wasm_extern.freeBuffer(gpu_tensor);
+                if (self.gpu_bytes != 0) wasm_extern.recycleBuffer(gpu_tensor, self.gpu_bytes) else wasm_extern.freeBuffer(gpu_tensor);
             }
         }
         self.allocator.destroy(self);
@@ -315,7 +321,12 @@ const WasmBuf = struct {
     fn ensureHostDataWithGpu(self: *WasmBuf, gpu: anytype) !void {
         if (self.host_data_valid) return;
         const gpu_tensor = self.gpu_tensor orelse return error.HostTensorUnavailable;
-        if (gpu_tensor == wasm_extern.invalid_buffer or self.data.len < self.len) return error.HostTensorUnavailable;
+        if (gpu_tensor == wasm_extern.invalid_buffer) return error.HostTensorUnavailable;
+        if (self.data.len < self.len) {
+            // GPU outputs allocate their host copy on first download.
+            if (!self.owned or self.data.len != 0) return error.HostTensorUnavailable;
+            self.data = try self.allocator.alloc(f32, self.len);
+        }
         const byte_len = try dotGpuByteLen(self.len);
         gpu.download(gpu_tensor, std.mem.sliceAsBytes(self.data)[0..byte_len]);
         self.host_data_valid = true;
@@ -502,9 +513,12 @@ fn createUploadedQuantStorageBuffer(allocator: std.mem.Allocator, raw: []const u
 
 const GpuTensor = struct {
     id: wasm_extern.GpuBufferId,
+    /// Exact buffer size when this tensor created it (pooled on release).
+    bytes: u32 = 0,
 
     fn create(byte_len: usize) GpuTensor {
-        return .{ .id = wasm_extern.createBuffer(@intCast(byte_len)) };
+        const bytes: u32 = @intCast(byte_len);
+        return .{ .id = wasm_extern.createBuffer(bytes), .bytes = bytes };
     }
 
     fn fromF32(data: []const f32) GpuTensor {
@@ -524,7 +538,7 @@ const GpuTensor = struct {
     }
 
     pub fn deinit(self: *GpuTensor) void {
-        wasm_extern.freeBuffer(self.id);
+        if (self.bytes != 0) wasm_extern.recycleBuffer(self.id, self.bytes) else wasm_extern.freeBuffer(self.id);
         self.id = 0;
     }
 
@@ -538,6 +552,7 @@ const GpuTensor = struct {
 const GpuInputTensor = struct {
     id: wasm_extern.GpuBufferId,
     owned: bool,
+    bytes: u32 = 0,
 
     fn fromBuf(buf: *WasmBuf) GpuInputTensor {
         if (buf.gpu_tensor) |gpu_tensor| {
@@ -550,12 +565,13 @@ const GpuInputTensor = struct {
             buf.gpu_tensor_owned = true;
             return .{ .id = buf.gpu_tensor.?, .owned = false };
         }
-        return .{ .id = tensor.detach(), .owned = true };
+        const bytes = tensor.bytes;
+        return .{ .id = tensor.detach(), .owned = true, .bytes = bytes };
     }
 
     pub fn deinit(self: *GpuInputTensor) void {
         if (self.owned) {
-            wasm_extern.freeBuffer(self.id);
+            if (self.bytes != 0) wasm_extern.recycleBuffer(self.id, self.bytes) else wasm_extern.freeBuffer(self.id);
         }
         self.id = 0;
     }
@@ -579,8 +595,6 @@ fn dupSliceWithGpu(self: *WasmCompute, buf: *WasmBuf, start_elem: usize, elem_co
         for (data[start_elem..][0..elem_count], output) |value, *out| out.* = @floatCast(value);
         return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
     }
-    const output = try self.allocator.alloc(f32, elem_count);
-    errdefer self.allocator.free(output);
     if (build_options.enable_webgpu and self.use_gpu) {
         if (buf.gpu_tensor) |src_gpu| {
             const bytes = try dotGpuByteLen(elem_count);
@@ -588,9 +602,11 @@ fn dupSliceWithGpu(self: *WasmCompute, buf: *WasmBuf, start_elem: usize, elem_co
             var out_gpu = GpuTensor.create(bytes);
             if (out_gpu.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
             wasm_extern.copyBufferToBuffer(src_gpu, offset, out_gpu.id, 0, bytes);
-            return fromBuf(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true));
+            return self.kernelOutput(&out_gpu, elem_count, null);
         }
     }
+    const output = try self.allocator.alloc(f32, elem_count);
+    errdefer self.allocator.free(output);
     try buf.ensureHostData();
     @memcpy(output, buf.data[start_elem..][0..elem_count]);
     return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
@@ -1004,6 +1020,9 @@ pub const WasmCompute = struct {
     gpu_weights: GpuWeightStore,
     gpu_f16_weights: GpuWeightStore,
     use_gpu: bool,
+    /// A command frame is open (`decoderRuntimeBeginFrame`): its end submits
+    /// the queued GPU work at once.
+    frame_active: bool = false,
     /// Dense browser encoders can exceed the GPU budget when all FP16 weights
     /// are expanded to FP32. Release uploads when callers release weight handles.
     stream_gpu_weights: bool = false,
@@ -1527,6 +1546,7 @@ pub const WasmCompute = struct {
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), inp));
         }
         const out = try self.allocator.alloc(f32, inp.len);
+        try inp.ensureHostData();
         @memcpy(out, inp.data);
         activations.gelu(out);
         return fromBuf(try copyBufShape(WasmBuf.fromSlice(self.allocator, out, true), inp));
@@ -1619,6 +1639,8 @@ pub const WasmCompute = struct {
             const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true);
             return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
         }
+        try a_buf.ensureHostData();
+        try b_buf.ensureHostData();
         const out = try primBinaryBroadcast(self.allocator, a_buf.data, b_buf.data, .add);
         const out_buf = WasmBuf.fromSlice(self.allocator, out, true);
         return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
@@ -1639,6 +1661,8 @@ pub const WasmCompute = struct {
             const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true);
             return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
         }
+        try a_buf.ensureHostData();
+        try b_buf.ensureHostData();
         const out = try primBinaryBroadcast(self.allocator, a_buf.data, b_buf.data, .mul);
         const out_buf = WasmBuf.fromSlice(self.allocator, out, true);
         return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
@@ -1819,10 +1843,14 @@ pub const WasmCompute = struct {
         return self.gpu_weights.ensureResident(buf);
     }
 
-    /// A kernel's output buffer as a GPU-resident tensor of `len` floats.
+    /// A kernel's output buffer as a GPU-resident tensor of `len` floats. Its
+    /// host copy is allocated by the first download (`ensureHostData`): most
+    /// intermediates never leave the GPU.
     fn kernelOutput(self: *WasmCompute, result: *GpuTensor, len: usize, shape: ?[]const i64) !CT {
-        const host = try self.allocator.alloc(f32, len);
-        const buf = WasmBuf.fromSliceWithGpu(self.allocator, host, true, result.detach(), true);
+        const bytes = result.bytes;
+        const buf = WasmBuf.fromSliceWithGpu(self.allocator, &.{}, true, result.detach(), true);
+        buf.len = len;
+        buf.gpu_bytes = bytes;
         errdefer buf.deinit();
         if (shape) |dims| buf.setShapeOwned(try self.allocator.dupe(i64, dims));
         return fromBuf(buf);
@@ -2237,6 +2265,49 @@ pub const WasmCompute = struct {
         self.weights.deinit();
         for (self.owned_weight_names.items) |name| self.allocator.free(name);
         self.owned_weight_names.deinit(self.allocator);
+        if (build_options.enable_webgpu and self.use_gpu) wasm_extern.trimPool();
+    }
+
+    // Command frames. The bridge already batches commands until a readback,
+    // so a frame only marks where to submit: models that open one per layer
+    // group (Parakeet's encoder) get the GPU working before their next
+    // readback instead of after it. Recorded commands cannot be withdrawn,
+    // so cancelling a frame submits it too.
+
+    fn beginFrameOp(ctx: *anyopaque) anyerror!bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (!(build_options.enable_webgpu and self.use_gpu)) return false;
+        self.frame_active = true;
+        return true;
+    }
+
+    fn hasActiveFrameOp(ctx: *anyopaque) bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.frame_active;
+    }
+
+    fn endFrameOp(ctx: *anyopaque) anyerror!void {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        self.frame_active = false;
+        if (build_options.enable_webgpu and self.use_gpu) wasm_extern.flush();
+    }
+
+    fn flushActiveFrameOp(ctx: *anyopaque) anyerror!void {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (build_options.enable_webgpu and self.use_gpu) wasm_extern.flush();
+    }
+
+    /// A GPU-resident copy of a plain F32 host tensor; null when it already
+    /// is resident or the GPU cannot hold it. The copy's host data is fetched
+    /// only if something reads it back.
+    fn ensureDeviceResidentOp(ctx: *anyopaque, tensor: CT) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(tensor);
+        if (buf.gpu_tensor != null or !self.kernelInput(buf)) return null;
+        try buf.ensureHostData();
+        var gpu = GpuTensor.fromF32(buf.data[0..buf.len]);
+        errdefer if (gpu.id != 0) gpu.deinit();
+        return try self.kernelOutput(&gpu, buf.len, buf.shape);
     }
 
     fn noopPrefetch(_: *anyopaque, _: []const u8, _: u32) void {}
@@ -3542,6 +3613,33 @@ pub const WasmCompute = struct {
     }
 
     /// Conv2d with three paths: groups=1 (im2col + matmul), depthwise, general grouped.
+    /// The generated direct convolution (`tile_conv2d`), or null off the GPU.
+    /// `dims` is batch, in, out, groups, height, width, kernel h/w, stride
+    /// h/w and padding h/w.
+    fn conv2dKernel(self: *WasmCompute, input: *WasmBuf, weight: *WasmBuf, bias: *WasmBuf, dims: [12]usize) !?CT {
+        if (!self.kernelInput(input)) return null;
+        const batch, const in_channels, const out_channels, const groups, const height, const width, const kernel_h, const kernel_w, const stride_h, const stride_w, const padding_h, const padding_w = dims;
+        const geometry = ops.kernel_descriptor.kernel_geometry;
+        const out_h = geometry.convolutionOutput(height, kernel_h, stride_h, padding_h) catch return error.InvalidInputShape;
+        const out_w = geometry.convolutionOutput(width, kernel_w, stride_w, padding_w) catch return error.InvalidInputShape;
+        const output_count = try std.math.mul(usize, try std.math.mul(usize, batch, out_channels), try std.math.mul(usize, out_h, out_w));
+        if (input.len != try std.math.mul(usize, try std.math.mul(usize, batch, in_channels), try std.math.mul(usize, height, width)) or
+            weight.len != try std.math.mul(usize, try std.math.mul(usize, out_channels, in_channels / groups), try std.math.mul(usize, kernel_h, kernel_w)) or
+            bias.len != out_channels or output_count == 0) return error.InvalidInputShape;
+        var params: [16]u32 = @splat(0);
+        for ([_]usize{ batch, in_channels, out_channels, groups, height, width, out_h, out_w, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w }, 0..) |value, i| {
+            params[i] = std.math.cast(u32, value) orelse return null;
+        }
+        var in_gpu = GpuInputTensor.fromBuf(input);
+        defer in_gpu.deinit();
+        const weight_id = try self.gpuParam(weight);
+        const bias_id = try self.gpuParam(bias);
+        var result = GpuTensor.create(try dotGpuByteLen(output_count));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel("tile_conv2d", &.{ in_gpu.id, weight_id, bias_id, result.id }, &params, kernelGroups(output_count));
+        return try self.kernelOutput(&result, output_count, &.{ @intCast(batch), @intCast(out_channels), @intCast(out_h), @intCast(out_w) });
+    }
+
     fn conv2dOp(
         ctx: *anyopaque,
         input_ct: CT,
@@ -3562,6 +3660,7 @@ pub const WasmCompute = struct {
     ) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         if (groups == 0 or in_channels % groups != 0 or out_channels % groups != 0) return error.InvalidInputShape;
+        if (try self.conv2dKernel(toBuf(input_ct), toBuf(weight_ct), toBuf(bias_ct), .{ batch, in_channels, out_channels, groups, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w })) |out| return out;
 
         const input_view = try toBuf(input_ct).viewF32(self.allocator);
         defer if (input_view.allocated) self.allocator.free(input_view.data);
@@ -4045,6 +4144,8 @@ pub const WasmCompute = struct {
                 // Also append to CPU cache for consistency
                 if (self.active_kv_cache) |cpu_cache| {
                     if (!attention.skip_kv_write) {
+                        try K.ensureHostData();
+                        try V.ensureHostData();
                         const new_kv_count = batch * q_len * kv_dim;
                         cpu_cache.appendKv(layer, K.data[0..new_kv_count], V.data[0..new_kv_count]);
                     }
@@ -4057,9 +4158,13 @@ pub const WasmCompute = struct {
                         if (V.gpu_tensor) |v_gpu_tensor| {
                             try gpu_cache.appendKvFromGpu(layer, k_gpu_tensor, v_gpu_tensor, 0, new_kv_count);
                         } else {
+                            try K.ensureHostData();
+                            try V.ensureHostData();
                             try gpu_cache.appendKv(layer, K.data[0..new_kv_count], V.data[0..new_kv_count]);
                         }
                     } else {
+                        try K.ensureHostData();
+                        try V.ensureHostData();
                         try gpu_cache.appendKv(layer, K.data[0..new_kv_count], V.data[0..new_kv_count]);
                     }
                 }
@@ -4763,6 +4868,8 @@ pub const WasmCompute = struct {
             const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true);
             return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
         }
+        try a_buf.ensureHostData();
+        try b_buf.ensureHostData();
         const output = try primBinaryBroadcast(self.allocator, a_buf.data, b_buf.data, .sub);
         const out_buf = WasmBuf.fromSlice(self.allocator, output, true);
         return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
@@ -4783,6 +4890,8 @@ pub const WasmCompute = struct {
             const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true);
             return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
         }
+        try a_buf.ensureHostData();
+        try b_buf.ensureHostData();
         const output = try primBinaryBroadcast(self.allocator, a_buf.data, b_buf.data, .div);
         const out_buf = WasmBuf.fromSlice(self.allocator, output, true);
         return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
@@ -4791,14 +4900,15 @@ pub const WasmCompute = struct {
     fn primNegateOp(ctx: *anyopaque, a: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const a_buf = toBuf(a);
-        const a_data = a_buf.data;
-        const output = try self.allocator.alloc(f32, a_data.len);
+        const output = try self.allocator.alloc(f32, a_buf.len);
         if (shouldPreferGpuElementwise(self, a_buf, null, a_buf.len)) {
             var a_gpu = GpuInputTensor.fromBuf(a_buf);
             defer a_gpu.deinit();
             var out_gpu = gpuUnary(a_gpu.id, output, .neg);
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), a_buf));
         }
+        try a_buf.ensureHostData();
+        const a_data = a_buf.data;
         const VEC = wasm_vec_len;
         var i: usize = 0;
         while (i + VEC <= a_data.len) : (i += VEC) {
@@ -4812,8 +4922,7 @@ pub const WasmCompute = struct {
     fn primUnaryOp(comptime op: enum { sqrt, rsqrt, exp_op, log_op, sin_op, cos_op, tanh_prim, abs_op }, ctx: *anyopaque, a: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const a_buf = toBuf(a);
-        const a_data = a_buf.data;
-        const output = try self.allocator.alloc(f32, a_data.len);
+        const output = try self.allocator.alloc(f32, a_buf.len);
         if (shouldPreferGpuElementwise(self, a_buf, null, a_buf.len)) {
             var a_gpu = GpuInputTensor.fromBuf(a_buf);
             defer a_gpu.deinit();
@@ -4829,6 +4938,8 @@ pub const WasmCompute = struct {
             };
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), a_buf));
         }
+        try a_buf.ensureHostData();
+        const a_data = a_buf.data;
         for (a_data, 0..) |v, i| {
             output[i] = switch (op) {
                 .sqrt => @sqrt(v),
@@ -4872,14 +4983,15 @@ pub const WasmCompute = struct {
     fn primErfOp(ctx: *anyopaque, a: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const a_buf = toBuf(a);
-        const a_data = a_buf.data;
-        const output = try self.allocator.alloc(f32, a_data.len);
+        const output = try self.allocator.alloc(f32, a_buf.len);
         if (shouldPreferGpuElementwise(self, a_buf, null, a_buf.len)) {
             var a_gpu = GpuInputTensor.fromBuf(a_buf);
             defer a_gpu.deinit();
             var out_gpu = gpuUnary(a_gpu.id, output, .erf);
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), a_buf));
         }
+        try a_buf.ensureHostData();
+        const a_data = a_buf.data;
         for (a_data, 0..) |v, i| {
             output[i] = erfApprox(v);
         }
@@ -4901,6 +5013,8 @@ pub const WasmCompute = struct {
             const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true);
             return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
         }
+        try a_buf.ensureHostData();
+        try b_buf.ensureHostData();
         const output = try primBinaryBroadcast(self.allocator, a_buf.data, b_buf.data, .lt);
         const out_buf = WasmBuf.fromSlice(self.allocator, output, true);
         return fromBuf(if (a_buf.len >= b_buf.len) try copyBufShape(out_buf, a_buf) else try copyBufShape(out_buf, b_buf));
@@ -4911,9 +5025,6 @@ pub const WasmCompute = struct {
         const c_buf = toBuf(cond);
         const t_buf = toBuf(on_true);
         const f_buf = toBuf(on_false);
-        const c_data = c_buf.data;
-        const t_data = t_buf.data;
-        const f_data = f_buf.data;
 
         if (shouldPreferGpuElementwise(self, c_buf, null, c_buf.len) and isWhereSelectGpuCompatible(c_buf.len, t_buf.len, f_buf.len)) {
             const output = try self.allocator.alloc(f32, c_buf.len);
@@ -4926,6 +5037,10 @@ pub const WasmCompute = struct {
             var out_gpu = gpuWhereSelect(c_gpu.id, t_gpu.id, f_gpu.id, t_buf.len, f_buf.len, output);
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), c_buf));
         }
+        for ([_]*WasmBuf{ c_buf, t_buf, f_buf }) |buf| try buf.ensureHostData();
+        const c_data = c_buf.data;
+        const t_data = t_buf.data;
+        const f_data = f_buf.data;
 
         if (t_data.len != c_data.len or f_data.len != c_data.len) {
             // Handle scalar broadcast.
@@ -5075,6 +5190,7 @@ pub const WasmCompute = struct {
         const buf = toBuf(input);
         if (buf.len != rows * dim * 3) return error.UnexpectedOutputShape;
 
+        try buf.ensureHostData();
         const total = rows * dim;
         const first = try self.allocator.alloc(f32, total);
         errdefer self.allocator.free(first);
@@ -5218,6 +5334,7 @@ pub const WasmCompute = struct {
         }
         if (target.gpu_tensor_owned) if (target.gpu_tensor) |id| wasm_extern.freeBuffer(id);
         target.gpu_tensor = null;
+        target.gpu_bytes = 0;
         target.gpu_tensor_owned = false;
         return true;
     }
@@ -5286,6 +5403,7 @@ pub const WasmCompute = struct {
         const out_cols = stop - start;
         if (build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu and out_cols > 0)
             return (try self.stridedCopy(buf, &.{ @intCast(rows), @intCast(out_cols) }, &.{ cols, 1 }, start)).?;
+        try buf.ensureHostData();
         const output = try self.allocator.alloc(f32, rows * out_cols);
         for (0..rows) |row| {
             const src_base = row * cols + start;
@@ -5720,18 +5838,19 @@ pub const WasmCompute = struct {
     fn primSoftmaxOp(ctx: *anyopaque, input: CT, dim: u32) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const in_buf = toBuf(input);
-        const data = in_buf.data;
         const d = resolveSoftmaxLastDim(in_buf, dim) orelse return error.InvalidTensorShape;
-        if (d == 0 or data.len % d != 0) return error.InvalidTensorShape;
-        const rows = data.len / d;
-        const output = try self.allocator.alloc(f32, data.len);
+        if (d == 0 or in_buf.len % d != 0) return error.InvalidTensorShape;
+        const rows = in_buf.len / d;
+        const output = try self.allocator.alloc(f32, in_buf.len);
 
-        if (shouldPreferGpuElementwise(self, in_buf, null, data.len)) {
+        if (shouldPreferGpuElementwise(self, in_buf, null, in_buf.len)) {
             var inp_gpu = GpuInputTensor.fromBuf(in_buf);
             defer inp_gpu.deinit();
             var out_gpu = gpuSoftmax(inp_gpu.id, rows, d, output, false);
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), in_buf));
         }
+        try in_buf.ensureHostData();
+        const data = in_buf.data;
 
         for (0..rows) |r| {
             const row = data[r * d ..][0..d];
@@ -5757,18 +5876,19 @@ pub const WasmCompute = struct {
     fn primLogSoftmaxOp(ctx: *anyopaque, input: CT, dim: u32) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const in_buf = toBuf(input);
-        const data = in_buf.data;
         const d = resolveSoftmaxLastDim(in_buf, dim) orelse return error.InvalidTensorShape;
-        if (d == 0 or data.len % d != 0) return error.InvalidTensorShape;
-        const rows = data.len / d;
-        const output = try self.allocator.alloc(f32, data.len);
+        if (d == 0 or in_buf.len % d != 0) return error.InvalidTensorShape;
+        const rows = in_buf.len / d;
+        const output = try self.allocator.alloc(f32, in_buf.len);
 
-        if (shouldPreferGpuElementwise(self, in_buf, null, data.len)) {
+        if (shouldPreferGpuElementwise(self, in_buf, null, in_buf.len)) {
             var inp_gpu = GpuInputTensor.fromBuf(in_buf);
             defer inp_gpu.deinit();
             var out_gpu = gpuSoftmax(inp_gpu.id, rows, d, output, true);
             return fromBuf(try copyBufShape(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true), in_buf));
         }
+        try in_buf.ensureHostData();
+        const data = in_buf.data;
 
         for (0..rows) |r| {
             const row = data[r * d ..][0..d];
@@ -5793,6 +5913,7 @@ pub const WasmCompute = struct {
     const vtable = ComputeBackend.VTable{
         .backendKind = backendKindOp,
         .deinitBackend = deinitBackendOp,
+        .ensureDeviceResident = ensureDeviceResidentOp,
         .freeTensor = freeTensorOp,
         .reserveGraphPlanSlots = reserveGraphPlanSlotsOp,
         .getWeight = getWeightOp,
@@ -5867,6 +5988,14 @@ pub const WasmCompute = struct {
         .linearNoBiasArgmaxLastRow = linearNoBiasArgmaxLastRowOp,
         .linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp,
         .regions = .{
+            .commands = .{
+                .beginFrame = beginFrameOp,
+                .hasActiveFrame = hasActiveFrameOp,
+                .submitFrame = endFrameOp,
+                .submitAndWaitFrame = endFrameOp,
+                .flushActiveFrame = flushActiveFrameOp,
+                .cancelFrame = endFrameOp,
+            },
             .sequence_projection = .{ .unfold1dReady = conv1dIm2colReady },
             .decoder = .{
                 .prepareGreedy = decoderRuntimePrepareGreedyOp,

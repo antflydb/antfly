@@ -89,7 +89,7 @@ const GENERATED_QUANT_FORMATS = ['Q4_0', 'Q4_1', 'Q5_0', 'Q5_1', 'Q8_0', 'Q8_1',
 const GENERATED_KERNELS = [
   'tile_gemm_f32', 'tile_gemm_f32_rows4',
   'tile_relu', 'tile_silu', 'tile_sigmoid', 'tile_gelu', 'tile_scale', 'tile_glu_rows',
-  'tile_copy', 'tile_add_layer_norm', 'tile_gated_depthwise_silu',
+  'tile_copy', 'tile_add_layer_norm', 'tile_gated_depthwise_silu', 'tile_conv2d',
   'tile_softmax', 'tile_log_softmax', 'tile_row_sum', 'tile_row_max', 'tile_row_mean',
   'tile_rope', 'tile_embed', 'tile_argmax',
   ...GENERATED_QUANT_FORMATS.flatMap((format) => [`quant_gemm_${format.toLowerCase()}`, `quant_mmv_${format.toLowerCase()}`]),
@@ -104,6 +104,12 @@ function generatedMatmulKernel(pipelineName, m) {
 }
 
 const TILE = 16;
+// Commands per submitted batch, and the uniform arena that holds their
+// parameters (256-byte aligned slots).
+const MAX_BATCH_COMMANDS = 1024;
+const UNIFORM_ARENA_BYTES = MAX_BATCH_COMMANDS * 256;
+// Freed buffers kept for reuse, by exact size.
+const DEFAULT_POOL_LIMIT_BYTES = 256 << 20;
 const GQA_K_FORMAT_F32 = 0;
 const GQA_K_FORMAT_POLAR4 = 1;
 const GQA_K_FORMAT_TURBO3 = 2;
@@ -155,6 +161,15 @@ export class WebGPUOps {
     this.causalAttnBindGroupLayout = null;
     this.whereSelectBindGroupLayout = null;
     this.lastInitError = null;
+    this.pool = new Map();      // size -> [GPUBuffer]
+    this.pooledBytes = 0;
+    this.poolLimitBytes = DEFAULT_POOL_LIMIT_BYTES;
+    this._batch = null;
+    this._submitScheduled = false;
+    this._uniformArena = null;
+    this._uniformStaging = null;
+    this._uniformOffset = 0;
+    this.submits = 0;
   }
 
   /**
@@ -530,9 +545,21 @@ export class WebGPUOps {
     return true;
   }
 
-  /** A worker assigns `assignedId` itself (from 2^30 up) to skip a round trip. */
+  /**
+   * A worker assigns `assignedId` itself (from 2^30 up) to skip a round trip.
+   * Freed buffers of the same size are reused (see `freeBuffer`); their old
+   * contents remain, so every kernel writes its whole output.
+   */
   createBuffer(sizeBytes, assignedId) {
     const size = toJsIndex(sizeBytes, 'GPU buffer size');
+    const id = assignedId ?? this.nextId++;
+    if (this.buffers.has(id)) throw new Error(`GPU buffer id ${id} is already in use`);
+    const pooled = this.pool.get(size);
+    if (pooled?.length) {
+      this.pooledBytes -= size;
+      this.buffers.set(id, pooled.pop());
+      return id;
+    }
     if (this.maxBufferBytes !== undefined) {
       const live = [...this.buffers.values()].reduce((sum, buffer) => sum + buffer.size, 0);
       if (size > this.device.limits.maxBufferSize || size > this.device.limits.maxStorageBufferBindingSize || live + size > this.maxBufferBytes) throw new Error('WebGPU memory budget exceeded; select WASM CPU');
@@ -541,25 +568,43 @@ export class WebGPUOps {
       size,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    const id = assignedId ?? this.nextId++;
-    if (this.buffers.has(id)) throw new Error(`GPU buffer id ${id} is already in use`);
     this.buffers.set(id, buf);
     return id;
   }
 
+  /**
+   * Return a buffer to the size-keyed pool (up to `poolLimitBytes`), else
+   * destroy it once no unsubmitted command uses it. A streaming step frees
+   * and recreates the same sizes every chunk, so the pool serves them all.
+   * Commands run in queue order, so reuse inside one batch is safe.
+   */
   freeBuffer(id) {
     const buf = this.buffers.get(id);
-    if (buf) {
+    if (!buf) return;
+    this.buffers.delete(id);
+    if (this.pooledBytes + buf.size <= this.poolLimitBytes) {
+      let list = this.pool.get(buf.size);
+      if (!list) this.pool.set(buf.size, list = []);
+      list.push(buf);
+      this.pooledBytes += buf.size;
+    } else if (this._batch?.used.has(buf)) {
+      this._batch.retired.push(buf);
+    } else {
       buf.destroy();
-      this.buffers.delete(id);
     }
+  }
+
+  /** Drop pooled buffers (for example under memory pressure). */
+  trimPool() {
+    for (const list of this.pool.values()) for (const buf of list) this._retire(buf);
+    this.pool.clear();
+    this.pooledBytes = 0;
   }
 
   writeBufferAtOffset(id, offsetBytes, srcBytes) {
     const buf = this.buffers.get(id);
     if (!buf) return;
-    const offset = toJsIndex(offsetBytes, 'GPU buffer offset');
-    this.device.queue.writeBuffer(buf, offset, srcBytes);
+    this._writeBuffer(buf, toJsIndex(offsetBytes, 'GPU buffer offset'), srcBytes);
   }
 
   copyBufferToBuffer(srcId, srcOffsetBytes, dstId, dstOffsetBytes, sizeBytes) {
@@ -569,9 +614,107 @@ export class WebGPUOps {
     const srcOffset = toJsIndex(srcOffsetBytes, 'GPU src buffer offset');
     const dstOffset = toJsIndex(dstOffsetBytes, 'GPU dst buffer offset');
     const size = toJsIndex(sizeBytes, 'GPU copy size');
-    const encoder = this.device.createCommandEncoder();
-    encoder.copyBufferToBuffer(src, srcOffset, dst, dstOffset, size);
-    this.device.queue.submit([encoder.finish()]);
+    this._copyEncoder(src, dst).copyBufferToBuffer(src, srcOffset, dst, dstOffset, size);
+    this._recorded();
+  }
+
+  // Command batching. Dispatches and copies record into one encoder (one
+  // compute pass between copies) and are submitted together: when a
+  // readback needs them, when the batch fills, at the end of the task that
+  // recorded them (a microtask), or on `submitBatch()`. WebGPU orders the
+  // dispatches inside a pass, so recording changes no results. Two queue
+  // operations would overtake unsubmitted work, so they submit it first:
+  // `writeBuffer` into a buffer the batch uses, and destroying one.
+
+  _ensureBatch() {
+    if (!this._batch) {
+      this._batch = { encoder: this.device.createCommandEncoder(), pass: null, used: new Set(), retired: [], count: 0 };
+      if (!this._submitScheduled) {
+        this._submitScheduled = true;
+        queueMicrotask(() => {
+          this._submitScheduled = false;
+          this.submitBatch();
+        });
+      }
+    }
+    return this._batch;
+  }
+
+  _computePass() {
+    const batch = this._ensureBatch();
+    return batch.pass ??= batch.encoder.beginComputePass();
+  }
+
+  /** The batch encoder outside any compute pass, for copies. */
+  _copyEncoder(...buffers) {
+    const batch = this._ensureBatch();
+    if (batch.pass) {
+      batch.pass.end();
+      batch.pass = null;
+    }
+    for (const buf of buffers) batch.used.add(buf);
+    return batch.encoder;
+  }
+
+  _bindGroup(descriptor) {
+    const batch = this._ensureBatch();
+    for (const entry of descriptor.entries) {
+      const buf = entry.resource?.buffer;
+      if (buf) batch.used.add(buf);
+    }
+    return this.device.createBindGroup(descriptor);
+  }
+
+  /**
+   * A uniform binding in the batch's arena: one buffer written once at
+   * submission instead of a buffer and a queue write per dispatch.
+   */
+  _uniform(data) {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const size = Math.max(16, Math.ceil(bytes.byteLength / 16) * 16);
+    const align = this.device.limits.minUniformBufferOffsetAlignment;
+    if (this._uniformOffset + size > UNIFORM_ARENA_BYTES) this.submitBatch();
+    this._ensureBatch();
+    if (!this._uniformArena) {
+      this._uniformArena = this.device.createBuffer({ size: UNIFORM_ARENA_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._uniformStaging = new Uint8Array(UNIFORM_ARENA_BYTES);
+    }
+    const offset = this._uniformOffset;
+    this._uniformStaging.fill(0, offset, offset + size);
+    this._uniformStaging.set(bytes, offset);
+    this._uniformOffset = Math.ceil((offset + size) / align) * align;
+    return { buffer: this._uniformArena, offset, size };
+  }
+
+  _recorded() {
+    if (++this._batch.count >= MAX_BATCH_COMMANDS) this.submitBatch();
+  }
+
+  _retire(buf) {
+    if (this._batch?.used.has(buf)) this._batch.retired.push(buf);
+    else buf.destroy();
+  }
+
+  _writeBuffer(buf, offset, data) {
+    if (this._batch?.used.has(buf)) this.submitBatch();
+    this.device.queue.writeBuffer(buf, offset, data);
+  }
+
+  /** Submit recorded commands. Queue order makes their effects visible to later work. */
+  submitBatch() {
+    const batch = this._batch;
+    if (!batch) return;
+    this._batch = null;
+    if (batch.pass) batch.pass.end();
+    if (this._uniformOffset > 0) {
+      this.device.queue.writeBuffer(this._uniformArena, 0, this._uniformStaging, 0, this._uniformOffset);
+      this._uniformOffset = 0;
+    }
+    if (batch.count > 0) {
+      this.device.queue.submit([batch.encoder.finish()]);
+      this.submits += 1;
+    }
+    for (const buf of batch.retired) buf.destroy();
   }
 
   /**
@@ -597,7 +740,7 @@ export class WebGPUOps {
         const ptrIndex = wasmOffset(ptr);
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
-        this.device.queue.writeBuffer(buf, 0, src);
+        this._writeBuffer(buf, 0, src);
       },
 
       gpu_download: (id, ptr, sizeBytes) => {
@@ -612,9 +755,9 @@ export class WebGPUOps {
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
 
-        const encoder = this.device.createCommandEncoder();
-        encoder.copyBufferToBuffer(buf, 0, staging, 0, size);
-        this.device.queue.submit([encoder.finish()]);
+        this._copyEncoder(buf).copyBufferToBuffer(buf, 0, staging, 0, size);
+        this._batch.count += 1;
+        this.submitBatch();
 
         this._pendingDownload = { staging, ptr: ptrIndex, sizeBytes: size, memory };
       },
@@ -631,6 +774,7 @@ export class WebGPUOps {
         this._dispatchMatmul('matmulTransB', aId, bId, outId, m, n, k);
       },
       gpu_matmul_transb_f16: (a, b, out, m, n, k) => this._dispatchMatmul('matmulTransBF16', a, b, out, m, n, k),
+      gpu_flush: () => this.submitBatch(),
       gpu_kernel: (namePtr, nameLen, buffersPtr, bufferCount, paramsPtr, paramCount, x, y, z) => {
         const bytes = memory.buffer;
         const name = new TextDecoder().decode(new Uint8Array(bytes, namePtr >>> 0, nameLen >>> 0));
@@ -887,7 +1031,7 @@ export class WebGPUOps {
         const offset = toJsIndex(offsetBytes, 'GPU buffer offset');
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
-        this.device.queue.writeBuffer(buf, offset, src);
+        this._writeBuffer(buf, offset, src);
       },
 
       gpu_cross_attention: (qId, kId, vId, maskId, outId, batch, decSeq, encSeq, numHeads, headDim) => {
@@ -921,24 +1065,19 @@ export class WebGPUOps {
     if (!aBuf || !bBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([m, n, k, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.matmulBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: aBuf } },
         { binding: 1, resource: { buffer: bBuf } },
         { binding: 2, resource: { buffer: outBuf } },
-        { binding: 3, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     // MMV variants ship one workgroup per output column with the K-reduction
@@ -949,10 +1088,7 @@ export class WebGPUOps {
     } else {
       pass.dispatchWorkgroups(Math.ceil(n / TILE), Math.ceil(m / TILE));
     }
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   /**
@@ -969,22 +1105,18 @@ export class WebGPUOps {
     }
     const words = new Uint32Array(Math.max(4, Math.ceil(params.length / 4) * 4));
     words.set(params);
-    const uniform = this.device.createBuffer({ size: words.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(uniform, 0, words);
+    const uniform = this._uniform(words);
     const entries = buffers.map((id, binding) => {
       const buffer = this.buffers.get(id);
       if (!buffer) throw new Error(`Kernel ${name}: unknown buffer ${id}`);
       return { binding, resource: { buffer } };
     });
-    entries.push({ binding: buffers.length, resource: { buffer: uniform } });
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    entries.push({ binding: buffers.length, resource: uniform });
+    const pass = this._computePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+    pass.setBindGroup(0, this._bindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
     pass.dispatchWorkgroups(groups[0], groups[1] ?? 1, groups[2] ?? 1);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    uniform.destroy();
+    this._recorded();
   }
 
   _dispatchElements(pass, len) {
@@ -1000,30 +1132,23 @@ export class WebGPUOps {
     if (!aBuf || !bBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([len, 0, 0, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.matmulBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: aBuf } },
         { binding: 1, resource: { buffer: bBuf } },
         { binding: 2, resource: { buffer: outBuf } },
-        { binding: 3, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     this._dispatchElements(pass, len);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchVectorBinaryBroadcast(pipelineName, aId, bId, outId, len, aLen, bLen) {
@@ -1033,30 +1158,23 @@ export class WebGPUOps {
     if (!aBuf || !bBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([len, aLen, bLen, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.matmulBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: aBuf } },
         { binding: 1, resource: { buffer: bBuf } },
         { binding: 2, resource: { buffer: outBuf } },
-        { binding: 3, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     this._dispatchElements(pass, len);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchVectorUnary(pipelineName, inputId, outId, len) {
@@ -1066,30 +1184,23 @@ export class WebGPUOps {
 
     const scratch = inputBuf;
     const paramsData = new Uint32Array([len, 0, 0, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.matmulBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: inputBuf } },
         { binding: 1, resource: { buffer: scratch } },
         { binding: 2, resource: { buffer: outBuf } },
-        { binding: 3, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     this._dispatchElements(pass, len);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchWhereSelect(condId, trueId, falseId, outId, len, trueLen, falseLen) {
@@ -1100,31 +1211,24 @@ export class WebGPUOps {
     if (!condBuf || !trueBuf || !falseBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([len, trueLen, falseLen, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.whereSelectBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: condBuf } },
         { binding: 1, resource: { buffer: trueBuf } },
         { binding: 2, resource: { buffer: falseBuf } },
         { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
+        { binding: 4, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines.whereSelect);
     pass.setBindGroup(0, bindGroup);
     this._dispatchElements(pass, len);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
 
@@ -1139,37 +1243,33 @@ export class WebGPUOps {
   _dispatchRelativeAttention(qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) {
     const pipeline = this.pipelines[`tileRelativeAttention${headDim}`];
     if (!pipeline) throw new RangeError(`no relative attention kernel for head_dim ${headDim}`);
-    const params = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const raw = new ArrayBuffer(16);
     new Uint32Array(raw, 0, 3).set([seqLen, heads, heads * headDim]);
     new Float32Array(raw, 12, 1)[0] = scale;
-    this.device.queue.writeBuffer(params, 0, raw);
-    const group = this.device.createBindGroup({ layout: this.relativeAttentionBindGroupLayout, entries: [
+    const params = this._uniform(new Uint8Array(raw));
+    const group = this._bindGroup({ layout: this.relativeAttentionBindGroupLayout, entries: [
       ...[qContent, qPosition, k, v, positions].map((id, binding) => ({ binding, resource: { buffer: this.buffers.get(id) } })),
       { binding: 5, resource: { buffer: this.buffers.get(out) } },
-      { binding: 6, resource: { buffer: params } },
+      { binding: 6, resource: params },
     ] });
-    const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(pipeline); pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(seqLen / 16), heads);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]); params.destroy();
+    this._recorded();
   }
 
   _dispatchConv1dIm2col(input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) {
-    const params = this.device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(params, 0, new Uint32Array([len, channels, time, kernel, stride, padding, outTime, timeMajor]));
+    const params = this._uniform(new Uint32Array([len, channels, time, kernel, stride, padding, outTime, timeMajor]));
     const source = this.buffers.get(input);
-    const group = this.device.createBindGroup({ layout: this.matmulBindGroupLayout, entries: [
+    const group = this._bindGroup({ layout: this.matmulBindGroupLayout, entries: [
       { binding: 0, resource: { buffer: source } },
       { binding: 1, resource: { buffer: source } },
       { binding: 2, resource: { buffer: this.buffers.get(out) } },
-      { binding: 3, resource: { buffer: params } },
+      { binding: 3, resource: params },
     ] });
-    const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines.conv1dIm2col); pass.setBindGroup(0, group);
-    this._dispatchElements(pass, len); pass.end();
-    this.device.queue.submit([encoder.finish()]); params.destroy();
+    this._dispatchElements(pass, len); this._recorded();
   }
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim, window = 0) {
@@ -1199,21 +1299,17 @@ export class WebGPUOps {
     const paramsU32 = new Uint32Array(paramsAB);
     paramsU32.set([qLen, kvLen, heads, kvHeads, headDim, 0, causal ? 1 : 0, window, mask === 0 ? 0 : 1]);
     new Float32Array(paramsAB)[5] = 1.0 / Math.sqrt(headDim);
-    const paramsBuffer = this.device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-    const bindGroup = this.device.createBindGroup({
+    const paramsBuffer = this._uniform(paramsAB);
+    const bindGroup = this._bindGroup({
       layout: this.attnBindGroupLayout,
-      entries: [qBuf, kBuf, vBuf, maskBuf, outBuf, paramsBuffer].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      entries: [...[qBuf, kBuf, vBuf, maskBuf, outBuf].map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: 5, resource: paramsBuffer }],
     });
     const decode = qLen <= 4;
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(decode ? this.pipelines.flashAttentionDecode : this.pipelines.flashAttention);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(decode ? qLen : Math.ceil(qLen / 16), heads, batch);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchDebertaDisentangledAttention(qId, kId, vId, qRelId, kRelId, maskId, outId, batch, seqLen, numHeads, headDim) {
@@ -1235,13 +1331,9 @@ export class WebGPUOps {
     paramsU32[2] = headDim;
     paramsF32[3] = scale;
 
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
+    const paramsBuffer = this._uniform(paramsAB);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.debertaAttnBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: qBuf } },
@@ -1251,19 +1343,15 @@ export class WebGPUOps {
         { binding: 4, resource: { buffer: kRelBuf } },
         { binding: 5, resource: { buffer: maskBuf } },
         { binding: 6, resource: { buffer: outBuf } },
-        { binding: 7, resource: { buffer: paramsBuffer } },
+        { binding: 7, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines.debertaDisentangledAttention);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(numHeads, batch, seqLen);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchCausalAttention(qId, kId, vId, outId, batch, seqLen, numHeads, headDim) {
@@ -1344,32 +1432,24 @@ export class WebGPUOps {
     paramsU32[4] = headDim;
     paramsF32[5] = scale;
 
-    const paramsBuffer = this.device.createBuffer({
-      size: 24,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
+    const paramsBuffer = this._uniform(paramsAB);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.causalAttnBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: qBuf } },
         { binding: 1, resource: { buffer: kBuf } },
         { binding: 2, resource: { buffer: vBuf } },
         { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
+        { binding: 4, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(numHeads, batch, qLen);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _validateGqaCachedAttentionLength(kvLen) {
@@ -1389,31 +1469,23 @@ export class WebGPUOps {
     if (!inputBuf || !weightBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([totalRows, dim, epsBits, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.matmulBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: inputBuf } },
         { binding: 1, resource: { buffer: weightBuf } },
         { binding: 2, resource: { buffer: outBuf } },
-        { binding: 3, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines.rmsNorm);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(totalRows);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   _dispatchLayerNorm(inputId, gammaId, betaId, outId, totalRows, dim, epsBits) {
@@ -1424,32 +1496,24 @@ export class WebGPUOps {
     if (!inputBuf || !gammaBuf || !betaBuf || !outBuf) return;
 
     const paramsData = new Uint32Array([totalRows, dim, epsBits, 0]);
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+    const paramsBuffer = this._uniform(paramsData);
 
-    const bindGroup = this.device.createBindGroup({
+    const bindGroup = this._bindGroup({
       layout: this.normBindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: inputBuf } },
         { binding: 1, resource: { buffer: gammaBuf } },
         { binding: 2, resource: { buffer: betaBuf } },
         { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
+        { binding: 4, resource: paramsBuffer },
       ],
     });
 
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const pass = this._computePass();
     pass.setPipeline(this.pipelines.layerNorm);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(totalRows);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._recorded();
   }
 
   /**
@@ -1459,6 +1523,7 @@ export class WebGPUOps {
    * @returns {Promise<void>}
    */
   async flush() {
+    this.submitBatch();
     await this.device.queue.onSubmittedWorkDone();
 
     if (this._pendingDownload) {
@@ -1490,11 +1555,20 @@ export class WebGPUOps {
   async handleWorkerCommand(msg, sab) {
     if (!this.profile) return this._handleWorkerCommand(msg, sab);
     const started = performance.now();
+    const entry = (this.profile[msg.cmd] ??= { count: 0, ms: 0 });
+    entry.count += 1;
+    // Fire-and-forget commands finish synchronously; awaiting them would
+    // also count the rest of their batch.
+    if (msg.type === 'gpu') {
+      try {
+        return this._handleWorkerCommand(msg, sab);
+      } finally {
+        entry.ms += performance.now() - started;
+      }
+    }
     try {
       return await this._handleWorkerCommand(msg, sab);
     } finally {
-      const entry = (this.profile[msg.cmd] ??= { count: 0, ms: 0 });
-      entry.count += 1;
       entry.ms += performance.now() - started;
     }
   }
@@ -1541,18 +1615,17 @@ export class WebGPUOps {
         if (!buf || size % 4 !== 0 || offset % 4 !== 0 || offset > buf.size || size > buf.size - offset) {
           throw new Error(`GPU upload of ${size} bytes at ${offset} does not fit buffer ${msg.id}`);
         }
-        if (size > 0) this.device.queue.writeBuffer(buf, offset, msg.data);
+        if (size > 0) this._writeBuffer(buf, offset, msg.data);
         break;
       }
 
-      case 'free_buffer': {
-        const buf = this.buffers.get(msg.id);
-        if (buf) {
-          buf.destroy();
-          this.buffers.delete(msg.id);
-        }
+      case 'free_buffer':
+        this.freeBuffer(msg.id);
         break;
-      }
+
+      case 'submit':
+        this.submitBatch();
+        break;
 
       case 'write_buffer_at_offset': {
         const buf = this.buffers.get(msg.id);
@@ -1563,7 +1636,7 @@ export class WebGPUOps {
             size > sab.byteLength - dataOffset || offset > buf.size || size > buf.size - offset) {
           result = -1;
         } else if (size > 0) {
-          this.device.queue.writeBuffer(buf, offset, new Uint8Array(sab, dataOffset, size));
+          this._writeBuffer(buf, offset, new Uint8Array(sab, dataOffset, size));
         }
         break;
       }
@@ -1586,9 +1659,9 @@ export class WebGPUOps {
           });
           let mapped = false;
           try {
-            const encoder = this.device.createCommandEncoder();
-            encoder.copyBufferToBuffer(buf, offset, staging, 0, size);
-            this.device.queue.submit([encoder.finish()]);
+            this._copyEncoder(buf).copyBufferToBuffer(buf, offset, staging, 0, size);
+            this._batch.count += 1;
+            this.submitBatch();
             // mapAsync waits for the submitted copy into this staging buffer.
             // A second queue-wide fence adds a round trip on every decoded token.
             await staging.mapAsync(GPUMapMode.READ);
@@ -1879,10 +1952,14 @@ export class WebGPUOps {
   }
 
   destroy() {
+    if (this.device) this.submitBatch();
     for (const buf of this.buffers.values()) {
       buf.destroy();
     }
     this.buffers.clear();
+    this.trimPool();
+    this._uniformArena?.destroy();
+    this._uniformArena = null;
     this.device?.destroy();
     this.device = null;
   }

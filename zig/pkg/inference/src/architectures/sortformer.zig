@@ -233,7 +233,9 @@ pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
         const factor = @sqrt(@as(f32, @floatFromInt(d)));
         for (scaled) |*value| value.* *= factor;
     }
-    const input = try cb.fromFloat32Shape(scaled, &.{ @intCast(rows), @intCast(d) });
+    // The first conformer block reads the step input several times; move it
+    // to the device once.
+    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(scaled, &.{ @intCast(rows), @intCast(d) }));
     const encoded = try parakeet.encodeLayers(cb, allocator, fastConformer(config), input, rows);
     defer cb.free(encoded);
 

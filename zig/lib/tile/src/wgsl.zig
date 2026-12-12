@@ -41,6 +41,7 @@
 //! | row reduction      | x, out                                     | rows, dim, pad×2           | rows split over x, y              | `threads` |
 //! | rope               | x, out                                     | len, dim, seq, interleaved, theta f32, pad×3 | ceil(len/threads) over x, y | `threads` |
 //! | embedding          | table, ids u32, out                        | rows, dim, pad×2           | ceil(rows·dim/threads) over x, y  | `threads` |
+//! | conv2d (NCHW)      | x, w, bias, out                            | batch, in_ch, out_ch, groups, h, w, out_h, out_w, kh, kw, sh, sw, ph, pw, pad×2 | ceil(len/threads) over x, y | `threads` |
 //! | argmax             | x, out (index bits in out[0])              | offset, dim                | 1                                 | `threads` |
 //!
 //! Every GEMM ends in `antfly_epilogue(acc, row, col)`, a switch on
@@ -923,6 +924,54 @@ pub fn renderGatedDepthwiseSilu(comptime name: []const u8) []const u8 {
     }
 }
 
+/// Direct 2-D convolution over NCHW `x` with `w` `[out_ch, in_ch / groups,
+/// kh, kw]` and a per-channel bias, one thread per output element. Covers
+/// dense, depthwise (`groups == in_ch`) and pointwise kernels: the
+/// FastConformer subsampling stem is small enough that direct loops beat an
+/// unfold.
+pub fn renderConv2d(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the 2-D convolution `" ++ name ++ "` (lib/tile/src/wgsl.zig)") ++
+            bindings(&.{ .{ "x", "f32" }, .{ "w", "f32" }, .{ "bias", "f32" } }, .acc,
+                \\struct Params {
+                \\    batch: u32, in_ch: u32, out_ch: u32, groups: u32,
+                \\    h: u32, w: u32, out_h: u32, out_w: u32,
+                \\    kh: u32, kw: u32, sh: u32, sw: u32,
+                \\    ph: u32, pw: u32, pad0: u32, pad1: u32,
+                \\};
+            ) ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    let plane = p.out_h * p.out_w;
+            \\    if (i >= p.batch * p.out_ch * plane) {{ return; }}
+            \\    let ox = i % p.out_w;
+            \\    let oy = (i / p.out_w) % p.out_h;
+            \\    let oc = (i / plane) % p.out_ch;
+            \\    let n = i / (plane * p.out_ch);
+            \\    let in_per_group = p.in_ch / p.groups;
+            \\    let first_in = (oc / (p.out_ch / p.groups)) * in_per_group;
+            \\    var acc = bias[oc];
+            \\    for (var ic = 0u; ic < in_per_group; ic++) {{
+            \\        let x_base = (n * p.in_ch + first_in + ic) * p.h;
+            \\        let w_base = (oc * in_per_group + ic) * p.kh;
+            \\        for (var ky = 0u; ky < p.kh; ky++) {{
+            \\            let iy = i32(oy * p.sh + ky) - i32(p.ph);
+            \\            if (iy < 0 || iy >= i32(p.h)) {{ continue; }}
+            \\            for (var kx = 0u; kx < p.kw; kx++) {{
+            \\                let ix = i32(ox * p.sw + kx) - i32(p.pw);
+            \\                if (ix < 0 || ix >= i32(p.w)) {{ continue; }}
+            \\                acc = fma(w[(w_base + ky) * p.kw + kx], x[(x_base + u32(iy)) * p.w + u32(ix)], acc);
+            \\            }}
+            \\        }}
+            \\    }}
+            \\    out[i] = acc;
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
 /// Row reductions over the last axis, one workgroup per row (rows split
 /// over x and y): softmax, log-softmax, sum, max and mean.
 pub const RowReduce = enum { softmax, log_softmax, sum, max, mean };
@@ -1088,6 +1137,7 @@ test "wgsl lowerings render their entry points and respect WebGPU limits" {
     _ = comptime renderCopy("tile_copy");
     _ = comptime renderAddLayerNorm(.{ .name = "tile_add_layer_norm", .threads = 256 });
     _ = comptime renderGatedDepthwiseSilu("tile_gated_depthwise_silu");
+    _ = comptime renderConv2d("tile_conv2d");
     _ = comptime renderGatedRows("tile_glu_rows", fexpr.FExpr.times(.acc, sigmoidOf(.gate)));
     inline for (.{ RowReduce.softmax, .log_softmax, .sum, .max, .mean }) |kind| _ = comptime renderRowReduce("tile_" ++ @tagName(kind), kind);
     _ = comptime renderRope("tile_rope");
