@@ -1395,7 +1395,8 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.skipif(_volume_skip is not None, reason=_volume_skip or "")
-def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_distributed_recovery_with_offline_leader_volume(monkeypatch, backup_format):
     import test_backup_restore as backups
     from helpers import wait_until
 
@@ -1533,7 +1534,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                 "--table",
                 table,
                 "--format",
-                "portable",
+                backup_format,
                 "--backup-id",
                 "cold",
                 "--connection",
@@ -1552,6 +1553,13 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
             manifest = json.loads((repository / "cold-metadata.json").read_bytes())
             assert len(manifest["shards"]) == len(shard_groups)
             shard_path = repository / manifest["shards"][1]["snapshot_path"]
+            assert shard_path.is_dir() == (backup_format == "native")
+            if backup_format == "native":
+                shard_path = next(
+                    path
+                    for path in sorted(shard_path.rglob("*"))
+                    if path.is_file() and path.stat().st_size > 0
+                )
             with shard_path.open("r+b") as shard:
                 byte = shard.read(1)
                 assert byte
@@ -1619,8 +1627,12 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                     verified["sha256"]
                     == hashlib.file_digest(ciphertext, "sha256").hexdigest()
                 )
-            no_scratch = target / "unavailable-staging-dir"
-            no_scratch.write_bytes(b"reserved")
+            staging = target / "staging"
+            if backup_format == "native":
+                staging.mkdir()
+                assert staging.stat().st_dev == target.stat().st_dev
+            else:
+                staging.write_bytes(b"reserved")
             inspection = json.loads(
                 cli(
                     target,
@@ -1631,34 +1643,54 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                     "--keyring",
                     recovery,
                     "--staging-dir",
-                    no_scratch,
+                    staging,
                 ).stdout
             )
-            assert inspection["completeness"]["scan_complete"]
-            assert inspection["inventory"]["documents"] == len(rows)
-            cli(
-                target,
-                "restore",
-                "--input",
-                retained,
-                "--keyring",
-                recovery,
-                "--staging-dir",
-                no_scratch,
-                "--connection",
-                backups.BACKUP_CONNECTION,
-                "--location",
-                (catalog / "cold").as_uri(),
-                "--table",
-                "recovered",
-                "--url",
-                url,
-                "--wait",
-                "--wait-timeout",
-                "180",
-                timeout=210,
-            )
-            assert no_scratch.read_bytes() == b"reserved"
+            assert inspection["completeness"]["scan_complete"], inspection
+            assert inspection["source"]["format"] == backup_format, inspection
+            assert inspection["inventory"]["shards"] == len(shard_groups), inspection
+            # Native Raft recovery verifies row contents through the recovered owners.
+            if backup_format == "portable":
+                assert inspection["inventory"]["documents"] == len(rows), inspection
+
+            def restore(archive_keyring, *, check=True):
+                return cli(
+                    target,
+                    "restore",
+                    "--input",
+                    retained,
+                    "--keyring",
+                    archive_keyring,
+                    "--staging-dir",
+                    staging,
+                    "--connection",
+                    backups.BACKUP_CONNECTION,
+                    "--location",
+                    (catalog / "cold").as_uri(),
+                    "--table",
+                    "recovered",
+                    "--url",
+                    url,
+                    "--wait",
+                    "--wait-timeout",
+                    "180",
+                    timeout=210,
+                    check=check,
+                )
+
+            wrong = keyring(target / "wrong.json", "recovery")
+            assert restore(wrong, check=False).returncode != 0
+            for data_url in replacement.data_api_urls:
+                assert (
+                    session.get(data_url + "/tables/recovered", timeout=10).status_code
+                    == 404
+                )
+            assert not (catalog / "cold").exists()
+            restore(recovery)
+            if backup_format == "native":
+                assert not list(staging.iterdir())
+            else:
+                assert staging.read_bytes() == b"reserved"
             assert wait_until(
                 lambda: replacement.refresh_table_identity("recovered"), timeout_s=90
             )
@@ -1666,3 +1698,19 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                 lambda: replacement.fully_replicated_topology("recovered"), timeout_s=90
             )
             read_rows(replacement, session, "recovered", rows, every_data_node=True)
+
+            if backup_format == "native":
+                retained.unlink()
+                recovery.unlink()
+                for process in replacement.data_procs:
+                    process.kill()
+                for index, process in enumerate(replacement.data_procs):
+                    process.wait(timeout=30)
+                    replacement.restart_crashed_node(
+                        index=index, metadata=False, startup_timeout_s=60
+                    )
+                assert wait_until(
+                    lambda: replacement.fully_replicated_topology("recovered"),
+                    timeout_s=90,
+                )
+                read_rows(replacement, session, "recovered", rows, every_data_node=True)
