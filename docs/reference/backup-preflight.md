@@ -476,7 +476,9 @@ artifacts.
 
 Pass `--audit-manifest-ciphers` to authenticate the live manifest pointer,
 its current checkpoint and first journal, and every retained journal and
-rollover link under those owners. The `manifest_ciphers` report counts
+rollover link under those owners. When the owner still has the
+standalone manifest from a sealed transfer, the audit authenticates its
+envelope and counts it under `sealed_manifests`. The `manifest_ciphers` report counts
 authenticated journal edits by cipher and counts each authenticated
 checkpoint once under its file cipher. A historical checkpoint whose
 sequence is absent from the current pointer is included in the generation

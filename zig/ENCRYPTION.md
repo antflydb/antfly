@@ -498,6 +498,16 @@ six-process drill restored all three shards after the original leader's
 volume was taken offline and the source volumes were removed.
 [Encrypted-volume recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The LinuxKit ARM64 ReleaseFast package at `71a639af0cb5` with the
+portable Lite private staging fix (`06e6e6d283`) was built with
+`-Dstrip=true`. Its SHA-256 was
+`a9097436c41b35896631b21e5ec9aba94102310f1fb2c8e75c0ed664f974a4ab`.
+Three packaged tests passed in 6.14 seconds. They exercised backup and
+Lite write cipher changes with historical reads, retrying a damaged
+portable archive at the same Lite destination, and restoring a
+portable table on the server without plaintext scratch.
+[Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
+
 A later macOS arm64 package with SHA-256
 `aaa566b5996dfb1ec7901d496cfb8e818b996a40335b05f7e6b59310b6725a05`
 passed four recovery tests on replacement APFS volumes. Portable and
@@ -3721,6 +3731,18 @@ stopped ordinary replica and the installed generation. Both scans
 matched their pinned digests and WAL segment inventories. A stripped
 native test counted both AES-256-GCM and XChaCha20-Poly1305 records
 across the main and changefeed lanes and rejected a damaged frame.
+
+The macOS arm64 CLI `41d6cb7b58d3b` was built with `-Dstrip=true`
+and passed the six-process rotation drill in 40.51 seconds with both
+the WAL and manifest cipher audits enabled. The stopped ordinary
+replica and installed generation matched the pinned digest and
+wrapping-key inventory. The audit authenticated the live manifest
+journals and current checkpoints on the ordinary replica and sealed
+transfer manifests in the installed generation. It rejected a modified
+retained manifest. Historical checkpoints without an authenticated
+sequence remain pinned by the generation digest and appear in the
+`unverified_checkpoints` count.
+[Retained generation verification](../docs/reference/backup-preflight.md)
 
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and

@@ -21,6 +21,7 @@ const storage_io = @import("storage_io.zig");
 const manifest = @import("../lsm/manifest.zig");
 const checkpoint_cipher = @import("manifest_checkpoint_cipher.zig");
 const edit_cipher = @import("manifest_edit_cipher.zig");
+const sealed_manifest = @import("wal_checkpoint.zig");
 const Protection = @import("wal_cipher.zig").Protection;
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
@@ -66,6 +67,7 @@ const segment_magic = "ALSMSEG1";
 const link_magic = "ALSMNXT1";
 pub const header_len = 28;
 pub const max_segments = 64;
+pub const max_sealed_manifest_bytes = sealed_manifest.max_manifest_bytes;
 
 pub const Descriptor = struct {
     checkpoint: u64,
@@ -257,6 +259,18 @@ pub fn verifyCheckpointCiphertext(allocator: Allocator, source: @import("../../s
 pub fn verifyRetainedLink(raw: []const u8, scope: *const Protection, id: u64) !void {
     if (scope.runs == null) return error.LsmProtectionModeMismatch;
     if (id == 0 or try decodeHeader(raw, link_magic, protected_link_magic, id, scope) <= id) return error.InvalidManifest;
+}
+
+pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection, bytes: []const u8) !@import("run_cipher.zig").Suite {
+    const encoding = sealed_manifest.version(bytes);
+    if (!sealed_manifest.isManagedVersion(encoding) or bytes.len > max_sealed_manifest_bytes) return error.InvalidManifest;
+    const plain = try sealed_manifest.open(allocator, scope, bytes);
+    defer {
+        std.crypto.secureZero(u8, plain);
+        allocator.free(plain);
+    }
+    if (!std.mem.startsWith(u8, plain, manifest.magic)) return error.InvalidManifest;
+    return if (sealed_manifest.isAesVersion(encoding)) .aes_256_gcm else .chacha20_poly1305;
 }
 
 fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {

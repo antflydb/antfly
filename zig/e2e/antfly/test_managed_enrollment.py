@@ -3929,13 +3929,19 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     transfer_keys = cluster.snapshot_keyrings / f"{policy}.json"
 
     def verify(*arguments, descriptor=None):
-        result = subprocess.run(
-            [cluster.binary, "storage", *arguments],
-            input=json.dumps(descriptor).encode() if descriptor is not None else None,
-            capture_output=True,
-            timeout=30,
-            check=True,
-        )
+        try:
+            result = subprocess.run(
+                [cluster.binary, "storage", *arguments],
+                input=json.dumps(descriptor).encode()
+                if descriptor is not None
+                else None,
+                capture_output=True,
+                timeout=30,
+                check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            error.add_note(error.stderr.decode(errors="replace"))
+            raise
         return json.loads(result.stdout)
 
     def assert_retained_wal(audited, pinned, members):
@@ -3947,6 +3953,20 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         assert bool(
             ciphers["aes256_gcm_records"] + ciphers["xchacha20_poly1305_records"]
         ) == any(segment.stat().st_size for segment in segments)
+
+    def assert_retained_manifests(audited, pinned, members):
+        assert audited["sha256"] == pinned["sha256"]
+        assert audited["wrappers"] == pinned["wrappers"]
+        manifests = list(members)
+        ciphers = audited["manifest_ciphers"]
+        assert ciphers["journals"] == sum(
+            path.suffix == ".journal" for path in manifests
+        )
+        assert ciphers["links"] == sum(path.suffix == ".next" for path in manifests)
+        assert ciphers["checkpoints"] + ciphers["sealed_manifests"] == 3
+        assert ciphers["checkpoints"] + ciphers["unverified_checkpoints"] == sum(
+            path.suffix == ".checkpoint" for path in manifests
+        )
 
     selected = verify(
         "verify-raft-cohort-selection",
@@ -4036,8 +4056,26 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         generation.rglob("*"),
         b"antfly/raft/retained-physical-generation/v1",
     )
-    physical_wal = verify(*command, "--audit-wal-ciphers", descriptor=descriptor)
-    assert_retained_wal(physical_wal, physical, generation.rglob("*.log"))
+    physical_audit = verify(
+        *command,
+        "--audit-wal-ciphers",
+        "--audit-manifest-ciphers",
+        descriptor=descriptor,
+    )
+    assert_retained_wal(physical_audit, physical, generation.rglob("*.log"))
+    assert_retained_manifests(physical_audit, physical, generation.rglob("manifest-*"))
+    manifest_path = next(
+        generation.rglob("manifest-*.journal"),
+        generation / "raft-log/state-wal/manifest.bin",
+    )
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_path.write_bytes(manifest_bytes[:-1] + bytes([manifest_bytes[-1] ^ 1]))
+    try:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            verify(*command, "--audit-manifest-ciphers", descriptor=descriptor)
+        assert b"AuthenticationFailed" in failure.value.stderr
+    finally:
+        manifest_path.write_bytes(manifest_bytes)
 
     unexpected = generation / "snapshots/state-999999-1.snap"
     unexpected.touch(exist_ok=False)
@@ -4097,16 +4135,28 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "apply_sentinel": "test",
         "apply_group": "test",
     }
-    ordinary_wal = verify(
-        *ordinary_command, "--audit-wal-ciphers", descriptor=ordinary_descriptor
+    ordinary_audit = verify(
+        *ordinary_command,
+        "--audit-wal-ciphers",
+        "--audit-manifest-ciphers",
+        descriptor=ordinary_descriptor,
     )
     assert_retained_wal(
-        ordinary_wal,
+        ordinary_audit,
         ordinary_state,
         (
             segment
             for tree in ("raft-log", "managed-apply")
             for segment in (replica / tree).rglob("*.log")
+        ),
+    )
+    assert_retained_manifests(
+        ordinary_audit,
+        ordinary_state,
+        (
+            manifest
+            for tree in ("raft-log", "managed-apply")
+            for manifest in (replica / tree).rglob("manifest-*")
         ),
     )
 

@@ -160,6 +160,7 @@ const WalCipherEvidence = struct {
 const ManifestCipherEvidence = struct {
     journals: usize = 0,
     checkpoints: usize = 0,
+    sealed_manifests: usize = 0,
     unverified_checkpoints: usize = 0,
     links: usize = 0,
     aes256_gcm_frames: u64 = 0,
@@ -382,8 +383,20 @@ const Scan = struct {
             if (self.manifest_ciphers != null) {
                 const descriptor_path = try std.fs.path.join(self.a, &.{ path, "manifest.bin" });
                 const key = if (owner_key.*) |*protection| protection else return error.InvalidManagedApplyIdentity;
-                const raw = try self.readMember(root, descriptor_path, manifest_set.descriptorLen(key));
-                self.manifest_owners[index].descriptor = try manifest_set.decodeDescriptor(raw, key);
+                const raw = try self.readMember(self.scratch, root, descriptor_path, manifest_set.max_sealed_manifest_bytes);
+                defer self.scratch.free(raw);
+                if (manifest_set.isDescriptor(raw)) {
+                    self.manifest_owners[index].descriptor = try manifest_set.decodeDescriptor(raw, key);
+                } else {
+                    const suite = try manifest_set.verifySealedManifestCipher(self.scratch, key, raw);
+                    self.manifest_owners[index].sealed = true;
+                    const counts = &self.manifest_ciphers.?;
+                    counts.sealed_manifests += 1;
+                    switch (suite) {
+                        .aes_256_gcm => counts.aes256_gcm_frames += 1,
+                        .chacha20_poly1305 => counts.chacha20_poly1305_frames += 1,
+                    }
+                }
             }
         }
     }
@@ -391,7 +404,7 @@ const Scan = struct {
     fn finishDigest(self: *Scan, root: std.Io.Dir, before: std.Io.Dir.Stat, domain: []const u8) ![32]u8 {
         if (self.expected_snapshots.count() != 0) return error.InvalidSnapshot;
         if (self.manifest_ciphers != null) for (self.manifest_owners) |owner| {
-            if (!owner.saw_checkpoint or !owner.saw_first_journal) return error.InvalidManifest;
+            if (!owner.sealed and (!owner.saw_checkpoint or !owner.saw_first_journal)) return error.InvalidManifest;
         };
         std.mem.sort(Member, self.members.items, {}, struct {
             fn lessThan(_: void, lhs: Member, rhs: Member) bool {
@@ -420,7 +433,7 @@ const Scan = struct {
 
     fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, owner_key: *?lsm_wal.Protection) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
-        const encoded = try self.readMember(root, member, directory_key.max_envelope_bytes);
+        const encoded = try self.readMember(self.a, root, member, directory_key.max_envelope_bytes);
         var material = try directory_key.open(self.a, managed, encoded);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
@@ -429,7 +442,7 @@ const Scan = struct {
     }
 
     fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {
-        const encoded = try self.readMember(root, Paths.manifest, @import("snapshot_payload_store.zig").max_application_manifest_bytes);
+        const encoded = try self.readMember(self.a, root, Paths.manifest, @import("snapshot_payload_store.zig").max_application_manifest_bytes);
         _ = try transfer.openCohortManifest(self.a, cut, encoded);
         try self.wrappers.append(self.a, .{ .role = "cohort_manifest", .wrapping_key_id = (try record.decode(encoded)).key_id, .path = Paths.manifest });
     }
@@ -442,12 +455,13 @@ const Scan = struct {
         return stat;
     }
 
-    fn readMember(self: *Scan, dir: std.Io.Dir, path: []const u8, limit: u64) ![]u8 {
+    fn readMember(self: *Scan, allocator: A, dir: std.Io.Dir, path: []const u8, limit: u64) ![]u8 {
         const file = try dir.openFile(self.io, path, .{ .follow_symlinks = false, .allow_directory = false });
         defer file.close(self.io);
         const stat = try self.beginMember(file);
         if (stat.size > limit) return error.BackupInputLimitExceeded;
-        const bytes = try self.a.alloc(u8, @intCast(stat.size));
+        const bytes = try allocator.alloc(u8, @intCast(stat.size));
+        errdefer allocator.free(bytes);
         if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.SourceFileChanged;
         var sha: [32]u8 = undefined;
         Sha256.hash(bytes, &sha, .{});
@@ -655,6 +669,7 @@ fn knownLsmFile(path: []const u8) bool {
 
 const ManifestOwner = struct {
     descriptor: ?manifest_set.Descriptor = null,
+    sealed: bool = false,
     saw_checkpoint: bool = false,
     saw_first_journal: bool = false,
 };
