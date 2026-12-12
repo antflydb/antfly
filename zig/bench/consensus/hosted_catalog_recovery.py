@@ -241,9 +241,23 @@ def assert_mixed_document(
         time.sleep(0.01)
 
 
-def exercise_public_relocation_traffic(group, writer, reader, relocate):
+def increment_cutover_counter(key):
+    return {
+        "sync_level": "write",
+        "transforms": [
+            {
+                "key": key,
+                "operations": [{"op": "$inc", "path": "count", "value": 1}],
+            }
+        ],
+    }
+
+
+def exercise_public_cutover_traffic(
+    group, writer, reader, cutover, *, operation="relocation", clients=4, warm_seconds=0
+):
     batch_url = writer + "/db/v1/tables/placed/batch"
-    keys = [f"relocation-{client}" for client in range(4)]
+    keys = [f"{operation}-{client}" for client in range(clients)]
 
     def write(key, count, payload, attempts, retries):
         deadline = time.monotonic() + 35
@@ -294,62 +308,58 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
         assert_mixed_document(reader, key, 0, indexed=False)
 
     started = Barrier(len(keys) + 1)
-    moved = Event()
+    completed = Event()
     stop = Event()
 
     def run_client(key, first_ack):
-        payload = {
-            "sync_level": "write",
-            "transforms": [
-                {
-                    "key": key,
-                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
-                }
-            ],
-        }
+        payload = increment_cutover_counter(key)
         count = 0
         write_starts = []
         write_windows = []
-        read_starts = []
+        read_windows = []
         retries = Counter()
         started.wait(timeout=15)
         while not stop.is_set():
-            after_move = moved.is_set()
+            after_cutover = completed.is_set()
             count += 1
             began = time.monotonic_ns()
             result = write(key, count, payload, write_starts, retries)
             write_windows.append((began, time.monotonic_ns()))
             assert result["transformed"] == 1, result
             first_ack.set()
-            read_starts.append(time.monotonic_ns())
+            began = time.monotonic_ns()
             read_retries = assert_mixed_document(
                 reader, key, count, indexed=False, cold=True
             )
+            read_windows.append((began, time.monotonic_ns()))
             retries["read_unavailable"] += sum(read_retries.values())
-            if after_move:
-                return key, count, write_starts, read_starts, retries, write_windows
+            if after_cutover:
+                return key, count, write_starts, read_windows, retries, write_windows
 
     with ThreadPoolExecutor(max_workers=len(keys)) as pool:
         first_acks = [Event() for _ in keys]
-        clients = [
-            pool.submit(run_client, key, ack)
-            for key, ack in zip(keys, first_acks, strict=True)
+        futures = [
+            pool.submit(run_client, key, first_acks[index])
+            for index, key in enumerate(keys)
         ]
         try:
             started.wait(timeout=15)
             deadline = time.monotonic() + 15
-            for ack, client in zip(first_acks, clients, strict=True):
+            for index, ack in enumerate(first_acks):
                 if not ack.wait(timeout=max(0, deadline - time.monotonic())):
-                    if client.done():
-                        client.result()
+                    if futures[index].done():
+                        futures[index].result()
                     raise AssertionError(
-                        "relocation client did not acknowledge a warm write"
+                        f"{operation} client did not acknowledge a warm write"
                     )
+            warm_started = time.monotonic_ns()
+            if warm_seconds:
+                time.sleep(warm_seconds)
             start = time.monotonic_ns()
-            active = relocate()
-            activated = time.monotonic_ns()
-            moved.set()
-            results = [client.result() for client in clients]
+            active = cutover()
+            observed = time.monotonic_ns()
+            completed.set()
+            results = [future.result() for future in futures]
         finally:
             stop.set()
 
@@ -358,12 +368,23 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
     counts = {}
     retries = Counter()
     windows = []
-    for key, count, write_starts, read_starts, client_retries, write_windows in results:
+    reads = []
+    for (
+        key,
+        count,
+        write_starts,
+        read_windows,
+        client_retries,
+        write_windows,
+    ) in results:
         counts[key] = count
         writes_during_cutover += sum(
-            start <= stamp < activated for stamp in write_starts
+            start <= stamp < observed for stamp in write_starts
         )
-        reads_during_cutover += sum(start <= stamp < activated for stamp in read_starts)
+        reads_during_cutover += sum(
+            start <= began < observed for began, _ in read_windows
+        )
+        reads.extend(read_windows)
         retries.update(client_retries)
         windows.extend(write_windows)
     assert writes_during_cutover > 0 and reads_during_cutover > 0
@@ -371,23 +392,37 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
     longest_gap = max(
         later - earlier
         for earlier, later in zip(acknowledgments, acknowledgments[1:])
-        if earlier < activated and later >= start
+        if earlier < observed and later >= start
     )
-    first_new_ack = min(ack for began, ack in windows if began >= activated)
+    first_new_ack = min(ack for began, ack in windows if began >= observed)
+    warm_metrics = {}
+    if warm_seconds:
+        warm_acks = sum(warm_started <= ack < start for ack in acknowledgments)
+        warm_metrics["warm_write_acks_per_s"] = round(
+            warm_acks * 1e9 / (start - warm_started), 2
+        )
+    milestone = "reopen" if operation == "compaction" else "activation"
     print(
         json.dumps(
             {
-                "phase": "live_relocation",
+                "phase": f"live_{operation}",
                 "clients": len(keys),
-                "cutover_observed_ms": round((activated - start) / 1e6, 3),
-                "longest_ack_gap_during_relocation_ms": round(longest_gap / 1e6, 3),
-                "ms_from_activation_to_first_new_write_ack": round(
-                    (first_new_ack - activated) / 1e6, 3
+                "cutover_observed_ms": round((observed - start) / 1e6, 3),
+                f"longest_ack_gap_during_{operation}_ms": round(longest_gap / 1e6, 3),
+                f"ms_from_{milestone}_to_first_new_write_ack": round(
+                    (first_new_ack - observed) / 1e6, 3
                 ),
                 "writes_acknowledged": sum(counts.values()),
-                "writes_started_before_activation_observed": writes_during_cutover,
-                "reads_started_before_activation_observed": reads_during_cutover,
+                f"writes_started_before_{milestone}_observed": writes_during_cutover,
+                f"reads_started_before_{milestone}_observed": reads_during_cutover,
+                "write_latency_during_cutover": summarize_latency_ns(
+                    end - began for began, end in windows if start <= began < observed
+                ),
+                "strong_read_latency_during_cutover": summarize_latency_ns(
+                    end - began for began, end in reads if start <= began < observed
+                ),
                 "retries": dict(retries),
+                **warm_metrics,
             }
         ),
         flush=True,
@@ -3600,6 +3635,28 @@ def assert_initial_placement(
                 time.sleep(0.1)
             raise AssertionError(f"Data process did not report {message}")
 
+        documents = {
+            f"compaction-seed-{index:03d}": {
+                "count": 0,
+                "payload": base64.b64encode(
+                    hashlib.shake_256(f"compaction-seed-{index}".encode()).digest(8192)
+                ).decode(),
+            }
+            for index in range(128)
+        }
+        seed = list(documents.items())
+        for offset in range(0, len(seed), 16):
+            inserts = dict(seed[offset : offset + 16])
+            status, body = json_request(
+                stores[local]["api_url"] + batch_path,
+                "POST",
+                {"inserts": inserts, "sync_level": "write"},
+            )
+            assert status == 201 and json.loads(body)["inserted"] == len(inserts), (
+                status,
+                body,
+            )
+
         for voter in (stopped, local):
             processes[voter].kill()
             processes[voter].wait(timeout=15)
@@ -3617,19 +3674,31 @@ def assert_initial_placement(
             body,
         )
 
-        start_data(stopped)
-        restarted = await_data_restarts(restarted, (stopped,))
-        log = await_log(f"QuePaxa compaction reopened group_id={group} cutover_ms=")
+        def cutover():
+            start_data(stopped)
+            recovered_peers = await_data_restarts(restarted, (stopped,))
+            log = await_log(f"QuePaxa compaction reopened group_id={group} cutover_ms=")
+            line = next(
+                line
+                for line in log.splitlines()
+                if f"QuePaxa compaction reopened group_id={group} cutover_ms=" in line
+            )
+            print(line, flush=True)
+            return recovered_peers
+
+        local_api = restarted[local]["api_url"]
+        restarted, counts = exercise_public_cutover_traffic(
+            group,
+            local_api,
+            local_api,
+            cutover,
+            operation="compaction",
+            clients=8,
+            warm_seconds=1,
+        )
         (selector,) = selectors()
         generation = selector.read_bytes()
         assert generation[:4] in (b"QWG1", b"QWG3"), generation
-        line = next(
-            line
-            for line in log.splitlines()
-            if f"QuePaxa compaction reopened group_id={group} cutover_ms=" in line
-        )
-        print(line, flush=True)
-
         recovered = cold_open_data_majority(restarted, (local, witness), read_path, 2)
         status, body = json_request(
             recovered[local]["api_url"] + batch_path, "POST", increment, headers=headers
@@ -3639,6 +3708,32 @@ def assert_initial_placement(
             body,
         )
         await_data_restarts(restarted, (witness,), read_path, 2)
+        for key, count in counts.items():
+            for sequence in range(1, count + 1):
+                status, body = json_request(
+                    recovered[local]["api_url"] + batch_path,
+                    "POST",
+                    increment_cutover_counter(key),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Idempotency-Key": f"{group}:{key}-{sequence}",
+                    },
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    key,
+                    sequence,
+                    status,
+                    body,
+                )
+            for voter in (local, witness):
+                assert_mixed_document(recovered[voter]["api_url"], key, count, False)
+        for key, document in documents.items():
+            status, body = json_request(
+                recovered[local]["api_url"]
+                + f"/db/v1/tables/placed/documents/{key}?consistency=read_index",
+                "GET",
+            )
+            assert status == 200 and json.loads(body) == document, key
 
     def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
         nonlocal node
@@ -3973,7 +4068,7 @@ def assert_initial_placement(
                     request_live_drain,
                 )
             else:
-                ready, relocation_counts = exercise_public_relocation_traffic(
+                ready, relocation_counts = exercise_public_cutover_traffic(
                     group,
                     stores[donor]["api_url"],
                     stores[witness]["api_url"],

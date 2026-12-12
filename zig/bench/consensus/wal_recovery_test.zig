@@ -149,7 +149,11 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
         try std.testing.expectEqual(@as(u64, 1), prepared.log.committed);
         try source.retain(next, 3, "unresolved after staging");
         _ = try source.record(later_vote);
+        const before_tail = output.statsSnapshot();
         try prepared.finish(&source);
+        const after_tail = output.statsSnapshot();
+        try std.testing.expectEqual(before_tail.append_batch_calls + 1, after_tail.append_batch_calls);
+        try std.testing.expectEqual(before_tail.logical_entries + 3, after_tail.logical_entries);
         try device.device().crash();
     }
 

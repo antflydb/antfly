@@ -838,6 +838,26 @@ To repeat the three-build comparison, supply a saved baseline replica.
 zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe -- --trials 6 --value-bytes 4096 --baseline-quepaxa /path/to/baseline/quepaxa-test-replica
 ```
 
+### Matched indexed workload with catalog changes
+
+Two interleaved loopback pairs ran both stacks with
+`--mixed-rows 8 24 --mixed-default-full-text --mixed-read-voters 2
+--mixed-row-lifecycle --mixed-catalog-creates 4`. Both engine selections used
+the same stripped debug server executables. Each trial issued 192 indexed
+updates, 192 inserts, 192 deletes, strong reads after each write, and four
+concurrent SQL catalog creates.
+
+| Pair | Raft ops/s | QuePaxa ops/s | Raft update p99 | QuePaxa update p99 | Raft strong-read p99 | QuePaxa strong-read p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 217.58 | 283.85 | 94.6 ms | 49.4 ms | 82.1 ms | 98.9 ms |
+| 2 | 206.05 | 304.90 | 97.2 ms | 50.2 ms | 90.8 ms | 92.4 ms |
+
+Both stacks verified all eight final counters and all eight deleted keys on
+two data voters after a cold restart. The cold metadata quorums also verified
+all four catalog creates in each trial. Time to the first verified strong
+read on the cold data quorum ranged from 1.64 to 3.70 seconds for Raft and
+from 1.56 to 2.64 seconds for QuePaxa.
+
 ### QuePaxa voter replacement
 
 Run the hosted replacement scenario from `zig/` with both server binaries.
@@ -863,12 +883,28 @@ the original WAL lets a quorum finish the same increment exactly once. Either
 survivor can replay its receipt after both restart.
 
 Use `--mounted-compaction` with the same binaries to exercise
-`--quepaxa-compact-group` on a serving data voter. The scenario stops a peer,
-checks that the local voter defers cutover and still accepts an identified
-increment, then starts the peer and waits for compaction to finish. It
-cold-starts a data majority and retries the increment to verify the original
-receipt and exact-once application. On three local three-voter runs with a
-small shard, the server reported 10 ms from drain through reopen each time.
+`--quepaxa-compact-group` on a serving data voter. The scenario inserts 128
+distinct documents with 8 KiB of generated payload each, stops a peer, and
+checks that the local voter defers cutover. Eight clients issue identified
+increments and strong reads against that voter while the peer comes back
+and compaction publishes. After a cold restart of a data majority, the
+harness retries every client increment and checks both voters' counters and
+the original seeded documents.
+
+Three interleaved loopback pairs used the same metadata executable and
+stripped debug data builds. The baseline at `f6ec942ad2` synced each tail
+frame separately. The candidate used durable triplet appends.
+
+| Measurement in ms | Single-frame median | Grouped median |
+| --- | ---: | ---: |
+| Server drain through reopen | 690 | 448 |
+| Longest client write acknowledgement gap while rejoining the peer and observing reopen | 667 | 330 |
+| Client write p99 over the same observation window | 838 | 602 |
+
+Drain through reopen took 690, 609, and 775 ms for the baseline and 419,
+622, and 448 ms for grouped appends. The test drives clients for one second
+before bringing the peer back, so the amount of tail work varies with load.
+Earlier small-shard trials measured 10 ms from drain through reopen.
 
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.

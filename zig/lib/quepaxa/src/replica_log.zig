@@ -494,27 +494,31 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.log.checkReady();
                 errdefer self.log.store.poisoned = true;
                 const a = self.log.store.a;
+                var tail: RewriteTail = .{ .log = &self.log };
+                defer tail.clear();
                 var lsn = self.pinned.lsn;
                 while (lsn < source.store.last_lsn) {
                     lsn += 1;
                     const row = try source.store.wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
-                    defer a.free(row.data);
+                    errdefer a.free(row.data);
                     if (row.lsn != lsn) return error.WrongLogSequence;
                     const frame = row.data;
                     if (std.mem.startsWith(u8, frame, "QPX1")) {
                         const event = try source.store.recorderFrame(frame);
-                        if (event.slot.index <= self.pinned.cut.index) continue;
-                        try self.log.retainRewritePayload(source, event.value);
+                        if (event.slot.index <= self.pinned.cut.index) {
+                            a.free(row.data);
+                            continue;
+                        }
+                        try tail.retainPayload(source, event.value);
                     } else if (std.mem.startsWith(u8, frame, "QPD1")) {
                         if (frame.len != 44) return error.InvalidConsensusRecord;
-                        try self.log.retainRewritePayload(source, std.mem.readInt(u256, frame[12..44], .big));
+                        try tail.retainPayload(source, std.mem.readInt(u256, frame[12..44], .big));
                     } else if (!std.mem.startsWith(u8, frame, "QPB1") and !std.mem.startsWith(u8, frame, "QPT1")) {
                         return error.InvalidConsensusRecord;
                     }
-                    const staged_lsn = try self.log.store.appendFrame(frame);
-                    var mac: ?Mac = null;
-                    try self.log.replay(staged_lsn, frame, null, null, &mac);
+                    try tail.queue(frame);
                 }
+                try tail.flush();
                 if (self.log.committed != source.committed or self.log.highest_observed != source.highest_observed or
                     !std.meta.eql(self.log.prefix_hash, source.prefix_hash))
                     return error.WrongPredecessorHistory;
@@ -522,16 +526,44 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
         };
 
-        fn retainRewritePayload(self: *Self, source: *Self, value: u256) !void {
-            if (self.payloads.get(value)) |payload| if (payload.lsn != 0) return;
-            const a = self.store.a;
-            const content = try source.fetch(a, value);
-            defer content.deinit(a);
-            var prepared = (try self.preparePayload(value, content.request, content.bytes())).?;
-            defer a.free(prepared.frame);
-            prepared.payload.lsn = try self.store.appendFrame(prepared.frame);
-            self.payloads.putAssumeCapacity(value, prepared.payload);
-        }
+        /// Replay up to one durable triplet in memory to validate dependencies
+        /// before persisting it. This log stays private until finish succeeds.
+        const RewriteTail = struct {
+            log: *Self,
+            frames: [3][]const u8 = undefined,
+            count: usize = 0,
+
+            fn clear(self: *RewriteTail) void {
+                for (self.frames[0..self.count]) |frame| self.log.store.a.free(frame);
+                self.count = 0;
+            }
+
+            fn flush(self: *RewriteTail) !void {
+                if (self.count == 0) return;
+                try self.log.store.appendHistoryFrames(self.frames[0..self.count]);
+                self.clear();
+            }
+
+            // Own the frame only after validating its replay.
+            fn queue(self: *RewriteTail, frame: []const u8) !void {
+                if (self.count == self.frames.len) try self.flush();
+                const lsn = try std.math.add(u64, self.log.store.last_lsn, self.count + 1);
+                var mac: ?Mac = null;
+                try self.log.replay(lsn, frame, null, null, &mac);
+                self.frames[self.count] = frame;
+                self.count += 1;
+            }
+
+            fn retainPayload(self: *RewriteTail, source: *Self, value: u256) !void {
+                if (self.log.payloads.get(value)) |payload| if (payload.lsn != 0) return;
+                const a = self.log.store.a;
+                const content = try source.fetch(a, value);
+                defer content.deinit(a);
+                const prepared = (try self.log.preparePayload(value, content.request, content.bytes())).?;
+                errdefer a.free(prepared.frame);
+                try self.queue(prepared.frame);
+            }
+        };
 
         /// Stage a newer application snapshot at this voter's identity. The
         /// caller authenticates the donor as a current voter, independently
