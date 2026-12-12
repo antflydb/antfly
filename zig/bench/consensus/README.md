@@ -857,7 +857,10 @@ original identified write, and checks a fresh write through the new
 configuration. It then stops the original donor and starts the unstaged voter.
 The two remaining voters must catch up and form a quorum for a new write.
 The scenario parks the newly admitted voter's WAL and checks that the same
-bootstrap path cannot recreate it or restore quorum.
+bootstrap path cannot recreate it or restore quorum. A strong read fails and
+the remaining voter does not acknowledge an identified increment. Restoring
+the original WAL lets a quorum finish the same increment exactly once. Either
+survivor can replay its receipt after both restart.
 
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
@@ -889,7 +892,8 @@ successor after both restart.
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 The retiring voter must publish the sealed archive and durable application
 snapshot before reclaiming its WAL. The next quorum must recover the original
-receipt and commit a new write after restart.
+receipt and commit a new write after restart. The third metadata voter remains
+offline throughout the second replacement and its cold recovery.
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through
@@ -917,6 +921,13 @@ strongly from another voter during the drain. Each client must complete an
 update and strong read after activation. The fixture checks that the old
 placement cannot claim work, finalizes removal only after the drain is
 complete, and verifies the exact counter totals on both cold survivors.
+
+Three runs with `-Dstrip=true` on the arm64 macOS workstation measured a
+0.85–1.95 s interval from requesting the drain to observing activation. The
+longest gap between acknowledged increments that overlapped relocation was
+1.41–1.65 s. The first acknowledgment for an increment started after observed
+activation arrived in 1.08–1.32 s. Both cold survivors recovered the exact
+counter totals from all 177 acknowledged increments across the three runs.
 
 The shared scaling test also drains one node in a five-shard table with three
 voters per shard. In a local run with stripped binaries, the previous QuePaxa

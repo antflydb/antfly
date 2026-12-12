@@ -130,8 +130,11 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
         return err.code, err.read(), err.headers
 
 
-def quepaxa_applied_index(checkpoint):
+def quepaxa_applied_index(checkpoint, *, allow_pending=False):
     encoded = checkpoint.read_bytes()
+    if allow_pending and (len(encoded), encoded[:4]) == (132, b"QPR1"):
+        # The snapshot intent is durable, but the application is still being installed.
+        return 0
     assert (len(encoded), encoded[:4]) in ((92, b"QPC2"), (132, b"QPC3")), checkpoint
     return int.from_bytes(encoded[20:28], "little")
 
@@ -273,6 +276,7 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
                 # any earlier attempt had an ambiguous outcome.
                 assert status in (503, 504) or (status, body) in (
                     (409, b"batch transaction conflicted"),
+                    (409, b"write outcome unknown"),
                     (429, b"write capacity exhausted"),
                 ), (key, count, status, body)
                 retries[str(status)] += 1
@@ -293,7 +297,7 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
     moved = Event()
     stop = Event()
 
-    def run_client(key):
+    def run_client(key, first_ack):
         payload = {
             "sync_level": "write",
             "transforms": [
@@ -305,26 +309,42 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
         }
         count = 0
         write_starts = []
+        write_windows = []
         read_starts = []
         retries = Counter()
         started.wait(timeout=15)
         while not stop.is_set():
             after_move = moved.is_set()
             count += 1
+            began = time.monotonic_ns()
             result = write(key, count, payload, write_starts, retries)
+            write_windows.append((began, time.monotonic_ns()))
             assert result["transformed"] == 1, result
+            first_ack.set()
             read_starts.append(time.monotonic_ns())
             read_retries = assert_mixed_document(
                 reader, key, count, indexed=False, cold=True
             )
             retries["read_unavailable"] += sum(read_retries.values())
             if after_move:
-                return key, count, write_starts, read_starts, retries
+                return key, count, write_starts, read_starts, retries, write_windows
 
     with ThreadPoolExecutor(max_workers=len(keys)) as pool:
-        clients = [pool.submit(run_client, key) for key in keys]
+        first_acks = [Event() for _ in keys]
+        clients = [
+            pool.submit(run_client, key, ack)
+            for key, ack in zip(keys, first_acks, strict=True)
+        ]
         try:
             started.wait(timeout=15)
+            deadline = time.monotonic() + 15
+            for ack, client in zip(first_acks, clients, strict=True):
+                if not ack.wait(timeout=max(0, deadline - time.monotonic())):
+                    if client.done():
+                        client.result()
+                    raise AssertionError(
+                        "relocation client did not acknowledge a warm write"
+                    )
             start = time.monotonic_ns()
             active = relocate()
             activated = time.monotonic_ns()
@@ -337,20 +357,33 @@ def exercise_public_relocation_traffic(group, writer, reader, relocate):
     reads_during_cutover = 0
     counts = {}
     retries = Counter()
-    for key, count, write_starts, read_starts, client_retries in results:
+    windows = []
+    for key, count, write_starts, read_starts, client_retries, write_windows in results:
         counts[key] = count
         writes_during_cutover += sum(
             start <= stamp < activated for stamp in write_starts
         )
         reads_during_cutover += sum(start <= stamp < activated for stamp in read_starts)
         retries.update(client_retries)
+        windows.extend(write_windows)
     assert writes_during_cutover > 0 and reads_during_cutover > 0
+    acknowledgments = sorted(ack for _, ack in windows)
+    longest_gap = max(
+        later - earlier
+        for earlier, later in zip(acknowledgments, acknowledgments[1:])
+        if earlier < activated and later >= start
+    )
+    first_new_ack = min(ack for began, ack in windows if began >= activated)
     print(
         json.dumps(
             {
                 "phase": "live_relocation",
                 "clients": len(keys),
                 "cutover_observed_ms": round((activated - start) / 1e6, 3),
+                "longest_ack_gap_during_relocation_ms": round(longest_gap / 1e6, 3),
+                "ms_from_activation_to_first_new_write_ack": round(
+                    (first_new_ack - activated) / 1e6, 3
+                ),
                 "writes_acknowledged": sum(counts.values()),
                 "writes_started_before_activation_observed": writes_during_cutover,
                 "reads_started_before_activation_observed": reads_during_cutover,
@@ -4384,7 +4417,11 @@ def assert_initial_placement(
 
         def epoch_applied(voter):
             checkpoint = epoch_checkpoint(voter)
-            return quepaxa_applied_index(checkpoint) if checkpoint else 0
+            return (
+                quepaxa_applied_index(checkpoint, allow_pending=True)
+                if checkpoint
+                else 0
+            )
 
         if bootstrap_compacted:
             witness = fresh_joiner
@@ -4462,14 +4499,7 @@ def assert_initial_placement(
             print("The two compacted voters reopened as a cold quorum", flush=True)
 
         if voter_replacement in ("repeated", "repeated-compacted"):
-            # The first use of the lineage decoder requires every metadata voter.
-            returning_catalog_voter = next(
-                voter for voter in (1, 2, 3) if voter not in metadata_quorum
-            )
-            start_catalog_voter(
-                cluster, returning_catalog_voter, "quepaxa", "recover", "quepaxa"
-            )
-            await_ready(cluster, (returning_catalog_voter,))
+            assert set(cluster.processes) == set(metadata_quorum)
             second_replacement = 104
             stores = register_data_root(second_replacement)
             retiring = replacement if compacted else donor
@@ -4613,16 +4643,72 @@ def assert_initial_placement(
         while b"MissingReplicaLog" not in logs[witness].read_bytes()[offset:]:
             assert time.monotonic() < deadline, logs[witness].read_text()[-2500:]
             time.sleep(0.2)
+        late_path = read_path.replace("/first?", "/late?")
+        status, body = json_request(fresh + late_path, "GET", timeout=15)
+        assert status in (503, 504), (status, body)
+        increment = {
+            "transforms": [
+                {
+                    "key": "late",
+                    "operations": [{"op": "$inc", "path": "count", "value": 4}],
+                }
+            ],
+            "sync_level": "write",
+        }
+        retry_headers = {"Idempotency-Key": f"{group}:missing-successor-wal"}
         status, body = json_request(
             fresh + batch_path,
             "POST",
-            {"inserts": {"unavailable": {"count": 4}}, "sync_level": "write"},
+            increment,
+            headers=retry_headers,
             timeout=15,
         )
-        assert status in (503, 504), (status, body)
+        # A lone voter can reject before proposing or retain a local vote
+        # whose outcome remains unknown. Neither response acknowledges success.
+        assert status in (503, 504) or (
+            status == 409 and body == b"write outcome unknown"
+        ), (status, body)
         assert not replica.exists(), replica
         print(
             "A voter that lost its admitted successor WAL stayed unable to vote",
+            flush=True,
+        )
+
+        processes[witness].kill()
+        processes[witness].wait(timeout=15)
+        parked.rename(replica)
+        start_data(witness)
+        recovered = await_data_restarts(current_stores, (witness,), read_path)
+        survivors = (replacement, witness)
+        receipt = None
+
+        def assert_increment_receipt(placements):
+            nonlocal receipt
+            for voter in survivors:
+                api_url = placements[voter]["api_url"]
+                status, body = json_request(
+                    api_url + batch_path,
+                    "POST",
+                    increment,
+                    headers=retry_headers,
+                    timeout=35,
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    status,
+                    body,
+                )
+                if receipt is None:
+                    receipt = json.loads(body)
+                else:
+                    assert json.loads(body) == receipt, (voter, body, receipt)
+                status, body = json_request(api_url + late_path, "GET")
+                assert status == 200 and json.loads(body)["count"] == 7, (status, body)
+
+        assert_increment_receipt(recovered)
+        recovered = cold_open_data_majority(recovered, survivors, read_path)
+        assert_increment_receipt(recovered)
+        print(
+            "The identified increment applied exactly once and its receipt survived a cold restart",
             flush=True,
         )
 
