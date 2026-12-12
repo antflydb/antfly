@@ -1995,6 +1995,19 @@ test "QuePaxa shard work transfers between voters" {
     try scenario.await(io);
 }
 
+test "QuePaxa data voter resumes selected snapshot after interrupted native install" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runVoterSnapshotCatchUp, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
 test "QuePaxa online merge rejects a receiver mutation from a previous worker" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
@@ -2238,10 +2251,17 @@ const QuePaxaWorkHandoff = struct {
         }
 
         fn openReplica(self: *@This(), network: *Network, path: []const u8, local_group: u64, index: usize, split: ?mounted.SplitBinding, split_authority: ?@import("api/http_server.zig").StatusSource, publication: ?@import("metadata/quepaxa_split_cutover.zig").Publication) !*Replica {
+            const options = self.replicaOptions(path, local_group, index, split, split_authority, publication);
+            const replica = try Replica.open(self.table_host, &network.router, options);
+            self.host.publish(local_group, .{ .three = replica }, null);
+            return replica;
+        }
+
+        fn replicaOptions(self: *@This(), path: []const u8, local_group: u64, index: usize, split: ?mounted.SplitBinding, split_authority: ?@import("api/http_server.zig").StatusSource, publication: ?@import("metadata/quepaxa_split_cutover.zig").Publication) Replica.Options {
             const member = members[index];
             var replica_binding = binding;
             replica_binding.split_binding = split;
-            const options: Replica.Options = .{
+            return .{
                 .root = path,
                 .mode = .provision,
                 .admission_root = self.root,
@@ -2271,9 +2291,6 @@ const QuePaxaWorkHandoff = struct {
                 .projection = &self.projection,
                 .split_authority = split_authority,
             };
-            const replica = try Replica.open(self.table_host, &network.router, options);
-            self.host.publish(local_group, .{ .three = replica }, null);
-            return replica;
         }
 
         fn deinit(self: *@This()) void {
@@ -2396,6 +2413,95 @@ const QuePaxaWorkHandoff = struct {
     fn batch(value: []const u8, write: *[1]app.db.types.BatchWrite) app.db.types.BatchRequest {
         write[0] = .{ .key = "doc", .value = value };
         return .{ .writes = write, .sync_level = .write, .source_producer = .ordinary };
+    }
+
+    fn runVoterSnapshotCatchUp(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routing.deinit(a);
+        const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const donor = &voters[0];
+        const lagging = &voters[2];
+        var donor_options = donor.replicaOptions(donor.layout.root_dir, group, 0, null, null, null);
+        donor_options.mode = .recover;
+        var lagging_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
+        lagging_options.mode = .recover;
+        const initial: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":1}" }}, .sync_level = .write };
+        try donor.table_host.batchIdentified(a, fence, binding.table, initial, .none, 41);
+        try lagging.expectRow(io, "{\"count\":1}");
+        const old_index = (try lagging.projection.latestBatch(group)).?.commit_index;
+        lagging.host.retire(group);
+        const after: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":2}" }}, .sync_level = .write };
+        try donor.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
+        const cut = try donor.replica.appliedIndex();
+        try std.testing.expect(cut > old_index);
+        donor.host.retire(group);
+        try Replica.compactOffline(donor.table_host, donor_options);
+        donor.replica = try Replica.open(donor.table_host, &network.router, donor_options);
+        donor.host.publish(group, .{ .three = donor.replica }, null);
+
+        try std.testing.expect(try Replica.catchUpOffline(lagging.table_host, lagging_options, null, members[0].node_id, .{}));
+        try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
+        // No donor is needed after the selection survives a cold open.
+        donor.host.retire(group);
+        lagging.projection.no_sync = true;
+        try std.testing.expectError(error.DurableCompactionRequired, Replica.open(lagging.table_host, &network.router, lagging_options));
+        lagging.projection.no_sync = false;
+        const Delegate = @import("replication/native_snapshot_delegate.zig").Delegate;
+        const Interrupt = struct {
+            original: Delegate,
+
+            fn capture(raw: *anyopaque, id: u64, index: u64) !*anyopaque {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return self.original.capture(self.original.ptr, id, index);
+            }
+
+            fn install(raw: *anyopaque, alloc: std.mem.Allocator, store: *anyopaque, id: u64, index: u64, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.original.install_quepaxa.?(self.original.ptr, alloc, store, id, index, bytes);
+                return error.InterruptedSnapshot;
+            }
+        };
+        var interrupt: Interrupt = .{ .original = lagging.projection.native_snapshot_delegate.? };
+        lagging.projection.native_snapshot_delegate = .{ .ptr = &interrupt, .capture = Interrupt.capture, .install = Interrupt.install, .install_quepaxa = Interrupt.install };
+        try std.testing.expectError(error.InterruptedSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
+        try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "snapshot install interrupted"));
+        lagging.projection.native_snapshot_delegate = interrupt.original;
+        lagging.deinit();
+        opened -= 1;
+        try lagging.init(io, dir, root, &network, catalog, 2);
+        opened += 1;
+        try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
+        try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
+        try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
+        try lagging.expectRow(io, "{\"count\":2}");
+        const new: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":3}" }}, .sync_level = .write };
+        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 43);
+        lagging.deinit();
+        opened -= 1;
+        try lagging.init(io, dir, root, &network, catalog, 2);
+        opened += 1;
+        try lagging.expectRow(io, "{\"count\":3}");
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

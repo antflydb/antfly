@@ -21,12 +21,14 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 pub const selected_name = "quepaxa-voter-wal.v1";
 pub const snapshot_name = "quepaxa-compaction-snapshot.v1";
 pub const wal_name = "wal";
-const magic = "QWG1";
+const shared_checkpoint_magic = "QWG1";
+const local_checkpoint_magic = "QWG2";
 
 pub const Generation = struct {
     id: [16]u8,
     cut: Anchor,
     snapshot: Anchor,
+    installs_snapshot: bool = false,
 
     const prefix = "quepaxa-wal-";
     const Name = [prefix.len + 32]u8;
@@ -54,7 +56,12 @@ pub const Generation = struct {
         var bytes: [encoded_size]u8 = undefined;
         if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len)
             return error.InvalidVoterWalGeneration;
-        if (!std.mem.eql(u8, bytes[0..4], magic)) return error.InvalidVoterWalGeneration;
+        const installs_snapshot = if (std.mem.eql(u8, bytes[0..4], local_checkpoint_magic))
+            true
+        else if (std.mem.eql(u8, bytes[0..4], shared_checkpoint_magic))
+            false
+        else
+            return error.InvalidVoterWalGeneration;
         var checksum: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes[0..100], &checksum, .{});
         if (!std.mem.eql(u8, &checksum, bytes[100..])) return error.InvalidVoterWalGeneration;
@@ -62,6 +69,7 @@ pub const Generation = struct {
             .id = bytes[4..20].*,
             .cut = .{ .index = std.mem.readInt(u64, bytes[20..28], .little), .hash = bytes[28..60].* },
             .snapshot = .{ .index = std.mem.readInt(u64, bytes[60..68], .little), .hash = bytes[68..100].* },
+            .installs_snapshot = installs_snapshot,
         };
         try result.validate();
         return result;
@@ -70,13 +78,24 @@ pub const Generation = struct {
     fn validate(self: Generation) !void {
         if (self.snapshot.index == 0 or self.snapshot.index > self.cut.index)
             return error.InvalidVoterWalGeneration;
+        if (self.installs_snapshot and self.snapshot.index != self.cut.index)
+            return error.InvalidVoterWalGeneration;
         if (self.snapshot.index == self.cut.index and !std.mem.eql(u8, &self.snapshot.hash, &self.cut.hash))
             return error.InvalidVoterWalGeneration;
     }
 
     /// Create a private directory while holding the root lock.
     pub fn stage(io: std.Io, root: std.Io.Dir, cut: Anchor, snapshot: Anchor) !Generation {
-        var generation: Generation = .{ .id = undefined, .cut = cut, .snapshot = snapshot };
+        return createStagingDirectory(io, root, .{ .id = undefined, .cut = cut, .snapshot = snapshot });
+    }
+
+    /// This generation owns the checkpoint and results for the restored image.
+    pub fn stageSnapshotInstall(io: std.Io, root: std.Io.Dir, snapshot: Anchor) !Generation {
+        return createStagingDirectory(io, root, .{ .id = undefined, .cut = snapshot, .snapshot = snapshot, .installs_snapshot = true });
+    }
+
+    fn createStagingDirectory(io: std.Io, root: std.Io.Dir, staged: Generation) !Generation {
+        var generation = staged;
         try generation.validate();
         io.random(&generation.id);
         try root.createDir(io, &generation.name(), .default_dir);
@@ -109,7 +128,7 @@ pub const Generation = struct {
         try fs.syncDirectoryHandlePortable(io, root);
 
         var bytes: [encoded_size]u8 = undefined;
-        bytes[0..4].* = magic.*;
+        bytes[0..4].* = if (self.installs_snapshot) local_checkpoint_magic.* else shared_checkpoint_magic.*;
         bytes[4..20].* = self.id;
         std.mem.writeInt(u64, bytes[20..28], self.cut.index, .little);
         bytes[28..60].* = self.cut.hash;

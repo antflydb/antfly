@@ -142,8 +142,13 @@ outside the stream. Voters advertise the verified native image selected by
 their compacted WAL. The HTTP client uses the current configuration key and
 binds the history and snapshot chunks to the offered cut. The receiving voter
 verifies the image and durable outcomes against the staged WAL before voting.
-Automatic catch-up still needs the data host to install and publish the
-application image and staged WAL together.
+The data host can select a verified snapshot and replacement WAL while the
+recipient is offline. It leaves the existing projection untouched before
+publication. Startup resumes installation from the selected generation even
+if the donor has stopped, publishes the application cursor and outcomes
+after native installation, and admits voting only after both agree with the
+WAL. Automatic scheduling of offline catch-up and recompaction of
+snapshot-restored generations remain open.
 
 ## Peer transport and application
 
