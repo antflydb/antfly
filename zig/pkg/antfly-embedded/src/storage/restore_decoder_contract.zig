@@ -22,6 +22,7 @@ pub const NativeLogicalInput = struct {
     store: *const FileReader,
     journal: ?*const FileReader = null,
     descriptor: ?[]const u8 = null,
+    cohort_receipt: ?[]const u8 = null,
 };
 pub const Plan = struct {
     format: Format,

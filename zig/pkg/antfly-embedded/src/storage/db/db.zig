@@ -30113,8 +30113,12 @@ pub const DB = struct {
         switch (plan.format) {
             .native => {
                 if (plan.native_logical) |input| {
-                    if (plan.cohort_seal != null or decoder_opts.primary_backend != .lsm or decoder_opts.primary_backend.lsm.directory_key == null)
+                    if (decoder_opts.primary_backend != .lsm or decoder_opts.primary_backend.lsm.directory_key == null)
                         return error.InvalidBackupRequest;
+                    if (plan.cohort_seal) |seal| {
+                        const receipt = input.cohort_receipt orelse return error.FileNotFound;
+                        _ = try @import("native_backup_seal.zig").exportedBytesFromReceipt(alloc, receipt, seal);
+                    }
                     try restoreSnapshotStoreTo(alloc, "", path, decoder_opts, null, io, plan.cancellation, null, .{ .identity_preserving = plan.expected_namespace }, input);
                     decoder_opts.open_mode = .query_readonly;
                     decoder_opts.primary_only_readonly = true;

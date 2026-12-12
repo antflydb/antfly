@@ -17,6 +17,7 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const core = local.storage_db_core;
+const native_seal = local.storage_db_native_backup_seal;
 const Spool = @import("restore_spool.zig").Spool;
 const spool_mod = @import("restore_spool.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -29,9 +30,27 @@ pub const Inputs = struct {
     tail: *[spool_mod.block_bytes]u8,
     store: ?Part = null,
     journal: ?Part = null,
-    descriptor: [4096]u8 = undefined,
-    descriptor_len: ?usize = null,
+    descriptor: Metadata = .{},
+    cohort_receipt: Metadata = .{},
+    capture_receipt: bool = false,
     has_native_manifest: bool = false,
+
+    const Metadata = struct {
+        bytes: [native_seal.max_export_receipt_bytes]u8 = undefined,
+        len: ?usize = null,
+
+        fn append(self: *Metadata, size: u64, offset: u64, bytes: []const u8) !void {
+            if (size > self.bytes.len or offset > size or bytes.len > size - offset)
+                return error.InvalidTableFile;
+            @memcpy(self.bytes[@intCast(offset)..][0..bytes.len], bytes);
+            if (offset + bytes.len == size) self.len = @intCast(size);
+        }
+
+        pub fn data(self: *const Metadata) ?[]const u8 {
+            const len = self.len orelse return null;
+            return self.bytes[0..len];
+        }
+    };
 
     const Part = struct {
         spool: Spool,
@@ -47,7 +66,8 @@ pub const Inputs = struct {
         if (self.store) |*part| part.spool.deinit();
         if (self.journal) |*part| part.spool.deinit();
         std.crypto.secureZero(u8, self.tail);
-        std.crypto.secureZero(u8, &self.descriptor);
+        std.crypto.secureZero(u8, &self.descriptor.bytes);
+        std.crypto.secureZero(u8, &self.cohort_receipt.bytes);
     }
 
     pub fn sink(self: *Inputs) local.api_local_backups.NativeTreeSink {
@@ -79,12 +99,10 @@ pub const Inputs = struct {
             return self.append(&self.store, "store", size, offset, bytes);
         if (std.mem.eql(u8, path, "change-journal.bin"))
             return self.append(&self.journal, "journal", size, offset, bytes);
-        if (std.mem.eql(u8, path, core.logical_snapshot_manifest_file_name)) {
-            if (size > self.descriptor.len or offset > size or bytes.len > size - offset)
-                return error.InvalidTableFile;
-            @memcpy(self.descriptor[@intCast(offset)..][0..bytes.len], bytes);
-            if (offset + bytes.len == size) self.descriptor_len = @intCast(size);
-        }
+        if (std.mem.eql(u8, path, core.logical_snapshot_manifest_file_name))
+            return self.descriptor.append(size, offset, bytes);
+        if (self.capture_receipt and std.mem.eql(u8, path, native_seal.export_receipt_name))
+            return self.cohort_receipt.append(size, offset, bytes);
     }
 };
 
@@ -134,7 +152,7 @@ test "restore owner verified decoder stages native logical inputs as ciphertext"
         var inputs: Inputs = .{ .alloc = alloc, .io = io, .path = scratch, .key = .{ .io = io, .provider = keyring.provider(), .owner = "restore-test" }, .tail = tail };
         defer inputs.deinit();
         try backups.verifyNativeTreeStreaming(alloc, io, location, &shard, inputs.sink(), .none);
-        try std.testing.expect(inputs.descriptor_len == null);
+        try std.testing.expect(inputs.descriptor.data() == null);
         const unused = try std.fs.path.join(alloc, &.{ scratch, "indexes" });
         defer alloc.free(unused);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unused, .{}));

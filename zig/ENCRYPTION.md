@@ -122,17 +122,21 @@ The owner can then transfer the primary and required metadata in bounded
 slices and skip staging the old projections. The stripped macOS arm64 CLI
 `f1c9efd80abd` recovered archives with legacy declarations after coordinator
 and owner crashes on Raft and QuePaxa, including an encrypted QuePaxa
-primary. For an unmanifested logical backup without a cohort seal, a
-protected destination verifies the full tree while writing the store and
-legacy change journal to encrypted scratch. The decoder reads those records
-after checksum verification. During transfer only the small logical
-format descriptor is buffered separately. Owner tests verified ciphertext
+primary. For an unmanifested logical backup, a protected destination
+verifies the full tree while writing the store and legacy change journal
+to encrypted scratch. The decoder reads those records after checksum
+verification. The logical format descriptor and any required cohort
+receipt are buffered in memory. A cohort restore requires the receipt to
+match the expected seal before import. Owner tests verified ciphertext
 scratch on filesystem and mock object-storage inputs, corruption rejection
-before publication, and cold reopen of the encrypted decoder. An injected
+before publication, and cold reopen of the encrypted decoder. With a valid
+tree checksum, the cohort tests recovered with a matching receipt and
+rejected missing and mismatched receipts before publication. An injected
 generation manifest fails the expected tree checksum before fallback can
-run. The stripped macOS arm64 CLI `77f065125f72` passed native Raft and
-QuePaxa crash recovery and the portable QuePaxa regression. Source trees
-outside this path keep their existing recovery-volume staging requirements.
+run. The stripped macOS arm64 CLI `b903fe69e923` passed the older
+whole-tree native crash-recovery cases on Raft and QuePaxa and the portable
+QuePaxa case. Source trees outside this path keep their existing
+recovery-volume staging requirements.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a
