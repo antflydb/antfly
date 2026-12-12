@@ -4118,6 +4118,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         try request.validate();
         if (request.ownerGroup() != group_id) return error.OnlineSourceScopeChanged;
+        if (request.operation == .admission and request.scope.fence.role == .merge_source and request.scope.authority == .raft) {
+            // A published FK child can still have its private bootstrap
+            // owner open. Establish the serving catalog before advertising
+            // the inventory that every replica will have to apply.
+            const reconciled = try self.reconcileServingCatalogAtRoot(group_id, table_name, context);
+            if (reconciled.state != .complete) return error.StorageReadTemporarilyUnavailable;
+        }
         const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;

@@ -85,6 +85,7 @@ pub fn Adapter(comptime Group: type) type {
                 },
                 .internal_service_secret = self.internal_service_secret,
                 .internal_service_issuer = self.internal_service_issuer,
+                .require_receiver_cutover_receipt = true,
             };
         }
 

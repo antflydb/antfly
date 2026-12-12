@@ -2682,6 +2682,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break range;
             } else return error.TopologyChanged;
             if (group == record.receiver_group_id) {
+                if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover) {
+                    if (state.phase != .release or merge.cancel or !std.mem.eql(u8, owner.start_key, checkpoint.merged_start) or
+                        !std.mem.eql(u8, owner.end_key orelse "", checkpoint.merged_end)) return error.TopologyChanged;
+                    for (routing.ranges) |range| if (range.group_id == record.donor_group_id) return error.TopologyChanged;
+                    return;
+                };
                 const donor = for (routing.ranges) |range| {
                     if (range.group_id != record.donor_group_id) continue;
                     if (table_manager.rangeDocIdentityShardId(range.*) != state.scope.fence.namespace.shard_id or

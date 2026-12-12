@@ -177,7 +177,8 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
         return error.InvalidOnlineMergeCommand;
     }
 
-    if (group != scope.fence.peer_group_id or !state.needsReceiver()) return error.InvalidOnlineMergeCommand;
+    const qualifies_release = state.phase == .release and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .qualify_cutover;
+    if (group != scope.fence.peer_group_id or (!state.needsReceiver() and !qualifies_release)) return error.InvalidOnlineMergeCommand;
     const transfer = req.merge_replication orelse return error.InvalidOnlineMergeCommand;
     if (transfer.transition_id != scope.fence.transition_id or transfer.donor_group_id != scope.fence.owner_group_id or
         transfer.receiver_group_id != group or !transfer.identity_namespace.eql(scope.receiver_namespace))
@@ -197,7 +198,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
             .begin_copy => if (state.phase == .cancel_receiver) return error.InvalidOnlineMergeCommand,
             .rollback => {},
             .bootstrap_complete, .finalize => if (state.phase != .cutover or checkpoint.bootstrap_applied_index != state.final_applied_index) return error.InvalidOnlineMergeCommand,
-            else => return error.InvalidOnlineMergeCommand,
+            .qualify_cutover => if (!qualifies_release) return error.InvalidOnlineMergeCommand,
         }
         if (checkpoint.page_source) |source| {
             if (!source.eql(try state.sourceIdentity())) return error.InvalidOnlineMergeCommand;
