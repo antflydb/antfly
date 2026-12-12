@@ -318,7 +318,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
     _ = @import("antfly_local_sources").storage_db_context_dependency_db;
-    _ = @import("antfly_local_sources").storage_db_core;
     _ = @import("antfly_local_sources").storage_db_context_host_json;
     _ = @import("antfly_local_sources").storage_db_context_host_wire;
     _ = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;
@@ -572,7 +571,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_rowsource_types;
     _ = @import("antfly_local_sources").storage_schema;
     _ = @import("antfly_local_sources").storage_shard;
-    _ = @import("antfly_local_sources").storage_sim_fixture;
     _ = @import("antfly_local_sources").storage_sim_runtime;
     _ = @import("antfly_local_sources").storage_transactions;
     _ = @import("transaction_vopr.zig");

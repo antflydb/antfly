@@ -12,6 +12,14 @@ Replaying a pre-merge encryption draft metadata WAL and qualifying
 encrypted QuePaxa storage, peer transport, and cross-backend recovery
 require separate upgrade and recovery evidence.
 
+The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
+`-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
+Raft replica rotation and the opt-in QuePaxa cluster backup and restore
+in one 44.25-second run. The first packaged run passed QuePaxa recovery
+and returned an intermittent internal-service error during the Raft
+recipient restart. The Raft scenario passed twice afterward on the same
+package. All 25 QuePaxa protocol tests passed.
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |

@@ -163398,10 +163398,10 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
         const write = @import("../write.zig");
         var fence = Publication{ .db = &db, .change_catalog = false };
         const gate = types.RepairActivationCheck{ .ptr = &fence, .is_current_owner = Publication.enter };
-        const first = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        const first = try write.reconcileStorageKernelOwnerDbControlled(a, &db, "docs", initial, "", null, false, null, null, .{}, null, .{ .activation_check = gate }, true);
         try std.testing.expectEqual(.complete, first.state);
         fence.change_catalog = true;
-        const stale = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        const stale = try write.reconcileStorageKernelOwnerDbControlled(a, &db, "docs", initial, "", null, false, null, null, .{}, null, .{ .activation_check = gate }, true);
         try std.testing.expectEqual(.busy, stale.state);
         try std.testing.expectEqual(@as(usize, 2), fence.calls);
         try std.testing.expectEqual(@as(u32, 2), db.core.schema.?.version);
