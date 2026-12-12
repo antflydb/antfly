@@ -4869,6 +4869,15 @@ and handle the old volumes, snapshots and backups under their retention policy.
 Continue to encrypt the volumes containing index types, history, generated
 artifacts and scratch outside the paths described above.
 
+A stripped embedded contract test created primary-only and full-text-only
+source directories with the current engine and migrated each through an
+encrypted logical archive. It authenticated the fresh destination envelope
+under a separate wrapping key and verified the rebuilt full-text segments
+used authenticated pages. The source segments kept their original format.
+Cold search returned the imported document after removal of the source key,
+archive and archive key.
+[Directory migration test](pkg/antfly-embedded/src/capi/db.zig)
+
 Embedded plaintext-to-encrypted migration has been tested with relational
 equality and full-text lookup, unique constraint enforcement, sparse ranking,
 and exact/HBC vector search after cold reopen. The tests inspect the new
