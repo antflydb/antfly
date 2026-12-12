@@ -342,6 +342,19 @@ class CloudTests(unittest.TestCase):
         }
         self.env.update(GREPAF_CONFIG_PATH="", RIPGREP_CONFIG_PATH="")
 
+        self.env["HOME"] = str(self.directory)
+        profiles = self.directory / ".config" / "antfly" / "profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "fixture.json").write_text(
+            json.dumps(
+                {
+                    "url": self.root + self.instance_root,
+                    "credential_command": [str(self.cli)],
+                    "require_publication_proofs": True,
+                }
+            )
+        )
+
     def write_cli(self):
         self.cli.write_text(
             "#!"
@@ -362,7 +375,7 @@ class CloudTests(unittest.TestCase):
 
     def run_cli(self, *args):
         return subprocess.run(
-            [BINARY, "--cloud-cli", str(self.cli), *args],
+            [BINARY, "--profile", "fixture", *args],
             cwd=self.directory,
             env=self.env,
             capture_output=True,
@@ -384,7 +397,7 @@ class CloudTests(unittest.TestCase):
         )
 
     def test_source_list_and_all_use_only_the_authorized_catalog(self):
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
@@ -403,16 +416,16 @@ class CloudTests(unittest.TestCase):
 
     def test_listing_is_atomic_and_reports_expired_or_empty_sources(self):
         self.mode = "expired"
-        result = self.run_cli("--source-list")
+        result = self.run_cli("sources")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines()[0], b"source-000\tmanuals\texpired")
+        self.assertEqual(result.stdout.splitlines()[1], b"manuals\t-\texpired\t-")
         self.mode = "empty"
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
         self.mode = "catalog-policy-changed"
         self.long_catalog = True
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 2)
         self.assertFalse(result.stdout)
         self.assertFalse(self.content_requests)
@@ -421,7 +434,7 @@ class CloudTests(unittest.TestCase):
         self.aliases[0] = "all"
         result = self.run_cli("--source", "all", "retry budget")
         self.assertEqual(result.returncode, 2)
-        self.assertIn(b"--source-list", result.stderr)
+        self.assertIn(b"sources", result.stderr)
         self.assertFalse(self.content_requests)
         result = self.run_cli("--source", "source-000", "retry budget")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -463,8 +476,8 @@ class CloudTests(unittest.TestCase):
 
     def test_identity_and_instance_changes_are_explicit(self):
         for mode, error in (
-            ("identity-changed", b"CloudIdentityChanged"),
-            ("instance-changed", b"CloudContextChanged"),
+            ("identity-changed", b"IdentityChanged"),
+            ("instance-changed", b"CredentialEndpointChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -506,7 +519,7 @@ class CloudTests(unittest.TestCase):
                 self.mode = mode
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(b"CloudSourceAccessChanged", result.stderr)
+                self.assertIn(b"SourceAccessChanged", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
                 self.assertTrue(self.content_requests[-1][1])
 
