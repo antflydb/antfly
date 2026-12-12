@@ -60,7 +60,7 @@ pub const Result = union(enum) {
             error.HandoffUnavailable, error.HandoffCompactedHistoryUnsupported, error.ApplicationSnapshotRecoveryRequired, error.TableNotMounted, error.ApplyBudgetExhausted, error.IncompleteHandoff, error.MetadataSnapshotUnavailable, error.TransitionDestinationProvisioningBusy, error.ProposalBudgetExhausted, error.SuccessorPlanQuorumUnavailable, error.RaftApplyWriterUnavailable, error.StorageBusy, error.UnsupportedOperation => 503,
             error.Canceled, error.Cancelled => 408,
             error.DeadlineExceeded, error.Timeout => 504,
-            error.TableTopologyProtocolUpgradeRequired => 426,
+            error.TableTopologyProtocolUpgradeRequired, error.ApplicationDecoderUnavailable => 426,
             else => {
                 std.log.err("QuePaxa successor control failed for group {d} with {s}", .{ group, @errorName(err) });
                 return .{ .failure = .{ .status = 500, .message = "successor control failed" } };

@@ -276,7 +276,19 @@ pub fn Replica(comptime voters: usize) type {
                     break :sealed self.log.sealed != null;
                 };
                 // A durable seal keeps its original authorization on retry.
-                if (!sealed) try self.peer.requireDecoderQuorum(table.five_voter_successor_decoder_version);
+                if (!sealed) {
+                    var retained: [voters]u64 = undefined;
+                    var count: usize = 0;
+                    for (plan.predecessor) |prior| {
+                        for (plan.successor) |next| {
+                            if (!std.meta.eql(prior, next)) continue;
+                            retained[count] = prior.node_id;
+                            count += 1;
+                            break;
+                        }
+                    }
+                    try self.peer.requireDecoderQuorumAmong(table.five_voter_successor_decoder_version, retained[0..count]);
+                }
             }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
             try self.peer.mutex.lock(self.peer.io);

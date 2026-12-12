@@ -456,6 +456,10 @@ roster on a cold metadata majority. A cold data majority that includes the
 spare recovers the original write receipt and commits a new write.
 The outage variant kills one voter and exercises automatic failure detection
 before the same cold recovery checks.
+The mixed-version case keeps the predecessor writable until every catalog
+voter supports reservation and a majority of retained data voters supports
+replacement. After upgrade, cold majorities recover the writes accepted while
+both checks were pending, along with the original receipt.
 The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 

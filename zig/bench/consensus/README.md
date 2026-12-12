@@ -726,6 +726,15 @@ payload under the same key, and serve a fresh write.
 Use `--five-voter-outage-replacement` to trigger the same handoff by killing
 the old data process and waiting for automatic failure detection.
 
+Pass `--replacement-previous-metadata-binary` and
+`--replacement-previous-data-binary` with `--five-voter-replacement` to test a
+rolling upgrade from a build that hosts five voters. The test leaves one
+catalog voter on the previous binary and checks that reservation is refused.
+It then upgrades that voter and checks that the data seal waits for an
+upgraded majority of retained voters. Writes acknowledged during both checks
+must survive activation and cold recovery. Use stripped binaries for both
+versions.
+
 Use `--compacted-voter-replacement` to stage a fresh voter from an
 authenticated application snapshot with compacted history. The fixture checks
 the snapshot checkpoint and WAL format before activation.

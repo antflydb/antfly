@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event
+from urllib.parse import quote
 
 from hosted_agent_recovery import MetadataCluster
 
@@ -2258,10 +2259,16 @@ def assert_initial_placement(
     voter_rejoin=False,
     voter_replacement=None,
     data_voters=3,
+    previous_replacement_data_binary=None,
 ):
     processes = {}
     logs = {}
     ids = tuple(range(100, 100 + data_voters))
+    # The retiring voter runs the new binary. The retained voters 102 and
+    # 103 and the spare need their own upgrades during the handoff.
+    previous_data_voters = (
+        {ids[2], ids[3], ids[-1] + 1} if previous_replacement_data_binary else set()
+    )
     scan_path = "/db/v1/tables/placed/documents"
     scan = {"fields": ["count"]}
     query_path = "/db/v1/tables/placed/query"
@@ -2563,11 +2570,11 @@ def assert_initial_placement(
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
         logs[node_id] = home / "process.log"
-        executable = (
-            follower_data_binary
-            if follower_data_binary and node_id in (101, 102)
-            else binary
-        )
+        executable = binary
+        if node_id in previous_data_voters:
+            executable = previous_replacement_data_binary
+        elif follower_data_binary and node_id in (101, 102):
+            executable = follower_data_binary
         # Keep the other endpoints available across metadata failure.
         metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
         metadata_endpoints = [metadata_seed]
@@ -2754,6 +2761,107 @@ def assert_initial_placement(
         else:
             processes[retired].kill()
             processes[retired].wait(timeout=15)
+        upgrade_probe_keys = []
+        if previous_replacement_data_binary:
+            plan_query = {
+                "quepaxa_successor_plan": {"group": group, "predecessor_epoch": 1}
+            }
+            candidate = catalog_call(
+                cluster, node, {"quepaxa_replacement_candidate": group}
+            )
+            assert candidate is not None
+            plan_request = {"reserve_quepaxa_successor": candidate}
+            denied = catalog_call(cluster, node, plan_request, expected_status=426)
+            assert denied == b"TableTopologyProtocolUpgradeRequired", denied
+            assert catalog_call(cluster, node, plan_query) is None
+
+            def check_predecessor_write(key):
+                status, body = json_request(
+                    stores[ids[0]]["api_url"] + batch_path,
+                    "POST",
+                    {"inserts": {key: {"count": 1}}, "sync_level": "write"},
+                    headers={"Idempotency-Key": f"{group}:{key}"},
+                    timeout=35,
+                )
+                assert status == 201 and json.loads(body)["status"] == "committed", (
+                    status,
+                    body,
+                )
+                upgrade_probe_keys.append(key)
+
+            check_predecessor_write("metadata-upgrade-pending")
+            print(
+                "A previous metadata voter blocked reservation while the predecessor still accepted writes.",
+                flush=True,
+            )
+            cluster.stop(3)
+            start_catalog_voter(
+                cluster,
+                3,
+                "quepaxa",
+                "recover",
+                "quepaxa",
+                five_voter_shards=True,
+                repair_placements=True,
+            )
+            await_ready(cluster, (3,))
+            approved = catalog_call(cluster, node, plan_request)
+            assert catalog_call(cluster, node, plan_query) == candidate
+
+            view, stores = snapshot()
+            table = next(
+                row["name"]
+                for row in view["tables"]
+                if row["table_id"] == candidate["table_id"]
+            )
+            route = f"/internal/v1/groups/{group}/tables/{quote(table, safe='')}/quepaxa-successor"
+            command = {
+                "group": group,
+                "table": table,
+                "predecessor_epoch": 1,
+                "plan_digest": approved["digest"],
+                "action": {"seal": {}},
+            }
+            deadline = time.monotonic() + 20
+            while True:
+                status, body = json_request(
+                    stores[ids[0]]["api_url"] + route,
+                    "POST",
+                    command,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Antfly-Trusted-Principal": service_token(
+                            cluster.credentials
+                        ),
+                        "X-Antfly-Setting-Grant": setting_grant(
+                            cluster.credentials, command, "admin"
+                        ),
+                        "X-Antfly-Timeout-Ms": "5000",
+                    },
+                )
+                if (
+                    status != 503
+                    or body != b"TransitionDestinationProvisioningBusy"
+                    or time.monotonic() >= deadline
+                ):
+                    break
+                time.sleep(0.1)
+            assert status == 426 and body == b"ApplicationDecoderUnavailable", (
+                status,
+                body,
+            )
+            check_predecessor_write("data-upgrade-pending")
+            print(
+                "The retiring voter could not count toward the upgraded successor majority.",
+                flush=True,
+            )
+
+            for voter in (spare, ids[2]):
+                processes[voter].kill()
+                processes[voter].wait(timeout=15)
+                previous_data_voters.remove(voter)
+                start_data(voter)
+
         ready_query = {
             "quepaxa_successor_ready_cut": {
                 "group": group,
@@ -2852,8 +2960,15 @@ def assert_initial_placement(
             assert catalog_call(cluster, voter, ready_query) == ready
 
         cold = (*ids[2:4], spare)
+        # The remaining previous data voter now opens its original root with
+        # the new binary and catches up to the already activated successor.
+        previous_data_voters.clear()
         restarted = cold_open_data_majority(stores, cold, read_path)
         for voter in cold:
+            for key in upgrade_probe_keys:
+                assert_mixed_document(
+                    restarted[voter]["api_url"], key, 1, False, cold=True
+                )
             assert_mixed_document(
                 restarted[voter]["api_url"], "first", 1, False, cold=True
             )
@@ -5085,6 +5200,7 @@ def exercise_placed(
     sql_fk=False,
     sql_session=False,
     voter_replacement=None,
+    previous_replacement_metadata_binary=None,
     **workload,
 ):
     with MetadataCluster(str(binary), root) as cluster:
@@ -5106,6 +5222,7 @@ def exercise_placed(
                 metadata_backend,
                 "provision",
                 placement_backend,
+                binary=previous_replacement_metadata_binary if node == 3 else None,
                 five_voter_shards=workload.get("data_voters") == 5,
                 repair_placements=voter_replacement in ("automatic", "cross-shard"),
                 repair_failed_stores=voter_replacement in ("outage", "split"),
@@ -5637,6 +5754,16 @@ if __name__ == "__main__":
         type=Path,
         help="Start one restore coordinator voter with a pre-activation QuePaxa executable",
     )
+    parser.add_argument(
+        "--replacement-previous-metadata-binary",
+        type=Path,
+        help="Metadata executable from before five-voter replacement, used by --five-voter-replacement",
+    )
+    parser.add_argument(
+        "--replacement-previous-data-binary",
+        type=Path,
+        help="Data executable from before five-voter replacement, used by --five-voter-replacement",
+    )
     qualification = parser.add_mutually_exclusive_group()
     qualification.add_argument(
         "--five-voter-data",
@@ -5912,6 +6039,19 @@ if __name__ == "__main__":
         help="Select the data-shard voter count for --restore-voter-mount",
     )
     args = parser.parse_args()
+    previous_replacement = (
+        args.replacement_previous_metadata_binary,
+        args.replacement_previous_data_binary,
+    )
+    if any(previous_replacement) and (
+        not all(previous_replacement) or args.voter_replacement != "five-live"
+    ):
+        parser.error(
+            "pass both previous replacement binaries with --five-voter-replacement"
+        )
+    for previous in filter(None, previous_replacement):
+        if not previous.is_file():
+            parser.error(f"previous replacement binary does not exist: {previous}")
     if args.restore_voter_count != 3 and not args.restore_voter_mount:
         parser.error("--restore-voter-count requires --restore-voter-mount")
     if args.restore_previous_metadata_binary and (
@@ -6099,6 +6239,12 @@ if __name__ == "__main__":
                     args.voter_replacement, args.voter_replacement
                 ),
                 data_voters=5 if args.voter_replacement in five_voter_modes else 3,
+                previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
+                if args.replacement_previous_metadata_binary
+                else None,
+                previous_replacement_data_binary=args.replacement_previous_data_binary.resolve()
+                if args.replacement_previous_data_binary
+                else None,
             )
             if args.voter_replacement:
                 print(

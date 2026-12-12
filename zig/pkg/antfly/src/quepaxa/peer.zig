@@ -1160,18 +1160,26 @@ pub fn Peer(comptime Log: type) type {
         /// A capability already activated by all voters can keep operating
         /// with a majority that still advertises the required decoder.
         pub fn requireDecoderQuorum(self: *Self, required: u16) !void {
+            return self.requireDecoderQuorumAmong(required, &self.log.config.members);
+        }
+
+        /// Confirm a majority of the current configuration using only the
+        /// supplied voters. Reconfiguration can exclude retiring voters.
+        pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
             const Event = union(enum) { ready: anyerror!bool };
             var events: [n]Event = undefined;
             var selected = std.Io.Select(Event).init(self.io, &events);
             defer selected.cancelDiscard();
-            for (0..n) |voter| {
-                if (voter != self.log.local)
-                    try selected.concurrent(.ready, decoderReady, .{ self, voter, required });
+            var probes: usize = 0;
+            for (self.log.config.members, 0..) |node, voter| {
+                if (voter == self.log.local or std.mem.indexOfScalar(u64, eligible, node) == null) continue;
+                try selected.concurrent(.ready, decoderReady, .{ self, voter, required });
+                probes += 1;
             }
             if (!try self.decoderReady(self.log.local, required)) return error.ApplicationDecoderUnavailable;
-            var ready: usize = 1;
-            for (1..n) |_| {
+            var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
+            for (0..probes) |_| {
                 if (ready > n / 2) return;
                 if (try (try selected.await()).ready) ready += 1;
             }
