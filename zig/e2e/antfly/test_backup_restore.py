@@ -906,6 +906,7 @@ def _batch_cluster_docs_when_writable(
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
     sync_level="write",
+    offline_data: int | None = None,
 ) -> dict | None:
     # Replication status is an observation, not a lease on the data leader or
     # its routing catalog. Mutate through the write API's admission contract.
@@ -922,13 +923,17 @@ def _batch_cluster_docs_when_writable(
         mutation["deletes"] = list(deletes)
     deadline = time.monotonic() + timeout_s
     last_response: requests.Response | None = None
+    health_check = {} if offline_data is None else {"offline_data": offline_data}
+    api_url = next(
+        url for index, url in enumerate(cluster.data_api_urls) if index != offline_data
+    )
 
     def attempt() -> dict | None:
         nonlocal last_response
-        cluster.assert_processes_alive()
+        cluster.assert_processes_alive(**health_check)
         try:
             last_response = session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table_name}/batch",
+                f"{api_url}/tables/{table_name}/batch",
                 json=mutation,
                 timeout=max(0.001, deadline - time.monotonic()),
             )
@@ -975,14 +980,14 @@ def _batch_cluster_docs_when_writable(
         if batch.get("code") == "transaction_outcome_unknown":
 
             def committed() -> bool:
-                cluster.assert_processes_alive()
+                cluster.assert_processes_alive(**health_check)
                 for key, expected in docs.items():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
                     actual = _lookup_doc_from_url(
                         session,
-                        cluster.data_api_urls[0],
+                        api_url,
                         table_name,
                         key,
                         timeout_s=min(10.0, remaining),
@@ -995,7 +1000,7 @@ def _batch_cluster_docs_when_writable(
                         return False
                     try:
                         response = session.get(
-                            f"{cluster.data_api_urls[0]}/tables/{table_name}/documents/{key}",
+                            f"{api_url}/tables/{table_name}/documents/{key}",
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
@@ -1918,16 +1923,18 @@ class ThreeByThreeBackupCluster:
             if snapshot is not None
         )
 
-    def assert_processes_alive(self, *, offline_metadata: int | None = None) -> None:
+    def assert_processes_alive(
+        self, *, offline_metadata: int | None = None, offline_data: int | None = None
+    ) -> None:
         exited = [
             f"metadata-{index + 1}: exit={proc.poll()}"
             for index, proc in enumerate(self.metadata_procs)
             if index != offline_metadata and proc.poll() is not None
         ]
         exited.extend(
-            f"data-{index}: exit={proc.poll()}"
-            for index, proc in enumerate(self.data_procs, start=4)
-            if proc.poll() is not None
+            f"data-{index + 4}: exit={proc.poll()}"
+            for index, proc in enumerate(self.data_procs)
+            if index != offline_data and proc.poll() is not None
         )
         if exited:
             raise AssertionError(
@@ -2683,15 +2690,17 @@ def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
 
 
 @pytest.mark.parametrize(
-    "code,status",
+    "code,status,offline_data",
     [
-        ("transaction_precommit_read_unavailable", None),
-        ("transaction_precommit_aborted", None),
-        ("transaction_precommit_aborted", "aborted"),
-        ("constraint_activation_pending", None),
+        ("transaction_precommit_read_unavailable", None, None),
+        ("transaction_precommit_aborted", None, None),
+        ("transaction_precommit_aborted", "aborted", 0),
+        ("constraint_activation_pending", None, None),
     ],
 )
-def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code, status):
+def test_setup_batch_retries_explicit_precommit_rejection(
+    monkeypatch, code, status, offline_data
+):
     from types import SimpleNamespace
 
     unavailable = requests.Response()
@@ -2710,14 +2719,25 @@ def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code, sta
         return next(responses)
 
     monkeypatch.setattr(time, "sleep", lambda _: None)
+    health_checks = []
     cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None, data_api_urls=["http://fixture"]
+        assert_processes_alive=lambda **options: health_checks.append(options),
+        data_api_urls=["http://first", "http://second"],
     )
     result = _batch_cluster_docs_when_writable(
-        cluster, SimpleNamespace(post=post), "rows", inserts={"a": {"value": 1}}
+        cluster,
+        SimpleNamespace(post=post),
+        "rows",
+        inserts={"a": {"value": 1}},
+        offline_data=offline_data,
     )
     assert result == {"inserted": 1}
     assert len(calls) == 2 and calls[0] == calls[1]
+    host = "second" if offline_data == 0 else "first"
+    assert calls[0][0] == f"http://{host}/tables/rows/batch"
+    assert health_checks == (
+        [{"offline_data": offline_data}] * 2 if offline_data is not None else [{}] * 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -3142,19 +3162,23 @@ def _exercise_online_document_merge(
     return table_name
 
 
+def _quepaxa_backend(**options):
+    return pytest.param(
+        {"backend": "quepaxa", **options},
+        id="quepaxa",
+        marks=pytest.mark.skipif(
+            os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+        ),
+    )
+
+
 def _replication_backends(**options):
     return pytest.mark.parametrize(
         "three_by_three_backup_cluster",
         [
             pytest.param({"backend": "raft", **options}, id="raft"),
-            pytest.param(
-                {"backend": "quepaxa", **options},
-                id="quepaxa",
-                marks=pytest.mark.skipif(
-                    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-                ),
-            ),
+            _quepaxa_backend(**options),
         ],
         indirect=True,
     )
@@ -3181,7 +3205,27 @@ def test_three_by_three_explicitly_enables_online_merge(
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    cluster = three_by_three_backup_cluster
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=True
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
+    indirect=True,
+)
+def test_oversized_split_accepts_first_cross_shard_write_after_cold_restart(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=False
+    )
+
+
+def _exercise_cold_split_writes(
+    cluster: ThreeByThreeBackupCluster, *, write_before_restart: bool
+) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
@@ -3217,6 +3261,41 @@ def test_three_by_three_automatically_splits_oversized_shard(
             ]
             pytest.fail(f"split did not publish: {details}\n{cluster.debug_logs()}")
         assert split[0] == initial[0] and initial[1] < split[1]
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        ranges = {
+            int(entry["group_id"]): entry
+            for entry in snapshot["ranges"]
+            if int(entry["table_id"]) == split[0]
+        }
+        assert set(ranges) == split[1]
+        update_keys = []
+        deletes = []
+        for entry in ranges.values():
+            shard_keys = [
+                key
+                for key in rows
+                if key >= entry["start_key"]
+                and (entry["end_key"] is None or key < entry["end_key"])
+            ]
+            assert len(shard_keys) >= 2, entry
+            update_key, delete_key = shard_keys[:2]
+            update_keys.append(update_key)
+            deletes.append(delete_key)
+
+        if write_before_restart:
+            # Activate cross-shard admission while every voter is reachable
+            # so this variant covers recovery of the durable protocol.
+            before_restart = {
+                key: {**rows[key], "updated_before_restart": True}
+                for key in update_keys
+            }
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts=before_restart
+            )
+            rows.update(before_restart)
+        changes = {
+            key: {**rows[key], "updated_after_restart": True} for key in update_keys
+        }
 
         # Stop all voters before restarting either member of the recovery
         # quorum. The restarted processes must serve both ranges on their own.
@@ -3228,9 +3307,8 @@ def test_three_by_three_automatically_splits_oversized_shard(
             cluster.restart_crashed_node(metadata=False, index=index)
 
         recovery_endpoints = cluster.data_api_urls[:2]
-        for index, (key, expected) in enumerate(rows.items()):
-            endpoint = recovery_endpoints[index % len(recovery_endpoints)]
 
+        def check_row(endpoint, key, expected):
             def row_matches():
                 try:
                     result = session.get(
@@ -3241,15 +3319,39 @@ def test_three_by_three_automatically_splits_oversized_shard(
                 except (requests.ConnectionError, requests.Timeout):
                     return False
                 if result.status_code in (404, 503):
-                    return False
+                    return result.status_code == 404 and expected is None
                 result.raise_for_status()
                 row = result.json()
-                return all(row.get(field) == value for field, value in expected.items())
+                return expected is not None and all(
+                    row.get(field) == value for field, value in expected.items()
+                )
 
             assert wait_until(row_matches, timeout_s=30.0, interval_s=0.5), (
-                f"split row {key!r} unavailable after restart through {endpoint}\n"
-                f"{cluster.debug_logs()}"
+                f"split row {key!r} did not match at {endpoint}\n{cluster.debug_logs()}"
             )
+
+        for index, (key, expected) in enumerate(rows.items()):
+            check_row(
+                recovery_endpoints[index % len(recovery_endpoints)], key, expected
+            )
+
+        # Update and delete one existing row in each range in a single
+        # write-level batch while the third voter remains offline.
+        counts = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=changes,
+            deletes=tuple(deletes),
+            offline_data=2,
+        )
+        assert counts is not None, "post-split batch did not return an acknowledgement"
+        assert counts["inserted"] == len(changes) and counts["deleted"] == len(deletes)
+        for endpoint in recovery_endpoints:
+            for key, expected in changes.items():
+                check_row(endpoint, key, expected)
+            for key in deletes:
+                check_row(endpoint, key, None)
 
 
 @both_replication_backends
