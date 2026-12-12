@@ -54,6 +54,47 @@ def archive_sha256(path):
     return digest.hexdigest()
 
 
+def index_term(index):
+    return f"backupcanary{index:08d}"
+
+
+def measure_index_reads(database, rows, searches, keyring=None):
+    import antfly_embedded as af
+
+    probes = random.Random(2008).sample(range(rows), searches)
+
+    def search_batch(db):
+        started = time.monotonic()
+        for index in probes:
+            result = db.search(
+                {
+                    "full_text_search": {"match": index_term(index), "field": "term"},
+                    "limit": 2,
+                }
+            )
+            hits = result["responses"][0]["hits"]["hits"]
+            if [hit["_id"] for hit in hits] != [str(index)]:
+                raise ValueError(f"full-text search failed for document {index}")
+        return time.monotonic() - started
+
+    started = time.monotonic()
+    with af.open(
+        database,
+        storage=af.Storage.LITE,
+        mode=af.OpenMode.READONLY,
+        file_keyring=keyring,
+    ) as db:
+        open_seconds = time.monotonic() - started
+        first_batch_seconds = search_batch(db)
+        repeat_batch_seconds = search_batch(db)
+    return {
+        "queries_per_batch": searches,
+        "open_seconds": open_seconds,
+        "first_batch_seconds": first_batch_seconds,
+        "repeat_batch_seconds": repeat_batch_seconds,
+    }
+
+
 def benchmark(args, root):
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
@@ -79,6 +120,31 @@ def benchmark(args, root):
         destination_key = root / "destination-key.json"
         keyring(destination_key, "destination")
         destination_credentials = ["--file-keyring", str(destination_key)]
+
+    def verify_index_reads(database, file_credentials):
+        if not args.index_searches:
+            return {}
+        with tempfile.TemporaryFile(dir=root) as report:
+            worker = measure(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--index-worker",
+                    str(database),
+                    str(args.rows),
+                    str(args.index_searches),
+                    *[str(path) for path in file_credentials[1:]],
+                ],
+                stdout=report,
+            )
+            report.seek(0)
+            return {
+                "indexed_read": {
+                    **json.load(report),
+                    "process_peak_rss_bytes": worker["peak_rss_bytes"],
+                }
+            }
+
     rng = random.Random(1977)
     probes = {0, args.rows // 2, args.rows - 1}
     expected = {}
@@ -118,6 +184,8 @@ def benchmark(args, root):
         for index in range(start, min(start + 64, args.rows)):
             value = base64.b64encode(rng.randbytes(args.value_bytes)).decode()
             rows[str(index)] = {"payload": value}
+            if args.index_searches:
+                rows[str(index)]["term"] = index_term(index)
             if index in probes:
                 expected[index] = value
             if args.verify_all:
@@ -258,12 +326,15 @@ def benchmark(args, root):
                             *file_cipher_flags,
                         ]
                     )
+                    indexed_read = verify_index_reads(restored, destination_credentials)
                     verify_all_rows(restored, destination_credentials, cli=cli)
                     verify_index_configuration(
                         restored, destination_credentials, cli=cli
                     )
                     verify_destination_key(restored, cli=cli)
-                    samples.append({"trial": trial + 1, "build": build, **cost})
+                    samples.append(
+                        {"trial": trial + 1, "build": build, **cost, **indexed_read}
+                    )
         if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
         return {
@@ -311,6 +382,7 @@ def benchmark(args, root):
                         if rotation
                         else source_credentials
                     )
+                    indexed_read = verify_index_reads(output, file_credentials)
                     verify(output, file_credentials)
                     verify_index_configuration(output, file_credentials)
                     samples.append(
@@ -319,6 +391,7 @@ def benchmark(args, root):
                             "mode": mode,
                             "output_bytes": output.stat().st_size,
                             **cost,
+                            **indexed_read,
                         }
                     )
         return {
@@ -404,6 +477,7 @@ def benchmark(args, root):
                         raise ValueError(
                             "verified archive differs from the exported fixture"
                         )
+                indexed_read = verify_index_reads(restored, destination_credentials)
                 verify(restored, destination_credentials)
                 verify_index_configuration(restored, destination_credentials)
                 if destination_credentials:
@@ -414,6 +488,7 @@ def benchmark(args, root):
                     "archive_bytes": archive_bytes,
                     "export": export,
                     "restore": restore,
+                    **indexed_read,
                 }
                 if args.compare_archive_ciphers:
                     sample["archive_cipher"] = archive_cipher
@@ -555,6 +630,12 @@ def main():
         action="store_true",
         help="Disable the default text index for the source fixture",
     )
+    parser.add_argument(
+        "--index-searches",
+        type=int,
+        default=0,
+        help="Verify this many indexed queries twice after a fresh SDK reopen of each output",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
@@ -573,9 +654,21 @@ def main():
         args.verify_all = True
     if min(args.rows, args.value_bytes, args.repeats) < 1:
         parser.error("rows, value bytes and repeats must be positive")
+    if not 0 <= args.index_searches <= args.rows:
+        parser.error("--index-searches must be between zero and the row count")
+    if args.index_searches and args.without_text_index:
+        parser.error("--index-searches requires the text index")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         print(json.dumps(benchmark(args, Path(directory).resolve()), indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--index-worker"]:
+        database, rows, searches, *keyring = sys.argv[2:]
+        print(
+            json.dumps(
+                measure_index_reads(database, int(rows), int(searches), *keyring)
+            )
+        )
+    else:
+        main()

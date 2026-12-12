@@ -348,6 +348,37 @@ restores checked all 2,048 values on every trial.
 | XChaCha20-Poly1305 AFE | 14.10 | 4.68 | 50.78 | 389 MiB | 218 MiB | 20 MiB |
 | AES-256-GCM AFE | 14.44 | 4.49 | 47.77 | 390 MiB | 275 MiB | 20 MiB |
 
+Use `--index-searches` to verify indexed recovery. The benchmark adds a
+distinct search term to each document. For each restored file a fresh
+Python SDK process opens the file read-only with the destination file
+keyring, runs a seeded full-text query batch, and repeats it on the same
+handle. Each query must return exactly the expected document. The JSON
+records open time, both batch times and process peak RSS separately from
+restore. The filesystem may still cache data from the restore. Run
+with a Python environment that can import `antfly_embedded` and point
+`ANTFLY_LIBRARY` at the matching native library.
+
+```sh
+PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
+  python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --compare-archive-ciphers \
+  --rows 8192 --value-bytes 2048 --index-searches 128 --repeats 3
+```
+
+On encrypted APFS, the stripped macOS arm64 Debug CLI `3a8d76f1fbb7`
+and native library `73377a16fd3e` ran three trials per archive format.
+The 8,192-document fixture used 2 KiB of seeded random input per
+document and produced archives of about 22.94 MiB. Each restored file
+passed two batches of 128 full-text queries and verification of all
+8,192 document values. The elapsed times are medians. Peak RSS is the
+highest observed for the restore process.
+
+| Archive | Export | Restore | SDK open | First 128 queries | Repeat 128 queries | Restore peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 5.30 s | 41.01 s | 1.43 s | 149 ms | 94 ms | 513 MiB |
+| XChaCha20-Poly1305 AFE | 5.07 s | 41.05 s | 1.26 s | 140 ms | 81 ms | 620 MiB |
+| AES-256-GCM AFE | 5.15 s | 41.16 s | 1.27 s | 145 ms | 83 ms | 626 MiB |
+
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive
 in alternating order to fresh encrypted Lite files with an independent
