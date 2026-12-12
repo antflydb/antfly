@@ -923,76 +923,15 @@ prompt length, so ordinary runs keep the default kernel. The replay uses the
 trainer's loss expression, because a one-ulp change in the BF16 hidden
 cotangent changes rounding throughout the backward pass.
 
-#### Image routing results on GB10
-
-The image routing fixture sorts warm and cool colored samples into two bins
-with opaque names. Its 16 training and 8 held-out rows use different images.
-They cover single images, ordered image pairs where the first image decides,
-images without text and text-only rows. Each job below ran 48 updates with
-batch size 4. [Training fixtures](../../testdata/finetune/glide)
-
-| Job | Trainable weights | Learning rate | Train correct | Train NLL | Held-out correct | Held-out NLL |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Readout | 2 active readout rows | 0.001 | 8/16 → 16/16 | 0.741 → 0.431 | 4/8 → 7/8 | 0.794 → 0.507 |
-| LoRA, rank 4 | Final decoder block | 0.001 | 8/16 → 15/16 | 0.741 → 0.442 | 4/8 → 7/8 | 0.794 → 0.539 |
-| QLoRA, rank 4 | Final decoder block | 0.001 | 7/16 → 10/16 | 0.755 → 0.466 | 3/8 → 5/8 | 0.784 → 0.719 |
-| Vision LoRA, rank 8 | Last block `mlp.linear_fc2` | 0.001 | 9/16 → 11/16 | 0.732 → 0.623 | 4/8 → 5/8 | 0.791 → 0.775 |
-| Vision LoRA, rank 8 | 110 projections | 0.0003 | 9/16 → 14/16 | 0.732 → 0.370 | 4/8 → 5/8 | 0.791 → 0.797 |
-
-The fixture asks for an arbitrary label mapping, which the decision head
-learns directly. The vision adapters fit the training images without
-improving the held-out rows. With all 110 projections at learning rate
-`0.001` the training loss returned to even odds (0.732 → 0.696). A native
-readout job on the checkpoint merged from the 110-projection run started at
-14/16 and reached 16/16 on the training rows. Its held-out rows stayed at 6/8
-while their NLL rose from 0.781 to 0.926. This is a small integration fixture.
-
-| Check | Result |
-| --- | --- |
-| Readout, 48 updates, PyTorch at native weights | Gradient 1.91e-6, weight 7.45e-9, loss 6.6e-8 maximum absolute error |
-| LoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 2.18e-5, weight 5.76e-6 |
-| QLoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 3.86e-5, weight 1.54e-5 |
-| Vision, 4 captured updates on the last block's four projections and both merger layers | 72 dense and factor gradients and all losses identical to the independent replay; chain rule 9.8e-7, AdamW 3.7e-9 |
-| Vision job through `train-glide` and its embedded trainer | Adapter identical to the direct Python run |
-| Trained readout over native HTTP, 8 held-out decisions | 9.5e-6 maximum probability difference from the training features |
-| Merged decoder LoRA over native HTTP, 8 held-out decisions | 3.0e-4 |
-| Readout trained on the merged vision checkpoint, over native HTTP | 3.2e-6 |
-
-The 27B publisher fits the GB10 in BF16 only, so it is a coarser reference
-than the FP32 publisher used for the smaller checkpoints. On this fixture
-its two attention kernels disagreed with each other by 1.2% in the readout
-input and by 0.012 in probability. Native features differed from it by at
-most 1.5%. Most of the fixture's decisions start near even odds, where a
-probability moves by a quarter of the logit error.
-
-| Comparison with the BF16 publisher | Base checkpoint | Trained |
-| --- | ---: | ---: |
-| Readout trained separately on publisher features, 24 rows | 0.020 | 0.031 |
-| Captured vision adapter, native HTTP, 9 probes | 0.009 | 0.024 |
-| 110-projection vision adapter, native HTTP, 24 rows | 0.020 | 0.026 |
-
-Values are maximum absolute probability differences. Native serving followed
-the merged 110-projection adapter through large changes. One training row
-moved from 0.820 to 0.080 in the publisher and from 0.837 to 0.089 over
-native HTTP. The readout comparison passes with `--max-dprob 0.05`, and two
-rows tied within that tolerance changed winner.
-
-The publisher's gradients for the final decoder LoRA were compared with the
-native ones on six sampled updates from the fifth onward. For 35 of the 36
-matrices the cosine was at least 0.998 and the relative L2 difference was
-between 0.8% and 16%. One small gradient on the last update differed by 27%.
-At the second update the gradients are 10 to 100 times smaller and differed
-by up to 63%. `--max-gradient-l2` sets this gate, which stays at 5% for FP32
-references. [Image training receipt](cuda-gb10-27b-image-training.json)
-
-#### Public image datasets on GB10
+#### Image training results on GB10
 
 Two public MIT-licensed datasets give a few hundred real images per job: bean
 leaf photos (`AI-Lab-Makerere/beans`, 3 conditions) and 64×64 EuroSAT RGB
 satellite tiles (`torchgeo/eurosat`, 10 land-use classes). The training splits
-are class-balanced samples of 240 and 250 images. The images are not stored in
-this repository, and the receipt records the archive hashes. Each row below is
-one run with batch size 8, scored on the test split.
+are class-balanced samples of 240 and 250 images drawn from the published
+training lists. The images are not stored in this repository. Each row below
+is one run with batch size 8 on checkpoint revision
+`061c7d4312670f98261c007f5fd24851a64124dc`, scored on the test split.
 
 | Task | Job | Learning rate | Epochs | Train correct | Test correct | Test NLL |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1016,6 +955,65 @@ trainer.
 A native readout or decoder LoRA job took 3.3 to 3.8 minutes, nearly all of it
 extracting one feature per image. The vision job took 26 minutes for 96
 updates.
+
+| Source archive | SHA-256 |
+| --- | --- |
+| beans `train.zip` | `284fe8456ce20687f4367ae7ad94a64577e7f9fde2c2c6b1c74340ab5dc82715` |
+| beans `validation.zip` | `90b7aa1c26d91d9afff07a30bbc67a5ea34f1f1397f068d8675be09d7d0c602d` |
+| beans `test.zip` | `ca67b15d960d1e2fd9d23fd8498ce86818ead90755c630a43baf19ec4af09312` |
+| EuroSAT `EuroSAT.zip` | `8ebea626349354c5328b142b96d0430e647051f26efc2dc974c843f25ecf70bd` |
+| EuroSAT `eurosat-train.txt` | `1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695` |
+| EuroSAT `eurosat-val.txt` | `b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330` |
+| EuroSAT `eurosat-test.txt` | `cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592` |
+
+#### Numerical checks of image training on GB10
+
+The checks below ran on a synthetic two-option set of colored swatches that is
+not stored in this repository. Its 16 training and 8 held-out rows cover
+single images, ordered image pairs, images without text and text-only rows.
+The readout, LoRA and QLoRA jobs ran 48 updates with batch size 4 at learning
+rate `0.001`, with PyTorch 2.14.1+cu130 as the reference.
+
+| Check | Result |
+| --- | --- |
+| Readout, 48 updates, PyTorch at native weights | Gradient 1.91e-6, weight 7.45e-9, loss 6.6e-8 maximum absolute error |
+| LoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 2.18e-5, weight 5.76e-6 |
+| QLoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 3.86e-5, weight 1.54e-5 |
+| Vision, 4 captured updates on the last block's four projections and both merger layers | 72 dense and factor gradients and all losses identical to the independent replay; chain rule 9.8e-7, AdamW 3.7e-9 |
+| Vision job through `train-glide` and its embedded trainer | Adapter identical to the direct Python run |
+| Trained readout over native HTTP, 8 held-out decisions | 9.5e-6 maximum probability difference from the training features |
+| Merged decoder LoRA over native HTTP, 8 held-out decisions | 3.0e-4 |
+| Readout trained on the merged vision checkpoint, over native HTTP | 3.2e-6 |
+
+On this set a 110-projection vision job at learning rate `0.001` returned the
+training loss to even odds, while `0.0003` fit 14 of the 16 training rows.
+
+The 27B publisher fits the GB10 in BF16 only, so it is a coarser reference
+than the FP32 publisher used for the smaller checkpoints. On the synthetic
+set its two attention kernels disagreed with each other by 1.2% in the readout
+input and by 0.012 in probability. Native features differed from it by at
+most 1.5%. Most of the set's decisions start near even odds, where a
+probability moves by a quarter of the logit error.
+
+| Comparison with the BF16 publisher | Base checkpoint | Trained |
+| --- | ---: | ---: |
+| Readout trained separately on publisher features, 24 rows | 0.020 | 0.031 |
+| Captured vision adapter, native HTTP, 9 probes | 0.009 | 0.024 |
+| 110-projection vision adapter, native HTTP, 24 rows | 0.020 | 0.026 |
+
+Values are maximum absolute probability differences. Native serving followed
+the merged 110-projection adapter through large changes. One training row
+moved from 0.820 to 0.080 in the publisher and from 0.837 to 0.089 over
+native HTTP. The readout comparison passes with `--max-dprob 0.05`, and two
+rows tied within that tolerance changed winner.
+
+The publisher's gradients for the final decoder LoRA were compared with the
+native ones on six sampled updates from the fifth onward. For 35 of the 36
+matrices the cosine was at least 0.998 and the relative L2 difference was
+between 0.8% and 16%. One small gradient on the last update differed by 27%.
+At the second update the gradients are 10 to 100 times smaller and differed
+by up to 63%. `--max-gradient-l2` sets this gate, which stays at 5% for FP32
+references.
 
 ### Numerical results on the DGX Spark GB10
 
