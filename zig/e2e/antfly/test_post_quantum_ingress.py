@@ -15,6 +15,7 @@
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -354,7 +355,10 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_metadata_raft_requires_post_quantum_tls(tmp_path):
+@pytest.mark.parametrize(
+    "hosted_agents", [False, True], ids=["checkpoint", "hosted-agents"]
+)
+def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -407,6 +411,27 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
             "ANTFLY_RAFT_TLS_KEY_EXCHANGE": "require_mlkem1024_mldsa87",
             "ANTFLY_RAFT_TLS_CA_FILE": str(ca),
         }
+
+        if hosted_agents:
+            agent_config = json.loads(config.read_text())
+            agent_config["inference"] = {"api_url": "http://127.0.0.1:1"}
+            config.write_text(json.dumps(agent_config), encoding="utf-8")
+            keyring = tmp_path / "agent-keyring.json"
+            keyring.touch(mode=0o600)
+            keyring.write_text(
+                json.dumps(
+                    {
+                        "active": "agent",
+                        "keys": [{"id": "agent", "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            agent_incarnation = secrets.token_hex(16)
+            env.update(
+                ANTFLY_QUEPAXA_PEER_KEY=secrets.token_hex(32),
+                ANTFLY_QUEPAXA_WAL_KEYRING=str(keyring),
+                ANTFLY_QUEPAXA_METADATA_KEYRING=str(keyring),
+            )
 
         def stop(process):
             if process.poll() is None:
@@ -488,6 +513,17 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
                     "--snapshot-root-dir",
                     str(node / "snapshots"),
                 ]
+                if hosted_agents:
+                    profile = {
+                        "group": 901,
+                        "incarnation": agent_incarnation,
+                        "mode": "provision",
+                    }
+                    if i == 2:
+                        profile["claim_from_generation"] = 0
+                    profile_path = node / "agents.json"
+                    profile_path.write_text(json.dumps(profile))
+                    command += ["--quepaxa-agents", str(profile_path)]
                 processes[i] = ports.handoff_to(
                     (raft_ports[i], admin_ports[i], health_ports[i]),
                     lambda: subprocess.Popen(
@@ -515,6 +551,81 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
         with proxy(group) as accepted:
             leader = wait_for_quorum(node_ids)
             assert leader is not None, accepted.read_text()
+
+            if hosted_agents:
+                worker_log = tmp_path / "2" / "metadata.log"
+                assert wait_until(
+                    lambda: (
+                        "agent worker assigned group=901 node=2 generation="
+                        in worker_log.read_text()
+                    ),
+                    timeout_s=45,
+                ), "\n".join(
+                    (tmp_path / str(i) / "metadata.log").read_text() for i in node_ids
+                )
+                jobs = [f"{admin_urls[i]}/db/v1/agents/research/jobs" for i in node_ids]
+                query = f"Verify durable agent storage {secrets.token_hex(16)}"
+                created = requests.post(
+                    jobs[1],
+                    json={
+                        "request": {
+                            "query": query,
+                            "queries": [{"table": "fixture"}],
+                            "generator": {"provider": "antfly", "model": "fixture"},
+                        }
+                    },
+                    timeout=15,
+                )
+                assert created.status_code == 202, created.text
+                job_id = created.json()["job_id"]
+
+                # The designated worker can go offline. A remote voter must
+                # still recover the durable job through the agent peer route.
+                stop(processes[2])
+                survivors = (1, 3)
+                assert wait_for_quorum(survivors) in survivors, accepted.read_text()
+                peer_trace_start = len(accepted.read_text())
+                for i in survivors:
+                    response = requests.get(f"{jobs[i - 1]}/{job_id}", timeout=10)
+                    assert response.status_code == 200, response.text
+                    assert response.json()["job_id"] == job_id, response.text
+                    assert response.json()["query"] == query, response.text
+
+                assert wait_until(
+                    lambda: (
+                        '"POST /quepaxa/v1/peer '
+                        in accepted.read_text()[peer_trace_start:]
+                    ),
+                    timeout_s=10,
+                ), accepted.read_text()
+                application = int.from_bytes(b"AFMJOBS4", "big")
+                owner_scope = agent_incarnation.encode("ascii").hex()
+                store_ids = set()
+                for i in node_ids:
+                    root = tmp_path / str(i) / "replicas.quepaxa-agents"
+                    for directory, purpose in (
+                        ("wal", "quepaxa-wal"),
+                        ("metadata/metadata-apply-store", "quepaxa-metadata"),
+                    ):
+                        result = subprocess.run(
+                            [
+                                binary,
+                                "storage",
+                                "verify-directory-key",
+                                root / directory / "directory.key",
+                                f"{purpose}/{owner_scope}/{application}/901/1/{i}",
+                                keyring,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        assert result.returncode == 0, result.stderr
+                        envelope = json.loads(result.stdout)
+                        assert envelope["wrapping_key_id"] == "agent"
+                        store_ids.add(envelope["store_id"])
+                assert len(store_ids) == 6
+                return
 
             def read_routing_snapshot(i):
                 response = requests.get(
