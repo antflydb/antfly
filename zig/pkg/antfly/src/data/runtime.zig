@@ -34690,7 +34690,7 @@ pub const DataServer = struct {
 
     fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: *@import("quepaxa_shards.zig").Host.Replica, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
-        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (err) {
+        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,
         };

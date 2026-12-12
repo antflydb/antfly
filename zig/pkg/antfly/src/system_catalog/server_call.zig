@@ -159,6 +159,11 @@ pub const RestoreWorkerMutation = struct {
     progress_only: bool = false,
 };
 
+pub const NativeMemoryDrop = struct {
+    request: Request,
+    prepare: bool = false,
+};
+
 pub const Call = union(enum) {
     sql_population_lineage: SqlPopulationLineageRequest,
     sql_snapshot_cohort: SqlSnapshotCohortRequest,
@@ -398,6 +403,19 @@ pub const Call = union(enum) {
     sql_trigger_snapshot: @import("trigger_snapshot.zig").Request,
     managed_raft_bootstrap_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
 
+    /// An independent wire operation keeps provisioning compatible with older
+    /// peers and makes them reject native deletion before running a mutation.
+    native_memory_drop: NativeMemoryDrop,
+
+    pub fn validateNativeMemoryMutation(self: @This(), owner: ?domain.ServiceOwner) !void {
+        if (owner != .memory) return error.Forbidden;
+        switch (self) {
+            .native_memory_create => |request| if (request.mutation.kind != .table or request.mutation.action != .create) return error.Forbidden,
+            .native_memory_drop => |drop| if (drop.request.mutation.kind != .table or drop.request.mutation.action != .drop or drop.request.mutation.expected_resource_id == null) return error.Forbidden,
+            else => unreachable,
+        }
+    }
+
     /// Bind before serialization, so the existing service signature and exact
     /// native request digest cover the command owner. Unjournaled mutations
     /// remain closed to scoped execution until they provide the same contract.
@@ -501,7 +519,7 @@ pub const Call = union(enum) {
             .mutate => |request| request.mutation.action == .comment or request.mutation.sql_owner != null or request.mutation.sql_temporary_owner != null,
             .query_population_job, .query_population_prepare, .schema_validation_prepare, .schema_validation_status, .scope_retirement_prepare, .scope_retirement_submit, .scope_retirement_observation, .scope_retirement_work, .scope_retirement_manifest, .table_retirement_prepare, .table_retirement_submit, .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => true,
             .schema_validation_submit => |bytes| @import("../metadata/schema_validation/ledger.zig").requiresAdmissionAuthority(bytes),
-            .sql_extension_snapshot, .sql_extension_mutate, .sql_extension_outcome, .sql_index_annotations, .sql_lock_read, .sql_lock_mutate, .sql_lock_outcome, .sql_prepared_read, .sql_prepared_mutate, .sql_prepared_outcome, .sql_restore_progress, .sql_restore_reserve, .sql_authorization_read, .sql_authorization_mutate, .sql_authorization_outcome, .sql_collation_snapshot, .sql_type_snapshot, .sql_type_bindings, .sql_type_mutate, .sql_type_outcome, .sql_cast_snapshot, .sql_cast_mutate, .sql_cast_outcome, .sql_catalog_prepare, .sql_catalog_mutate, .sql_catalog_outcome, .sql_native_index_prepare, .sql_native_index_mutate, .sql_native_index_outcome, .sql_trigger_snapshot, .sql_routine_snapshot, .sql_routine_mutate, .sql_routine_outcome, .sql_column_sequence_handoffs, .sql_sequence_prepare, .sql_sequence_counter_mutate, .sql_sequence_counter_outcome, .sql_view_mutate, .sql_sequence_snapshot, .sql_sequence_admission_head, .sql_sequence_mutate, .sql_sequence_outcome, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .constraint_name_prepare, .constraint_name_check, .relational_index_status, .relational_index_prepare, .relational_index_begin, .native_memory_create, .policy_definition_read => true,
+            .sql_extension_snapshot, .sql_extension_mutate, .sql_extension_outcome, .sql_index_annotations, .sql_lock_read, .sql_lock_mutate, .sql_lock_outcome, .sql_prepared_read, .sql_prepared_mutate, .sql_prepared_outcome, .sql_restore_progress, .sql_restore_reserve, .sql_authorization_read, .sql_authorization_mutate, .sql_authorization_outcome, .sql_collation_snapshot, .sql_type_snapshot, .sql_type_bindings, .sql_type_mutate, .sql_type_outcome, .sql_cast_snapshot, .sql_cast_mutate, .sql_cast_outcome, .sql_catalog_prepare, .sql_catalog_mutate, .sql_catalog_outcome, .sql_native_index_prepare, .sql_native_index_mutate, .sql_native_index_outcome, .sql_trigger_snapshot, .sql_routine_snapshot, .sql_routine_mutate, .sql_routine_outcome, .sql_column_sequence_handoffs, .sql_sequence_prepare, .sql_sequence_counter_mutate, .sql_sequence_counter_outcome, .sql_view_mutate, .sql_sequence_snapshot, .sql_sequence_admission_head, .sql_sequence_mutate, .sql_sequence_outcome, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .constraint_name_prepare, .constraint_name_check, .relational_index_status, .relational_index_prepare, .relational_index_begin, .native_memory_create, .native_memory_drop, .policy_definition_read => true,
             .sql_completion_reference_mutate, .lake_index_lifecycle_mutate, .setting_mutate, .policy_definition_mutate, .policy_publication_mutate, .policy_publication_begin, .fk_generation_publication_begin, .fk_generation_publication_mutate, .fk_initial_create_begin, .fk_initial_create_mutate, .store_root_enroll, .store_root_enrollment_status, .store_root_pq_pins, .managed_checkpoint_authority, .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .native_raft_return_cutover => true,
             else => false,
         };
@@ -585,6 +603,7 @@ pub const Call = union(enum) {
     }
 
     pub fn isMutation(self: @This()) bool {
+        if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
         if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
@@ -874,6 +893,27 @@ test "system catalog relation replacement requires a body-bound administrative m
     try std.testing.expect(schema.requiresAdministrativeGrant());
     try std.testing.expect(schema.isMutation());
     try std.testing.expect(!schema.requiresSettingAuthorityReadGrant());
+}
+
+test "system catalog native memory ownership preserves the create wire tag and fences drop" {
+    const a = std.testing.allocator;
+    const LegacyCall = union(enum) { native_memory_create: Request };
+    const create: Call = .{ .native_memory_create = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_team" } } };
+    const create_json = try std.json.Stringify.valueAlloc(a, create, .{});
+    defer a.free(create_json);
+    const decoded = try std.json.parseFromSlice(LegacyCall, a, create_json, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(.create, decoded.value.native_memory_create.mutation.action);
+
+    var drop: Call = .{ .native_memory_drop = .{ .request = create.native_memory_create } };
+    drop.native_memory_drop.request.mutation.action = .drop;
+    try std.testing.expectError(error.Forbidden, drop.validateNativeMemoryMutation(.memory));
+    drop.native_memory_drop.request.mutation.expected_resource_id = 42;
+    try drop.validateNativeMemoryMutation(.memory);
+    try std.testing.expectError(error.Forbidden, drop.validateNativeMemoryMutation(null));
+    const drop_json = try std.json.Stringify.valueAlloc(a, drop, .{});
+    defer a.free(drop_json);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(LegacyCall, a, drop_json, .{}));
 }
 
 test "system catalog relation replacement wire retains exact owner and rejects identity changes" {

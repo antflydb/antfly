@@ -695,6 +695,7 @@ pub const GetMemoryEvaluationTasksParams = struct {
 pub const ListMemoriesParams = struct {
     cursor: ?[]const u8 = null,
     limit: ?[]const u8 = null,
+    lifecycle: ?[]const u8 = null,
     subject: ?[]const u8 = null,
     predicate: ?[]const u8 = null,
     scope: ?[]const u8 = null,
@@ -6315,6 +6316,25 @@ pub const Client = struct {
         return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
     }
 
+    /// DELETE /memory/v1/spaces/{space}
+    pub fn deleteMemorySpace(self: *@This(), space: []const u8, body: types.MemoryDeleteSpaceRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryDeleteSpaceResult) {
+        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
+        defer self.allocator.free(encoded_space);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        if (x_antfly_database) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Database", value });
+        if (x_antfly_namespace) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Namespace", value });
+        if (x_antfly_memory_branch) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Memory-Branch", value });
+        try request_headers.append(self.allocator, .{ "Idempotency-Key", idempotency_key });
+        var resp = try self.http.delete(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.MemoryDeleteSpaceResult).fromResponse(self.allocator, &resp);
+    }
+
     /// PATCH /memory/v1/spaces/{space}
     pub fn configureMemorySpace(self: *@This(), space: []const u8, body: types.MemoryConfigureRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
         const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
@@ -7248,6 +7268,24 @@ pub const Client = struct {
         return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
     }
 
+    /// POST /memory/v1/spaces/{space}/join
+    pub fn joinMemoryClaims(self: *@This(), space: []const u8, body: types.MemoryJoinRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryJoinResult) {
+        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
+        defer self.allocator.free(encoded_space);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/join", .{ self.base_url, encoded_space });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        if (x_antfly_database) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Database", value });
+        if (x_antfly_namespace) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Namespace", value });
+        if (x_antfly_memory_branch) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Memory-Branch", value });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.MemoryJoinResult).fromResponse(self.allocator, &resp);
+    }
+
     /// GET /memory/v1/spaces/{space}/lineage
     pub fn getMemoryLineage(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryLineageHead) {
         const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
@@ -7303,6 +7341,14 @@ pub const Client = struct {
             defer self.allocator.free(encoded_query_value);
             try query_buf.appendSlice(self.allocator, &.{sep});
             try query_buf.appendSlice(self.allocator, "limit=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.lifecycle) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "lifecycle=");
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }

@@ -1526,7 +1526,7 @@ fn planWithAuthority(alloc: std.mem.Allocator, reader: anytype, next: u64, reque
     if (request.new_name) |name| try validateResourceName(request.kind, name);
     if (request.tablespace) |name| try validateName(name);
     try request.placement_policy.validate();
-    if (request.native_service != null and (request.kind != .table or request.action != .create)) return error.InvalidCatalogMutation;
+    if (request.native_service != null and (request.kind != .table or (request.action != .create and (request.action != .drop or request.expected_resource_id == null)))) return error.InvalidCatalogMutation;
     if (request.kind == .collation and request.action == .create) {
         var create = try @import("collations.zig").Create.decode(alloc, request.source_json);
         defer create.deinit();
@@ -1708,7 +1708,7 @@ fn planWithAuthority(alloc: std.mem.Allocator, reader: anytype, next: u64, reque
         },
         .drop, .rename, .set_tablespace => {
             const existing = found orelse return error.CatalogNotFound;
-            if (existing.native_service != null) return error.Forbidden;
+            if (existing.native_service != request.native_service) return error.Forbidden;
             if (request.action == .set_tablespace) {
                 if (existing.kind == .tablespace or request.new_name != null) return error.InvalidCatalogMutation;
                 var updated = existing;

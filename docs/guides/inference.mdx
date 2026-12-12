@@ -247,6 +247,18 @@ Reranking supports `antfly`, `cohere`, and `vertex`. Ollama reranking is not adv
 
 The chunkers `fixed_bert` and `fixed_bpe` are built in and need no download. Chunk sizing nests under `text`, and `target_tokens` must be larger than `overlap_tokens` or the request fails with `InvalidChunkOverlap`.
 
+## Optional choices in structured extraction
+
+GLiNER boundary extraction scores the supplied labels even when the text never states a value. A high score measures preference for a label and can occur without evidence. `optional_one` allows an empty result, while `threshold` filters by score.
+
+For a field that needs literal evidence, set `require_literal` on a choice field. The extractor excludes labels absent from the input before selecting a value.
+
+```json
+{"stage":{"type":"str","cardinality":"optional_one","choices":["pilot","customer"],"require_literal":true}}
+```
+
+A question about export formats now leaves the stage empty. Literal matching can miss paraphrases and cannot distinguish a negation from an assertion. For inferred categories, another option is to include a `"not stated"` label and treat it as abstention in your application. Check that behavior against your own examples.
+
 ## Capacity, Admission, and Memory
 
 - **Request admission.** At most 32 concurrent inference requests by default (`resources.inference.admission.max_concurrent_requests`).

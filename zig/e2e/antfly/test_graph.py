@@ -3680,3 +3680,122 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
     )
     assert filtered is not None
     assert "blocked-leaf" not in hit_ids(filtered), hit_ids(filtered)
+
+
+@pytest.mark.fresh_antfly_process
+@pytest.mark.parametrize("scoped", [False, True], ids=["default", "scoped"])
+def test_stateful_join_reviewed_claims_to_graph(stateful_api, scoped):
+    api = stateful_api
+    table = f"claims_graph_{time.time_ns()}"
+    database = f"claims_{time.time_ns()}" if scoped else "default"
+    if scoped:
+        api.post(f"/databases/{database}", {})
+    path = (
+        f"/databases/{database}/namespaces/public/tables/{table}"
+        if scoped
+        else f"/tables/{table}"
+    )
+    api.post(
+        path,
+        {
+            "num_shards": 1,
+            "indexes": {
+                "knowledge": {
+                    "type": "graph",
+                    "edge_types": [{"name": "link", "field": "links"}],
+                }
+            },
+        },
+    )
+    api.post(
+        path + "/batch",
+        {
+            "inserts": {"root": {"links": ["pilot"]}, "pilot": {"stage": "pilot"}},
+            "sync_level": "full_index",
+        },
+    )
+    root = api.url.removesuffix("/db/v1") + "/memory/v1/spaces"
+    space = f"review_{time.time_ns()}"
+    url = f"{root}/{space}"
+
+    def call(method, path, body=None, status=200, *, wait_for_storage=False):
+        headers = {
+            "Idempotency-Key": f"review-{time.time_ns()}",
+            "x-antfly-database": database,
+        }
+
+        def attempt():
+            response = api.s.request(
+                method, path, json=body, headers=headers, timeout=30
+            )
+            if wait_for_storage and response.status_code == 503:
+                assert response.json()["retryable"], response.text
+                return None
+            assert response.status_code == status, response.text
+            return response.json()
+
+        if wait_for_storage:
+            result = wait_until(attempt, timeout_s=30, interval_s=0.25)
+            assert result is not None, "memory space did not become ready"
+            return result
+        return attempt()
+
+    call(
+        "POST",
+        root,
+        {"space": space, "config": {"intake_screening": {"mode": "redact"}}},
+        201,
+        wait_for_storage=True,
+    )
+    try:
+        call(
+            "POST",
+            url + "/observations",
+            {
+                "recorded_at": 100,
+                "evidence": [
+                    {
+                        "id": "e",
+                        "source_id": "s",
+                        "source_version": "1",
+                        "text": "Pilot",
+                    }
+                ],
+                "assertions": [
+                    {
+                        "id": "review",
+                        "subject": "pilot",
+                        "predicate": "stage",
+                        "value": "pilot",
+                        "statement": "Pilot",
+                        "evidence": [{"id": "e"}],
+                    }
+                ],
+            },
+        )
+        query = {
+            "limit": 0,
+            "graph_queries": {
+                "links": {
+                    "index": "knowledge",
+                    "traverse": {"start": {"keys": ["root"]}, "max_depth": 1},
+                }
+            },
+        }
+        request = {
+            "table": table,
+            "graph": "links",
+            "query": query,
+            "claims": {"known_at": 100, "lifecycle": "active"},
+        }
+        joined = call("POST", url + "/join", request)
+        assert joined["matches"] == [{"row": 0, "claim": 0}]
+        assert joined["claims"]["items"][0]["assertion"]["id"] == "review"
+        request["claims"]["known_at"] = 99
+        assert call("POST", url + "/join", request)["matches"] == []
+    finally:
+        state = call("GET", url)["state"]
+        delete = {"table_id": state["table_id"], "expected_revision": state["revision"]}
+        call("DELETE", url, {**delete, "expected_revision": state["revision"] - 1}, 409)
+        call("DELETE", url, delete)
+        call("GET", url, status=404)

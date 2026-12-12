@@ -1200,6 +1200,27 @@ pub const UnsupportedQueryError = struct {
     retryable: bool = false,
 };
 
+pub fn unsupportedMatchBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
+    var parsed = ant_json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const queries = parsed.value.object.get("graph_queries") orelse return null;
+    if (queries != .object or queries.object.count() != 1) return null;
+    const op = queries.object.values()[0];
+    if (op != .object) return null;
+    const pattern = op.object.get("match") orelse return null;
+    if (pattern != .object) return null;
+    const edges = pattern.object.get("edges") orelse return null;
+    const nodes = pattern.object.get("nodes") orelse return null;
+    if (edges != .array or edges.array.items.len < 2 or nodes != .object) return null;
+    for (nodes.object.values()) |node| {
+        if (node == .object and node.object.contains("table")) {
+            return try graphQueryUnsupportedBodyForDiagnostic(alloc, .{ .operation = queries.object.keys()[0], .feature = "match", .reason = "qualified_multi_hop_match_not_supported" });
+        }
+    }
+    return null;
+}
+
 pub fn unsupportedQueryBody(alloc: std.mem.Allocator) ![]u8 {
     return try std.json.Stringify.valueAlloc(alloc, UnsupportedQueryError{}, .{});
 }
@@ -1608,6 +1629,8 @@ fn graphQueryUnsupportedBodyForDiagnostic(
 }
 
 fn graphQueryUnsupportedMessage(reason: []const u8) []const u8 {
+    if (std.mem.eql(u8, reason, "qualified_multi_hop_match_not_supported"))
+        return "this qualified multi-hop MATCH plan cannot run in one query. Split at the table boundary and start the next traversal with table-qualified identities";
     if (std.mem.eql(u8, reason, "qualified_start_identity_required"))
         return "incoming traversal on a cross-table resolver graph requires start.identities with an explicit table and key; bare keys name source-table documents";
     if (std.mem.eql(u8, reason, "deduplicate_nodes_must_be_true"))
@@ -2134,7 +2157,7 @@ pub fn handleTableQueryRequest(
             ),
             error.UnsupportedQueryRequest => return .{
                 .status = 422,
-                .body = try unsupportedQueryBody(alloc),
+                .body = (try unsupportedMatchBody(alloc, body)) orelse try unsupportedQueryBody(alloc),
                 .json = true,
             },
             error.UnsupportedHierarchyGrouping => return .{
@@ -7207,4 +7230,15 @@ test "public artifact enrichment preserves missing ambiguous and internal failur
         try std.testing.expect(!parsed.value.object.get("retryable").?.bool);
         if (case[0] == error.InternalFailure) try std.testing.expectEqualStrings("enrichment-test", parsed.value.object.get("request_id").?.string);
     }
+}
+
+test "native memory graph join reports a qualified multi-hop MATCH error" {
+    const a = std.testing.allocator;
+    const diagnostic = (try unsupportedMatchBody(a,
+        \\{"graph_queries":{"relation":{"match":{"nodes":{"a":{"table":"entities"}},"edges":[{},{}]}}}}
+    )).?;
+    defer a.free(diagnostic);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "qualified_multi_hop_match_not_supported") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "\"operation\":\"relation\"") != null);
+    try std.testing.expect(try unsupportedMatchBody(a, "{}") == null);
 }

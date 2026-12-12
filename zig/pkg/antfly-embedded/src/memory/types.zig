@@ -55,6 +55,7 @@ pub const Features = struct {
     assertion_distillation: bool = false,
     summaries: bool = false,
     reconciliation: Reconciliation = .explicit,
+    prefer_authority: bool = false,
 };
 pub const SourceRule = struct { source_id: []const u8, principal: ?[]const u8 = null, producer: ?[]const u8 = null, authority: u16 = 0 };
 pub const SemanticDiscovery = struct {
@@ -217,8 +218,9 @@ pub const Assertion = struct {
     embedding_model: ?Model = null,
     reconciliation_reason: ?[]const u8 = null,
 };
-pub const ObservationRequest = struct { scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
-pub const AssertionRequest = struct { assertions: []const Assertion };
+pub const ObservationRequest = struct { recorded_at: ?i64 = null, scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
+pub const AppendSupport = struct { id: []const u8, expected_revision: u64, evidence: []const EvidenceRef };
+pub const AssertionRequest = struct { assertions: []const Assertion = &.{}, append_support: ?AppendSupport = null };
 pub const Correction = struct {
     id: []const u8,
     expected_revision: u64,
@@ -322,6 +324,7 @@ pub const Consolidation = struct {
 };
 pub const Relationship = enum { depends_on, supersedes, motivates, rejected_in_favor_of };
 pub const Recall = struct {
+    lifecycle: ?Lifecycle = null,
     graph: ?GraphRecall = null,
     query: []const u8 = "",
     relationship: ?Relationship = null,
@@ -359,6 +362,7 @@ pub const Recall = struct {
     }
 };
 pub const State = struct {
+    deleting: bool = false,
     /// Omitted for legacy spaces. Indexed identity publication sets this fence;
     /// older strict control-row readers then refuse to write a legacy blob.
     identity_format: u8 = 0,
