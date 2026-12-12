@@ -225,9 +225,11 @@ This entry covers wrapping keys for the archive and native primaries.
 For `--retiring-archive-cipher`, the audit also checks the archive payload,
 primary envelopes, each primary manifest and run, and the classified
 projection and vector artifacts, including committed WAL records named
-by authenticated controls. A listed cipher found in any of those
-components blocks retirement even when other artifacts remain unclassified. If the checked
-components use none of the listed ciphers and some artifacts remain
+by authenticated controls. Backup inspection reports the HBC posting
+`AUTHORITY` marker under `projection_ciphers.cipher_free_controls` after
+verifying its MAC with the captured directory key. A listed cipher found
+in any checked component blocks retirement even when other artifacts remain
+unclassified. If the scan finds no listed cipher and some artifacts remain
 unclassified, the copy is unverified. The report includes
 `cipher_scope_complete` and `native_unclassified_artifacts`. Inventory
 separate indexes, artifacts, and copies with their corresponding verifiers.

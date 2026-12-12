@@ -1361,9 +1361,11 @@ pub const ProjectionCiphers = struct {
     xchacha20_poly1305_artifacts: u64 = 0,
     wal_extents: u64 = 0,
     wal_ciphers: WalFrames.CipherCounts = .{},
+    cipher_free_controls: u64 = 0,
 
     pub fn total(self: ProjectionCiphers) u64 {
-        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts + self.wal_extents;
+        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts +
+            self.wal_extents + self.cipher_free_controls;
     }
 
     fn addControl(self: *ProjectionCiphers, control: WalFrames.VerifiedControl) void {
@@ -1435,6 +1437,7 @@ fn numberedArtifact(path: []const u8, prefix: []const u8, suffix: []const u8) ?u
 
 const ArtifactCipher = @import("../lsm_backend/run_cipher.zig");
 const DirectoryProtection = @import("../lsm_backend/wal_cipher.zig").Protection;
+const PostingScope = @import("../protected_posting_segment.zig").Scope;
 
 fn inspectArtifactRun(io: Io, root: std.Io.Dir, artifact: Artifact, key: *const ArtifactCipher.Protection, id: u64) !ArtifactCipher.Suite {
     const file = try root.openFile(io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
@@ -1446,6 +1449,20 @@ fn inspectArtifactRun(io: Io, root: std.Io.Dir, artifact: Artifact, key: *const 
     var reader = try ArtifactCipher.Reader.open(source, key, id);
     defer reader.deinit();
     return reader.suite;
+}
+
+fn verifyPostingAuthority(io: Io, root: std.Io.Dir, artifact: Artifact, scope: PostingScope) !void {
+    const posting = @import("../posting_segment_store.zig");
+    const expected = posting.authorityReceipt(scope);
+    var actual: [32]u8 = undefined;
+    if (expected.length != actual.len or artifact.size_bytes != actual.len) return error.BackupArtifactIntegrityMismatch;
+    const file = try root.openFile(io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != actual.len or
+        try file.readPositionalAll(io, &actual, 0) != actual.len or
+        !std.crypto.timing_safe.eql([32]u8, expected.data, actual))
+        return error.BackupArtifactIntegrityMismatch;
 }
 
 fn inspectVectorBlock(io: Io, root: std.Io.Dir, artifact: Artifact, parent: *const DirectoryProtection, prefix: []const u8) !?ArtifactCipher.Suite {
@@ -1614,8 +1631,16 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
             defer key.deinit();
             result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
+            if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
+                if (parent.index_format.includes(.posting_wal)) {
+                    // AUTHORITY authenticates a fixed marker with a MAC.
+                    try verifyPostingAuthority(io, directory, artifact, PostingScope.init(parent, index_name));
+                    result.cipher_free_controls += 1;
+                }
+                continue;
+            }
             if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
-                if (@import("../protected_posting_segment.zig").Scope.init(parent, index_name).walOwner()) |derived| {
+                if (PostingScope.init(parent, index_name).walOwner()) |derived| {
                     var scope = derived;
                     defer scope.deinit();
                     try wal_audit.verifyPosting(artifact, &scope);
@@ -1632,7 +1657,7 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
                 });
             } else if (parent.index_format.includes(.posting_segments)) {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
-                var key = @import("../protected_posting_segment.zig").Scope.init(parent, index_name).derive();
+                var key = PostingScope.init(parent, index_name).derive();
                 defer key.deinit();
                 result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
             }
@@ -2505,7 +2530,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     parent.setWriteSuite(.aes256_gcm);
     var source = parent.deriveSourceVectors().?;
     defer source.deinit();
-    var posting = @import("../protected_posting_segment.zig").Scope.init(&parent, "hbc").walOwner().?;
+    var posting = PostingScope.init(&parent, "hbc").walOwner().?;
     defer posting.deinit();
     var posting_control_key = WalFrames.postingControlScope(&posting);
     defer posting_control_key.deinit();
@@ -2552,7 +2577,11 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const posting_last = try Fixture.frame(&posting, 2, 3, WalFrames.posting_frame_magic);
     const mixed_posting = posting_first ++ posting_last;
 
+    const authority = @import("../posting_segment_store.zig").authorityReceipt(
+        PostingScope.init(&parent, "hbc"),
+    );
     var artifacts = [_]Artifact{
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/AUTHORITY", authority.bytes(), .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/CURRENT", posting_control, .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-2.afpw", &mixed_posting, .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-3.afpw", "unreferenced", .projection, "hbc"),
@@ -2589,9 +2618,16 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
     try std.testing.expectEqual(@as(u64, 4), result.wal_ciphers.aes256_gcm_records);
     try std.testing.expectEqual(@as(u64, 2), result.wal_ciphers.xchacha20_poly1305_records);
-    try std.testing.expectEqual(@as(u64, 8), result.total());
+    try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
+    try std.testing.expectEqual(@as(u64, 9), result.total());
+
+    var corrupted = authority.data;
+    corrupted[0] ^= 1;
+    _ = try Fixture.write(tmp.dir, artifacts[0].path, &corrupted, .projection, "hbc");
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    _ = try Fixture.write(tmp.dir, artifacts[0].path, authority.bytes(), .projection, "hbc");
 
     // The archive can authenticate a larger file than its CURRENT authorizes.
-    artifacts[1] = try Fixture.write(tmp.dir, artifacts[1].path, &(mixed_posting ++ posting_last), .projection, "hbc");
+    artifacts[2] = try Fixture.write(tmp.dir, artifacts[2].path, &(mixed_posting ++ posting_last), .projection, "hbc");
     try std.testing.expectError(error.InvalidVectorWalExtent, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }

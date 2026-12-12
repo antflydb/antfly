@@ -5922,8 +5922,10 @@ uses the authenticated formats of each captured primary manifest and run
 and of the classified index artifacts. Exact-vector, source-vector, and
 posting WAL auditing binds records to the generation and commit boundary
 from the retained authenticated `CURRENT` file. It reports mixed cipher
-records in one extent and leaves unreferenced files unclassified. A native bundle with unclassified
-files can still prove a known dependency. A scan with no matches leaves
+records in one extent and leaves unreferenced WAL files unclassified. The
+HBC posting `AUTHORITY` marker counts as a control without a payload
+cipher only after its MAC verifies against the enrolled posting scope. A
+native bundle with unclassified files can still prove a known dependency. A scan with no matches leaves
 the copy unverified while those files remain unclassified.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective

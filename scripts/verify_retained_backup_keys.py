@@ -1625,6 +1625,8 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                 if not isinstance(projection, dict) or projection.keys() not in (
                     PROJECTION_CIPHERS.keys(),
                     PROJECTION_CIPHERS.keys() | {"wal_extents", "wal_ciphers"},
+                    PROJECTION_CIPHERS.keys()
+                    | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
                 ):
                     complete = False
                     continue
@@ -1634,6 +1636,9 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                         complete = False
                     elif count:
                         ciphers.add(suite)
+                controls = projection.get("cipher_free_controls", 0)
+                if type(controls) is not int or controls < 0:
+                    complete = False
                 if "wal_ciphers" in projection:
                     extents, records = (
                         projection["wal_extents"],

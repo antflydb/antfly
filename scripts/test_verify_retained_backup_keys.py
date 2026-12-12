@@ -2657,6 +2657,8 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("cipher_invalid_wal", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_invalid_projection", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_complete", 0, "verified_other_key", None),
+        ("cipher_control", 0, "verified_other_key", None),
+        ("cipher_invalid_control", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_missing_run", 2, "unverified", "archive_cipher_unverified"),
         ("changed_keyring", 2, "unverified", "source_changed"),
@@ -2734,6 +2736,12 @@ def test_native_primary_archive_checks_inner_keys(
                 wal_extents=int(receipt_change == "cipher_wal"),
                 wal_ciphers={"aes256_gcm_records": 1, "xchacha20_poly1305_records": 1},
             )
+        if receipt_change in ("cipher_control", "cipher_invalid_control"):
+            protection["projection_ciphers"].update(
+                wal_extents=0,
+                wal_ciphers={"aes256_gcm_records": 0, "xchacha20_poly1305_records": 0},
+                cipher_free_controls=1 if receipt_change == "cipher_control" else True,
+            )
         return {
             "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
             "source": {
@@ -2802,7 +2810,8 @@ def test_native_primary_archive_checks_inner_keys(
     assert len(calls) == 1
     if cipher_audit:
         assert copy["cipher_scope_complete"] is (
-            receipt_change in ("cipher_complete", "cipher_projection", "cipher_wal")
+            receipt_change
+            in ("cipher_complete", "cipher_projection", "cipher_wal", "cipher_control")
         )
         assert copy["matched_archive_ciphers"] == (
             [target]
