@@ -34,7 +34,7 @@ class PrecisionFixture(unittest.TestCase):
             path = Path(d) / "rows"
             with path.open("w") as rows:
                 for i in range(102):
-                    for j, tenant in enumerate(("a", "b")):
+                    for j, tenant in enumerate(("a", "public")):
                         key = hashlib.sha256(
                             (tenant + "\0" + str(i)).encode()
                         ).hexdigest()
@@ -53,6 +53,9 @@ class PrecisionFixture(unittest.TestCase):
             for q in build()["queries"]:
                 self.assertEqual(q["oracle"], list(range(5, 204, 2)))
                 self.assertEqual(q["eligible"], list(range(3, 204, 2)))
+            questions[0] = dict(tenant="public", filter=None, a=one)
+            manifest[0]["eligible"] = 102
+            self.assertEqual(build()["queries"][0]["eligible"], list(range(2, 205, 2)))
             manifest[0]["eligible"] += 1
             with self.assertRaisesRegex(ValueError, "scope"):
                 build()

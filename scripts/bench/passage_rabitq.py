@@ -59,7 +59,8 @@ def prepare(manifest, questions, members, documents, files, packed):
         with path.open() as stream:
             for line in stream:
                 row = json.loads(line)
-                for tenant, view in row["views"].items():
+                # The public row is implicit. Only tenant overrides occur in views.
+                for tenant, view in {"public": {}, **row["views"]}.items():
                     key = hashlib.sha256(
                         (tenant + "\0" + row["page"]).encode()
                     ).hexdigest()
