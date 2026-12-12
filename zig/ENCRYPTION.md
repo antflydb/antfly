@@ -5956,22 +5956,20 @@ and the TLS evidence can verify the exact version requested. For a
 single-table portable AFE archive, `s3-restore` also authenticates the
 complete retained object, restores it to a protected Lite file, and
 verifies a known document. The stripped macOS arm64 CLI `eece128058355`
-passed this drill with simulated S3 and STS responses. The stripped
-macOS arm64 CLI `3a8d76f1fbb7` passed the local three-shard native and
-portable recovery drills on encrypted APFS. The native inspector
-authenticated all three shard trees and reported zero documents on
-that package. Inspection now opens the captured primary's document
-namespace and visits records directly, preserving the portable export
-admission rules for coordinated sources. Preflight verified the released
-physical and logical fixtures. The stripped macOS arm64 package
-`62b4280e8663` counted all three documents in the retained multi-shard
-Raft archive, passed native and portable recovery, and verified that an
-UNLOGGED export carries only the table definition.
-A managed native primary can also be
-inspected by supplying its recovery keyring and the expected directory
-owner for each protected shard. Missing keys or owner bindings produce
-an incomplete report. The recovery drill
-verified the expected rows on every replacement data voter after cold restart. The stripped macOS arm64 ReleaseFast
+passed this drill with simulated S3 and STS responses. Preflight verified
+released physical and logical fixtures. The stripped macOS arm64 package
+`a0cf2210c5bb` counted three records in the retained multi-shard native
+Raft archive, passed native and portable recovery on encrypted APFS,
+and verified that an UNLOGGED export carries only the table definition.
+The native Raft drill timed out on post-restart reads in the combined run
+and passed an isolated retry.
+
+The same package passed the QuePaxa document and relational data-key
+rotation drills. The inspector counted the captured record with its
+recovery keyring and expected directory owner and reported incomplete
+scans when either credential was wrong. The recovery drills verified the
+expected records on every replacement data voter after cold restart.
+The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
 Recovery from retained cloud repositories using production IAM roles
