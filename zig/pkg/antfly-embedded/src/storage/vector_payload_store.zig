@@ -8523,7 +8523,9 @@ test "source vector payloads published readers and WAL suffix progress during me
 
 // Exercise a real incremental delta with a source WAL, metadata publication,
 // close and verified reopen. Only the checkpoint is in the timed interval.
-fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, sharing: bool, measure: bool) !void {
+const SharingDistribution = enum { unique, repeated, mixed };
+
+fn measureSharingCheckpoint(alloc: Allocator, rows: usize, distribution: SharingDistribution, sharing: bool, measure: bool) !void {
     var directory = try @import("../common/test_directory.zig").TestDirectory.init("incremental-payload-sharing");
     defer directory.cleanup();
     var disk = try lsm.NativeStorage.init(alloc, .threaded);
@@ -8540,7 +8542,12 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, shari
     defer for (batch[0..count]) |item| alloc.free(item.artifact);
     var coords: [768]f32 = @splat(0.5);
     for (batch, 0..) |*item, i| {
-        coords[0] = @floatFromInt(if (repeated) i % 64 else i);
+        coords[0] = @floatFromInt(switch (distribution) {
+            .unique => i,
+            .repeated => i % 64,
+            // 64 hot values among 49,152 singletons at 65,536 rows.
+            .mixed => if (i % 4 == 0) (i / 4) % 64 else i + 64,
+        });
         const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, i + 1, &coords);
         item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
         count += 1;
@@ -8551,9 +8558,14 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, shari
         defer source.deinit();
         source.append_only = true;
         source.background_checkpoint = false;
+        // Keep the whole mixed generation inside the timed checkpoint.
+        // This is a fixture setting, never a change to production admission.
+        if (distribution == .mixed) source.wal_admission_bytes = 256 * 1024 * 1024;
+        const starting_generation = source.opened.store.manifest.?.latest_generation;
         var pos: usize = 0;
         while (pos < rows) : (pos += 128) try Store.prepare(&source, batch[pos..][0..128]);
         try std.testing.expect(source.opened.store.wal_has_mutations);
+        try std.testing.expectEqual(starting_generation, source.opened.store.manifest.?.latest_generation);
         const before = if (measure) try Device.baseline() else null;
         const start = time.monotonicNs();
         try source.checkpointOnline();
@@ -8566,7 +8578,7 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, shari
         if (measure) {
             const io = before orelse return error.MissingBenchmarkDevice;
             const end = after orelse return error.MissingBenchmarkDevice;
-            std.debug.print("INCREMENTAL_CHECKPOINT rows={} repeated={} sharing={} ns={} block_bytes={} image_bytes={} reads={} bytes={}\n", .{ rows, repeated, sharing, elapsed, source.stats.checkpoint_bytes_written, image_size, end.reads - io.reads, end.bytes - io.bytes });
+            std.debug.print("INCREMENTAL_CHECKPOINT rows={} distribution={s} sharing={} ns={} block_bytes={} image_bytes={} reads={} bytes={}\n", .{ rows, @tagName(distribution), sharing, elapsed, source.stats.checkpoint_bytes_written, image_size, end.reads - io.reads, end.bytes - io.bytes });
         }
     }
     var recovered = try Store.open(alloc, disk.storage(), directory.path(), true);
@@ -8577,14 +8589,17 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, shari
         try std.testing.expect(reader.compact.len > 0);
         mapped += reader.count;
         const slots = block.shared.representatives;
-        if (!sharing or !repeated) try std.testing.expectEqual(0, slots.len);
+        if (!sharing or distribution == .unique) try std.testing.expectEqual(0, slots.len);
         for (0..slots.len / 8) |row| {
             const slot = slots[row * 8 ..][0..8];
             if (std.mem.readInt(u32, slot[4..8], .little) != 0) redirected += 1;
         }
     }
     try std.testing.expectEqual(rows, mapped);
-    try std.testing.expectEqual(if (sharing and repeated) rows - 64 else 0, redirected);
+    if (sharing and distribution == .mixed) {
+        try std.testing.expect(redirected > 0 and redirected <= rows / 4 - 64);
+    } else try std.testing.expectEqual(if (sharing and distribution == .repeated) rows - 64 else 0, redirected);
+    if (measure) std.debug.print("INCREMENTAL_REOPEN redirects={}\n", .{redirected});
     for (batch) |item| {
         const actual = try Store.resolveFrom(&recovered.opened, alloc, "checkpoint", item.reference);
         defer alloc.free(actual);
@@ -8594,12 +8609,12 @@ fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, shari
 
 test "source vector payloads published readers and WAL suffix progress with streaming payload sharing" {
     if (@import("builtin").os.tag != .linux and (@import("builtin").os.tag != .macos or !@import("builtin").link_libc)) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |repeated| try measureSharingCheckpoint(std.testing.allocator, 512, repeated, true, false);
+    for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| try measureSharingCheckpoint(std.testing.allocator, 512, distribution, true, false);
 }
 
 test "source checkpoint foreground write latency benchmark incremental payload sharing" {
     if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_INCREMENTAL_SHARING")) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |repeated| {
-        for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, 8192, repeated, sharing, true);
+    for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| {
+        for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, if (distribution == .mixed) 65536 else 8192, distribution, sharing, true);
     }
 }
