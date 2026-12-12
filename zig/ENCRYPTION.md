@@ -4315,8 +4315,16 @@ primaries for the original and new values, and verified both rows across
 a cold restart of all data voters. An earlier native document run passed.
 In a repeat, the job published while one destination voter still lacked a
 local consensus log, so that voter stayed unavailable with
-`MissingReplicaLog`. Full-voter admission after restore publication still
-requires a recovery path for this case.
+`MissingReplicaLog`. The first restore mutation now waits for an
+authenticated decoder response from every member of the new data group.
+Each voter accepts the probe after its local journal and restore owner
+are durable. Once the required decoder floor is active, the restore can
+continue on a quorum. The linked owner test rejected the first mutation
+with both commit and apply indexes still at zero, then recovered with
+the decoder available. A voter in an already published group with a
+missing local log still requires authorized replica recovery. The stripped macOS arm64 CLI
+`c55d373831a7` passed all four Raft-to-QuePaxa migration cases and the
+native and portable QuePaxa crash-recovery drills.
 [Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
 
 ### Managed directory primaries

@@ -22132,7 +22132,7 @@ pub const DataServer = struct {
         };
         var result = owner.restoreOwnerControl(alloc, group_id, table_name, descriptor, input, if (local_term != null or quepaxa != null) .{ .ptr = &proposal, .propose = Proposal.propose } else null, options, context) catch |err| {
             reportRestoreOwnerFailure("effect", group_id, input, progress.state, err);
-            return err;
+            return if (err == error.ApplicationDecoderUnavailable) error.RestoreValidationPending else err;
         };
         if (input.action == .install_native_empty) {
             if (local_term != null or descriptor.sql_persistence == null) return error.InvalidSqlRelationPersistence;

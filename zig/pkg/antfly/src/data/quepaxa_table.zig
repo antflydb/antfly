@@ -1454,6 +1454,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const active = if (predecessor == 0) restore_protocol else try projection.raftBatchProtocolVersionForRequest(self.peer.log.config.group);
             if (active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             if (predecessor == 0) {
+                // Each peer route opens only after the local journal and owner
+                // are durable. Published restores require recovery from those
+                // roots, so every voter must be admitted before activation.
+                try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, restore_protocol });
                 const activation = try self.binding.activation(a);
                 defer a.free(activation);
                 predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {
