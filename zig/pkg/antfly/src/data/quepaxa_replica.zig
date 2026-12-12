@@ -753,13 +753,19 @@ pub fn Replica(comptime voters: usize) type {
                     else => return err,
                 };
             }
-            try native.primeRestoreOwner(group, admitted.table_name, descriptor);
             if (applied > 1) {
-                const status = try native.restoreOwnerControl(a, group, admitted.table_name, descriptor, .{
+                const status = native.restoreOwnerControl(a, group, admitted.table_name, descriptor, .{
                     .scope = bootstrap.value.scope,
                     .action = .status,
-                }, null, .{}, .{});
+                }, null, .{}, .{}) catch |err| {
+                    if (err != error.StorageKernelOwnerStaleDescriptor or !admitted.published) return err;
+                    // The published owner can already have a newer catalog
+                    // schema than the immutable restore bootstrap.
+                    return native.verifyPublishedRestoreOwner(a, group, admitted.table_name, bootstrap.value.scope);
+                };
                 if (status.phase == .reserved) return error.ApplicationSnapshotRecoveryRequired;
+            } else {
+                try native.primeRestoreOwner(group, admitted.table_name, descriptor);
             }
         }
 

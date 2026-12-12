@@ -566,14 +566,17 @@ qualification, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
 
-The shared schema lifecycle suite exercises staged column renames and cold
-recovery with Raft throughout, QuePaxa throughout, and QuePaxa metadata with
-Raft data. The mixed deployment recovers the original job and replacement shard.
-Its hidden placement checks the exact restore plan and requires all metadata
-voters to support its decoder before first use. One all-QuePaxa run encountered
-stale storage descriptors after cold restart and timed out serving the rewritten
-table. The shared
-six-shard test recovers from coordinator loss and a dropped publication reply.
+The shared schema lifecycle suite recovers the original rewrite job, replacement
+shard, updated row, and catalog receipt after cold metadata and data restarts.
+It passes with Raft throughout, QuePaxa throughout, and QuePaxa metadata with
+Raft data. Mixed-backend hidden placement checks the exact restore plan and
+requires all metadata voters to support its decoder before first use. If the
+replacement shard already has a newer schema on restart, QuePaxa verifies the
+exact published restore on the existing root without reconciling its schema and
+index definitions to the original plan.
+
+The shared six-shard test recovers from coordinator loss and a dropped
+publication reply.
 It checks that an acknowledged concurrent update is retained and that the
 replacement shards rebuild generated values and enforce uniqueness, foreign
 keys, and cascading deletes. QuePaxa orders donor mutations through the signed shard
