@@ -3428,7 +3428,9 @@ For new source checkpoints the optional writer collects byte matches
 from the float32 output page before flushing it, including during
 base rewrites, resharding and WAL delta merges. It retains up to 256
 initial distinct samples and allows eight more per match, capped at
-16,384 samples and 8 MiB of sample data. It records up to 131,072 hits.
+65,536 samples per builder and 96 MiB of retained sample payloads
+across all builders in the process. The budget excludes hash buckets,
+allocator overhead and up to 131,072 sparse hits per builder.
 It releases sample bytes before validating staged files. The existing
 durability and validation passes remain in place. Only sparse hit
 coordinates survive for building the optional image after publication.
@@ -3443,6 +3445,7 @@ the limit. This accounts for mapped image sizes, excluding checkpoint
 scratch and kernel page cache. Native payloads remain authoritative
 and unchanged on disk. Both flags remain opt-in.
 
+The initial 8 MiB prototype was used for the incremental timings below.
 Build `install-source-vector-checkpoint-bench` on Linux and select
 `--suite-filter 'source checkpoint foreground write latency benchmark incremental payload sharing' --require-no-skips`.
 Set `ANTFLY_BENCH_INCREMENTAL_SHARING=1` and point
@@ -3468,3 +3471,37 @@ the existing readback verification of recently written pages, which
 can be served by the guest cache. The timing ranges overlap. These
 two trials per arm cannot bound overhead under memory pressure or
 concurrent serving.
+
+### Sampling coverage in retained writer order
+
+Select `ANTFLY_BENCH_SPLIT_PREFETCH=writer_series` in the retained split
+fixture. It feeds the streaming collector from immutable blocks in
+generation, shard and row order, then compares the resulting image
+with redirects disabled and enabled in control, enabled, enabled,
+control order. This offline replay measures coverage and load cost.
+Its build time includes rereading the source files. The live writer
+takes those bytes from the encoder. Neither experiment measures HTTP
+latency.
+
+The same eight captured loads on the 300-read/s VM verified all
+1,334 vectors on every pass. Results below are from two cold trials
+per arm. The warm runs issued zero physical reads.
+
+| Sampling | Redirects | Cold reads | Cold bytes | Cold seconds | Warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 MiB control | 0 | 1,331 | 8,761,344 | 4.357 / 4.410 | 2.95 / 2.81 |
+| 8 MiB per builder | 169 | 1,156 | 7,602,176 | 3.717 / 3.821 | 2.99 / 2.94 |
+| 96 MiB control | 0 | 1,331 | 8,761,344 | 4.336 / 4.311 | 2.75 / 2.87 |
+| 96 MiB shared | 638 | 648 | 4,272,128 | 2.110 / 2.125 | 2.58 / 2.40 |
+
+Both streaming variants generated 148,584,156 image bytes. Offline
+construction took 90.05 and 84.65 seconds respectively. Opening took
+555 and 547 ms. The larger budget recovered 638 of the exhaustive
+scan's 736 redirects. Concurrent builders may capture fewer matches.
+The budget is experimental. Test checkpoint overhead with a large
+mixed-cardinality stream under concurrent serving before enabling it
+by default.
+
+The respective Linux benchmark SHA-256 digests were
+`91b06e8be73d6cefa4081c4525230f11cb6bc8f361b71e3f56ac69c936abbfb7`
+and `0bf4ee142b642a8a13e49e88ec73d2d11f67de1ba5a0cbd4774736bc7071c0fe`.
