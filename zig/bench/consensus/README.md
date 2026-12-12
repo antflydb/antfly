@@ -304,6 +304,40 @@ cycles per client and the lifecycle flag omitted. All 12 update/read
 trials passed. QuePaxa's paired throughput gains were 12% and 29%.
 At 32 clients its median update p99 was 414 ms versus 360 ms for Raft.
 
+#### Catalog writes during indexed updates
+
+Add `--mixed-catalog-creates 32` to schedule 32 public SQL
+`CREATE SEQUENCE` operations from one client alongside the indexed data
+workload. All clients start at the same barrier. The data throughput clock
+stops when the data clients finish. The catalog report includes DDL latency,
+admission and dispatch retries, and how many statements started and committed
+during that data interval. If the catalog returns an uncertain receipt, the
+client observes its original recovery token until the catalog confirms the
+commit. That observation time counts toward DDL latency. After the cold data
+check, the harness stops all metadata voters,
+reopens two and checks each sequence's catalog identity on the cold majority.
+
+At 16 data clients, two interleaved pairs per condition ran 25 indexed
+update and strong-read cycles per client, with the writer admission limit set
+to 32 and up to eight concurrent reads per reader across two voters. The
+loaded runs added eight catalog creates, all of which committed during the
+timed data interval. All eight trials passed cold recovery. The table shows
+medians of per-trial measurements from stripped macOS arm64 Debug builds.
+
+| Stack | Catalog creates | Data ops/s | Update p99 | Strong read p99 | DDL p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | 0 | 364 | 93 ms | 93 ms | — |
+| Raft | 8 | 326 | 118 ms | 98 ms | 62 ms |
+| QuePaxa | 0 | 439 | 90 ms | 92 ms | — |
+| QuePaxa | 8 | 438 | 119 ms | 81 ms | 57 ms |
+
+At 32 clients with 32 catalog creates, the initial runs exposed request
+concurrency failures. Raft completed one of two control runs and neither
+loaded run. QuePaxa completed both controls and one of two loaded runs.
+The failed Raft batches reported `ConcurrencyUnavailable` during catalog
+refresh before proposal. The failed QuePaxa DDL returned an internal SQL
+error. [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
+
 #### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and

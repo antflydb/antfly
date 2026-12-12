@@ -496,6 +496,83 @@ def verify_relocated_transactions(api_url, tables, attempts):
     return visible
 
 
+def mixed_catalog_sequences(count):
+    return [f"mixed_catalog_{index:04d}" for index in range(count)]
+
+
+def observe_sql_catalog_operation(endpoint, receipt, timeout=25):
+    deadline = time.monotonic() + timeout
+    token = receipt["recovery_token"]
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "catalog outcome lookup stayed unavailable"
+        status, body = json_request(
+            endpoint + "/operations/status",
+            "POST",
+            {"recovery_token": token},
+            timeout=remaining,
+        )
+        if status != 503:
+            break
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    recovered = json.loads(body)
+    assert status == 200, (status, recovered)
+    assert recovered["recovery_token"] == token, recovered
+    return recovered
+
+
+def recover_sql_catalog_create(endpoint, receipt, deadline):
+    while (remaining := deadline - time.monotonic()) > 0:
+        recovered = observe_sql_catalog_operation(endpoint, receipt, timeout=remaining)
+        if recovered["state"] == "committed":
+            return recovered
+        assert recovered["state"] in ("unknown", "pending"), recovered
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    raise AssertionError(
+        f"catalog CREATE outcome remained unknown for {receipt['name']}"
+    )
+
+
+def create_mixed_catalog_sequences(api, names, ready):
+    samples = []
+    outcomes = Counter()
+    endpoint = api + "/db/v1/sql"
+    ready.wait()
+    for name in names:
+        begin = time.monotonic_ns()
+        deadline = time.monotonic() + 25
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, name
+            status, body = json_request(
+                endpoint,
+                "POST",
+                {"statement": f"CREATE SEQUENCE {name} START 100 CACHE 1"},
+                timeout=remaining,
+            )
+            if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
+                outcomes["dispatch_retries"] += 1
+                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+                continue
+            reply = json.loads(body)
+            if not ddl_not_admitted(status, reply):
+                break
+            outcomes["admission_retries"] += 1
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        receipt = reply.get("catalog_receipt") or {}
+        if status == 409 and receipt.get("state") == "unknown":
+            recover_sql_catalog_create(endpoint, receipt, deadline)
+            outcomes["recovered_commit_receipts"] += 1
+        else:
+            assert status == 200 and receipt.get("state") == "committed", (
+                name,
+                status,
+                reply,
+            )
+        samples.append((begin, time.monotonic_ns()))
+    return samples, outcomes
+
+
 def measure_public_mixed_rows(
     writer,
     readers,
@@ -509,6 +586,7 @@ def measure_public_mixed_rows(
     write_admission_limit=None,
     read_concurrency=None,
     row_lifecycle=False,
+    catalog_creates=0,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -522,8 +600,7 @@ def measure_public_mixed_rows(
 
     def write(payload):
         deadline = time.monotonic() + 35
-        retries = 0
-        dispatch_retries = 0
+        retries = Counter()
         while True:
             remaining = deadline - time.monotonic()
             assert remaining > 0, (payload, retries)
@@ -534,27 +611,33 @@ def measure_public_mixed_rows(
             # Retrying an ambiguous error could increment the document twice.
             if status == 429 and body == b"write capacity exhausted":
                 assert headers.get("Retry-After") == "1", (status, body, headers)
-                retries += 1
+                retries["admission"] += 1
                 time.sleep(min(1, max(0, deadline - time.monotonic())))
                 continue
             if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
-                dispatch_retries += 1
+                retries["dispatch"] += 1
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+                continue
+            if status == 503 and body == b"write unavailable":
+                retries["precommit"] += 1
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
                 continue
             assert status == 201, (status, body)
             result = json.loads(body)
             assert result["status"] == "committed", result
-            return result, retries, dispatch_retries
+            return result, retries
 
     for key, voter in assignments:
         document = {"count": 0}
         if indexed:
             document["label"] = mixed_index_label(0)
-        result, _, _ = write({"inserts": {key: document}})
+        result, _ = write({"inserts": {key: document}})
         assert result["inserted"] == 1, result
         assert_mixed_document(readers[voter], key, 0, indexed)
 
-    ready = Barrier(clients + 1)
+    catalog_names = mixed_catalog_sequences(catalog_creates)
+    catalog_workers = int(bool(catalog_names))
+    ready = Barrier(clients + catalog_workers + 1)
     lifecycle_operations = (
         "inserts",
         "reads_after_insert",
@@ -572,8 +655,7 @@ def measure_public_mixed_rows(
 
         writes = []
         reads = []
-        write_retries = 0
-        dispatch_retries = 0
+        write_retries = Counter()
         read_retries = Counter()
         lifecycle_samples = (
             {kind: [] for kind in lifecycle_operations} if row_lifecycle else {}
@@ -584,10 +666,9 @@ def measure_public_mixed_rows(
             if indexed:
                 operations[1]["value"] = mixed_index_label(count)
             begin = time.monotonic_ns()
-            result, retries, rejected = write(batch)
+            result, retries = write(batch)
             writes.append(time.monotonic_ns() - begin)
-            write_retries += retries
-            dispatch_retries += rejected
+            write_retries.update(retries)
             assert result["transformed"] == 1, result
             begin = time.monotonic_ns()
             read_retries.update(
@@ -611,10 +692,9 @@ def measure_public_mixed_rows(
                     ("deletes", [ephemeral], "deleted", None, "reads_after_delete"),
                 ):
                     begin = time.monotonic_ns()
-                    outcome, retries, rejected = write({kind: payload})
+                    outcome, retries = write({kind: payload})
                     lifecycle_samples[kind].append(time.monotonic_ns() - begin)
-                    write_retries += retries
-                    dispatch_retries += rejected
+                    write_retries.update(retries)
                     assert outcome[acknowledged] == 1, outcome
                     begin = time.monotonic_ns()
                     read_retries.update(
@@ -630,26 +710,36 @@ def measure_public_mixed_rows(
                     lifecycle_samples[read_kind].append(time.monotonic_ns() - begin)
         return {
             "samples": {"updates": writes, "strong_reads": reads, **lifecycle_samples},
-            "write_admission_retries": write_retries,
-            "write_dispatch_retries": dispatch_retries,
+            "write_retries": write_retries,
             "read_retries": read_retries,
         }
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
-    with ThreadPoolExecutor(max_workers=clients) as pool:
+    with ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool:
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
+        catalog_future = (
+            pool.submit(create_mixed_catalog_sequences, writer, catalog_names, ready)
+            if catalog_names
+            else None
+        )
         begin = time.monotonic_ns()
         ready.wait()
         results = [future.result() for future in futures]
-        elapsed = time.monotonic_ns() - begin
+        data_finished = time.monotonic_ns()
+        catalog_samples, catalog_outcomes = (
+            catalog_future.result() if catalog_future is not None else ([], Counter())
+        )
+    elapsed = data_finished - begin
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
         if checkpoint
         else {}
     )
     read_retries = Counter()
+    write_retries = Counter()
     for result in results:
         read_retries.update(result["read_retries"])
+        write_retries.update(result["write_retries"])
 
     def summarize(samples):
         samples = sorted(samples)
@@ -671,6 +761,18 @@ def measure_public_mixed_rows(
         for kind in results[0]["samples"]
     }
     operation_count = sum(summary["count"] for summary in latencies.values())
+    if catalog_samples:
+        overlap = sum(start < data_finished for start, _ in catalog_samples)
+        completed = sum(finish <= data_finished for _, finish in catalog_samples)
+        assert completed > 0, "no catalog mutations completed during the data workload"
+        latencies["catalog_creates"] = {
+            **summarize(finish - start for start, finish in catalog_samples),
+            "started_during_data": overlap,
+            "committed_during_data": completed,
+            "admission_retries": catalog_outcomes["admission_retries"],
+            "dispatch_retries": catalog_outcomes["dispatch_retries"],
+            "recovered_commit_receipts": catalog_outcomes["recovered_commit_receipts"],
+        }
     print(
         json.dumps(
             {
@@ -686,12 +788,9 @@ def measure_public_mixed_rows(
                 "phase": "steady",
                 "operations_per_s": round(operation_count * 1e9 / elapsed, 2),
                 **latencies,
-                "write_admission_retries": sum(
-                    result["write_admission_retries"] for result in results
-                ),
-                "write_dispatch_retries": sum(
-                    result["write_dispatch_retries"] for result in results
-                ),
+                "write_admission_retries": write_retries["admission"],
+                "write_dispatch_retries": write_retries["dispatch"],
+                "write_precommit_retries": write_retries["precommit"],
                 "strong_read_retries": sum(read_retries.values()),
                 "strong_read_dispatch_retries": read_retries["dispatch"],
                 "strong_read_storage_unavailable_retries": read_retries[
@@ -1131,28 +1230,6 @@ def assert_public_sql_recovery(
         assert status == 200, (status, body)
         return json.loads(body)["connection_id"]
 
-    def observe_operation(endpoint, receipt):
-        status, body = json_request(
-            endpoint + "/operations/status",
-            "POST",
-            {"recovery_token": receipt["recovery_token"]},
-            timeout=25,
-        )
-        recovered = json.loads(body)
-        assert status == 200, (status, recovered)
-        assert recovered["recovery_token"] == receipt["recovery_token"], recovered
-        return recovered
-
-    def recover_create(endpoint, receipt):
-        deadline = time.monotonic() + 25
-        while True:
-            recovered = observe_operation(endpoint, receipt)
-            if recovered["state"] == "committed":
-                return recovered
-            assert recovered["state"] in ("unknown", "pending"), recovered
-            assert time.monotonic() < deadline, recovered
-            time.sleep(0.5)
-
     def create(statement, database=logical_database):
         deadline = time.monotonic() + 25
         while True:
@@ -1167,7 +1244,9 @@ def assert_public_sql_recovery(
             ):
                 break
             if status == 409 and receipt.get("state") == "unknown":
-                reply["catalog_receipt"] = recover_create(api, receipt)
+                reply["catalog_receipt"] = recover_sql_catalog_create(
+                    api, receipt, time.monotonic() + 25
+                )
                 break
             # A retry needs a response proving that the DDL never ran.
             assert ddl_not_admitted(status, reply) and time.monotonic() < deadline, (
@@ -1770,7 +1849,9 @@ def assert_public_sql_recovery(
                 )
                 receipt = reply.get("catalog_receipt") or {}
                 if status == 409 and receipt.get("state") == "unknown":
-                    reply["catalog_receipt"] = recover_create(api, receipt)
+                    reply["catalog_receipt"] = recover_sql_catalog_create(
+                        api, receipt, time.monotonic() + 25
+                    )
                 else:
                     assert status == 200, (status, reply)
                 assert reply["catalog_receipt"]["state"] == "committed", reply
@@ -1969,7 +2050,7 @@ def assert_public_sql_recovery(
                     reply,
                 )
                 restart_metadata()
-                pending = observe_operation(api, reply["catalog_receipt"])
+                pending = observe_sql_catalog_operation(api, reply["catalog_receipt"])
                 assert pending["state"] == "pending", pending
             finally:
                 for voter in paused:
@@ -2058,7 +2139,7 @@ def assert_public_sql_recovery(
                 retirement_sources(voter) == removed for voter in catalog_readers()
             )
         if cascade:
-            recovered = observe_operation(survivor, receipt)
+            recovered = observe_sql_catalog_operation(survivor, receipt)
             assert recovered["state"] == "committed", recovered
         if scope_retirement:
             status, reply = mutate(survivor, f"SELECT id FROM {name}")
@@ -2083,7 +2164,9 @@ def assert_public_sql_recovery(
                 survivor, "SELECT 1", 25, logical_database, connection=replacement
             )
             assert status == 200 and reply["rows"] == [["1"]], (status, reply)
-            assert observe_operation(survivor, receipt)["state"] == "committed"
+            assert (
+                observe_sql_catalog_operation(survivor, receipt)["state"] == "committed"
+            )
         for view in views:
             for node in (100, 101):
                 status, reply = mutate(
@@ -2116,6 +2199,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_row_lifecycle=False,
+    mixed_catalog_creates=0,
     follower_data_binary=None,
     write_admission_limit=None,
     read_concurrency=None,
@@ -4055,6 +4139,7 @@ def assert_initial_placement(
                                 checkpoint=checkpoints[0],
                                 profile=mixed_profile,
                                 row_lifecycle=mixed_row_lifecycle,
+                                catalog_creates=mixed_catalog_creates,
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
@@ -4211,6 +4296,7 @@ def assert_initial_placement(
                             metadata_backend=metadata_backend,
                             profile=mixed_profile,
                             row_lifecycle=mixed_row_lifecycle,
+                            catalog_creates=mixed_catalog_creates,
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
@@ -4626,6 +4712,48 @@ def exercise_placed(
             voter_replacement=voter_replacement,
             **workload,
         )
+        catalog_names = mixed_catalog_sequences(
+            workload.get("mixed_catalog_creates", 0)
+        )
+        if catalog_names:
+            cold_started = time.monotonic_ns()
+            cluster.stop(1)
+            restart_catalog_majority(
+                cluster, placement_backend, metadata_backend=metadata_backend
+            )
+            voter = (
+                await_raft_metadata_leader(cluster) if metadata_backend == "raft" else 2
+            )
+            snapshot = catalog_call(
+                cluster,
+                voter,
+                {
+                    "sql_sequence_snapshot": {
+                        "targets": [{"table": name} for name in catalog_names],
+                        "include_counters": False,
+                    }
+                },
+            )
+            entries = snapshot["entries"]
+            assert len(entries) == len(catalog_names), snapshot
+            assert {entry["target"]["table"] for entry in entries} == set(
+                catalog_names
+            ), snapshot
+            ids = {entry["value"]["sequence"]["id"] for entry in entries}
+            assert len(ids) == len(catalog_names) and all(ids), snapshot
+            print(
+                json.dumps(
+                    {
+                        "phase": "cold_metadata_majority",
+                        "metadata_backend": metadata_backend,
+                        "verified_catalog_creates": len(entries),
+                        "catalog_verified_ms": round(
+                            (time.monotonic_ns() - cold_started) / 1e6, 3
+                        ),
+                    }
+                ),
+                flush=True,
+            )
 
 
 def exercise_restore_coordinator(binary, root, metadata_backend, previous_binary):
@@ -5276,6 +5404,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Add timed insert/delete pairs with strong reads and cold tombstone verification",
     )
+    parser.add_argument(
+        "--mixed-catalog-creates",
+        type=int,
+        default=0,
+        metavar="COUNT",
+        help="Time public CREATE SEQUENCE while the data workload runs and verify the cold metadata majority",
+    )
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument(
         "--mixed-default-schema",
@@ -5371,6 +5506,12 @@ if __name__ == "__main__":
         parser.error("--sql-schema-validation requires --data-binary with Raft data")
     if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
         parser.error("--mixed-rows requires --data-binary and two positive counts")
+    if not 0 <= args.mixed_catalog_creates <= 64 or (
+        args.mixed_catalog_creates and not args.mixed_rows
+    ):
+        parser.error(
+            "--mixed-catalog-creates requires --mixed-rows and a count from 0 to 64"
+        )
     if args.mixed_row_lifecycle and not args.mixed_rows:
         parser.error("--mixed-row-lifecycle requires --mixed-rows")
     if args.mixed_profile != "custom_schema" and not args.mixed_rows:
@@ -5443,6 +5584,7 @@ if __name__ == "__main__":
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
+                mixed_catalog_creates=args.mixed_catalog_creates,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,
