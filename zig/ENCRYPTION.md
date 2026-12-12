@@ -4333,6 +4333,41 @@ other local files outside the enrolled stores. Direct replica transfers
 between Raft and QuePaxa still require encryption qualification.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
+#### Replacing an encrypted QuePaxa data voter
+
+Provision the incoming voter with its local journal, data apply, and table
+primary keyrings before it registers. The replacement replays the sealed
+predecessor history into local stores under its own wrapping keys. Keep
+the retained quorum's keys available until the new roster can reopen and
+serve from the committed successor cut.
+
+The stripped macOS arm64 CLI `eece12805835` passed manual replacement,
+automatic replacement, consecutive replacements, and an automatic
+replacement followed by an online split. The replacement used independent
+wrapping keys for its journal, apply store, and table primary. The drills
+authenticated ten envelopes across the retained and replacement voters,
+including the group projections and change journals. The envelopes stayed
+stable across a second cold restart. Both voters read the document written
+before replacement and the document committed by the replacement, and both
+served the recovered full-text index. The drill checked the local files
+for the two plaintext markers and confirmed that the text segments used the
+protected format. A voter with a missing admitted successor WAL stayed
+unable to vote. A second replacement recovered the original receipt, and
+both ranges recovered after splitting the first successor.
+
+Run the same document drill with the keyring settings above and the
+packaged role executables. The verifier creates per-node wrapping keys for
+fresh voters. The existing replacement options also exercise manual,
+repeated, and split scenarios.
+
+```sh
+python3 zig/bench/consensus/hosted_catalog_recovery.py "$ANTFLY_METADATA" \
+  --data-binary "$ANTFLY_DATA" --quepaxa-data --automatic-voter-replacement \
+  --verify-encrypted-replacement "$ANTFLY"
+```
+
+[Hosted replacement drill](bench/consensus/hosted_catalog_recovery.py)
+
 #### Rewrapping QuePaxa table keys
 
 Stop one data voter at a time. For every enrolled group on that voter, run
