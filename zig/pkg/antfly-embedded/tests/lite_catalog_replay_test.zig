@@ -275,4 +275,18 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
     try expectCaughtUp(&server, "gmail_replay", gmail_start.replay_target_sequence);
     // Classify replay after acknowledged writes even if discovery returned an unexpected response.
     try discovery_result;
+    // A small-budget run deliberately occupies both slots. Let those
+    // snapshots expire before checking discovery with no writers.
+    if (small_cut_budget) try io.sleep(.fromMilliseconds(2100), .awake);
+    const discovery = try server.request("catalog_replay/query",
+        \\{"query":{"equals":"source_catalog","field":"doc_type"},"execution":{"value_verification":{"allow_scan":true,"max_documents":10000,"max_bytes":33554432,"max_regex_work":1000000}},"order_by":[{"field":"_id","desc":false}],"fields":["version","doc_type","source","document_version","published_revision"],"limit":64}
+    , true);
+    try std.testing.expectEqual(@as(u16, 200), discovery.status);
+    try checkQuery(discovery.body, true);
+    const Page = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8 } } } };
+    const page = try std.json.parseFromSlice(Page, a, discovery.body, .{ .ignore_unknown_fields = true });
+    defer page.deinit();
+    const hits = page.value.responses[0].hits.hits;
+    try std.testing.expectEqual(@as(usize, 4), hits.len);
+    for (hits, [_][]const u8{ "doc-0", "doc-1", "doc-2", "doc-3" }) |hit, id| try std.testing.expectEqualStrings(id, hit._id);
 }

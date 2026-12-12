@@ -54874,10 +54874,16 @@ pub const DB = struct {
         var request = req;
         // A caller cannot promote a mutable DB into an immutable cache scope.
         request.value_search_scope = self.retained_value_scope;
-        if (requestHasLogicalValues(req)) if (self.core.textIndexEntry(req.index_name)) |entry| {
-            // A declared mapping is not a completeness proof. Do not let a
-            // lagging or partial projection exclude a newer primary value.
-            if (!entry.coversPrimaryDocuments() or entry.backfill_active.load(.acquire) != 0) return error.IndexRebuilding;
+        request.primary_value_scan = false;
+        if (requestHasLogicalValues(req)) if (self.core.textIndexEntry(req.index_name)) |entry| readiness: {
+            // The primary store is authoritative for an explicitly admitted
+            // value scan. Pin this decision even if backfill finishes while
+            // the request is being prepared.
+            if (!entry.coversPrimaryDocuments() or entry.backfill_active.load(.acquire) != 0) {
+                if (!canScanPrimaryValues(req, entry)) return error.IndexRebuilding;
+                request.primary_value_scan = true;
+                break :readiness;
+            }
             // Retained/restored owners may have a persisted checkpoint newer
             // than a newly attached worker's in-memory observation. Progress
             // v2 lives in the primary KV store itself, so the ordinary read
@@ -54907,6 +54913,15 @@ pub const DB = struct {
                     break :empty empty_snapshot.liveDocCount() == 0;
                 } else false;
                 if (!empty_projection) {
+                    // A sorted, explicitly scan-enabled equality page can read
+                    // directly from this cut's primary records. Other plans
+                    // still require a complete projection.
+                    if (canScanPrimaryValues(req, entry) and req.full_text.?.value.kind == .equals and
+                        req.order_by.len == 1 and std.mem.eql(u8, req.order_by[0].field, "_id"))
+                    {
+                        request.primary_value_scan = true;
+                        break :readiness;
+                    }
                     std.log.debug("logical value index checkpoint behind index={s} applied={d} target={d}", .{ entry.config.name, applied, target });
                     return error.IndexRebuilding;
                 }
@@ -57752,7 +57767,19 @@ pub const DB = struct {
         return self.searchTextQueryControlled(alloc, req, text_query, null, null);
     }
 
+    fn canScanPrimaryValues(req: types.SearchRequest, entry: *const index_manager_mod.IndexManager.TextIndex) bool {
+        if (entry.isPrivacyProjection() or entry.chunk_name != null or entry.source_artifact_names.len != 0 or !req.value_search_execution.allow_scan) return false;
+        // API routing fills in both names for an implicit primary query.
+        if (req.primary_text_index_name) |primary| {
+            if (!std.mem.eql(u8, primary, entry.config.name)) return false;
+        } else if (req.index_name != null) return false;
+        const query = req.full_text orelse return false;
+        return query == .value and req.full_text_queries.len == 0 and req.filter_text == null and req.exclusion_text == null and
+            req.return_mode == .parent and req.hierarchy_children == null and !searchRequestRequiresComposedSearch(req);
+    }
+
     fn searchTextQueryControlled(self: *DB, alloc: Allocator, req: types.SearchRequest, text_query: types.TextQuery, worker_stop: ?*const std.atomic.Value(bool), probe: ?*HybridTestProbe) !types.SearchResult {
+        if (req.primary_value_scan) return self.searchLogicalValuesWithoutTextIndex(alloc, req, text_query);
         if (self.core.textIndexEntry(req.index_name) == null and (textQueryHasLogicalValues(text_query) or (if (req.filter_text) |filter| textQueryHasLogicalValues(filter) else false) or (if (req.exclusion_text) |filter| textQueryHasLogicalValues(filter) else false))) {
             return self.searchLogicalValuesWithoutTextIndex(alloc, req, text_query);
         }
@@ -170071,6 +170098,142 @@ fn textQueryHasLogicalValues(query: types.TextQuery) bool {
         },
         else => false,
     };
+}
+
+test "logical query primary lexical planning takes one analysis lease" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("single-analysis-lease");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const manager = db.core.index_manager;
+    const entry = manager.textIndexEntry("text").?;
+    // Once replay queues for exclusive admission a second shared acquisition
+    // would wait for the writer while the writer waits for this reader.
+    const before = entry.analysis_mutex.snapshot().shared_lock_calls;
+    const Schedule = struct {
+        threadlocal var thread: ?std.Thread = null;
+        var completed: bool = false;
+
+        fn writer(text: *index_manager_mod.IndexManager.TextIndex) void {
+            const lock = &text.analysis_mutex;
+            const io = lock.io orelse std.testing.io;
+            lock.lockExclusiveDeadlineIo(io, .fromNow(io, .{ .raw = .fromMilliseconds(1500), .clock = .awake })) catch return;
+            defer lock.unlockExclusive();
+            completed = true;
+        }
+
+        fn queue(text: *index_manager_mod.IndexManager.TextIndex) anyerror!void {
+            thread = try std.Thread.spawn(.{}, writer, .{text});
+            for (0..500) |_| {
+                if (text.analysis_mutex.exclusive_waiters.load(.acquire) != 0) return;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.WriterDidNotQueue;
+        }
+    };
+    {
+        Schedule.completed = false;
+        index_manager_mod.IndexManager.test_after_analysis_lock = Schedule.queue;
+        defer index_manager_mod.IndexManager.test_after_analysis_lock = null;
+        defer if (Schedule.thread) |thread| {
+            thread.join();
+            Schedule.thread = null;
+        };
+        _ = (try manager.planFullTextLexicalAccessPathAlloc(alloc, "text", "body", null, .automaton_select)).?;
+    }
+    try std.testing.expect(Schedule.completed);
+    try std.testing.expectEqual(before + 1, entry.analysis_mutex.snapshot().shared_lock_calls);
+    try db.batch(.{ .writes = &.{.{ .key = "final", .value = "{\"body\":\"replayfinalsentinel\"}" }}, .sync_level = .write });
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(target > 0);
+    for (0..500) |_| {
+        if ((db.executor.appliedSequence("text") orelse 0) >= target) break;
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.ReplayStalled;
+    var result = try db.search(alloc, .{ .full_text = .{ .match = .{ .field = "body", .text = "replayfinalsentinel" } }, .limit = 1 });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("final", result.hits[0].id);
+}
+
+test "logical query primary sorted discovery sees a final write before text replay" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("catalog-replay-gap");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"doc_type\":\"source_catalog\"}" }}, .sync_level = .write });
+    var req: types.SearchRequest = .{
+        .index_name = "text",
+        .primary_text_index_name = "text",
+        .full_text = .{ .value = .{ .kind = .equals, .field = "doc_type", .text = "source_catalog" } },
+        .value_search_execution = .{ .allow_scan = true },
+        .order_by = &.{.{ .field = "_id" }},
+        .limit = 1,
+    };
+    var page = try db.search(alloc, req);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+    try std.testing.expectEqualStrings("a", page.hits[0].id);
+    req.order_by = &.{};
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, req));
+}
+
+test "logical query primary sorted discovery uses stored rows during text backfill" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("catalog-backfill");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"doc_type\":\"source_catalog\"}" }}, .sync_level = .full_index });
+    const entry = db.core.index_manager.textIndexEntry("text").?;
+    _ = entry.backfill_active.fetchAdd(1, .acq_rel);
+    defer _ = entry.backfill_active.fetchSub(1, .acq_rel);
+    var req: types.SearchRequest = .{
+        .index_name = "text",
+        .primary_text_index_name = "text",
+        .full_text = .{ .value = .{ .kind = .equals, .field = "doc_type", .text = "source_catalog" } },
+        .value_search_execution = .{ .allow_scan = true },
+        .order_by = &.{.{ .field = "_id" }},
+        .limit = 4,
+    };
+    var page = try db.search(alloc, req);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+    try std.testing.expectEqualStrings("a", page.hits[0].id);
+    req.value_search_execution.allow_scan = false;
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, req));
+}
+
+test "logical query primary catalog scan remains usable with a field-only projection" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("catalog-value-scan");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"doc_type\":\"source_catalog\",\"body\":\"one\"}" },
+        .{ .key = "b", .value = "{\"doc_type\":\"source_item\",\"body\":\"two\"}" },
+        .{ .key = "c", .value = "{\"doc_type\":\"source_catalog\"}" },
+    }, .sync_level = .full_index });
+    var req: types.SearchRequest = .{
+        .full_text = .{ .value = .{ .kind = .equals, .field = "doc_type", .text = "source_catalog" } },
+        .value_search_execution = .{ .allow_scan = true },
+        .order_by = &.{.{ .field = "_id" }},
+        .limit = 4,
+    };
+    var page = try db.search(alloc, req);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 2), page.hits.len);
+    try std.testing.expectEqualStrings("a", page.hits[0].id);
+    try std.testing.expectEqualStrings("c", page.hits[1].id);
+    req.value_search_execution.max_documents = 1;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(alloc, req));
 }
 
 test "logical query primary and indexed searches preserve exact pages filters counts and budgets" {
