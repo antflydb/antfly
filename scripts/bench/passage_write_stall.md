@@ -2600,3 +2600,63 @@ on warmed primary reads. This experiment includes neither a persisted
 cover nor maintenance of mutable projected fields. It supports testing
 bounded primary read grouping before adding a second copy of projected
 values. All four combined times still exceed five seconds.
+
+#### Primary data range replay
+
+Use the standalone Zig test to isolate grouping from ranking, document
+decoding and query admission. From the timed guest block trace select
+issued reads wholly inside immutable primary table data blocks. Match
+the device and time interval to the DB counters. Use file extents and
+the table index to exclude metadata and cross-section requests. Assign
+consecutive integer IDs to extents and issuing threads in encounter
+order. Write a JSON array of rows in issue order. Each row contains
+`[extent_id, offset_bytes_in_extent, length_bytes, ns_since_first_issue, thread_id]`.
+Use 4 KiB alignment, up to 64 extents, 1 MiB per request, 65,536 rows
+and 512 MiB total extent high-water marks. Keep the plan private.
+For a small input, use `[[0,0,4096,0,0],[0,8192,4096,10,1]]`.
+
+```sh
+cd zig
+zig test -lc -OReleaseFast --test-filter 'primary ' \
+  --dep antfly_platform -Mroot=pkg/antfly-embedded/src/storage/primary_ranges_bench.zig \
+  -Mantfly_platform=lib/platform/src/root.zig \
+  --test-no-exec -femit-bin=/tmp/primary-ranges
+export ANTFLY_BENCH_PRIMARY_TRACE=/path/to/plan.json
+export ANTFLY_BENCH_DENSE_IO_DEVICE=253:16  # replace with fixture device
+/tmp/primary-ranges
+ANTFLY_BENCH_PRIMARY_SPARSE=1 /tmp/primary-ranges
+ANTFLY_BENCH_PRIMARY_REVERSE=1 /tmp/primary-ranges
+```
+
+Run on an isolated Linux cgroup with 4 KiB pages and a 300 read IOPS
+cap. The fixture writes synthetic pages stamped with their addresses,
+checks eviction before each policy and immediately repeats warm. It
+checks addresses, demand coverage and device bytes against distinct
+pages. A single synchronous reader drains the plan as fast as possible.
+Trace times define grouping and recent demand only. Reversing changes
+policy order. Sparse mode takes every 32nd original issue.
+
+The traced ordered wave supplied 793 of 803 primary requests across
+four extents and twelve issuing threads. Four index reads and six
+cross-section reads were excluded. The input SHA-256 was
+`431b77c9b7f6edf58fd00695f6afc7fb7838894aa5d8c04cc54469d50f1a8978`.
+Both policy orders gave identical cold device counts and zero warm I/O.
+
+| Grouping | Reads | MB | Replay s |
+| --- | ---: | ---: | ---: |
+| Original demand | 793 | 15.05 | 2.588–2.601 |
+| Recent demand, 64 KiB extension | 762 | 21.63 | 2.487–2.507 |
+| Three requests in a 1 MiB region | 473 | 32.87 | 1.509–1.591 |
+| 1 ms bucket, adjacent only | 750 | 15.05 | 2.488–2.504 |
+| 10 ms bucket, 64 KiB gap | 538 | 18.89 | 1.784–1.789 |
+| Whole wave, 16 KiB gap | 415 | 16.82 | 1.296–1.389 |
+| Whole wave, 128 KiB gap | 74 | 37.25 | 0.188–0.200 |
+
+The three-request policy uses one second of history and credits each
+extent up to three speculative bytes per requested byte with a 4 MiB
+balance cap. Its log field `gap` gives region size in KiB. It preserved
+all 25 sparse reads and 471,040 bytes, but more than doubled broad
+traffic. The bucket, thread and whole-wave policies see future demand
+and omit collection delays. Their timings bound opportunities in this
+fixture only. A DB implementation should measure ranges known when
+each sorted batch arrives before introducing speculative reads.
