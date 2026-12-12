@@ -3390,25 +3390,36 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
 
 
 @pytest.mark.fresh_antfly_process
-def test_stateful_join_reviewed_claims_to_graph(stateful_api):
+@pytest.mark.parametrize("scoped", [False, True], ids=["default", "scoped"])
+def test_stateful_join_reviewed_claims_to_graph(stateful_api, scoped):
     api = stateful_api
     table = f"claims_graph_{time.time_ns()}"
-    _create_stateful_table(
-        api,
-        table,
-        num_shards=1,
-        indexes={
-            "knowledge": {
-                "type": "graph",
-                "edge_types": [{"name": "link", "field": "links"}],
-            }
+    database = f"claims_{time.time_ns()}" if scoped else "default"
+    if scoped:
+        api.post(f"/databases/{database}", {})
+    path = (
+        f"/databases/{database}/namespaces/public/tables/{table}"
+        if scoped
+        else f"/tables/{table}"
+    )
+    api.post(
+        path,
+        {
+            "num_shards": 1,
+            "indexes": {
+                "knowledge": {
+                    "type": "graph",
+                    "edge_types": [{"name": "link", "field": "links"}],
+                }
+            },
         },
     )
-    _batch_write_stateful(
-        api,
-        table,
-        inserts={"root": {"links": ["pilot"]}, "pilot": {"stage": "pilot"}},
-        sync_level="full_index",
+    api.post(
+        path + "/batch",
+        {
+            "inserts": {"root": {"links": ["pilot"]}, "pilot": {"stage": "pilot"}},
+            "sync_level": "full_index",
+        },
     )
     root = api.url.removesuffix("/db/v1") + "/memory/v1/spaces"
     space = f"review_{time.time_ns()}"
@@ -3419,7 +3430,10 @@ def test_stateful_join_reviewed_claims_to_graph(stateful_api):
             method,
             path,
             json=body,
-            headers={"Idempotency-Key": f"review-{time.time_ns()}"},
+            headers={
+                "Idempotency-Key": f"review-{time.time_ns()}",
+                "x-antfly-database": database,
+            },
             timeout=30,
         )
         assert response.status_code == status, response.text
