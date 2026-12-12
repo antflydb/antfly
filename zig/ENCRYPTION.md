@@ -4315,6 +4315,37 @@ other local files outside the enrolled stores. Direct replica transfers
 between Raft and QuePaxa still require encryption qualification.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
+#### Rewrapping QuePaxa table keys
+
+Stop one data voter at a time. For every enrolled group on that voter, run
+`antfly storage rewrap-directory-primary` on both `table-db` and its
+`change_journal`. Use the primary and change-journal owner IDs from the
+trusted data-root incarnation and group ID. The storage owner derives each
+ID in a separate domain. Preserve access to both key versions while work is
+in progress so a retry can open any directory that still uses the previous
+version. The command can confirm an already completed rewrap after a lost
+acknowledgment. [Table owner key derivation](pkg/antfly/src/capi/server_owner.zig)
+
+Before restarting the voter, run `antfly storage verify-directory-key`
+on both envelopes with the intended keyring. Keep the authenticated key ID,
+store ID, and envelope digest in the rollout evidence. Check that the voter
+reopens and serves with a healthy quorum before stopping the next one.
+Rewrapping the live copies leaves original envelopes in retained native
+backups. Keep the historical key available to the recovery identity while
+any retained backup still requires it.
+
+The stripped macOS arm64 CLI `e7d6a85f7ffa` rewrapped both table envelopes
+on all three voters for document and indexed relational tables. Each
+rewrap preserved the authenticated store ID and protection format. A
+retry succeeded with the same target key, and the previous key failed to
+open the updated envelope. Both drills recovered a pre-rotation native
+backup after removing the original table. The recovery keyring supplied
+the historical key while creating destination stores with the new active
+key. After removing the historical key from the live keyring and cold
+restarting all data voters, ranked document search and relational index
+lookups returned the restored data.
+[QuePaxa rotation and restore drill](e2e/antfly/test_backup_restore.py)
+
 #### Migrating a plaintext Raft table to QuePaxa by backup and restore
 
 Provision fresh QuePaxa replicas with the keyrings and scope above.

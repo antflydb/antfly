@@ -3254,6 +3254,41 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
 
 
+def _restore_fresh_tables(cluster, session, repository, *, request_key):
+    def admit_restore():
+        for base in cluster.metadata_public_urls:
+            response = session.post(
+                f"{base}/restore",
+                json={**repository, "restore_mode": "fail_if_exists"},
+                headers={"Idempotency-Key": request_key},
+                timeout=5,
+            )
+            if _is_metadata_not_leader_response(response):
+                continue
+            assert response.status_code == 202, response.text
+            return response.json()["job_id"]
+        return None
+
+    job_id = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
+    assert job_id is not None, cluster.debug_logs()
+
+    def restore_result():
+        for base in cluster.metadata_public_urls:
+            response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
+            if response.status_code in (404, 503):
+                continue
+            job = _check_response(response)
+            if job["phase"] in ("succeeded", "failed", "cancelled"):
+                return job
+        return None
+
+    completed = wait_until(restore_result, timeout_s=120, interval_s=0.25)
+    assert completed and completed["phase"] == "succeeded", (
+        f"restore={completed!r}\n{cluster.debug_logs()}"
+    )
+    return completed
+
+
 def _indexed_body_schema() -> dict:
     return {
         "storage_mode": "relational",
@@ -3299,16 +3334,18 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     wrong_ring = write_keyring("wrong.json")
     data_ring = write_keyring("data-projection.json")
     primary_ring = write_keyring("table-primary.json")
+    next_primary_ring = write_keyring("table-primary-next.json", "table-next")
     snapshot_ring = write_keyring("data-snapshot.json", "transfer")
     journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
     metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
     data_keyring = "ANTFLY_QUEPAXA_DATA_KEYRING"
+    primary_keyring = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
     snapshot_keyring = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
     monkeypatch.setenv(journal_keyring, str(ring))
     monkeypatch.setenv(metadata_keyring, str(metadata_ring))
     monkeypatch.setenv(data_keyring, str(data_ring))
-    monkeypatch.setenv("ANTFLY_QUEPAXA_PRIMARY_KEYRING", str(primary_ring))
+    monkeypatch.setenv(primary_keyring, str(primary_ring))
     monkeypatch.setenv(snapshot_keyring, str(snapshot_ring))
     monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -3404,7 +3441,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             catalog_kind = int.from_bytes(b"AFMCATL1", "big")
             scope = cluster.catalog_incarnation.encode().hex()
 
-            def verify_key(root, owner, keyring):
+            def verify_key(root, owner, keyring, expected_id="journal"):
                 verified = subprocess.run(
                     [
                         binary,
@@ -3417,10 +3454,17 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     capture_output=True,
                     timeout=10,
                 )
+                if expected_id is None:
+                    assert verified.returncode > 0, verified.stderr.decode(
+                        errors="replace"
+                    )
+                    return None
                 assert verified.returncode == 0, verified.stderr.decode(
                     errors="replace"
                 )
-                assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
+                report = json.loads(verified.stdout)
+                assert report["wrapping_key_id"] == expected_id
+                return report
 
             for node in range(1, 4):
                 root = cluster.root / f"metadata-{node}-replicas"
@@ -3498,6 +3542,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 process.kill()
             for process in cluster.data_procs:
                 process.wait(timeout=10)
+            primary_stores = []
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 journal = root / f"group-{group}" / f"node-{node}" / "wal"
@@ -3521,8 +3566,13 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 journal_owner = hashlib.sha256(
                     b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
                 ).hexdigest()
-                verify_key(primary, primary_owner, primary_ring)
-                verify_key(primary / "change_journal", journal_owner, primary_ring)
+                stores = (
+                    (primary, primary_owner),
+                    (primary / "change_journal", journal_owner),
+                )
+                primary_stores.append(stores)
+                for path, directory_owner in stores:
+                    verify_key(path, directory_owner, primary_ring)
                 if storage_mode == "document":
                     index_root = primary / "indexes" / "full_text_index_v0"
                     segments = set((index_root / "segments").glob("*.seg"))
@@ -3563,6 +3613,140 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     assert wait_until(
                         lambda: search_retained(api_url), timeout_s=30.0
                     ), cluster.debug_logs()
+            backup_root = cluster.root / "before-rewrap"
+            backup_id = "before-rewrap"
+            repository = {
+                "backup_id": backup_id,
+                "location": _file_location(backup_root),
+                "connection": BACKUP_CONNECTION,
+            }
+            backup = _check_response(
+                session.post(
+                    f"{cluster.backup_url(timeout_s=30)}/backup",
+                    json={**repository, "format": "native", "table_names": [table]},
+                    timeout=60,
+                )
+            )
+            assert backup["status"] == "completed", backup
+            aggregate = json.loads(
+                (backup_root / f"{backup_id}-cluster-metadata.json").read_text()
+            )
+            (entry,) = aggregate["tables"]
+            manifest = json.loads(
+                (backup_root / f"{entry['table_backup_id']}-metadata.json").read_text()
+            )
+            (shard,) = manifest["shards"]
+            archived = backup_root / shard["snapshot_path"] / "primary-lsm"
+            archived_envelope = (archived / "directory.key").read_bytes()
+            (archive_owner,) = [
+                owner
+                for (primary, owner), _ in primary_stores
+                if (primary / "directory.key").read_bytes() == archived_envelope
+            ]
+
+            for index, stores in enumerate(primary_stores):
+                process = cluster.data_procs[index]
+                process.kill()
+                process.wait(timeout=10)
+                survivor = cluster.data_api_urls[(index + 1) % 3]
+                assert wait_until(
+                    lambda: read_retained(survivor),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+
+                for path, directory_owner in stores:
+                    before = verify_key(path, directory_owner, primary_ring)
+                    for _ in range(2):
+                        result = subprocess.run(
+                            [
+                                binary,
+                                "storage",
+                                "rewrap-directory-primary",
+                                path,
+                                directory_owner,
+                                primary_ring,
+                                next_primary_ring,
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        assert result.returncode == 0, result.stderr.decode(
+                            errors="replace"
+                        )
+                    after = verify_key(
+                        path, directory_owner, next_primary_ring, "table-next"
+                    )
+                    assert after["sha256"] != before["sha256"]
+                    for field in ("store_id", "index_format", "required_wal_cipher"):
+                        assert after[field] == before[field]
+                    verify_key(path, directory_owner, primary_ring, None)
+                cluster.process_env[primary_keyring] = str(next_primary_ring)
+                cluster.restart_crashed_node(metadata=False, index=index)
+                assert wait_until(
+                    lambda: read_retained(cluster.data_api_urls[index]),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+
+            assert (archived / "directory.key").read_bytes() == archived_envelope
+            verify_key(archived, archive_owner, primary_ring)
+            verify_key(archived, archive_owner, next_primary_ring, None)
+
+            _delete_cluster_table_and_observe(cluster, session, table, *topology)
+            next_only = json.loads(next_primary_ring.read_text())
+            recovery_ring = {
+                **next_only,
+                "keys": next_only["keys"]
+                + json.loads(primary_ring.read_text())["keys"],
+            }
+
+            def replace_keyring(contents):
+                candidate = next_primary_ring.with_suffix(".pending")
+                candidate.touch(mode=0o600)
+                candidate.write_text(json.dumps(contents))
+                candidate.replace(next_primary_ring)
+
+            replace_keyring(recovery_ring)
+            try:
+                restored = _restore_fresh_tables(
+                    cluster, session, repository, request_key="rewrapped-table-recovery"
+                )
+                assert restored["result"]["committed_table_count"] == 1, restored
+                assert wait_until(
+                    lambda: cluster.refresh_table_identity(table), timeout_s=30
+                ), cluster.debug_logs()
+                restored_topology = wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=90,
+                )
+                assert restored_topology is not None, cluster.debug_logs()
+                assert restored_topology[1].isdisjoint(topology[1])
+            finally:
+                replace_keyring(next_only)
+
+            for process in cluster.data_procs:
+                process.kill()
+            for process in cluster.data_procs:
+                process.wait(timeout=10)
+            for index in range(3):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            for api_url in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: read_retained(api_url),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+                if storage_mode == "document":
+                    assert wait_until(lambda: search_retained(api_url), timeout_s=30), (
+                        cluster.debug_logs()
+                    )
     finally:
         cluster.stop()
 
@@ -4464,37 +4648,8 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
         target = ThreeByThreeBackupCluster(binary, backend="quepaxa")
         try:
-
-            def admit_restore():
-                for base in target.metadata_public_urls:
-                    response = session.post(
-                        f"{base}/restore",
-                        json={**repository, "restore_mode": "fail_if_exists"},
-                        headers={"Idempotency-Key": f"migrate-{backup_format}"},
-                        timeout=5,
-                    )
-                    if _is_metadata_not_leader_response(response):
-                        continue
-                    assert response.status_code == 202, response.text
-                    return response.json()["job_id"]
-                return None
-
-            job_id = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
-            assert job_id is not None, target.debug_logs()
-
-            def restore_result():
-                for base in target.metadata_public_urls:
-                    response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
-                    if response.status_code in (404, 503):
-                        continue
-                    job = _check_response(response)
-                    if job["phase"] in ("succeeded", "failed", "cancelled"):
-                        return job
-                return None
-
-            completed = wait_until(restore_result, timeout_s=120, interval_s=0.25)
-            assert completed and completed["phase"] == "succeeded", (
-                f"restore={completed!r}\n{target.debug_logs()}"
+            completed = _restore_fresh_tables(
+                target, session, repository, request_key=f"migrate-{backup_format}"
             )
             assert completed["result"]["committed_table_count"] == 1, completed
             assert wait_until(
