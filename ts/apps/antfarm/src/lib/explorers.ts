@@ -16,7 +16,7 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
-import { draftKey } from "@/lib/drafts";
+import { draftKey, draftStore } from "@/lib/drafts";
 import { tablePagePath } from "@/lib/routes";
 import {
   formatSearchTime,
@@ -717,7 +717,7 @@ export const TEXT_ADDRESS_LIMIT = 2000;
  */
 function keepTextDraft(text: string): void {
   try {
-    if (text.length > TEXT_ADDRESS_LIMIT) localStorage.setItem(draftKey("chunking.text"), text);
+    if (text.length > TEXT_ADDRESS_LIMIT) draftStore().setItem(draftKey("chunking.text"), text);
   } catch {
     // A browser that keeps nothing still has the start of the text in the address.
   }
@@ -729,7 +729,7 @@ function addressText(params: URLSearchParams): { text: string; whole: boolean } 
   const length = Number(params.get("text-length"));
   if (!params.has("text-length") || !Number.isFinite(length)) return { text, whole: true };
   try {
-    const kept = localStorage.getItem(draftKey("chunking.text"));
+    const kept = draftStore().getItem(draftKey("chunking.text"));
     if (kept && kept.length === length && kept.startsWith(text)) return { text: kept, whole: true };
   } catch {
     // Fall through to the start of the text.

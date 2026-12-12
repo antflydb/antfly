@@ -14,7 +14,7 @@ import { getDefaultRoute, isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
-import { setDraftOwner } from "@/lib/drafts";
+import { type DraftIdentity, setDraftOwner } from "@/lib/drafts";
 import { createQueryClient } from "@/lib/query-client";
 import {
   ADD_SECRET_PATH,
@@ -126,16 +126,28 @@ function Moved({ children }: { children: ReactNode }) {
 }
 
 /**
+ * Who the drafts belong to: the person signed in, the one person of a server
+ * that asks nobody to sign in, or nobody known, when the page that loads the
+ * console signs people in or nobody has signed in yet.
+ */
+function draftIdentity(username: string | null, authEnabled: boolean | null): DraftIdentity {
+  if (isExternalAuthMode()) return "unknown";
+  if (username !== null) return { username };
+  return authEnabled === false ? "nobody" : "none";
+}
+
+/**
  * What one account loaded is never shown to the next: signing in or out
  * empties the query cache, and the drafts of a person who signed out or was
  * replaced by another account are removed.
  */
 function QueriesOfOneAccount({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
-  const username = useAuth().user?.username ?? null;
+  const auth = useAuth();
+  const username = auth.user?.username ?? null;
   const { apiUrl } = useApiConfig();
   // Before the pages under it read a draft.
-  setDraftOwner(apiUrl, username);
+  setDraftOwner(apiUrl, draftIdentity(username, auth.authEnabled));
   const loadedFor = useRef(username);
   useEffect(() => {
     if (loadedFor.current === username) return;

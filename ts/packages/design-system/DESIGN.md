@@ -305,7 +305,12 @@ its result looks like and which controls its request uses are its own.
   of the request and the result.
 - The address holds the experiment: the request that was run and the chosen view, so a
   link restores it. A workbench may also keep input that was not sent in the browser
-  between visits. That is a draft. It has no name, no list and no address.
+  between visits. That is a draft. It has no name, no list and no address. A draft
+  belongs to one person on one server, and is kept in the browser's storage only when
+  the console knows who that person is. When it does not, as when the page that loads
+  the console signs people in and does not say who, the draft lasts as long as the page,
+  and nothing is read from or written to the browser's storage. The same holds for
+  anything else a console keeps in the browser for a person.
 - A workbench creates no nouns. Anything a person keeps is a noun with its own pages. A
   workbench may link to the thing it runs against, and may show it beside the request
   (the items of an eval set) with the action that edits it, which opens that noun's own

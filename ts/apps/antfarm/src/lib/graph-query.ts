@@ -15,6 +15,7 @@ import {
 } from "@antfly/sdk";
 import { graphIdentity } from "@/components/graph-edge-lanes";
 import { sharedRequestError } from "@/lib/api-request";
+import { draftStore } from "@/lib/drafts";
 import { type Graph, type GraphDefinition, labelTableLink, quoteName } from "@/lib/graphs";
 import { SQL_PATH, tablePagePath } from "@/lib/routes";
 import { sqlTime } from "@/lib/sql";
@@ -384,14 +385,18 @@ export interface WriteRecord {
   disposition: string;
 }
 
-/** Where a browser keeps the record: one for each server and signed-in person. */
+/**
+ * Where a browser keeps the record: one for each server and signed-in person.
+ * When who is signed in is not known it is kept in memory for this page alone
+ * (see `drafts.ts`).
+ */
 export function writeRecordKey(apiUrl: string, username: string | null): string {
   return `antfly:graph-write:${apiUrl}${username === null ? "" : `:principal:${username}`}`;
 }
 
 export function readWriteRecord(key: string): WriteRecord | null {
   try {
-    const value = JSON.parse(localStorage.getItem(key) ?? "null");
+    const value = JSON.parse(draftStore().getItem(key) ?? "null");
     if (
       value &&
       /^[0-9a-f]{32}$/.test(value.id) &&
@@ -408,8 +413,8 @@ export function readWriteRecord(key: string): WriteRecord | null {
 
 export function storeWriteRecord(key: string, record: WriteRecord | null): void {
   try {
-    if (record) localStorage.setItem(key, JSON.stringify(record));
-    else localStorage.removeItem(key);
+    if (record) draftStore().setItem(key, JSON.stringify(record));
+    else draftStore().removeItem(key);
   } catch {
     // The record stays on the page when storage is turned off.
   }

@@ -5,7 +5,6 @@ import {
   createEvalSet,
   DEFAULT_JUDGE,
   deleteEvalSet,
-  EVAL_SETS_STORAGE_KEY,
   type EvalItem,
   EvalSetError,
   evalSetErrorMessage,
@@ -13,6 +12,7 @@ import {
   evalSetFileName,
   evalSetNameError,
   evalSetPath,
+  evalSetsStorageKey,
   evaluatePath,
   evaluationCannotGoOn,
   evaluationErrorMessage,
@@ -73,13 +73,13 @@ describe("the eval sets this browser keeps", () => {
 
   it("keeps the sets in storage, in the shape earlier versions wrote", () => {
     createEvalSet("Alpha", [{ question: "Q?", referenceAnswer: "A." }]);
-    const stored = JSON.parse(localStorage.getItem(EVAL_SETS_STORAGE_KEY) ?? "{}");
+    const stored = JSON.parse(localStorage.getItem(evalSetsStorageKey()) ?? "{}");
     expect(stored.Alpha).toMatchObject({
       name: "Alpha",
       items: [{ question: "Q?", referenceAnswer: "A." }],
     });
     localStorage.setItem(
-      EVAL_SETS_STORAGE_KEY,
+      evalSetsStorageKey(),
       JSON.stringify({
         Old: { name: "Old", createdAt: "2026-01-09T16:00:00Z", items: [ITEM] },
       })
@@ -90,9 +90,9 @@ describe("the eval sets this browser keeps", () => {
   });
 
   it("reads storage that holds something else as no sets", () => {
-    localStorage.setItem(EVAL_SETS_STORAGE_KEY, "not json");
+    localStorage.setItem(evalSetsStorageKey(), "not json");
     expect(readEvalSets()).toEqual([]);
-    localStorage.setItem(EVAL_SETS_STORAGE_KEY, "[1, 2]");
+    localStorage.setItem(evalSetsStorageKey(), "[1, 2]");
     expect(readEvalSets()).toEqual([]);
   });
 });

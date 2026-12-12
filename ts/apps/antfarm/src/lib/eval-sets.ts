@@ -17,6 +17,7 @@ import {
 } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
 import { askFailureData } from "@/lib/ask";
+import { draftStore, keptKey } from "@/lib/drafts";
 import {
   addEvalItemPath,
   createEvalSetPath,
@@ -61,10 +62,16 @@ export {
 
 // Storage.
 
-/** Where this browser keeps its eval sets: one object of sets by name. */
-export const EVAL_SETS_STORAGE_KEY = "antfarm-eval-sets";
+/**
+ * Where this browser keeps the eval sets of the person using it, one object of
+ * sets by name, for one server and one person. When who is signed in is not
+ * known they are kept in memory for this page alone (see `drafts.ts`).
+ */
+export function evalSetsStorageKey(): string {
+  return keptKey("eval-sets");
+}
 
-/** The key the eval sets are kept under in the query cache. They belong to the browser, not a server. */
+/** The start of the key the eval sets are kept under in the query cache, which ends with their storage key. */
 export const EVAL_SETS_QUERY_KEY = ["browser", "eval-sets"] as const;
 
 /** Why a change to the eval sets was refused. The page's sentence is chosen by `reason`. */
@@ -88,7 +95,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readStored(): Record<string, EvalSet> {
   try {
-    const stored = localStorage.getItem(EVAL_SETS_STORAGE_KEY);
+    const stored = draftStore().getItem(evalSetsStorageKey());
     const parsed: unknown = stored ? JSON.parse(stored) : {};
     if (!isRecord(parsed)) return {};
     const sets: Record<string, EvalSet> = {};
@@ -109,7 +116,7 @@ function readStored(): Record<string, EvalSet> {
 
 function writeStored(sets: Record<string, EvalSet>): void {
   try {
-    localStorage.setItem(EVAL_SETS_STORAGE_KEY, JSON.stringify(sets));
+    draftStore().setItem(evalSetsStorageKey(), JSON.stringify(sets));
   } catch {
     throw new EvalSetError("storage");
   }

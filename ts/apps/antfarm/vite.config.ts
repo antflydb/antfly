@@ -90,6 +90,7 @@ export default defineConfig({
           name: "unit",
           include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
           environment: "jsdom",
+          setupFiles: ["src/test-support/setup.ts"],
         },
       },
     ],

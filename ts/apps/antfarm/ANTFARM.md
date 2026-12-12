@@ -47,7 +47,10 @@ through `apiRequest`. A refusal carries its HTTP status, and each noun chooses t
 sentence it shows by that status. Query defaults are in `src/lib/query-client.ts`.
 
 Some things are kept in the browser rather than on the server: eval sets, runtime
-profiles, preferences, and the record of a graph write before it is sent.
+profiles, preferences, the drafts of the workbenches, and the record of a graph write
+before it is sent. Drafts, eval sets and the record of a graph write belong to one
+person on one server, and are kept in the browser's storage only when Antfarm knows who
+is signed in. With `authMode: "external"` it does not, and they last as long as the page.
 
 `AGENTS.md` names the noun to copy from for each kind of page and request.
 
