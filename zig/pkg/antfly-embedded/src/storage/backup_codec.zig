@@ -345,14 +345,15 @@ pub const SliceReader = struct {
 /// not mutate its descriptor offset.
 pub const FileReader = struct {
     pub const Fingerprint = [Blake3.digest_length]u8;
+    pub const View = struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque, []u8, u64) anyerror!usize,
+    };
 
     io: std.Io,
     file: std.Io.File,
     encrypted: ?*@import("encrypted_backup.zig").IndexedFile = null,
-    view: ?struct {
-        context: *anyopaque,
-        read: *const fn (*anyopaque, []u8, u64) anyerror!usize,
-    } = null,
+    view: ?View = null,
     /// Offset of the payload after the most recent verified uncompressed frame.
     plain_payload_offset: ?u64 = null,
     size: u64,

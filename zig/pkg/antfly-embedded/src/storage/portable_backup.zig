@@ -2762,7 +2762,7 @@ pub const RepositorySnapshotProof = struct {
     }
 };
 
-const StagedImportProof = union(enum) {
+pub const StagedImportProof = union(enum) {
     repository_snapshot: RepositorySnapshotProof,
     cohort: CohortProof,
     source_copy: SourceCopyProof,
@@ -2829,7 +2829,6 @@ pub fn importCohortFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file
 }
 
 pub fn importRepositorySnapshotFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: std.Io.File, size: u64, proof: RepositorySnapshotProof, scope: [32]u8, max_rows: usize, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
-    _ = try proof.encode();
     return importStagedFilePage(alloc, store, io, file, size, .{ .repository_snapshot = proof }, scope, max_rows, cancellation);
 }
 
@@ -2846,11 +2845,18 @@ fn syncImportCheckpoint(store: *DocStore) !void {
 }
 
 fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: std.Io.File, size: u64, proof: StagedImportProof, scope: [32]u8, max_rows: usize, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
+    var raw = backup_codec.FileReader.init(io, file, size);
+    return importStagedReaderPage(alloc, store, &raw, proof, scope, max_rows, cancellation);
+}
+
+pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_codec.FileReader, proof: StagedImportProof, scope: [32]u8, max_rows: usize, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
     if (max_rows == 0 or max_rows > 128) return error.InvalidBackupRequest;
+    if (proof == .repository_snapshot) _ = try proof.repository_snapshot.encode();
     try cancellation.check();
-    if (!try file.tryLock(io, .shared)) return error.WriterLocked;
-    defer file.unlock(io);
-    if ((try file.stat(io)).size != size) return error.SourceFileChanged;
+    if (!try raw.file.tryLock(raw.io, .shared)) return error.WriterLocked;
+    defer raw.file.unlock(raw.io);
+    const size = raw.size;
+    if (raw.view == null and (try raw.file.stat(raw.io)).size != size) return error.SourceFileChanged;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const owned = arena.allocator();
@@ -2919,11 +2925,10 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
         try syncImportCheckpoint(store);
         return state.phase == .done;
     }
-    var raw = backup_codec.FileReader.init(io, file, size);
     if (state.object_count == 0) {
         // Index the authenticated bounded manifest once, not once per row
         // page. Subsequent slices fetch one fixed locator from the LSM.
-        var reader = try PortableArchiveReader(backup_codec.FileReader).init(&raw);
+        var reader = try PortableArchiveReader(backup_codec.FileReader).init(raw);
         defer reader.deinit(alloc);
         if (reader.header.format_version != 2) return error.UnsupportedBackupFormat;
         const block = try reader.readBlock(alloc);
@@ -2965,7 +2970,7 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
     const block: backup_codec.Block = .{ .block_type = object.kind, .payload = if (use_cache)
         try store.get(alloc, try cohortPageKey(owned, state.row / 128))
     else
-        try PortableArchiveReader(backup_codec.FileReader).readBlobPayload(&raw, alloc, object.blob, object.blob_index, object.header_offset, state.footer_offset) };
+        try PortableArchiveReader(backup_codec.FileReader).readBlobPayload(raw, alloc, object.blob, object.blob_index, object.header_offset, state.footer_offset) };
     defer alloc.free(block.payload);
     var writes: std.ArrayListUnmanaged(KVPair) = .empty;
     if (block.block_type == .document_batch) {

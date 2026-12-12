@@ -1253,6 +1253,27 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
         chunk_count += 1;
     }
     request.source_chunk = null;
+    const raw_path = try std.fmt.allocPrint(a, "{s}.materializing/source.afb", .{cache_path});
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, raw_path, .{}));
+    const protected_path = try std.fmt.allocPrint(a, "{s}.materializing/source.afb.enc", .{cache_path});
+    const protected_bytes = try native_backup.readFileAlloc(alloc, std.testing.io, protected_path, 16 * 1024 * 1024);
+    defer alloc.free(protected_bytes);
+    try std.testing.expect(protected_bytes.len > descriptor.total_bytes);
+    protected_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, protected_path, protected_bytes);
+    try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+    protected_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, protected_path, protected_bytes);
+    _ = try executeResident(alloc, &target, env, request, .{});
+    const verifier_path = try std.fmt.allocPrint(a, "{s}.materializing/source.verify", .{cache_path});
+    const verifier_bytes = try native_backup.readFileAlloc(alloc, std.testing.io, verifier_path, 32 * 1024);
+    defer alloc.free(verifier_bytes);
+    try std.testing.expect(!std.mem.startsWith(u8, verifier_bytes, "ASV1"));
+    verifier_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, verifier_path, verifier_bytes);
+    try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+    verifier_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, verifier_path, verifier_bytes);
     test_fail_after_source_stage_rename = true;
     var saw_publication_crash = false;
     for (0..1000) |_| {
@@ -1478,6 +1499,12 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     defer alloc.free(checkpoint_path);
     const checkpoint = try native_backup.readFileAlloc(alloc, std.testing.io, checkpoint_path, 4096);
     defer alloc.free(checkpoint);
+    if (portable and encrypted) {
+        const raw_path = try std.fmt.allocPrint(alloc, "{s}.materializing/source.afb", .{cache_path});
+        defer alloc.free(raw_path);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, raw_path, .{}));
+        try std.testing.expect(std.mem.indexOf(u8, checkpoint, "hash_tail") == null);
+    }
     checkpoint[checkpoint.len - 1] ^= 1;
     _ = try native_backup.writeFileDurable(std.testing.io, checkpoint_path, checkpoint);
     try std.testing.expectError(error.InvalidRestoreSourceCheckpoint, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));

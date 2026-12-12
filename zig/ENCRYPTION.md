@@ -114,10 +114,22 @@ for the decoded rows and the durable import cursor. Owner tests verified
 reopening after interrupted publication, rejection of a damaged envelope,
 and rejection under a different restore scope. The stripped macOS arm64 CLI
 `11305cbf541d` passed both mixed QuePaxa restore drills with protected
-directory primaries, coordinator loss, and a data voter restart. The
-downloaded archive and peer transfer spool still rely on encrypted staging
-volumes. Rolling upgrades that encounter an existing plaintext decoder need
-migration and recovery qualification.
+directory primaries, coordinator loss, and a data voter restart.
+
+Bounded repository downloads and peer transfers into an encrypted directory
+primary also protect the temporary input archive. The restore worker writes
+authenticated 64 KiB frames with a separate wrapped file key and reads
+those frames directly during verification and decoding. It seals repository
+progress, including the checksum state and any unfinished frame, before
+acknowledging the new offset. It also seals the peer verifier's cursor
+and checksum state. The verifier's index of digests, sizes and offsets
+remains on the staging volume. Owner tests resumed a partial download
+across reopen and rejected damage to a peer archive frame or the saved
+verifier state. The stripped macOS arm64 CLI `24afd505f233` passed both
+mixed QuePaxa restore drills, ordinary cluster backup and restore, and Raft
+key rotation. Legacy single-pass archive staging still relies on encrypted
+volumes. Existing plaintext staging generations need rolling upgrade and
+migration qualification.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py)
 
 ## Implementation coverage

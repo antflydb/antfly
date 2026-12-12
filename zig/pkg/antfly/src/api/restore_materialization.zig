@@ -20,6 +20,8 @@ const backups = @import("backups.zig");
 const local = @import("antfly_local_sources");
 const native = local.storage_db_native_backup;
 const directory_key = local.common_directory_key;
+const spool_mod = @import("restore_spool.zig");
+const progress_domain = "antfly/restore/spool/repository-progress/v1";
 const fs = @import("antfly_runtime_fs").fs_paths;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const Sha = std.crypto.hash.sha2.Sha256;
@@ -86,56 +88,106 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
     if (@as(u8, @intFromBool(source.cohort_seal != null)) + @intFromBool(source.rewrite != null) + @intFromBool(source.repository_schema_digest != null) != 1) return error.RestoreSourceProofMissing;
     try cancellation.check();
     try fs.createDirPathPortable(io, root);
+    var artifact = try spool_mod.Spool.open(alloc, io, root, source.artifact_size_bytes, protection);
+    defer artifact.deinit();
     const state_path = try std.fmt.allocPrint(alloc, "{s}/progress", .{root});
     defer alloc.free(state_path);
-    const raw = native.readFileAlloc(alloc, io, state_path, 4096) catch |err| switch (err) {
+    const max_progress = 4096 + if (artifact.cipher == null) @as(usize, 0) else spool_mod.block_bytes + spool_mod.overhead;
+    const raw = native.readFileAlloc(alloc, io, state_path, max_progress) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     defer if (raw) |bytes| alloc.free(bytes);
+    const tail: []u8 = if (artifact.cipher != null) try alloc.alloc(u8, spool_mod.block_bytes) else &.{};
+    defer if (artifact.cipher != null) {
+        std.crypto.secureZero(u8, tail);
+        alloc.free(tail);
+    };
     var checkpoint: Checkpoint = .{ .scope = scope.digest() };
+    var tail_len: usize = 0;
     if (raw) |bytes| {
-        if (bytes.len < 32 or !std.mem.eql(u8, bytes[bytes.len - 32 ..], &staging.digest(bytes[0 .. bytes.len - 32]))) return error.InvalidRestoreSourceCheckpoint;
-        var parsed = try std.json.parseFromSlice(Checkpoint, alloc, bytes[0 .. bytes.len - 32], .{});
-        defer parsed.deinit();
-        checkpoint = parsed.value;
-        if (!std.mem.eql(u8, &checkpoint.scope, &scope.digest()) or checkpoint.file > 1 or checkpoint.offset > source.artifact_size_bytes) return error.InvalidRestoreSourceCheckpoint;
+        if (artifact.cipher) |*cipher| {
+            if (bytes.len < spool_mod.overhead + 4) return error.InvalidRestoreSourceCheckpoint;
+            const decoded = try alloc.alloc(u8, bytes.len - spool_mod.overhead);
+            defer {
+                std.crypto.secureZero(u8, decoded);
+                alloc.free(decoded);
+            }
+            cipher.openAt(progress_domain, 0, &scope.digest(), bytes, decoded) catch return error.InvalidRestoreSourceCheckpoint;
+            const json_len = std.mem.readInt(u32, decoded[0..4], .little);
+            if (json_len > decoded.len - 4) return error.InvalidRestoreSourceCheckpoint;
+            tail_len = decoded.len - 4 - json_len;
+            if (tail_len >= tail.len) return error.InvalidRestoreSourceCheckpoint;
+            @memcpy(tail[0..tail_len], decoded[4 + json_len ..]);
+            checkpoint = try parseTransferCheckpoint(alloc, decoded[4..][0..json_len]);
+        } else {
+            if (bytes.len < 32 or !std.mem.eql(u8, bytes[bytes.len - 32 ..], &staging.digest(bytes[0 .. bytes.len - 32]))) return error.InvalidRestoreSourceCheckpoint;
+            checkpoint = try parseTransferCheckpoint(alloc, bytes[0 .. bytes.len - 32]);
+        }
     }
-    const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb", .{root});
-    defer alloc.free(artifact_path);
-    const artifact = try fs.createFilePortable(io, artifact_path, .{ .read = true, .truncate = false });
-    defer artifact.close(io);
+    if (!std.mem.eql(u8, &checkpoint.scope, &scope.digest()) or checkpoint.file > 1 or checkpoint.offset > source.artifact_size_bytes or
+        (artifact.cipher != null and tail_len != if (checkpoint.file == 0) checkpoint.offset % spool_mod.block_bytes else 0))
+        return error.InvalidRestoreSourceCheckpoint;
+    const physical_size = (try artifact.file.stat(io)).size;
+    if (physical_size < try artifact.physicalSize(checkpoint.offset)) return error.InvalidRestoreSourceCheckpoint;
     if (checkpoint.file == 0) {
-        if ((try artifact.stat(io)).size < checkpoint.offset) return error.InvalidRestoreSourceCheckpoint;
         var hash = try checkpoint.hash();
         const bytes = try backups.readFileRangeFromLocationUsingIo(alloc, io, location, source.snapshot_path, source.artifact_size_bytes, checkpoint.offset, byte_budget, cancellation);
-        defer alloc.free(bytes);
-        try artifact.writePositionalAll(io, bytes, checkpoint.offset);
+        defer {
+            if (artifact.cipher != null) std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        tail_len = try artifact.append(checkpoint.offset, bytes, tail);
         hash.update(bytes);
         checkpoint.setHash(hash);
         if (checkpoint.offset == source.artifact_size_bytes) {
             var digest: [32]u8 = undefined;
             hash.final(&digest);
             if (!std.mem.eql(u8, &digest, &source.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
-            try artifact.setLength(io, source.artifact_size_bytes);
+            try artifact.file.setLength(io, try artifact.physicalSize(source.artifact_size_bytes));
             checkpoint.file = 1;
         }
-        try artifact.sync(io);
+        try artifact.file.sync(io);
         try fs.syncDirPortable(io, root);
-        try save(alloc, io, root, checkpoint);
+        if (artifact.cipher) |*cipher| {
+            const json = try std.json.Stringify.valueAlloc(alloc, checkpoint, .{});
+            defer {
+                std.crypto.secureZero(u8, json);
+                alloc.free(json);
+            }
+            const payload = try alloc.alloc(u8, 4 + json.len + tail_len + spool_mod.overhead);
+            defer {
+                std.crypto.secureZero(u8, payload);
+                alloc.free(payload);
+            }
+            std.mem.writeInt(u32, payload[0..4], @intCast(json.len), .little);
+            @memcpy(payload[4..][0..json.len], json);
+            @memcpy(payload[4 + json.len ..][0..tail_len], tail[0..tail_len]);
+            try cipher.sealAt(io, progress_domain, 0, &scope.digest(), payload[0 .. payload.len - spool_mod.overhead], payload);
+            try writeAtomic(alloc, io, state_path, payload);
+        } else try save(alloc, io, root, checkpoint);
         return false;
     }
-    if (checkpoint.offset != source.artifact_size_bytes or (try artifact.stat(io)).size != source.artifact_size_bytes) return error.InvalidRestoreSourceCheckpoint;
+    if (checkpoint.offset != source.artifact_size_bytes or physical_size != try artifact.physicalSize(source.artifact_size_bytes)) return error.InvalidRestoreSourceCheckpoint;
     var finished_hash = try checkpoint.hash();
     var finished_digest: [32]u8 = undefined;
     finished_hash.final(&finished_digest);
     if (!std.mem.eql(u8, &finished_digest, &source.artifact_sha256)) return error.InvalidRestoreSourceCheckpoint;
-    return stepPortableDecoder(alloc, io, artifact, source, scope, owner_range, root, protection, cancellation);
+    return stepPortableDecoder(alloc, io, artifact.reader(), source, scope, owner_range, root, protection, cancellation);
+}
+
+fn parseTransferCheckpoint(alloc: std.mem.Allocator, bytes: []const u8) !Checkpoint {
+    var parsed = std.json.parseFromSlice(Checkpoint, alloc, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRestoreSourceCheckpoint,
+    };
+    defer parsed.deinit();
+    return parsed.value;
 }
 
 /// Shared bounded logical import after either repository checksum verification
 /// or the peer transport's exact immutable certificate verification.
-pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
+pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: local.storage_backup_codec.FileReader, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
     try cancellation.check();
     if (source.format != .portable or (@as(u8, @intFromBool(source.cohort_seal != null)) + @intFromBool(source.rewrite != null) + @intFromBool(source.repository_schema_digest != null) != 1) or
         !std.mem.eql(u8, &try source.digest(alloc), &scope.source_descriptor_digest)) return error.RestoreSourceProofMissing;
@@ -145,7 +197,7 @@ pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: std.I
         .applied_index = rewrite.source_applied_index,
         .retained_start = rewrite.retained_start,
     } } else if (source.repository_schema_digest) |schema_digest| .{ .repository_snapshot = .{ .namespace = scope.source_namespace, .schema_digest = schema_digest, .artifact_digest = source.artifact_sha256 } } else .{ .cohort = .{ .seal = source.cohort_seal.?, .namespace = scope.source_namespace } };
-    return decoder.step(alloc, io, artifact, .{ .proof = proof, .artifact_size = source.artifact_size_bytes, .scope = scope.digest(), .owner_range = owner_range, .root = root, .directory_key = protection }, cancellation);
+    return decoder.step(alloc, io, artifact.file, .{ .proof = proof, .artifact_size = source.artifact_size_bytes, .scope = scope.digest(), .owner_range = owner_range, .root = root, .directory_key = protection, .archive_view = artifact.view }, cancellation);
 }
 
 /// Portable archives intentionally omit routing metadata. Only a private,
