@@ -10,6 +10,7 @@ import math
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -505,13 +506,21 @@ def observe_sql_catalog_operation(endpoint, receipt, timeout=25):
     token = receipt["recovery_token"]
     while True:
         remaining = deadline - time.monotonic()
-        assert remaining > 0, "catalog outcome lookup stayed unavailable"
-        status, body = json_request(
-            endpoint + "/operations/status",
-            "POST",
-            {"recovery_token": token},
-            timeout=remaining,
-        )
+        if remaining <= 0:
+            raise TimeoutError("catalog outcome lookup stayed unavailable")
+        try:
+            status, body = json_request(
+                endpoint + "/operations/status",
+                "POST",
+                {"recovery_token": token},
+                timeout=remaining,
+            )
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, (TimeoutError, socket.timeout)):
+                raise
+            status = 503
+        except (TimeoutError, socket.timeout):
+            status = 503
         if status != 503:
             break
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -523,7 +532,12 @@ def observe_sql_catalog_operation(endpoint, receipt, timeout=25):
 
 def recover_sql_catalog_create(endpoint, receipt, deadline):
     while (remaining := deadline - time.monotonic()) > 0:
-        recovered = observe_sql_catalog_operation(endpoint, receipt, timeout=remaining)
+        try:
+            recovered = observe_sql_catalog_operation(
+                endpoint, receipt, timeout=min(3, remaining)
+            )
+        except TimeoutError:
+            continue
         if recovered["state"] == "committed":
             return recovered
         assert recovered["state"] in ("unknown", "pending"), recovered
@@ -533,7 +547,7 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
     )
 
 
-def create_mixed_catalog_sequences(api, names, ready):
+def create_mixed_catalog_sequences(api, observer, names, ready):
     samples = []
     outcomes = Counter()
     endpoint = api + "/db/v1/sql"
@@ -561,7 +575,9 @@ def create_mixed_catalog_sequences(api, names, ready):
             time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
-            recover_sql_catalog_create(endpoint, receipt, deadline)
+            recover_sql_catalog_create(
+                observer + "/db/v1/sql", receipt, time.monotonic() + 25
+            )
             outcomes["recovered_commit_receipts"] += 1
         else:
             assert status == 200 and receipt.get("state") == "committed", (
@@ -718,7 +734,9 @@ def measure_public_mixed_rows(
     with ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool:
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
         catalog_future = (
-            pool.submit(create_mixed_catalog_sequences, writer, catalog_names, ready)
+            pool.submit(
+                create_mixed_catalog_sequences, writer, readers[0], catalog_names, ready
+            )
             if catalog_names
             else None
         )

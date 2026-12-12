@@ -30,7 +30,10 @@ const authorize = @import("catalog_auth.zig").authorizeTarget;
 
 fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.SnapshotRequest) !seq.Snapshot {
     try context.ensureActive();
-    const bytes = try server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request });
+    const bytes = server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request }) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
+        else => return err,
+    };
     const result = std.json.parseFromSliceLeaky(seq.Snapshot, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlBackendResponse,
@@ -176,7 +179,10 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     // Only the fully validated, authorized mutating request may activate the
     // decoder. Read-only name binding and conditional no-ops stay read-only.
-    const prepared = try server.source.systemCatalog(a, private, .sql_sequence_prepare);
+    const prepared = server.source.systemCatalog(a, private, .sql_sequence_prepare) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
+        else => return err,
+    };
     a.free(prepared);
     try context.ensureActive();
     var nonce: [16]u8 = undefined;

@@ -312,10 +312,10 @@ workload. All clients start at the same barrier. The data throughput clock
 stops when the data clients finish. The catalog report includes DDL latency,
 admission and dispatch retries, and how many statements started and committed
 during that data interval. If the catalog returns an uncertain receipt, the
-client observes its original recovery token until the catalog confirms the
-commit. That observation time counts toward DDL latency. After the cold data
-check, the harness stops all metadata voters,
-reopens two and checks each sequence's catalog identity on the cold majority.
+client observes its original recovery token through a second data voter.
+The lookup has its own 25-second budget and contributes to DDL latency.
+After the cold data check, the harness stops all metadata voters, reopens two
+and checks each sequence's catalog identity on the cold majority.
 
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
@@ -336,7 +336,16 @@ concurrency failures. Raft completed one of two control runs and neither
 loaded run. QuePaxa completed both controls and one of two loaded runs.
 The failed Raft batches reported `ConcurrencyUnavailable` during catalog
 refresh before proposal. The failed QuePaxa DDL returned an internal SQL
-error. [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
+error.
+
+The next runs mapped request concurrency failures before batch proposal and
+before sequence mutation to retryable admission errors. Three of four trials
+then timed out observing an uncertain DDL receipt on the writer. After moving
+receipt observation to a second voter, both QuePaxa runs passed at 338 and
+354 data ops/s. Each run confirmed all 32 creates during the data workload and
+verified them after cold recovery. Both Raft runs exhausted the lookup budget
+for an uncertain receipt. The 32-client runs provide no matched throughput
+result. [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
 #### Earlier indexed and unindexed trials
 

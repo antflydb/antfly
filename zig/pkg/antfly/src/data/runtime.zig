@@ -21251,7 +21251,7 @@ pub const DataServer = struct {
             self.refreshDataRaftMetadataForBatchGroupWithBudget(group_id, deadline_ns, route.cancellation) catch |err| {
                 std.log.warn("data raft pre-admission failed group_id={} phase=metadata_refresh err={s}", .{ group_id, @errorName(err) });
                 return switch (err) {
-                    error.Timeout => error.LeaderUnavailable,
+                    error.Timeout, error.ConcurrencyUnavailable => error.LeaderUnavailable,
                     else => err,
                 };
             };
