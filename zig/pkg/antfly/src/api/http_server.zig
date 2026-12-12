@@ -15547,6 +15547,7 @@ pub const ApiHttpServer = struct {
         defer catalog_arena.deinit();
         var local_catalog = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
         const resolver = catalog_resolver orelse &local_catalog;
+        resolver.readiness = .{};
 
         const ReadInput = struct { read_requirements: ?@import("antfly_local_sources").sql_read_requirements.Requirements = null };
         var read_input = std.json.parseFromSlice(ReadInput, alloc, body, .{ .ignore_unknown_fields = true }) catch return error.InvalidQueryRequest;
@@ -15585,7 +15586,7 @@ pub const ApiHttpServer = struct {
                 => {
                     const now_ns = retryMonotonicNs(retry_io);
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.Timeout;
-                    if (retry_timeout_ns == 0) return err;
+                    if (!resolver.readiness.canRetry(retry_timeout_ns)) return err;
                     const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return err;
                     if (sleep_ns == 0) return error.Timeout;
                     try sleepNsCancellable(retry_io, sleep_ns, cancellation);
@@ -16594,6 +16595,7 @@ pub const ApiHttpServer = struct {
                     const cover = try @import("native_retained_cut.zig").captureCover(resolver.arena, capture, table_name, table.table_id);
                     query_req.req.remote_snapshot = try @import("native_query_repository.zig").saveWithCover(alloc, &store, self.embedding_provider_runtime.io, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, @import("lake_retained_cut.zig").configuredTtl(self.cfg.node_config), cover, context.cancellation);
                     resolver.native_capture_token = query_req.req.remote_snapshot;
+                    resolver.readiness.captured = true;
                 }
             }
         }
@@ -22855,6 +22857,7 @@ pub const ApiHttpServer = struct {
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
         native_capture_token: ?[]const u8 = null,
+        readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
         arena: std.mem.Allocator,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery = null,

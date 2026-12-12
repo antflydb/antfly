@@ -47,6 +47,12 @@ func NewCatalogRecord(binding Binding, provider, revision string, permissions Pe
 	if binding.Alias == "" {
 		binding.Alias = binding.ID
 	}
+	// A fresh sync constructs a new binding. Metadata-only republishes
+	// already carry their prior revision and must preserve its timestamp,
+	// including an unknown timestamp on legacy records.
+	if binding.Status == "searchable" && revision != "" && binding.PublishedRevision == "" && binding.LastSync == 0 {
+		binding.LastSync = time.Now().Unix()
+	}
 	binding.PublishedRevision = revision
 	binding.AccessID = "" // Cloud proofs are derived from current authenticated policy.
 	version := binding.DocumentVersion
