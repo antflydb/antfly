@@ -1860,7 +1860,7 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
     }
 }
 
-const WorkerReplayWindow = struct { applied: u64, target: u64, max_windows: usize };
+const WorkerReplayWindow = struct { applied: u64, target: u64, max_windows: usize, forced: bool };
 
 fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerReplayWindow {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
@@ -1871,6 +1871,7 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         runtime.mutex.lockUncancelable(io);
         defer runtime.mutex.unlock(io);
         break :blk .{
+            .forced = runtime.force_catch_up_sequence > worker.applied_sequence,
             .applied = worker.applied_sequence,
             .target = worker.target_sequence,
             .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) 0 else policy.max_windows_per_publish,
@@ -1882,6 +1883,11 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
+    const interactive = worker.kind.kind == .dense_vector and !window.forced and
+        runtime.backlog.resource_manager != null and
+        runtime.backlog.resource_manager.?.foreground_query_sessions.load(.acquire) != 0 and
+        @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY");
+    const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
     const ApplySession = struct {
         runtime: *DerivedRuntime,
@@ -1906,11 +1912,11 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
             .resource_manager = runtime.backlog.resource_manager,
             .window_ctx = worker,
             .begin_window_fn = if (deferred_capture) beginCollectedWindowCapture else null,
-            .max_windows_per_call = window.max_windows,
+            .max_windows_per_call = quantum.windows,
             .max_call_ns = policy.max_call_ns,
             .max_call_bytes = policy.max_call_bytes,
             .max_items_per_window = policy.max_items_per_window,
-            .max_chunk_bytes = policy.max_chunk_bytes,
+            .max_chunk_bytes = quantum.bytes,
             .estimated_dense_vector_bytes = policy.estimated_dense_vector_bytes,
             .max_work_chunk_bytes = policy.max_work_chunk_bytes,
             .dense_replay_working_set_factor = policy.dense_replay_working_set_factor,
