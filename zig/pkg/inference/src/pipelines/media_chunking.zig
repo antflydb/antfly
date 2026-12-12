@@ -99,6 +99,19 @@ pub const SpeakerAnalysis = struct {
     /// Only a selected speaker boundary affects parent identities.
     recipe_id: ?[]const u8 = null,
 };
+/// Shot boundaries of the request's video, for windows placed at cuts
+/// (`policy.video_shot_cuts`).
+pub const ShotAnalysis = struct {
+    context: *anyopaque,
+    /// The first shot boundary in `[from, before)` of `encoded` (the whole
+    /// encoded source, the same bytes on every call), or null. Analyzes the
+    /// source as far as the answer needs. Sources read through a transport
+    /// without buffering keep their fixed placement.
+    cut: *const fn (*anyopaque, encoded: []const u8, from: i64, before: i64) anyerror!?i64,
+    /// The shot model's identity; it participates in plan identity.
+    recipe_id: ?[]const u8 = null,
+};
+
 /// Stamp a turn's speakers on chunk coordinates: `speaker` when exactly
 /// one person spoke, `speakers` whenever anyone did.
 fn setTurnSpeakers(coordinates: *planning.Coordinates, set: u8) void {
@@ -108,6 +121,7 @@ fn setTurnSpeakers(coordinates: *planning.Coordinates, set: u8) void {
 
 pub const Request = struct {
     speaker_analysis: ?SpeakerAnalysis = null,
+    shot_analysis: ?ShotAnalysis = null,
     audio_plan_store: ?@import("media_audio_plan.zig").Store.Context = null,
     index_cache: ?*@import("media_index_cache.zig").Cache = null,
     index_cache_admission: ?@import("media_index_cache.zig").Cache.Admission = null,
@@ -192,6 +206,8 @@ pub const Runner = struct {
     video_audio: ?*VideoAudio = null,
     /// Runner ordinal of the video cursor's window 0.
     video_ordinal_base: u64 = 0,
+    /// The encoded video for shot analysis; empty for transport sources.
+    video_bytes: []const u8 = &.{},
     pub fn init(a: std.mem.Allocator, request: Request, executor: Executor, control: Control, sink: Sink) !Runner {
         try control.check();
         if (request.outputs) |config| {
@@ -221,10 +237,15 @@ pub const Runner = struct {
             !(std.ascii.startsWithIgnoreCase(mime, "video/") and request.needs_audio and request.speaker_analysis != null and request.speaker_analysis.?.ensure_video != null))
             return error.InvalidChunkPolicy;
         if (request.policy.audio_speaker_turns and (request.speaker_analysis == null or request.speaker_analysis.?.boundary == null)) return error.InvalidChunkPolicy;
+        // Shot cuts place video windows only.
+        if (request.policy.video_shot_cuts and (!std.ascii.startsWithIgnoreCase(mime, "video/") or request.shot_analysis == null)) return error.InvalidChunkPolicy;
         var planning_model = executor.model;
         const speaker_identity = if (request.speaker_analysis) |analysis| if (analysis.recipe_id) |recipe| try std.fmt.allocPrint(a, "{s}:speaker-turns:{s}", .{ executor.model.planning_identity, recipe }) else null else null;
         defer if (speaker_identity) |value| a.free(value);
         if (speaker_identity) |value| planning_model.planning_identity = value;
+        const shot_identity = if (request.policy.video_shot_cuts) if (request.shot_analysis.?.recipe_id) |recipe| try std.fmt.allocPrint(a, "{s}:shot-cuts:{s}", .{ planning_model.planning_identity, recipe }) else null else null;
+        defer if (shot_identity) |value| a.free(value);
+        if (shot_identity) |value| planning_model.planning_identity = value;
         const base_identity = if (request.native_source) |source| try planning.Identity.initPinned(source.identity, mime, request.source_version, planning_model, request.policy) else try planning.Identity.init(bytes, mime, request.source_version, planning_model, request.policy);
         const temporal_media = std.ascii.startsWithIgnoreCase(mime, "video/") or std.ascii.startsWithIgnoreCase(mime, "audio/");
         const identity = if (temporal_media) base_identity.withPlaybackRecipe(planning.media_playback_recipe) else base_identity;
@@ -1471,45 +1492,45 @@ pub const Runner = struct {
         return self.request.policy.audio_speaker_turns and !self.request.audio_boundary;
     }
 
+    /// Video windows close at shot boundaries.
+    fn videoShots(self: *const Runner) bool {
+        return self.request.policy.video_shot_cuts;
+    }
+
+    /// Windows whose placement depends on analysis of the source, found
+    /// again from the start of the source rather than seeked to.
+    fn videoPlaced(self: *const Runner) bool {
+        return self.videoTurns() or self.videoShots();
+    }
+
     /// The cursor's next video window. With speaker turns, the window closes
     /// at the first turn after the minimum window (one picture step), else
     /// at the model's frame limit; turns inside the minimum window are
     /// carried into it. A window that carries a turn or is cut at the limit
-    /// names no single `speaker`. When the soundtrack cannot be analyzed,
-    /// windows keep their fixed placement.
+    /// names no single `speaker`. With shot cuts, the window also closes at
+    /// the first shot boundary after the minimum window, whichever comes
+    /// first. When the soundtrack cannot be analyzed, turns leave windows at
+    /// their fixed placement.
     fn nextVideoWindow(self: *Runner, cursor: *planning.Temporal) !?planning.Descriptor {
         var shape = (try cursor.next()) orelse return null;
-        if (!self.videoTurns()) return shape;
+        if (!self.videoPlaced()) return shape;
         const start = shape.coordinates.start_ns.?;
         const limit = shape.coordinates.end_ns.?;
-        try self.prepareVideoAudio();
-        const provider = self.audio_provider orelse return shape;
-        if (self.video_speaker_failure != null) return shape;
-        const analysis = self.request.speaker_analysis.?;
-        const range = try soundtrackRange(provider, start, limit);
-        if (range.extent.samples == 0) return shape;
-        var result: VideoSpeakerResult = .{};
-        defer if (result.pcm) |*lease| lease.deinit(self.allocator);
-        const owner = self.video_audio.?;
-        const optional_provider = if (!owner.optional_audio and owner.speaker_reader != null) owner.speaker_reader.?.provider() else null;
-        try analysis.ensure_video.?(analysis.context, .{ .ordinal = self.video_ordinal_base + shape.ordinal, .start = start, .end = limit, .extent = range.extent, .first = range.first }, optional_provider, &result);
-        if (result.failures[self.boundary_target_index] != null) return shape;
         const minimum = @max(self.request.policy.step_ns, 1);
-        var stop = start;
-        var heard: u8 = 0;
-        var carried = false;
-        while (true) {
-            const turn = try analysis.boundary.?(analysis.context, stop, limit);
-            heard |= turn.speakers;
-            if (turn.end_ns <= stop) {
-                stop = limit;
-                break;
+        var stop = limit;
+        var turn: ?VideoTurn = null;
+        if (self.videoTurns()) turn = try self.videoTurnStop(&shape, start, limit, minimum);
+        if (turn) |found| stop = found.stop;
+        var shot_cut = false;
+        if (self.videoShots() and self.video_bytes.len != 0 and stop - start > minimum) {
+            const analysis = self.request.shot_analysis.?;
+            if (try analysis.cut(analysis.context, self.video_bytes, start + minimum, stop)) |cut| {
+                if (cut <= start or cut >= stop) return error.InvalidChunkCoordinates;
+                stop = cut;
+                shot_cut = true;
             }
-            stop = turn.end_ns;
-            if (stop >= limit or stop - start >= minimum) break;
-            carried = true;
         }
-        const cut_at_limit = stop >= limit and limit < cursor.end_ns;
+        const cut_at_limit = !shot_cut and stop >= limit and limit < cursor.end_ns;
         if (stop < limit) {
             const step = self.request.policy.step_ns;
             const count: usize = @intCast(@divFloor(stop - start - 1, step) + 1);
@@ -1518,9 +1539,45 @@ pub const Runner = struct {
             shape.input_tokens = try std.math.mul(usize, count, cursor.picture_tokens);
             cursor.offset_ns = stop;
         }
-        setTurnSpeakers(&shape.coordinates, heard);
-        if (carried or cut_at_limit) shape.coordinates.speaker = null;
+        if (turn) |found| {
+            setTurnSpeakers(&shape.coordinates, found.heard);
+            if (found.carried or cut_at_limit) shape.coordinates.speaker = null;
+        }
         return shape;
+    }
+
+    const VideoTurn = struct { stop: i64, heard: u8, carried: bool };
+
+    /// Where the soundtrack's speaker turns close a window starting at
+    /// `start`, or null when the soundtrack cannot be analyzed.
+    fn videoTurnStop(self: *Runner, shape: *const planning.Descriptor, start: i64, limit: i64, minimum: i64) !?VideoTurn {
+        try self.prepareVideoAudio();
+        const provider = self.audio_provider orelse return null;
+        if (self.video_speaker_failure != null) return null;
+        const analysis = self.request.speaker_analysis.?;
+        const range = try soundtrackRange(provider, start, limit);
+        if (range.extent.samples == 0) return null;
+        var result: VideoSpeakerResult = .{};
+        defer if (result.pcm) |*lease| lease.deinit(self.allocator);
+        const owner = self.video_audio.?;
+        const optional_provider = if (!owner.optional_audio and owner.speaker_reader != null) owner.speaker_reader.?.provider() else null;
+        try analysis.ensure_video.?(analysis.context, .{ .ordinal = self.video_ordinal_base + shape.ordinal, .start = start, .end = limit, .extent = range.extent, .first = range.first }, optional_provider, &result);
+        if (result.failures[self.boundary_target_index] != null) return null;
+        var stop = start;
+        var heard: u8 = 0;
+        var carried = false;
+        while (true) {
+            const span = try analysis.boundary.?(analysis.context, stop, limit);
+            heard |= span.speakers;
+            if (span.end_ns <= stop) {
+                stop = limit;
+                break;
+            }
+            stop = span.end_ns;
+            if (stop >= limit or stop - start >= minimum) break;
+            carried = true;
+        }
+        return .{ .stop = @min(stop, limit), .heard = heard, .carried = carried };
     }
 
     fn videoCursor(self: *const Runner, duration: i128) !planning.Temporal {
@@ -1779,6 +1836,8 @@ pub const Runner = struct {
     fn videoWindows(self: *Runner, bytes: []const u8, reader: ?*const media.mp4.Reader, duration: i128, origin: i64, timescale: u32, owner: ?*@import("media_chunking_video.zig").Owner, webm: ?@import("embedding_gemma2_video.zig").WebmInput) !void {
         if (owner) |state| state.continuation.session = self.executor.video_session;
         const source = VideoSource{ .bytes = bytes, .reader = reader, .origin = origin, .timescale = timescale, .owner = owner, .webm = webm };
+        self.video_bytes = if (bytes.len != 0) bytes else if (self.request.input == .binary) self.request.input.binary.data else &.{};
+        defer self.video_bytes = &.{};
         var cursor = try self.videoCursor(duration);
         const base = self.ordinal;
         self.emitVideoWindows(source, &cursor) catch |err| {
@@ -1788,9 +1847,9 @@ pub const Runner = struct {
             return terminal.failure();
         };
         if (!self.request.validate_next_video_page or !self.stopped or self.request.max_chunks == 0 or self.summary.emitted < self.request.max_chunks) return;
-        // Turn-placed windows depend on speaker analysis; the next page
+        // Turn- and shot-placed windows depend on analysis; the next page
         // places them again.
-        if (self.videoTurns()) return;
+        if (self.videoPlaced()) return;
 
         // The batch scheduler may already have advanced its private cursor.
         // Seek from acknowledged coverage and validate without decoding.
@@ -1834,10 +1893,10 @@ pub const Runner = struct {
         const end = cursor.end_ns;
         try self.control.check();
         self.video_ordinal_base = self.ordinal;
-        const turns = self.videoTurns();
+        const turns = self.videoPlaced();
         if (turns) {
-            // Turn-placed windows are found again from the start of the
-            // source; analysis checkpoints make that cheap.
+            // Turn- and shot-placed windows are found again from the start of
+            // the source; analysis checkpoints make that cheap.
             const target = self.summary.start_ordinal -| self.ordinal;
             while (cursor.ordinal < target) _ = (try self.nextVideoWindow(cursor)) orelse break;
         } else try cursor.seekVideo(self.summary.start_ordinal -| self.ordinal);
@@ -1846,7 +1905,7 @@ pub const Runner = struct {
             const boundary = try config.boundary();
             break :masked !boundary.execute or boundary.skip_windows.len != 0;
         } else false;
-        // Turn placement needs the soundtrack analyzed up to each window
+        // Turn and shot placement need the source analyzed up to each window
         // before it is planned, so windows are not prepared ahead.
         if (self.request.execute and !selective and !turns and self.executor.embed_video_batch != null) return self.videoBatches(source, cursor);
         var slots = [_]VideoSlot{ .{}, .{} };
@@ -4382,4 +4441,77 @@ test "model aware media video model windows close at soundtrack speaker turns" {
     var no_audio = request;
     no_audio.needs_audio = false;
     try std.testing.expectError(error.InvalidChunkPolicy, Runner.init(a, no_audio, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
+}
+
+test "model aware media video windows close at shot boundaries" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        cuts: []const i64 = &.{},
+        coordinates: [16]planning.Coordinates = undefined,
+        count: usize = 0,
+        asked: usize = 0,
+        fn cut(raw: *anyopaque, encoded: []const u8, from: i64, before: i64) !?i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(encoded.len != 0);
+            self.asked += 1;
+            for (self.cuts) |value| if (value >= from and value < before) return value;
+            return null;
+        }
+        fn accept(raw: *anyopaque, item: Item) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.coordinates[self.count] = item.descriptor.coordinates;
+            self.count += 1;
+        }
+    };
+    const bytes = @embedFile("../testdata/video/codecs/hevc-aac.mp4");
+    const step = 200 * std.time.ns_per_ms;
+    var fake = Qualification{};
+    var executor = fake.executor();
+    executor.model.max_frames = 32;
+    executor.model.context_tokens = 1_000_000;
+    // Fixed placement first, for the source's playback end.
+    var fixed = Fixture{};
+    var plain = try Runner.init(a, .{ .input = .{ .binary = .{ .mime_type = "video/mp4", .data = bytes } }, .execute = false, .policy = .{ .window_ns = 60 * std.time.ns_per_s, .step_ns = step } }, executor, .{}, .{ .context = &fixed, .accept = Fixture.accept });
+    try std.testing.expect((try plain.run()).complete);
+    try std.testing.expectEqual(@as(usize, 1), fixed.count);
+    const end = fixed.coordinates[0].end_ns.?;
+    try std.testing.expect(end > 4 * step);
+
+    // A cut inside the minimum window (one picture step) is passed over;
+    // the one in the middle closes the first window.
+    const middle = @divFloor(end, 2);
+    var fixture = Fixture{ .cuts = &.{ 100 * std.time.ns_per_ms, middle } };
+    const request = Request{
+        .input = .{ .binary = .{ .mime_type = "video/mp4", .data = bytes } },
+        .execute = false,
+        .policy = .{ .window_ns = 60 * std.time.ns_per_s, .step_ns = step, .video_shot_cuts = true },
+        .shot_analysis = .{ .context = &fixture, .cut = Fixture.cut, .recipe_id = "shot-recipe1" },
+    };
+    var runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
+    try std.testing.expect((try runner.run()).complete);
+    try std.testing.expectEqual(@as(usize, 2), fixture.count);
+    try std.testing.expect(fixture.asked >= 2);
+    const first = fixture.coordinates[0];
+    try std.testing.expectEqual(@as(i64, 0), first.start_ns.?);
+    try std.testing.expectEqual(middle, first.end_ns.?);
+    try std.testing.expectEqual(@as(u32, @intCast(@divFloor(middle - 1, step) + 1)), first.picture_count.?);
+    // Shot placement names no speakers.
+    try std.testing.expect(first.speakers == null);
+    const second = fixture.coordinates[1];
+    try std.testing.expectEqual(middle, second.start_ns.?);
+    try std.testing.expectEqual(end, second.end_ns.?);
+
+    // The shot model participates in plan identity.
+    var other_recipe = request;
+    other_recipe.shot_analysis.?.recipe_id = "shot-recipe2";
+    var other = try Runner.init(a, other_recipe, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
+    try std.testing.expect(!std.mem.eql(u8, &runner.summary.identity.plan, &other.summary.identity.plan));
+
+    // Shot cuts need a shot analysis and a video source.
+    var no_analysis = request;
+    no_analysis.shot_analysis = null;
+    try std.testing.expectError(error.InvalidChunkPolicy, Runner.init(a, no_analysis, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
+    var audio_request = request;
+    audio_request.input = .{ .binary = .{ .mime_type = "audio/wav", .data = bytes } };
+    try std.testing.expectError(error.InvalidChunkPolicy, Runner.init(a, audio_request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
 }

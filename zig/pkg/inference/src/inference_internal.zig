@@ -38,6 +38,7 @@ pub const metal_runtime = if (build_options.enable_metal) @import("backends/meta
 pub const metal_native_provider = if (build_options.enable_metal) @import("backends/metal_native_provider.zig") else struct {};
 pub const metal_tensor = if (build_options.enable_metal) @import("backends/metal_tensor.zig") else struct {};
 pub const graph = @import("graph/root.zig");
+pub const native_transnetv2 = @import("native_transnetv2.zig");
 pub const io = @import("io/io.zig");
 pub const ops = @import("ops/ops.zig");
 pub const run = @import("run/root.zig");
@@ -58,6 +59,7 @@ pub const pipelines = struct {
     pub const generation = @import("pipelines/generation.zig");
     pub const image = @import("pipelines/image.zig");
     pub const media_chunking = @import("pipelines/media_chunking.zig");
+    pub const shot_boundaries = @import("pipelines/shot_boundaries.zig");
     pub const embedding_gemma2 = @import("pipelines/embedding_gemma2.zig");
     pub const embedding_gemma2_video = @import("pipelines/embedding_gemma2_video.zig");
     pub const audio = @import("pipelines/audio.zig");
@@ -215,6 +217,11 @@ test "model aware media module declarations" {
 
 test "model aware media audio projector declarations" {
     _ = @import("architectures/gemma4_projector.zig");
+}
+
+test "transnetv2 shot detection declarations" {
+    _ = pipelines.shot_boundaries;
+    _ = native_transnetv2;
 }
 
 test {

@@ -552,7 +552,7 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
         .chunker => chunkerFieldValueMatches(field, value),
         .chunker_text => if (std.mem.eql(u8, field, "separator")) isString(value) else isInteger(value),
         .chunker_audio => isInteger(value),
-        .chunker_policy => if (std.mem.eql(u8, field, "audio_speaker_turns")) isBool(value) else isInteger(value),
+        .chunker_policy => if (std.mem.eql(u8, field, "audio_speaker_turns") or std.mem.eql(u8, field, "video_shot_cuts")) isBool(value) else isInteger(value),
         .chunker_outputs => if (std.mem.eql(u8, field, "targets")) createdValueMatchesShape(.chunker_output_targets, value) else isNonEmptyString(value),
         .chunker_output_targets, .chunker_output_windows => false,
         .chunker_output_target => chunkOutputTargetFieldValueMatches(field, value),
@@ -831,7 +831,7 @@ pub fn isAllowedChunkEmbeddingField(field: []const u8) bool {
 }
 
 pub fn isAllowedMediaChunkPolicyField(field: []const u8) bool {
-    inline for (.{ "max_text_bytes", "target_tokens", "overlap_tokens", "window_ns", "overlap_ns", "step_ns", "video_hold", "max_frames", "tile_width", "tile_height", "tile_overlap", "audio_speaker_turns", "audio_pause_ns", "audio_pause_search_ns", "audio_silence_milli" }) |allowed|
+    inline for (.{ "max_text_bytes", "target_tokens", "overlap_tokens", "window_ns", "overlap_ns", "step_ns", "video_hold", "max_frames", "tile_width", "tile_height", "tile_overlap", "audio_speaker_turns", "video_shot_cuts", "audio_pause_ns", "audio_pause_search_ns", "audio_silence_milli" }) |allowed|
         if (std.mem.eql(u8, field, allowed)) return true;
     return false;
 }
