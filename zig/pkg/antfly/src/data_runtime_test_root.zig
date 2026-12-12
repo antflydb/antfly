@@ -512,6 +512,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .resolve_many => |lookup| std.json.Stringify.valueAlloc(alloc, try self.store.resolveSystemCatalogIdentitiesWithContext(scratch, group, lookup, context), .{}),
                 .query_definition => |name| std.json.Stringify.valueAlloc(alloc, try self.store.queryTableDefinition(scratch, group, name), .{}),
                 .policy_publication_status => |id| if (context.row_policy_install_authority) self.store.sqlPolicyPublicationStatusJson(alloc, group, id) else error.Forbidden,
+                .native_primary_point_route => |request| if (std.mem.eql(u8, request.table, "private")) alloc.dupe(u8, "null") else error.UnexpectedCatalogRequest,
                 else => error.UnexpectedCatalogRequest,
             };
         }

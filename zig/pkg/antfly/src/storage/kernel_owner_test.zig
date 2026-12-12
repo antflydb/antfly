@@ -1263,8 +1263,12 @@ test "opaque owner exports exact backup seals and reclaims pins without opening 
     defer alloc.free(root);
     const path = try std.fmt.allocPrint(alloc, "{s}/group-7105/table-db", .{root});
     defer alloc.free(path);
+    // The owner uses the caller allocator internally. ABI responses
+    // must still be releasable through the C buffer destructor.
+    const services = @import("kernel_runtime_services.zig");
+    var allocator_bridge = services.memory.Allocator.fromStd(&alloc);
     var context = client.Context{};
-    try context.ensure();
+    try context.ensureWithRuntime(.{ .allocator = &allocator_bridge });
     defer context.deinit();
     var owner = try client.Owner.open(.{
         .context = context.handle,

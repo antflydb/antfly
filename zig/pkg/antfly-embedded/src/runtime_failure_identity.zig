@@ -1692,7 +1692,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 94), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 95), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
@@ -1716,7 +1716,7 @@ test "storage owner lease admission retains its independent stable identity" {
 test "encrypted restore cancellation survives the metadata owner boundary" {
     const err = error.RestoreJobFenced;
     const value = statusFromError(err);
-    try std.testing.expectEqual(@as(u32, 1160), @backingInt(value));
+    try std.testing.expectEqual(@as(u32, 1166), @backingInt(value));
     try std.testing.expectError(err, statusToError(value));
 }
 

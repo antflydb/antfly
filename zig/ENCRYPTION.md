@@ -108,6 +108,17 @@ across the split. The online merge released the source range and returned
 the original documents from the remaining ranges.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
+Storage owners can use a caller-provided allocator for database work.
+Backup pin, export, reclamation, and source-publication responses use
+the C allocator that releases their buffers across the storage-owner
+boundary. The stripped linked tests exercised native and portable
+exports from a sealed backup with a caller-provided allocator, reclaimed
+its pin after closing the owner, and reopened a retained QuePaxa merge
+donor before releasing its cut. The stripped macOS arm64 CLI
+`e7d6a85f7ffa` passed the native Raft and QuePaxa and portable QuePaxa
+restore drills through coordinator loss and data-voter restart.
+[Backup owner test](pkg/antfly/src/storage/kernel_owner_test.zig) · [Mounted QuePaxa tests](pkg/antfly/src/data_runtime_test_root.zig)
+
 The stripped macOS arm64 CLI `5e5f0a1abf0f` passed the portable mixed
 restore with encrypted QuePaxa journals, catalog and data projections,
 snapshot transfer, and table primaries. The drill recovered both tables
