@@ -21,10 +21,11 @@ const std = @import("std");
 /// Entries whose only effect is the tensor they return. A pure node whose
 /// result is freed unread is not run. Anything not listed always runs.
 const pure = [_][]const u8{
-    "linear",           "linearNoBias",   "linearRelu", "linearGelu",   "linearQuickGelu", "linearSilu", "silu",
-    "conv1d",           "conv2d",         "add",        "relu",         "gelu",            "geluExact",  "geluNew",
-    "quickGelu",        "sigmoid",        "concat",     "concatRows2D", "sliceRows2D",     "reshape2D",  "zeroTensor",
-    "fromFloat32Shape", "fromInt32Shape", "layerNorm",  "rmsNorm",      "addLayerNorm",
+    "linear",       "linearNoBias", "linearRelu",       "linearGelu",     "linearQuickGelu", "linearSilu",
+    "conv1d",       "conv2d",       "add",              "relu",           "gelu",            "geluExact",
+    "geluNew",      "quickGelu",    "sigmoid",          "concat",         "concatRows2D",    "sliceRows2D",
+    "reshape2D",    "zeroTensor",   "fromFloat32Shape", "fromInt32Shape", "layerNorm",       "rmsNorm",
+    "addLayerNorm",
 };
 
 pub fn isPure(comptime name: []const u8) bool {
@@ -36,6 +37,14 @@ pub fn isPure(comptime name: []const u8) bool {
 /// tensors, depend on no pending work, and so never end a segment.
 pub fn isQuery(comptime name: []const u8) bool {
     for ([_][]const u8{"backendKind"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
+/// Entries that only copy a tensor's contents to the host. Reading a shared
+/// weight this way does not depend on pending work, because weights are
+/// immutable, so it does not end the segment.
+pub fn isReadback(comptime name: []const u8) bool {
+    for ([_][]const u8{"toFloat32"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
     return false;
 }
 

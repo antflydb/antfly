@@ -98,7 +98,37 @@ so frame calls in architecture code do nothing under a plan.
 The first forward under a key records when each activation is produced and
 released, with sizes from `tensorShape`. `memory.place` assigns arena offsets
 by best fit with coalescing. `Stats` reports `total_bytes`, `peak_live_bytes`
-and `arena_bytes`. The placement is not yet handed to a backend allocator.
+and `arena_bytes`.
+
+`plan/arena.zig` applies the same placement to host memory. `Arena` is an
+allocator that a host backend is built on. On the first guided forward under
+a key it records every allocation and free, places them, and from then on
+serves the n-th allocation of a forward from its planned offset in one
+buffer. An allocation whose size or alignment differs from the record, or
+whose slot overlaps a live block, goes to the parent allocator, so a wrong
+layout costs speed and never correctness. Allocations that outlive the
+forward are not planned. `Session.init` takes the arena; models pass one only
+for the native CPU backend.
+
+## Entry rules added for the converted encoders
+
+- An entry returning a struct of tensors (`addLayerNormSum`) is one lazy node
+  with extra outputs.
+- A recorded null from any optional eager entry is returned without flushing
+  when the forward is guided.
+- `toFloat32` on a weight handle reads the backend directly and does not end
+  the segment.
+- `adopt` gives caller-owned tensors a stable identity outside the forward's
+  numbering, so forwards that take adopted inputs stay guidable.
+
+## Log-mel on the backend
+
+`pipelines/log_mel_graph.zig` builds log-mel features from PCM with backend
+entries: framing, pre-emphasis, the window and the DFT are one strided
+`conv1d` whose kernels are the windowed cosine and sine rows; `multiply`
+squares; a pointwise `conv1d` applies the mel filters with the log guard as
+bias; then `primLog`, a transpose to `[frames, mels]` and optional per-feature
+normalization. Against the host front end the largest difference is 5e-5.
 
 ## Users
 
@@ -108,36 +138,51 @@ and `arena_bytes`. The placement is not yet handed to a backend allocator.
 | Model | Forwards | Switch |
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --no-plan` |
-| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=0` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=0`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN=0`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+
+The device front end defaults on for Metal, CUDA and WebGPU and off for the
+native CPU backend, where the host front end is faster. If the device front
+end fails, the forward falls back to host features with a warning. Parakeet
+plans are off when section profiling is on.
 
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
-270 KB arena.
+270 KB arena, and the arena serves all 1,509 allocations (19.0 MB) with no
+misses. Parakeet 0.6B on a 3 s clip: the arena serves 8,037 allocations
+(885 MB) from a 26.9 MB buffer with no misses. Its position and convolution
+caches fill during the first forwards of a key, so a key is guided from its
+third forward.
 
 ## Verification
 
-`zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`
-and `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR` set for the model tests. The tests
+`zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
+`ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR` and `ANTFLY_PARAKEET_MODEL_DIR` set
+for the model tests. The tests
 compare plan output with eager output bit for bit on the native CPU backend
 for both models, and cover dead-node removal, fusion (accepted, declined and
 vetoed), recorded optional outcomes, request structs, command frames, segment
 hooks, profiling, plan export and import, unsupported entries and arena
-placement. Command frames are tested against a test double, not a device.
+placement. From host features the planned Parakeet encoder is bit-identical
+to eager; from raw audio its hidden states differ by at most 4.9e-6 and the
+transcript is the same. Raw-audio diarization embeddings differ by at most
+1.4e-4 with no change in thresholded speaker activity. Command frames are
+tested against a test double, not a device.
 
 ## Not done
 
 - No run on Metal, CUDA or WebGPU. Frames on WebGPU and WASM are on by
   default for plan users but have only been exercised through the test double.
+  The device log-mel front ends default on for those backends and are
+  likewise untested there.
 - CUDA replay. CUDA has no command frames; a CUDA graph capture needs stable
-  device pointers across forwards, which requires the arena below.
-  `Options.executor` is the attachment point.
-- Arena placement is reported, not applied. `reserveGraphPlanSlots` reserves
-  buffers for the graph partition executors under their slot numbering and is
-  not an allocator for ordinary entries, so applying the arena needs a
-  placement-aware allocation entry in each backend.
-- Parakeet still calls the backend directly. Its encoder uses one
-  unsupported entry (`mergeRelativeAttentionF32`), opens Metal frames by hand
-  and keeps position and convolution caches across calls.
+  device pointers across forwards. `Options.executor` is the attachment
+  point.
+- The arena covers host memory only. Device buffers still come from each
+  backend's own pools.
+- Parakeet decoding (CTC and TDT) is eager, and unguided Parakeet forwards
+  still break segments at `addLayerNormSum`, `multiplyScalar`, `gluRows`,
+  `depthwiseCausalConv1d` and `relativeShiftAttention`.
 - Whisper and the other architectures are not converted, and the
   `cb.kind()` checks in the converted encoders remain.
 - Entries inside `VTable.regions` are not deferred.

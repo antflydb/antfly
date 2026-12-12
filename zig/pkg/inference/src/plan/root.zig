@@ -49,6 +49,8 @@ pub const Session = struct {
     eager: ops.ComputeBackend,
     forward: ops.ComputeBackend,
     views: std.AutoHashMapUnmanaged(ops.CT, ops.CT) = .empty,
+    /// A forward needed an entry plans cannot represent.
+    disabled: bool = false,
 
     /// `host_arena` is the arena `backend` allocates from, when it was
     /// built on one.
@@ -66,8 +68,13 @@ pub const Session = struct {
     /// `tensor` of the wrapped backend as the forward backend sees it. The
     /// caller keeps `tensor`; the session drops the wrap when the plan goes,
     /// so ask again for each forward instead of keeping the result.
+    /// The plan new forwards run through, if any.
+    pub fn active(self: *const Session) ?*PlanCompute {
+        return if (self.disabled) null else self.plan;
+    }
+
     pub fn view(self: *Session, tensor: ops.CT) !ops.CT {
-        const plan = self.plan orelse return tensor;
+        const plan = self.active() orelse return tensor;
         if (self.views.get(tensor)) |wrapped| return wrapped;
         const wrapped = try plan.adopt(tensor);
         errdefer self.forward.free(wrapped);
@@ -90,11 +97,11 @@ pub const Session = struct {
     /// Run `Forward.run(context, backend)` as the forward named `plan_key`.
     /// `Forward.discard(context, result)` drops a result whose plan failed
     /// to finish. A dropped plan is rerun once; a forward that needs an
-    /// entry plans cannot represent turns the plan off for good and runs
-    /// on the wrapped backend.
+    /// entry plans cannot represent turns the plan off for later forwards
+    /// and runs on the wrapped backend.
     pub fn run(self: *Session, plan_key: u64, comptime Forward: type, context: anytype) !@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
         var attempt: usize = 0;
-        while (self.plan) |plan| : (attempt += 1) {
+        while (self.active()) |plan| : (attempt += 1) {
             plan.begin(plan_key);
             const failure: anyerror = blk: {
                 const result = Forward.run(context, &self.forward) catch |err| break :blk err;
@@ -107,7 +114,9 @@ pub const Session = struct {
             plan.abandon();
             switch (failure) {
                 error.PlanDiverged => if (attempt != 0) return failure,
-                error.PlanUnsupportedOp => self.deinit(),
+                // Tensors a model cached through the plan stay valid until
+                // `deinit`; only new forwards leave it.
+                error.PlanUnsupportedOp => self.disabled = true,
                 else => return failure,
             }
         }

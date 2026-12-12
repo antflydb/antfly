@@ -28,6 +28,8 @@ const platform = @import("antfly_platform");
 const c_file = @import("util/c_file.zig");
 const parakeet = @import("models/parakeet.zig");
 const parakeet_arch = @import("architectures/parakeet.zig");
+const plan_mod = @import("plan/root.zig");
+const log_mel_graph = @import("pipelines/log_mel_graph.zig");
 const features_mod = @import("pipelines/parakeet_features.zig");
 const audio = @import("pipelines/audio.zig");
 const native = @import("ops/native_compute.zig");
@@ -210,6 +212,18 @@ pub const Model = struct {
     positions: parakeet_arch.PositionCache,
     convolutions: parakeet_arch.ConvolutionCache = .{},
     profile_sections: bool,
+    /// Plan execution for the encoder (`plan/compute.zig`). Decoding makes
+    /// a host decision per token and stays outside it.
+    session: plan_mod.Session,
+    /// What the backend allocates from: `arena`, or `allocator`.
+    backend_allocator: std.mem.Allocator,
+    arena: ?*plan_mod.Arena = null,
+    /// The caches of planned forwards hold tensors of the plan backend.
+    planned_positions: parakeet_arch.PositionCache,
+    planned_convolutions: parakeet_arch.ConvolutionCache = .{},
+    /// The log-mel front end as backend operators, when the encoder plan
+    /// starts from PCM on the device (`deviceFrontend`).
+    frontend: ?log_mel_graph.Frontend = null,
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
@@ -253,12 +267,17 @@ pub const Model = struct {
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
         const host_tdt = backend == .metal and config.head == .tdt;
+        // Host tensors of a planned forward live in one planned arena.
+        const planned = planEnabled() and !profile_sections;
+        const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
+        errdefer if (arena) |active| active.destroy();
+        const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
-            .native => try openNative(allocator, io, tensor_store, &source, names, .all),
+            .native => try openNative(backend_allocator, io, tensor_store, &source, names, .all),
             .metal => try openMetal(allocator, io, &source, names, host_tdt),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
-        errdefer opened.owner.deinit(allocator, opened.compute);
+        errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
         errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
         var model: Model = .{
@@ -276,7 +295,17 @@ pub const Model = struct {
             },
             .convolutions = .{ .owner_allocator = allocator },
             .profile_sections = profile_sections,
+            .session = plan_mod.Session.init(allocator, opened.compute, planned, arena),
+            .backend_allocator = backend_allocator,
+            .arena = arena,
+            .planned_positions = .{ .allocator = allocator, .max_bytes = backend.positionCacheLimit() },
+            .planned_convolutions = .{ .owner_allocator = allocator },
         };
+        errdefer model.session.deinit();
+        if (model.session.plan != null and deviceFrontend(opened.compute.kind())) {
+            model.frontend = try log_mel_graph.Frontend.init(&model.compute, allocator, featureConfig(config));
+        }
+        errdefer if (model.frontend) |*frontend| frontend.deinit(&model.compute);
         errdefer model.convolutions.deinit(&model.compute, allocator);
         errdefer model.positions.deinit(&model.compute);
         const warmup = model.warmUp(control);
@@ -407,11 +436,121 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        if (self.session.plan != null) {
+            self.planned_convolutions.deinit(&self.session.forward, self.allocator);
+            self.planned_positions.deinit(&self.session.forward);
+        }
+        self.session.deinit();
+        if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit(&self.compute);
         if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
-        self.backend_owner.deinit(self.allocator, self.compute);
+        self.backend_owner.deinit(self.backend_allocator, self.compute);
+        if (self.arena) |arena| arena.destroy();
         self.vocab.deinit();
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN=0` runs the encoder on the backend directly.
+    fn planEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
+        return !std.mem.eql(u8, value, "0");
+    }
+
+    /// Whether the encoder plan starts from PCM on the backend. Device
+    /// backends do; a host backend keeps its FFT, which is cheaper than the
+    /// front end's matrix DFT. `ANTFLY_PARAKEET_DEVICE_FRONTEND` (`0` or
+    /// `1`) overrides.
+    fn deviceFrontend(kind: ops.BackendKind) bool {
+        if (platform.env.getenv("ANTFLY_PARAKEET_DEVICE_FRONTEND")) |value| return !std.mem.eql(u8, value, "0");
+        return switch (kind) {
+            .metal, .cuda, .webgpu => true,
+            else => false,
+        };
+    }
+
+    fn featureConfig(config: parakeet.Config) features_mod.LogMelConfig {
+        return .{
+            .sampling_rate = config.sampling_rate,
+            .n_fft = config.n_fft,
+            .win_length = config.win_length,
+            .hop_length = config.hop_length,
+            .num_mel_bins = config.num_mel_bins,
+            .preemphasis = config.preemphasis,
+        };
+    }
+
+    const Encode = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        /// PCM when `pcm`, else time-major log-mel features.
+        input: []const f32,
+        frames: usize,
+        pcm: bool,
+        control: ?parakeet_arch.ExecutionControl,
+
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            const model = f.model;
+            const planned = model.session.active() != null and cb.ptr == model.session.forward.ptr;
+            const positions = if (planned) &model.planned_positions else &model.positions;
+            const convolutions = if (planned) &model.planned_convolutions else &model.convolutions;
+            if (!f.pcm) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.input }, f.frames, positions, convolutions, f.control);
+            // The front end's constants live on the wrapped backend.
+            var local = model.frontend.?;
+            if (planned) {
+                local.dft = try model.session.view(local.dft);
+                local.dft_bias = try model.session.view(local.dft_bias);
+                local.mel = try model.session.view(local.mel);
+                local.guard = try model.session.view(local.guard);
+            }
+            const features = try local.features(cb, f.allocator, f.input);
+            defer cb.free(features);
+            return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .tensor = features }, f.frames, positions, convolutions, f.control);
+        }
+
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
+
+    pub const Encoded = struct {
+        /// `[frames, hidden]` on the host.
+        hidden: []f32,
+        frames: usize,
+        features_ns: u64 = 0,
+        encoder_ns: u64 = 0,
+    };
+
+    /// Encoder hidden states of one chunk of mono PCM, as one planned
+    /// forward: from PCM when the model has a device front end, else from
+    /// host features. Caller frees `hidden`.
+    pub fn encodePcm(self: *Model, allocator: std.mem.Allocator, piece: []const f32, control: ?parakeet_arch.ExecutionControl) !Encoded {
+        if (self.frontend) |*frontend| {
+            const frames = frontend.frames(piece.len);
+            const start = platform.time.monotonicNs();
+            if (self.session.run(plan_mod.key("parakeet-pcm", &.{piece.len}), Encode, Encode{ .model = self, .allocator = allocator, .input = piece, .frames = frames, .pcm = true, .control = control })) |hidden| {
+                return .{ .hidden = hidden, .frames = self.config.encoderFrames(frames), .encoder_ns = platform.time.monotonicNs() -| start };
+            } else |err| switch (err) {
+                error.OutOfMemory, error.AudioTooShort, error.InvalidAudioSamples, error.InferenceCancelled, error.InferenceDeadlineExceeded => return err,
+                else => {
+                    // The backend lacks an operator the front end needs:
+                    // keep to the host front end from here on.
+                    std.log.warn("parakeet device front end failed ({s}); using the host front end", .{@errorName(err)});
+                    frontend.deinit(&self.compute);
+                    self.frontend = null;
+                },
+            }
+        }
+        const feature_start = platform.time.monotonicNs();
+        var features = try features_mod.computeWithControl(allocator, self.config, piece, control);
+        defer features.deinit(allocator);
+        const encoder_start = platform.time.monotonicNs();
+        const hidden = try self.session.run(plan_mod.key("parakeet-encoder", &.{features.frames}), Encode, Encode{ .model = self, .allocator = allocator, .input = features.data, .frames = features.frames, .pcm = false, .control = control });
+        return .{
+            .hidden = hidden,
+            .frames = self.config.encoderFrames(features.frames),
+            .features_ns = encoder_start -| feature_start,
+            .encoder_ns = platform.time.monotonicNs() -| encoder_start,
+        };
     }
 
     pub const Result = struct {
@@ -444,17 +583,28 @@ pub const Model = struct {
             if (options.control) |active| try active.check();
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < features_mod.minChunkSamples(self.config)) continue;
-            const feature_start = platform.time.monotonicNs();
-            var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
-            defer features.deinit(allocator);
-            timing.features_ns += platform.time.monotonicNs() -| feature_start;
-            const positions = &self.positions;
             const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
-            var transcript = try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb, .{
+            const piece_options: parakeet_arch.TranscribeOptions = .{
                 .control = options.control,
                 .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
                 .dictionary_sequences = options.dictionary_sequences,
-            });
+            };
+            var transcript: parakeet_arch.Transcript = if (self.session.active() != null) planned: {
+                // The encoder is one planned forward; decoding runs on the
+                // backend itself (or the host decoder) from its result.
+                const encoded = try self.encodePcm(allocator, piece, options.control);
+                defer allocator.free(encoded.hidden);
+                timing.features_ns += encoded.features_ns;
+                var piece_timing = parakeet_arch.Timing{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames };
+                const tokens = try parakeet_arch.decodeHidden(decoder_cb orelse cb, allocator, self.config, encoded.hidden, encoded.frames, &piece_timing, piece_options);
+                break :planned .{ .tokens = tokens, .timing = piece_timing };
+            } else eager: {
+                const feature_start = platform.time.monotonicNs();
+                var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
+                defer features.deinit(allocator);
+                timing.features_ns += platform.time.monotonicNs() -| feature_start;
+                break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, decoder_cb, piece_options);
+            };
             defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
             timing.decode_ns += transcript.timing.decode_ns;
@@ -848,4 +998,70 @@ test "parakeet export preserves its source and publishes complete output" {
     defer file.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), file.tensors.len);
     try std.testing.expectEqualStrings("ctc_head.bias", file.tensors[0].name);
+}
+
+test "parakeet plan encoder matches eager transcription" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    var model = try Model.load(a, null, model_dir, weights, .native, false);
+    defer model.deinit();
+    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+    // The native backend keeps its host front end unless asked.
+    try std.testing.expect(model.frontend == null);
+
+    const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
+    defer a.free(bytes);
+    var decoded = try audio.decode(a, bytes, .{});
+    defer decoded.deinit();
+    const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+    defer a.free(pcm);
+
+    // Eager reference.
+    model.session.disabled = true;
+    var eager = try model.transcribePcmWithOptions(a, pcm, 30, .{});
+    defer eager.deinit(a);
+    var features = try features_mod.compute(a, model.config, pcm);
+    defer features.deinit(a);
+    const eager_hidden = try parakeet_arch.encodeHidden(&model.compute, a, model.config, .{ .host = features.data }, features.frames, &model.positions, &model.convolutions, null);
+    defer a.free(eager_hidden);
+    model.session.disabled = false;
+    try std.testing.expect(eager.text.len > 0);
+
+    // Planned, from host features: the same operators in the same order.
+    for (0..4) |_| {
+        const encoded = try model.encodePcm(a, pcm, null);
+        defer a.free(encoded.hidden);
+        try std.testing.expectEqualSlices(f32, eager_hidden, encoded.hidden);
+    }
+    try std.testing.expect(model.session.active() != null);
+    try std.testing.expect(plan.stats.guided_forwards >= 2);
+    var planned = try model.transcribePcmWithOptions(a, pcm, 30, .{});
+    defer planned.deinit(a);
+    try std.testing.expectEqualStrings(eager.text, planned.text);
+    const host_stats = plan.stats;
+    const arena = model.arena.?.stats;
+    std.debug.print("parakeet plan (host features): {d} forwards, {d} guided, {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees\n", .{ host_stats.forwards, host_stats.guided_forwards, host_stats.segments, host_stats.nodes, host_stats.eager_calls, host_stats.fused_nodes, host_stats.early_frees });
+    std.debug.print("parakeet arena: {d} hits ({d} B), {d} misses, buffer {d} B\n", .{ arena.hits, arena.hit_bytes, arena.misses, arena.buffer_bytes });
+    try std.testing.expect(arena.hits > arena.misses);
+    const breaks = try plan.segmentBreaks(a);
+    defer a.free(breaks);
+    for (breaks) |entry| std.debug.print("parakeet segment break: {s} x{d}\n", .{ @tagName(entry.op), entry.calls });
+
+    // Planned, from PCM: log-mel runs on the backend inside the plan.
+    model.frontend = try log_mel_graph.Frontend.init(&model.compute, a, Model.featureConfig(model.config));
+    var worst: f32 = 0;
+    {
+        const encoded = try model.encodePcm(a, pcm, null);
+        defer a.free(encoded.hidden);
+        try std.testing.expect(model.frontend != null);
+        try std.testing.expectEqual(eager_hidden.len, encoded.hidden.len);
+        for (eager_hidden, encoded.hidden) |expected, actual| worst = @max(worst, @abs(expected - actual));
+    }
+    var from_pcm = try model.transcribePcmWithOptions(a, pcm, 30, .{});
+    defer from_pcm.deinit(a);
+    std.debug.print("parakeet plan (raw audio): hidden max |diff| {d}; text \"{s}\"\n", .{ worst, from_pcm.text });
+    try std.testing.expectEqualStrings(eager.text, from_pcm.text);
+    try std.testing.expect(model.session.active() != null);
 }

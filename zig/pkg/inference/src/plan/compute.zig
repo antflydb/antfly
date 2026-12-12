@@ -85,6 +85,8 @@ const Node = struct {
     args: *anyopaque,
     inputs: []*Handle,
     out: *Handle,
+    /// Further results of an entry that returns a struct of tensors.
+    extra: []*Handle = &.{},
     exec: *const fn (*PlanCompute, *Node) anyerror!void,
     /// Runs this node and `consumer` as one fused entry; false to decline.
     fuse: ?*const fn (*PlanCompute, *Node, *Node) anyerror!bool = null,
@@ -223,6 +225,7 @@ pub const PlanCompute = struct {
     guide_ok: bool = false,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
 
+    eager_by_op: [op_count]u64 = @splat(0),
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
 
@@ -377,6 +380,10 @@ pub const PlanCompute = struct {
                 i -= 1;
                 const node = nodes[i];
                 if (!node.pure or !node.out.freed or node.out.pending_uses != 0) continue;
+                const extras_unread = for (node.extra) |other| {
+                    if (!other.freed or other.pending_uses != 0) break false;
+                } else true;
+                if (!extras_unread) continue;
                 node.dead = true;
                 self.stats.dead_nodes += 1;
                 for (node.inputs) |input| input.pending_uses -= 1;
@@ -402,6 +409,7 @@ pub const PlanCompute = struct {
             if (node.dead) {
                 self.releaseInputs(node, false);
                 self.destroyHandle(node.out);
+                for (node.extra) |other| self.destroyHandle(other);
                 continue;
             }
             if (node.done) {
@@ -427,9 +435,8 @@ pub const PlanCompute = struct {
             };
             _ = self.scratch.reset(.retain_capacity);
             if (!fused) {
-                node.out.pending = false;
-                if (self.guide == null) self.lifetimes.produced(self.allocator, node.out.id, self.measure(node.out.inner.?)) catch {};
-                if (node.out.freed and node.out.pending_uses == 0) self.release(node.out, index + 1 < nodes.len);
+                self.produced(node.out, index + 1 < nodes.len);
+                for (node.extra) |other| self.produced(other, index + 1 < nodes.len);
             }
             self.releaseInputs(node, index + 1 < nodes.len);
         }
@@ -460,6 +467,23 @@ pub const PlanCompute = struct {
             self.profile_ns[at] += monotonicNs() -| start;
         }
         return node.exec(self, node);
+    }
+
+    /// The entries that ended segments, most frequent first: where a
+    /// forward asks the host for something. `ns` is zero. The caller frees
+    /// the slice.
+    pub fn segmentBreaks(self: *const PlanCompute, allocator: std.mem.Allocator) ![]OpProfile {
+        var out: std.ArrayList(OpProfile) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.eager_by_op, 0..) |calls, at| {
+            if (calls != 0) try out.append(allocator, .{ .op = @fromBackingInt(@intCast(at)), .calls = calls, .ns = 0 });
+        }
+        std.mem.sort(OpProfile, out.items, {}, struct {
+            fn more(_: void, a: OpProfile, b: OpProfile) bool {
+                return a.calls > b.calls;
+            }
+        }.more);
+        return out.toOwnedSlice(allocator);
     }
 
     /// Per-entry totals, slowest first. The caller frees the slice.
@@ -521,13 +545,21 @@ pub const PlanCompute = struct {
 
     // ----- internals -----
 
+    /// A node's result exists now.
+    fn produced(self: *PlanCompute, handle: *Handle, early: bool) void {
+        handle.pending = false;
+        if (self.guide == null) self.lifetimes.produced(self.allocator, handle.id, self.measure(handle.inner.?)) catch {};
+        if (handle.freed and handle.pending_uses == 0) self.release(handle, early);
+    }
+
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
         const node = nodes[index];
-        if (!node.out.freed or node.out.pending_uses != 1) return false;
+        if (node.extra.len != 0 or !node.out.freed or node.out.pending_uses != 1) return false;
         const consumer = for (nodes[index + 1 ..]) |candidate| {
             if (candidate.dead or candidate.done) continue;
             if (std.mem.indexOfScalar(*Handle, candidate.inputs, node.out) != null) break candidate;
         } else return false;
+        if (consumer.extra.len != 0) return false;
         if (self.options.executor.allow_fusion) |allow| {
             if (!allow(self.options.executor.ctx, node.op, consumer.op)) return false;
         }
@@ -572,6 +604,10 @@ pub const PlanCompute = struct {
         }
         node.out.pending = false;
         if (node.out.freed) self.destroyHandle(node.out);
+        for (node.extra) |other| {
+            other.pending = false;
+            if (other.freed) self.destroyHandle(other);
+        }
     }
 
     fn newHandle(self: *PlanCompute) !*Handle {
@@ -869,6 +905,23 @@ fn resultSupported(comptime T: type) bool {
     };
 }
 
+/// A struct whose fields are all tensors: several results of one entry.
+fn isTensorStruct(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    const fields = @typeInfo(T).@"struct".field_types;
+    if (fields.len == 0) return false;
+    for (fields) |field_type| if (field_type != CT) return false;
+    return true;
+}
+
+/// The value an entry yields when it does not decline: `R` without its
+/// error set and optional.
+fn Results(comptime R: type) type {
+    if (@typeInfo(R) != .error_union) return void;
+    const payload = Payload(R);
+    return if (@typeInfo(payload) == .optional) @typeInfo(payload).optional.child else payload;
+}
+
 const Class = enum { lazy, eager, free, weight, query, unsupported };
 
 fn classify(comptime op: Op) Class {
@@ -888,7 +941,7 @@ fn classify(comptime op: Op) Class {
     };
     const R = info.return_type.?;
     if (!resultSupported(Payload(R))) return .unsupported;
-    if (deferrable and (R == anyerror!CT or R == anyerror!?CT) and !traits.borrowsOperands(name)) return .lazy;
+    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
     return .eager;
 }
 
@@ -1060,7 +1113,11 @@ fn Wrapper(comptime op: Op) type {
 
         /// Run now: finish the pending segment first.
         fn eager(self: *PlanCompute, args: *const Args, sig: ?u64) R {
-            self.flush() catch |err| {
+            const settled = if (comptime traits.isReadback(name) and P(1) == CT) blk: {
+                const handle = PlanCompute.handleOf(args[1]) catch break :blk false;
+                break :blk handle.persistent;
+            } else false;
+            if (!settled) self.flush() catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
                 return zero();
@@ -1072,6 +1129,7 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             };
             self.stats.eager_calls += 1;
+            if (!settled) self.eager_by_op[@backingInt(op)] += 1;
             const raw = @call(.auto, innerFn(self), call_args);
             const value = if (fallible) try raw else raw;
             const wrapped = wrapResult(self, Payload(R), value) catch |err| {
@@ -1080,7 +1138,7 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             };
             if (sig) |s| {
-                const null_result = if (comptime Payload(R) == ?CT) wrapped == null else false;
+                const null_result = if (comptime @typeInfo(Payload(R)) == .optional) wrapped == null else false;
                 self.trace.append(self.allocator, .{ .sig = s, .null_result = null_result }) catch |err| {
                     if (fallible) return err;
                     self.deferred_error = err;
@@ -1093,7 +1151,15 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            node.out.inner = if (comptime Payload(R) == ?CT) result orelse return error.PlanDiverged else result;
+            const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse return error.PlanDiverged else result;
+            if (comptime @TypeOf(value) == CT) {
+                node.out.inner = value;
+                return;
+            }
+            inline for (comptime @typeInfo(@TypeOf(value)).@"struct".field_names, 0..) |field_name, i| {
+                const handle = if (i == 0) node.out else node.extra[i - 1];
+                handle.inner = @field(value, field_name);
+            }
         }
 
         /// Run this node and its only consumer as one fused entry. The
@@ -1163,7 +1229,7 @@ fn Wrapper(comptime op: Op) type {
                 return err;
             }
             const sig = try signature(self, args);
-            const nullable = comptime R == anyerror!?CT;
+            const nullable = comptime @typeInfo(Payload(R)) == .optional;
             const recorded = self.guard(sig);
             if (nullable) {
                 const null_result = recorded orelse return eager(self, args, sig);
@@ -1184,11 +1250,28 @@ fn Wrapper(comptime op: Op) type {
             out.pending = true;
             const node = try arena.create(Node);
             node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name) };
+            const Value = Results(R);
+            var value: Value = undefined;
+            if (comptime Value == CT) {
+                value = @ptrCast(out);
+            } else {
+                const names = comptime @typeInfo(Value).@"struct".field_names;
+                const extra = try arena.alloc(*Handle, names.len - 1);
+                var made: usize = 0;
+                errdefer for (extra[0..made]) |other| self.destroyHandle(other);
+                for (extra) |*slot| {
+                    slot.* = try self.newHandle();
+                    slot.*.pending = true;
+                    made += 1;
+                }
+                node.extra = extra;
+                inline for (names, 0..) |field_name, i| @field(value, field_name) = @ptrCast(if (i == 0) out else extra[i - 1]);
+            }
             try self.nodes.append(self.allocator, node);
             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
-            return @ptrCast(out);
+            return value;
         }
 
         fn call(args: Args) R {
@@ -1216,7 +1299,17 @@ fn Wrapper(comptime op: Op) type {
                         self.deferred_error = err;
                         return zero();
                     };
-                    _ = self.guard(sig);
+                    const recorded = self.guard(sig);
+                    // An optional entry that declined when this forward was
+                    // recorded declines again without ending the segment.
+                    // Its caller takes the same fallback either way.
+                    if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
+                        if (recorded orelse false) {
+                            self.stats.predicted_null += 1;
+                            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
+                            return null;
+                        }
+                    }
                     return eager(self, &args, sig);
                 },
             }

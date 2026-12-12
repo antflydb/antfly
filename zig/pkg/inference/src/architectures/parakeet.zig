@@ -31,7 +31,7 @@
 //! `parakeet-export` keep those names.
 
 const std = @import("std");
-const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+pub const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 
 pub const TranscribeOptions = struct {
     control: ?ExecutionControl = null,
@@ -1571,6 +1571,35 @@ pub const Transcript = struct {
 };
 
 /// Encoder plus head decode over precomputed features.
+/// The encoder alone, from features on the host or on the backend, to host
+/// hidden states `[config.encoderFrames(frames), hidden]`. This is the part
+/// of a transcription that makes no host decision, so it is what a plan
+/// (`plan/compute.zig`) covers. Caller frees.
+pub fn encodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: FeatureSource, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) ![]f32 {
+    var clock = Clock.init(cb, null);
+    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    const encoded = try encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, true, position_cache, convolution_cache, control);
+    defer cb.free(encoded);
+    return cb.toFloat32(encoded, allocator);
+}
+
+/// Greedy decoding of host hidden states `[t, hidden]` from `encodeHidden`
+/// on `cb`, which may be a different backend than the encoder's.
+pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: []const f32, t: usize, timing: *Timing, options: TranscribeOptions) ![]Token {
+    const platform = @import("antfly_platform");
+    if (hidden.len != t * config.hidden_size) return error.InvalidInputShape;
+    const start = platform.time.monotonicNs();
+    const encoded = try cb.fromFloat32Shape(hidden, &shapeI32(.{ t, config.hidden_size }));
+    defer cb.free(encoded);
+    const tokens = switch (config.head) {
+        .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
+        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, timing, options),
+    };
+    timing.decode_ns += platform.time.monotonicNs() -| start;
+    if (config.head == .ctc) timing.decode_steps += t;
+    return tokens;
+}
+
 pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, host_decoder: ?*const ComputeBackend) !Transcript {
     return transcribeFeaturesWithOptions(cb, allocator, config, features, frames, position_cache, convolution_cache, profile_sections, host_decoder, .{});
 }
