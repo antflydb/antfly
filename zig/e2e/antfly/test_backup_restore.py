@@ -1992,6 +1992,21 @@ class ThreeByThreeBackupCluster:
             processes=[(f"restarted node {index}", procs[index])],
         ), self.debug_logs()
 
+    def restart_cold_majority(self, *, metadata: bool, voters=(1, 2)) -> None:
+        """Crash one role and reopen only the selected quorum on its original disks."""
+        processes = self.metadata_procs if metadata else self.data_procs
+        for process in processes:
+            process.kill()
+        for process in processes:
+            process.wait(timeout=10)
+        with ThreadPoolExecutor(max_workers=len(voters)) as pool:
+            restarts = [
+                pool.submit(self.restart_crashed_node, metadata=metadata, index=index)
+                for index in voters
+            ]
+            for restart in restarts:
+                restart.result()
+
     def debug_logs(self) -> str:
         try:
             statuses = _metadata_status_observations(

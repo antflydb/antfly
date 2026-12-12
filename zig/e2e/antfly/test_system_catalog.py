@@ -96,21 +96,6 @@ def _execute_distributed_sql(cluster, session, origin, statement):
     return result
 
 
-def _restart_cold_majority(cluster, *, metadata, voters=(1, 2)):
-    processes = cluster.metadata_procs if metadata else cluster.data_procs
-    for process in processes:
-        process.kill()
-    for process in processes:
-        process.wait(timeout=10)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        restarts = [
-            pool.submit(cluster.restart_crashed_node, metadata=metadata, index=index)
-            for index in voters
-        ]
-        for restart in restarts:
-            restart.result()
-
-
 @both_replication_backends
 def test_distributed_catalog_renames_preserve_table_identity(
     three_by_three_backup_cluster,
@@ -312,7 +297,7 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
 
         original = observe(writer)
         assert original[0][0] != original[1][0]
-        _restart_cold_majority(cluster, metadata=True)
+        cluster.restart_cold_majority(metadata=True)
         for origin in cluster.data_api_urls[1:]:
             assert observe(origin) == original
             for token, receipt in receipts.items():
@@ -406,7 +391,7 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
         )
         assert_granted()
 
-        _restart_cold_majority(cluster, metadata=True)
+        cluster.restart_cold_majority(metadata=True)
         assert_granted()
         for token, receipt in receipts.items():
             assert (
@@ -421,7 +406,7 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
 
         token, revocation = submit(f"REVOKE acl_select FROM {username}")
         assert_denied()
-        _restart_cold_majority(cluster, metadata=True)
+        cluster.restart_cold_majority(metadata=True)
         assert_denied()
         assert (
             _committed_sql_catalog_receipt(cluster, admin, origin, token) == revocation
@@ -544,8 +529,8 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
         sql(writer, "UPDATE sql_index_rows SET title='amber journal' WHERE id=1")
         expect_text(reader, "journal", "amber journal")
 
-        _restart_cold_majority(cluster, metadata=True)
-        _restart_cold_majority(cluster, metadata=False)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
         for token, receipt in receipts.items():
             assert (
                 _committed_sql_catalog_receipt(cluster, session, reader, token)
@@ -702,7 +687,7 @@ def test_distributed_sql_extension_package_lifecycle(
         assert_marker(reader, "101")
 
         sql_extension_store()
-        _restart_cold_majority(cluster, metadata=True)
+        cluster.restart_cold_majority(metadata=True)
         wait_for_package_sync(2)
         assert_marker(reader, "101")
         assert (
@@ -713,7 +698,7 @@ def test_distributed_sql_extension_package_lifecycle(
         assert_marker(observer, "202")
 
         previous = package_sync_count(2)
-        _restart_cold_majority(cluster, metadata=True)
+        cluster.restart_cold_majority(metadata=True)
         wait_for_package_sync(2, previous)
         assert (
             _committed_sql_catalog_receipt(cluster, session, observer, updated)
@@ -874,8 +859,8 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
         expected = [["1", "original", None], ["2", "new", "added"]]
         expect_rows(reader, expected)
 
-        _restart_cold_majority(cluster, metadata=True)
-        _restart_cold_majority(cluster, metadata=False)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
         assert column_state((1, 2)) == postdrop
         response = session.get(observer + table_path, timeout=10)
         response.raise_for_status()
@@ -1131,7 +1116,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
         unavailable = fetch(owner_index, placement, token, donor_status, bound)
         assert unavailable.status_code in (503, 504), unavailable.text
 
-        _restart_cold_majority(cluster, metadata=False, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
         replacement, new_placement, new_token, recovered = observe(survivors)
         assert int.from_bytes(new_token[64:72], "big") > int.from_bytes(
             token[64:72], "big"
@@ -1279,8 +1264,8 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
             cluster, session, writer, drop_token
         )
 
-        _restart_cold_majority(cluster, metadata=True)
-        _restart_cold_majority(cluster, metadata=False)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
         job_succeeded(rename_job)
         assert (
             _committed_sql_catalog_receipt(cluster, session, observer, drop_token)
