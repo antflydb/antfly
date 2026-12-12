@@ -3428,22 +3428,32 @@ For new source checkpoints the optional writer collects byte matches
 from the float32 output page before flushing it, including during
 base rewrites, resharding and WAL delta merges. It retains up to 256
 initial distinct samples and allows eight more per match, capped at
-65,536 samples per builder and 96 MiB of retained sample payloads
-across all builders in the process. The budget excludes hash buckets,
-allocator overhead and up to 131,072 sparse hits per builder.
-It releases sample bytes before validating staged files. The existing
-durability and validation passes remain in place. Only sparse hit
-coordinates survive for building the optional image after publication.
-The writer emits ordinary AFVMETA1 when fewer than one in 64 live
-rows matched, or when sampling fails. Existing files can still be
-retrofitted by the explicit offline experiment.
+65,536 samples and 131,072 matches per builder. The process-wide 96 MiB
+scratch cap includes sample copies, hash buckets, sparse hit lists and
+overlapping allocations during growth. Each allocation is rounded up
+to 64 bytes plus 64 bytes of overhead. This is an admission estimate,
+not a limit on process RSS. Sampling leaves 8 MiB for list growth.
+The collector stops hashing if fewer than 32 matches occur in the first
+2,048 live vectors. A generation qualifies only if at least one in 64
+rows matched and the matched payload bytes cover twice the estimated
+extra directory size. This estimates potential reuse before query traffic.
 
-The 192 MiB per-catalog limit is supplemented by a 384 MiB aggregate
-limit on admitted image mappings. Retained clones share the reservation
-until their last release. New opens fall back to native validation at
-the limit. This accounts for mapped image sizes, excluding checkpoint
-scratch and kernel page cache. Native payloads remain authoritative
-and unchanged on disk. Both flags remain opt-in.
+The writer releases samples before validating staged files. It attaches
+a private, immutable row directory to the validated blocks before taking
+the publication fence. New readers can use sharing immediately. The
+optional disk image is written after publication. The 192 MiB catalog
+and 384 MiB process limits charge live directory payloads and reopened
+image mappings until their last reference is released. When a reservation
+fails, native blocks remain authoritative. Restored snapshots also work
+without images. Explicitly set both `ANTFLY_EXPERIMENT_VECTOR_METADATA=1`
+and `ANTFLY_EXPERIMENT_SOURCE_SHARING=1` to experiment. Setting the second
+to zero disables redirects while retaining compact metadata.
+
+With `ANTFLY_BENCH_METRICS=1`, `antfly_bench_source_sharing` reports
+observed rows, matches, matched bytes, attached directory bytes, charged
+scratch peak, pressure, early stop, sampling failure, directory binding
+time and sidecar construction time. The timings exclude hashing during
+encoding. Compare total checkpoint duration and ingestion separately.
 
 The initial 8 MiB prototype was used for the incremental timings below.
 Build `install-source-vector-checkpoint-bench` on Linux and select
@@ -3527,3 +3537,38 @@ The eight lower-device reads totaled 32 KiB. Device counters are
 system-wide. These trials show no bulk reread of the native generation.
 Timing variation exceeds the difference between arms. This fixture
 uses a single builder without concurrent serving or memory pressure.
+
+### Synthetic HTTP comparison of live payload sharing
+
+Run in an isolated Linux VM with a disposable local output path on a
+block device. The server binds to loopback with authentication disabled.
+This tests filtered cohort membership. The separate two-key retained
+replay is still required for tenant authorization. The script writes
+synthetic vectors through the public API and never retrofits metadata.
+
+```sh
+python3 scripts/bench/passage_sharing.py --binary "$candidate" \
+  --legacy "$v1_reader" --cold --distribution duplicate --output "$trial"
+```
+
+Use a fresh output directory for each of `unique`, `mixed` and `duplicate`.
+Repeat with the same cgroup memory limits across all arms and record
+`memory.events` to distinguish actual reclaim from an unused limit.
+The harness runs control, enabled, enabled, control. It records every
+acknowledgment, during-build reads, replacement convergence, restart
+probes and post-restart document/vector checks. The comparison rejects
+a 5% or larger median regression in throughput, warm or concurrent read
+p95, write p95 or either document or dense restart time. Two runs per
+arm are a screening test, not a confidence interval.
+
+On the first enabled database, `--cold` evicts only immutable vector
+blocks while stopped, checks residency, then alternates read settings
+in the same four-arm order. Eight simultaneous HTTP requests use the
+same filtered inputs. Ordered hit IDs must agree across cold and warm
+waves. For duplicate-heavy inputs, both enabled trials must beat both
+controls in wave time, slowest caller, device reads and combined open
+plus cold reads. Counters include other traffic on the same device.
+The separate frozen scheduled workload remains the latency gate for
+the retained corpus. `--legacy` exercises a candidate, older reader,
+candidate sequence against that same database. It verifies stored
+payloads and ordered results after each change.
