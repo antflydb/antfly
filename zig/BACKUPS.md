@@ -300,6 +300,54 @@ AES-GCM archive readers and writers reuse the derived key for each existing
 4,096-frame epoch. They clear that key when replacing it or closing the
 stream. Frame authentication, nonces and the archive format are unchanged.
 
+Use `--compare-archive-ciphers` to compare AFB, XChaCha20-Poly1305 AFE
+and AES-256-GCM AFE with the same source data and Lite file encryption
+settings. The benchmark creates independent encrypted source and
+destination files, rotates the trial order, verifies every restored
+value, and checks that the destination requires its own key. Both AFE
+restores run with scratch unavailable. The command measures offline AFE
+authentication after the timed restore and checks the cipher, size and
+SHA-256 against the retained file. Use `--without-text-index` to measure
+the archive and primary storage paths without rebuilding the default
+full-text index. The benchmark checks that the source and restored files
+contain no configured index in that mode.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --compare-archive-ciphers --without-text-index \
+  --rows 2048 --value-bytes 65536 --repeats 3
+```
+
+The JSON reports median elapsed time and archive MiB per second, along
+with the highest process RSS for each operation. Fixture setup and
+restored-value validation run outside the timed operations.
+
+Three trials per format on encrypted APFS used the stripped macOS arm64
+Debug CLI `c2935ef189f2`. The 256-document fixture used 16 KiB of seeded
+random input per document and produced archives of about 5.38 MiB. Restore
+includes building the configured full-text index. Each elapsed time is a
+median. Peak RSS is the highest observed for the restore process.
+
+| Text index | Archive | Export | Restore | Verify | Restore peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default | AFB | 0.74 s | 7.18 s | — | 315 MiB |
+| Default | XChaCha20-Poly1305 AFE | 0.68 s | 7.43 s | 0.12 s | 315 MiB |
+| Default | AES-256-GCM AFE | 0.64 s | 7.34 s | 0.12 s | 314 MiB |
+| None | AFB | 0.46 s | 0.91 s | — | 130 MiB |
+| None | XChaCha20-Poly1305 AFE | 0.41 s | 1.25 s | 0.12 s | 133 MiB |
+| None | AES-256-GCM AFE | 0.41 s | 1.27 s | 0.12 s | 131 MiB |
+
+The larger fixture used 2,048 documents with 64 KiB of seeded random input
+per document, with the index disabled. The plain AFB archive and companion
+totaled 171.04 MiB. The two AFE files were about 14.5 KiB larger. The
+restores checked all 2,048 values on every trial.
+
+| Archive | Export MiB/s | Restore MiB/s | Verify MiB/s | Export peak RSS | Restore peak RSS | Verify peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 10.68 | 6.52 | — | 556 MiB | 274 MiB | — |
+| XChaCha20-Poly1305 AFE | 14.10 | 4.68 | 50.78 | 389 MiB | 218 MiB | 20 MiB |
+| AES-256-GCM AFE | 14.44 | 4.49 | 47.77 | 390 MiB | 275 MiB | 20 MiB |
+
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive
 in alternating order to fresh encrypted Lite files with an independent

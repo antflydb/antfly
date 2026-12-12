@@ -46,6 +46,14 @@ def measure(command, *, stdout=subprocess.DEVNULL):
     }
 
 
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def benchmark(args, root):
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
@@ -80,6 +88,30 @@ def benchmark(args, root):
         check=True,
         stdout=subprocess.DEVNULL,
     )
+    if args.without_text_index:
+        subprocess.run(
+            [
+                *lite,
+                *source_credentials,
+                "index",
+                "drop",
+                source,
+                "--index",
+                "full_text_index_v0",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    def verify_index_configuration(database, file_credentials):
+        if args.without_text_index and json.loads(
+            subprocess.check_output(
+                [*lite, *file_credentials, "index", "list", database]
+            )
+        ):
+            raise ValueError("the no-index fixture contains a configured index")
+
+    verify_index_configuration(source, source_credentials)
     batch = root / "batch.json"
     for start in range(0, args.rows, 64):
         rows = {}
@@ -199,14 +231,7 @@ def benchmark(args, root):
             stdout=subprocess.DEVNULL,
         )
 
-        def archive_digest():
-            digest = hashlib.sha256()
-            with archive.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            return digest.hexdigest()
-
-        before = archive_digest()
+        before = archive_sha256(archive)
         builds = (
             ("baseline", [str(args.restore_baseline.resolve()), "lite"]),
             ("candidate", lite),
@@ -236,7 +261,7 @@ def benchmark(args, root):
                     verify_all_rows(restored, destination_credentials, cli=cli)
                     verify_destination_key(restored, cli=cli)
                     samples.append({"trial": trial + 1, "build": build, **cost})
-        if archive_digest() != before:
+        if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
         return {
             "cipher": args.cipher,
@@ -300,10 +325,13 @@ def benchmark(args, root):
             "samples": samples,
         }
 
+    modes = (("afb", None), ("afe", args.cipher))
+    if args.compare_archive_ciphers:
+        modes = (("afb", None), ("afe", "xchacha20-poly1305"), ("afe", "aes256-gcm"))
     for trial in range(args.repeats):
-        # Alternate order so that the same mode does not always warm the source.
-        modes = ("afb", "afe") if trial % 2 == 0 else ("afe", "afb")
-        for mode in modes:
+        # Rotate the first export through the modes to balance source cache effects.
+        start = trial % len(modes)
+        for mode, archive_cipher in modes[start:] + modes[:start]:
             with tempfile.TemporaryDirectory(dir=root) as folder:
                 destination = Path(folder)
                 archive = destination / f"backup.{mode}"
@@ -322,7 +350,7 @@ def benchmark(args, root):
                         "--out",
                         archive,
                         *credentials,
-                        *(cipher_flags if credentials else []),
+                        *(["--cipher", archive_cipher] if archive_cipher else []),
                     ]
                 )
                 archive_bytes = sum(
@@ -344,7 +372,34 @@ def benchmark(args, root):
                         *file_cipher_flags,
                     ]
                 )
+                verification = None
+                if args.compare_archive_ciphers and archive_cipher is not None:
+                    with tempfile.TemporaryFile(dir=destination) as report:
+                        verification = measure(
+                            [
+                                lite[0],
+                                "backup",
+                                "verify",
+                                "--input",
+                                archive,
+                                "--max-input-bytes",
+                                str(archive_bytes),
+                                *credentials,
+                            ],
+                            stdout=report,
+                        )
+                        report.seek(0)
+                        verified = json.load(report)
+                    if (
+                        verified["cipher"] != archive_cipher
+                        or verified["size_bytes"] != archive_bytes
+                        or verified["sha256"] != archive_sha256(archive)
+                    ):
+                        raise ValueError(
+                            "verified archive differs from the exported fixture"
+                        )
                 verify(restored, destination_credentials)
+                verify_index_configuration(restored, destination_credentials)
                 if destination_credentials:
                     verify_destination_key(restored)
                 sample = {
@@ -354,6 +409,10 @@ def benchmark(args, root):
                     "export": export,
                     "restore": restore,
                 }
+                if args.compare_archive_ciphers:
+                    sample["archive_cipher"] = archive_cipher
+                    if verification is not None:
+                        sample["verify"] = verification
                 if args.inspect:
                     with tempfile.TemporaryFile(dir=destination) as report:
                         sample["inspect"] = measure(
@@ -376,11 +435,51 @@ def benchmark(args, root):
                         or inventory["inventory"]["documents"] != args.rows
                     ):
                         raise ValueError(f"Incomplete inventory for {archive}")
+                if (
+                    mode == "afe"
+                    and args.encrypted_files
+                    and staging.stat().st_size != 0
+                ):
+                    raise ValueError("the reserved staging path was modified")
                 samples.append(sample)
-    ratios = {}
     operations = (
         ("export", "restore", "inspect") if args.inspect else ("export", "restore")
     )
+    if args.compare_archive_ciphers:
+        medians = {}
+        for mode, cipher in modes:
+            selected = [
+                row
+                for row in samples
+                if row["format"] == mode and row["archive_cipher"] == cipher
+            ]
+            medians[cipher or mode] = {
+                op: {
+                    "seconds": statistics.median(
+                        row[op]["seconds"] for row in selected
+                    ),
+                    "archive_mib_per_second": statistics.median(
+                        row["archive_bytes"] / (1024**2 * row[op]["seconds"])
+                        for row in selected
+                    ),
+                    "peak_rss_bytes": max(
+                        row[op]["peak_rss_bytes"] for row in selected
+                    ),
+                }
+                for op in (*operations, "verify")
+                if op in selected[0]
+            }
+        return {
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "encrypted_source_and_destination": args.encrypted_files,
+            "verified_values_per_output": args.rows,
+            "source_bytes": source.stat().st_size,
+            "default_text_index": not args.without_text_index,
+            "samples": samples,
+            "archive_operation_costs": medians,
+        }
+    ratios = {}
     for operation in operations:
         times = {
             mode: statistics.median(
@@ -415,6 +514,11 @@ def main():
         help="Parent for a private temporary fixture on the target volume",
     )
     parser.add_argument(
+        "--compare-archive-ciphers",
+        action="store_true",
+        help="Compare AFB and both AFE ciphers with the same protected Lite source and destination",
+    )
+    parser.add_argument(
         "--rotation",
         action="store_true",
         help="Compare encrypted snapshot, wrapping-key rotation and data-key rotation",
@@ -439,10 +543,22 @@ def main():
         choices=("aes256-gcm", "xchacha20-poly1305"),
         help="Set the archive, encrypted Lite file, and local key wrapper cipher",
     )
+    parser.add_argument(
+        "--without-text-index",
+        action="store_true",
+        help="Disable the default text index for the archive cipher comparison",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.without_text_index and not args.compare_archive_ciphers:
+        parser.error("--without-text-index requires --compare-archive-ciphers")
+    if args.compare_archive_ciphers:
+        if args.rotation or args.restore_baseline or args.cipher:
+            parser.error("--compare-archive-ciphers selects both archive ciphers")
+        args.encrypted_files = True
+        args.verify_all = True
     if args.rotation and args.inspect:
         parser.error("--inspect applies to portable archives")
     if args.restore_baseline:
