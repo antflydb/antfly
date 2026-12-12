@@ -163,7 +163,8 @@ pub const Generation = struct {
         defer scan.close(io);
         const selected = if (active) |generation| generation.name() else null;
         var entries = scan.iterate();
-        var settled = false;
+        var settled = active != null;
+        if (settled) try fs.syncDirectoryHandlePortable(io, root);
         while (try entries.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             if (selected) |selected_name_bytes| if (std.mem.eql(u8, entry.name, &selected_name_bytes)) continue;
