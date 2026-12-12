@@ -20,6 +20,25 @@ const grant_api = @import("history_grant_operations.zig");
 const control = @import("../metadata/changefeed_control.zig");
 const operation = @import("antfly_local_sources").api_operation;
 
+pub const Observation = struct {
+    root_index: usize,
+    physical_range_id: u64,
+    fence: @import("../metadata/api.zig").CatalogRouteFence,
+
+    pub fn validate(self: Observation, catalog: catalog_api.CatalogSource, a: std.mem.Allocator, state: control.State, request: operation.RequestContext) !void {
+        var captured = try roots.Source.capturePhysicalRoutes(catalog, a, state.definition.?, request);
+        defer captured.deinit();
+        const route = try captured.findInstalled(state.roots[self.root_index]);
+        if (route.physical_range_id != self.physical_range_id or
+            route.fence.metadata_group_id != self.fence.metadata_group_id or
+            !std.meta.eql(route.fence.metadata_incarnation, self.fence.metadata_incarnation) or
+            route.fence.table_id != self.fence.table_id or
+            route.fence.topology_epoch != self.fence.topology_epoch or
+            !std.meta.eql(route.fence.route, self.fence.route))
+            return error.TopologyChanged;
+    }
+};
+
 pub fn probe(
     catalog: catalog_api.CatalogSource,
     grants: grant_api.Port,
@@ -28,15 +47,16 @@ pub fn probe(
     state: control.State,
     now: u64,
     request: operation.RequestContext,
-) !bool {
-    if (!state.needsPressureProbe(now) or state.roots.len == 0) return false;
+) !?Observation {
+    if (!state.needsPressureProbe(now) or state.roots.len == 0) return null;
     const definition = state.definition.?;
     var captured = try roots.Source.capturePhysicalRoutes(catalog, a, definition, request);
     defer captured.deinit();
     const first = (now / 5) % state.roots.len;
     var probes: usize = 0;
     for (0..state.roots.len) |index| {
-        const item = state.roots[(first + index) % state.roots.len];
+        const root_index = (first + index) % state.roots.len;
+        const item = state.roots[root_index];
         if (item.released or item.consumer_epoch == 0 or item.pending_control != null) continue;
         const route = captured.findInstalled(item) catch continue;
         if (!selection.probeGroup(route.fence.route.group_id)) continue;
@@ -63,7 +83,7 @@ pub fn probe(
         if (observed == .active and observed.active.holds_pressure_floor and
             observed.active.consumer.epoch == item.consumer_epoch and
             observed.active.consumer.acknowledged >= item.acknowledged.sequence)
-            return true;
+            return .{ .root_index = root_index, .physical_range_id = route.physical_range_id, .fence = route.fence };
     }
-    return false;
+    return null;
 }

@@ -38,6 +38,7 @@ const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
 const changefeed_metadata = @import("../api/changefeed_metadata.zig");
 const changefeed_control = @import("changefeed_control.zig");
+const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
@@ -278,7 +279,12 @@ fn AdapterFor(comptime Group: type) type {
             restore_control: bool = false,
             restore_worker: ?WorkToken = null,
             changefeed_worker: ?WorkToken = null,
-            pressure_observation_cut: ?Catalog.ReadCut = null,
+            pressure_guard: ?PressureGuard = null,
+
+            const PressureGuard = struct {
+                state: changefeed_control.State,
+                observation: changefeed_pressure.Observation,
+            };
 
             fn init(group: *Group, request: operation.RequestContext) @This() {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
@@ -327,8 +333,21 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
                 const observed = read_cut catch |err| return readAvailabilityError(err);
-                if (self.pressure_observation_cut) |expected| {
-                    if (!std.meta.eql(expected, observed)) return error.MetadataMutationNotApplied;
+                if (self.pressure_guard) |guard| {
+                    // The work read has applied the prefix used for conditional
+                    // submission. If the projection advances after this read,
+                    // publishWorkAfter will reject that prefix and retry.
+                    const source = @import("../api/table_catalog.zig").CatalogSource{
+                        .ptr = self.group,
+                        .vtable = &.{
+                            .admin_snapshot = Adapter.adminSnapshot,
+                            .free_admin_snapshot = Adapter.freeAdminSnapshot,
+                            .routing_snapshot = Adapter.observedRoutingSnapshot,
+                            .linearizable_routing_snapshot = Adapter.observedRoutingSnapshot,
+                            .free_routing_snapshot = Adapter.freeSnapshot,
+                        },
+                    };
+                    try guard.observation.validate(source, self.alloc, guard.state, request);
                 }
                 self.cut = observed;
             }
@@ -763,15 +782,14 @@ fn AdapterFor(comptime Group: type) type {
             if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
 
             const source = catalogSource(session.group);
-            var cut: ?Catalog.ReadCut = null;
-            var admin_view = try adminSnapshotAtCut(session.group, request, &cut);
+            var admin_view = try adminSnapshotAtCut(session.group, request, null);
             defer source.freeAdminSnapshot(&admin_view);
             var peers: PressurePeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
-            if (!try @import("../api/changefeed_pressure.zig").probe(source, .{ .ptr = &peers, .read_fn = PressurePeerSource.read }, &peers, a, state, now, request)) return;
-            session.pressure_observation_cut = cut orelse return error.MetadataSnapshotUnavailable;
-            defer session.pressure_observation_cut = null;
+            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = PressurePeerSource.read }, &peers, a, state, now, request) orelse return;
+            session.pressure_guard = .{ .state = state, .observation = observation };
+            defer session.pressure_guard = null;
             const definition = state.definition.?;
-            try changefeed_control.mutateOnService(session, a, .{
+            const write: changefeed_control.Write = .{
                 .id = id,
                 .authority = state.authority,
                 .owner = definition.owner,
@@ -779,7 +797,8 @@ fn AdapterFor(comptime Group: type) type {
                 .expected_revision = state.revision,
                 .expected_epoch = state.epoch,
                 .mutation = .{ .reset = .quota },
-            }, request);
+            };
+            try retryUnapplied(session, request, changefeed_control.mutateOnService, .{ a, write, request });
         }
 
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -1475,8 +1494,8 @@ const PressurePeerSource = struct {
     }
 };
 
-/// Poll one page of candidates. A reset must advance the same catalog cut
-/// that was current before observing the shard's native retention floor.
+/// Poll one page of candidates. Recheck the observed physical route at the
+/// fenced catalog prefix used to publish a pressure reset.
 pub fn probeChangefeedPressure(
     group: anytype,
     owner: WorkToken,

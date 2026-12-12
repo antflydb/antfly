@@ -1776,7 +1776,7 @@ pub fn probeNativeFeedPressure(metadata: config.Port, source: source_api.Source,
             return self.source.isLocalLeader(group);
         }
     };
-    if (try @import("changefeed_pressure.zig").probe(source.catalog, source.grants, LocalRaftProbe{ .source = leadership }, a, state, now, request))
+    if (try @import("changefeed_pressure.zig").probe(source.catalog, source.grants, LocalRaftProbe{ .source = leadership }, a, state, now, request) != null)
         try change(&client, a, state, .{ .reset = .quota }, request);
 }
 
