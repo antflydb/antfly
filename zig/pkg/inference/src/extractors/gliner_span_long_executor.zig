@@ -60,7 +60,7 @@ pub fn prepare(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing
             if (err != error.WindowBodyTooLong) return err;
             const stride = body_words - selected.overlap_words;
             if (stride == 1) return error.BoundarySequenceLimitExceeded;
-            body_words = selected.overlap_words + stride / 2;
+            body_words = selected.overlap_words + if (stride == 2) @as(usize, 1) else @max(2, stride / 2);
             retrying = true;
             continue;
         };
