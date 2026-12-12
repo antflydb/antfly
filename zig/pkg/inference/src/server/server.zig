@@ -668,11 +668,13 @@ test "transcription response carries every speaker it labelled" {
         .language = null,
         .duration_ms = 900,
         .windows = 1,
+        .speakers_saturated = true,
     };
 
     var response = try Node.transcriptionResponseAlloc(alloc, &result);
     defer transcribing_api.deinitResponse(alloc, &response);
 
+    try std.testing.expect(response.speakers_saturated.?);
     const api_segments = response.segments orelse return error.MissingSegments;
     try std.testing.expectEqual(@as(usize, 2), api_segments.len);
     try std.testing.expectEqualStrings("SPEAKER_01", api_segments[0].speaker.?);
@@ -697,6 +699,7 @@ test "transcription response carries every speaker it labelled" {
     };
     var plain_response = try Node.transcriptionResponseAlloc(alloc, &plain_result);
     defer transcribing_api.deinitResponse(alloc, &plain_response);
+    try std.testing.expect(plain_response.speakers_saturated == null);
     try std.testing.expectEqual(@as(?[]const transcribing_api.Speaker, null), plain_response.speakers);
     try std.testing.expectEqual(@as(?[]const u8, null), (plain_response.segments orelse return error.MissingSegments)[0].speaker);
 }
@@ -13322,6 +13325,7 @@ pub const Node = struct {
     const speaker_attribution_mod = @import("../pipelines/speaker_attribution.zig");
 
     pub const ResolvedDiarizer = struct {
+        slots: u8,
         selected: ResolvedModel,
         /// Portable revision of the diarization model, recipe identity input.
         revision: [64]u8,
@@ -13338,8 +13342,8 @@ pub const Node = struct {
         var manifest = try self.loadBoundManifest(a, selected.path, false, selected.bind(control));
         defer manifest.deinit();
         if (manifest.native_arch_hint != .nemotron3_diarization) return error.UnsupportedSpeakerModel;
-        const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, control), .lower);
-        return .{ .selected = selected, .revision = revision };
+        const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, selected.bind(control)), .lower);
+        return .{ .selected = selected, .revision = revision, .slots = manifest.diarization_slots };
     }
 
     /// Acquire a resolved diarizer, pinned to `revision`.
@@ -13462,7 +13466,7 @@ pub const Node = struct {
     /// Diarize a whole recording into a region timeline. `options` name the
     /// diarizer and speaker limit; the control's audio execution pin, when
     /// present, fixes the diarizer revision. Caller deinits the timeline.
-    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !lib_chunker.diarization.Timeline {
+    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !struct { timeline: lib_chunker.diarization.Timeline, saturated: bool } {
         const io = control.io orelse self.session_manager.io orelse std.Options.debug_io;
         const resolved = try self.resolveDiarizer(allocator, io, options.model, control);
         defer allocator.free(resolved.selected.path);
@@ -13490,7 +13494,7 @@ pub const Node = struct {
         var timeline = lib_chunker.diarization.Timeline{};
         errdefer timeline.deinit(allocator);
         for (regions.items) |region| try timeline.append(allocator, region);
-        return timeline;
+        return .{ .timeline = timeline, .saturated = analyzer.saturated() };
     }
 
     /// Local diarization: replaces the phrases of `result` with
@@ -13508,9 +13512,10 @@ pub const Node = struct {
         options: speaker_attribution_mod.Options,
     ) !void {
         if (result.segments.len == 0) return;
-        var timeline = try self.diarizePcm(allocator, samples, sample_rate, diarization, control orelse .{});
-        defer timeline.deinit(allocator);
-        const labelled = try speaker_attribution_mod.attributeSegmentsAlloc(allocator, timeline, result.segments, options);
+        var analysis = try self.diarizePcm(allocator, samples, sample_rate, diarization, control orelse .{});
+        defer analysis.timeline.deinit(allocator);
+        const labelled = try speaker_attribution_mod.attributeSegmentsAlloc(allocator, analysis.timeline, result.segments, options);
+        result.speakers_saturated = analysis.saturated;
         long_transcription.freeSegments(result.allocator, result.segments);
         result.segments = labelled;
     }
@@ -13541,6 +13546,7 @@ pub const Node = struct {
         if (result.language) |language| response.language = try allocator.dupe(u8, language);
         response.segments = try transcriptionSegmentsAlloc(allocator, result.segments);
         response.speakers = try transcriptionSpeakersAlloc(allocator, result.segments);
+        response.speakers_saturated = result.speakers_saturated;
         return response;
     }
 
@@ -25374,10 +25380,9 @@ pub const Node = struct {
             }
             const labels = try transcriptSpeakerLabelsAlloc(a, &result);
             defer a.free(labels);
-            if (options.diarization) |diarization| {
+            if (options.diarization != null) {
                 metadata.speakers = labels;
-                const limit: usize = if (diarization.max_speakers) |n| @intCast(n) else lib_chunker.diarization.max_speakers;
-                metadata.speakers_saturated = labels.len >= limit;
+                metadata.speakers_saturated = result.speakers_saturated;
             }
             const text = try a.dupe(u8, result.text);
             errdefer a.free(text);
@@ -54866,6 +54871,7 @@ const MediaOutputExecution = struct {
         disk: usize,
     };
     const DiskSpeakerGeometry = struct {
+        earlier_speakers: u8 = 0,
         key: [32]u8,
         spans: []const speakers.Span,
         lease: runtime.tier.memory.AdmissionLease,
@@ -54881,6 +54887,9 @@ const MediaOutputExecution = struct {
         publication: ?[32]u8 = null,
 
         speaker_path: ?[]const u8 = null,
+        speaker_publication: ?[32]u8 = null,
+        speaker_slots: u8 = speakers.max_speakers,
+
         speaker_revision: [64]u8 = @splat(0),
         path: []const u8,
         identity: [64]u8,
@@ -54891,6 +54900,10 @@ const MediaOutputExecution = struct {
         uses_audio: bool = false,
         uses_video: bool = false,
         classifier_profile: ?@import("../models/media_classifier_profile.zig").Profile = null,
+        fn bindSpeaker(self: *const @This(), control: InferenceExecutionControl) InferenceExecutionControl {
+            return (ResolvedModel{ .path = self.speaker_path.?, .publication = self.speaker_publication }).bind(control);
+        }
+
         fn bind(self: *const @This(), control: InferenceExecutionControl) InferenceExecutionControl {
             return (ResolvedModel{ .path = self.path, .publication = self.publication }).bind(control);
         }
@@ -55607,7 +55620,7 @@ const MediaOutputExecution = struct {
             return false;
         };
         for (spans, first..) |*span, at| span.* = view.at(at);
-        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease };
+        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease, .earlier_speakers = view.seenBefore(spans[0].start_ns) };
         self.speaker_output_views[index] = .{ .disk = slot };
         self.speaker_output_disk_checked[index] = false;
         return true;
@@ -55655,6 +55668,19 @@ const MediaOutputExecution = struct {
         if (self.pinCachedSpeakerOutput(index, key, through)) return true;
         self.speaker_output_disk_checked[index] = false;
         return self.leaseDiskSpeakerOutput(index, key, view, start, through);
+    }
+
+    fn speakersSaturated(self: *const MediaOutputExecution, target: outputs.Target, resolved: *const Resolved, timeline: speaker_checkpoint.timeline.ReadView, end: i64) bool {
+        var seen = timeline.seenBefore(end);
+        for (self.config.targets, 0..) |candidate, i| {
+            if (!std.mem.eql(u8, candidate.name, target.name)) continue;
+            if (self.speaker_output_views[i]) |output| if (output == .disk) {
+                seen |= self.disk_speaker_geometry[output.disk].?.earlier_speakers;
+            };
+            break;
+        }
+        const visible = (speakers.Config{ .max_speakers = @min(target.speakerConfig().max_speakers, resolved.speaker_slots) }).mask();
+        return seen & visible == visible;
     }
 
     fn speakerOutputTimeline(self: *MediaOutputExecution, name: []const u8) !speaker_checkpoint.timeline.ReadView {
@@ -56218,7 +56244,7 @@ const MediaOutputExecution = struct {
         if (state.diarizer == null) {
             const resolved = &self.resolved[i];
             while (true) {
-                state.diarizer = self.node.acquireDiarizer(resolved.speaker_path.?, resolved.speaker_revision, resolved.bind(self.control)) catch |err| {
+                state.diarizer = self.node.acquireDiarizer(resolved.speaker_path.?, resolved.speaker_revision, resolved.bindSpeaker(self.control)) catch |err| {
                     if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                     continue;
                 };
@@ -56319,7 +56345,7 @@ const MediaOutputExecution = struct {
             if (target.model_identity) |expected| if (!std.mem.eql(u8, expected, &revision)) return error.EmbeddingIdentityMismatch;
             const speaker_path = try a.dupe(u8, path);
             errdefer a.free(speaker_path);
-            return .{ .publication = diarizer.selected.publication, .path = path, .identity = revision, .revision = revision, .recipe_id = try target.speakerRecipeIdentity(a, &revision, &revision, &revision), .speaker_path = speaker_path, .speaker_revision = revision, .uses_audio = true };
+            return .{ .publication = diarizer.selected.publication, .path = path, .identity = revision, .revision = revision, .recipe_id = try target.speakerRecipeIdentity(a, &revision, &revision, &revision), .speaker_path = speaker_path, .speaker_publication = diarizer.selected.publication, .speaker_slots = diarizer.slots, .speaker_revision = revision, .uses_audio = true };
         }
         const selected = try self.node.resolveRequestModelSelection(a, self.io, target.model, switch (target.kind) {
             .embedding => "embedders",
@@ -56366,6 +56392,8 @@ const MediaOutputExecution = struct {
             const diarizer = try self.node.resolveDiarizer(a, self.io, target.speakerModel(), self.control);
             errdefer a.free(diarizer.selected.path);
             value.speaker_path = diarizer.selected.path;
+            value.speaker_publication = diarizer.selected.publication;
+            value.speaker_slots = diarizer.slots;
             value.speaker_revision = diarizer.revision;
             if (target.speakerConfig().model_identity) |expected| if (!std.mem.eql(u8, expected, &value.speaker_revision)) return error.EmbeddingIdentityMismatch;
             value.recipe_id = try target.speakerRecipeIdentity(a, &identity, &revision, &value.speaker_revision);
@@ -56768,7 +56796,7 @@ const MediaOutputExecution = struct {
                 const window_end = value.end_ns orelse return error.InvalidChunkCoordinates;
                 const visible = target.speakerConfig().mask();
                 value.speaker_spans = try timeline.speakerSpans(a, value.start_ns orelse return error.InvalidChunkCoordinates, window_end, visible);
-                value.speakers_saturated = timeline.heard(0, window_end).mask() & visible == visible;
+                value.speakers_saturated = self.speakersSaturated(target, resolved, timeline, window_end);
                 // Source preparation already verified the immutable timeline
                 // against the pinned speaker bytes; there is no ASR manifest.
                 return;
@@ -56779,6 +56807,8 @@ const MediaOutputExecution = struct {
                 var spans = std.ArrayList(outputs.Span).empty;
                 const origin = value.start_ns orelse return error.InvalidChunkCoordinates;
                 const end = value.end_ns orelse return error.InvalidChunkCoordinates;
+                const timeline = if (target.hasDiarization()) try self.speakerOutputTimeline(target.name) else null;
+                if (timeline) |view| value.speakers_saturated = self.speakersSaturated(target, resolved, view, end);
                 if (response.segments) |segments| for (segments) |segment| {
                     const start_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.start_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
                     const end_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.end_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
@@ -56786,8 +56816,8 @@ const MediaOutputExecution = struct {
                     // Whisper timestamps have 20ms granularity and may extend
                     // the last token past a sample-exact window tail.
                     if (start_ns >= end) continue;
-                    if (target.hasDiarization()) {
-                        try appendSpeakerTranscript(a, &spans, try self.speakerOutputTimeline(target.name), segment, origin, start_ns, @min(end_ns, end));
+                    if (timeline) |view| {
+                        try appendSpeakerTranscript(a, &spans, view, segment, origin, start_ns, @min(end_ns, end));
                     } else try spans.append(a, .{ .text = segment.text orelse "", .start_ns = start_ns, .end_ns = @min(end_ns, end) });
                 };
                 if (spans.items.len == 0 and response.text != null and response.text.?.len != 0) try spans.append(a, .{ .text = response.text.?, .start_ns = origin, .end_ns = end });
@@ -56993,6 +57023,9 @@ test "model aware media serves covered video windows from a read-only checkpoint
         const start: i64 = @intCast(index);
         span.* = .{ .start_ns = start * 1500 * std.time.ns_per_ms, .end_ns = (start + 1) * 1500 * std.time.ns_per_ms, .speakers = 0 };
     }
+    spans[0].speakers = 1;
+    spans[1].speakers = 2;
+    execution.resolved[0].speaker_slots = 2;
     node.host_caches.media_index_cache.remember(a, key, .{ .speaker_analysis = .{
         .analysis = "analysis",
         .spans = spans,
@@ -57028,10 +57061,16 @@ test "model aware media serves covered video windows from a read-only checkpoint
     const local = try execution.speakerOutputTimeline("voices");
     try std.testing.expectEqual(@as(usize, 1), local.len());
     try std.testing.expectEqual(spans[0], local.at(0));
+    try std.testing.expect(!execution.speakersSaturated(targets[0], &execution.resolved[0], local, spans[0].end_ns));
     try std.testing.expect(!execution.reclaimOptionalSpeakers(&result, null));
     execution.releaseSpeakerOutputCoverage();
     try std.testing.expectEqual(execution.speaker_video.?.budget, execution.videoSpeakerBytes());
     try std.testing.expect(try execution.pinSpeakerOutputCoverage(0, 0, std.time.ns_per_s));
+    execution.releaseSpeakerOutputCoverage();
+    try std.testing.expect(execution.leaseDiskSpeakerOutput(0, key, .{ .flat = spans }, spans[1].start_ns, spans[1].end_ns));
+    const later = try execution.speakerOutputTimeline("voices");
+    try std.testing.expectEqual(spans[1], later.at(0));
+    try std.testing.expect(execution.speakersSaturated(targets[0], &execution.resolved[0], later, spans[1].end_ns));
     execution.allow_partial = true;
     try std.testing.expect(execution.reclaimDiskSpeakerGeometry(&result));
     try std.testing.expectEqual(@as(usize, 0), execution.videoSpeakerBytes());
@@ -57483,10 +57522,14 @@ test "model aware media source diarization emits standalone turns and splits tra
     var execution = MediaOutputExecution{ .node = undefined, .io = std.testing.io, .control = .{}, .config = .{ .boundary_model = "voices", .targets = &.{target} }, .initialized = 1 };
     execution.speaker_states[0] = &state;
     const revision: [64]u8 = @splat('a');
-    const resolved = MediaOutputExecution.Resolved{ .path = "speaker", .identity = revision, .revision = revision, .recipe_id = revision };
+    const resolved = MediaOutputExecution.Resolved{ .path = "asr", .speaker_path = "speaker", .speaker_publication = @splat(7), .speaker_slots = 2, .identity = revision, .revision = revision, .recipe_id = revision };
+    const bound = resolved.bindSpeaker(resolved.bind(.{}));
+    try std.testing.expect(bound.model_selection.?.matches("speaker"));
+    try std.testing.expectEqual(@as([32]u8, @splat(7)), bound.model_selection.?.publication.?);
     var receipt = O.Result{ .name = "voices", .kind = .diarize, .model = "speaker", .required = true, .model_identity = &revision, .model_revision = &revision, .recipe_id = &revision, .status = .complete, .speaker_model_revision = &revision, .start_ns = 500 * std.time.ns_per_ms, .end_ns = 1500 * std.time.ns_per_ms };
     try execution.run(alloc, target, &resolved, .{ .pcm = .{ .samples = &.{0}, .sample_rate = 16000 } }, &receipt);
     try receipt.validate(target);
+    try std.testing.expect(receipt.speakers_saturated.?);
     try std.testing.expectEqual(@as(usize, 2), receipt.speaker_spans.?.len);
     var spans: std.ArrayList(O.Span) = .empty;
     try MediaOutputExecution.appendSpeakerTranscript(alloc, &spans, .{ .shared = state.timeline.view() }, .{ .text = "Hello, world!", .start_ms = 0, .end_ms = 2000, .words = &.{ .{ .word = "Hello,", .start_ms = 0, .end_ms = 900 }, .{ .word = "world!", .start_ms = 1000, .end_ms = 2000 } } }, 0, 0, 2 * std.time.ns_per_s);

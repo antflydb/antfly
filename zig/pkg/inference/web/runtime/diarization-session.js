@@ -43,7 +43,7 @@ async function bytesOf(source) {
 
 function profileId(profile = 'offline') {
   const id = PROFILES[profile];
-  if (id === undefined) throw new RangeError(`Unknown diarization profile ${profile}`);
+  if (!Number.isInteger(id)) throw new RangeError(`Unknown diarization profile ${profile}`);
   return id;
 }
 
@@ -86,6 +86,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
     const sortformerGguf = isGguf && config == null && tensors.metadata?.['general.architecture'] === 'sortformer';
     if (config == null && !sortformerGguf) throw new Error('Diarization model is missing config.json');
     const [c, p] = await Promise.all([bytesOf(sortformerGguf ? JSON.stringify(tensors.metadata) : config), bytesOf(processor)]);
+    signal?.throwIfAborted?.();
     handle = abi.invoke('diarization_create', [put(c), abi.size(c.length), put(p), abi.size(p.length)]);
     releaseScratch();
     let loaded = 0;
@@ -93,6 +94,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
     for (const tensor of tensors) {
       signal?.throwIfAborted?.();
       const data = await weights.read(tensor.offset, tensor.length);
+      signal?.throwIfAborted?.();
       if (data.length !== tensor.length) throw new Error(`Short read for ${tensor.name}`);
       const name = textEncoder.encode(tensor.name);
       const shape = new BigInt64Array(tensor.shape.map(BigInt));
@@ -102,6 +104,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
       count += 1;
       onProgress?.({ loaded, total, tensors: count });
     }
+    signal?.throwIfAborted?.();
     abi.invoke('diarization_finalize', [handle]);
   } catch (error) {
     releaseScratch();
@@ -141,7 +144,7 @@ function callJson(abi, name, args, inputs = []) {
 
 /** Diarize a whole recording of mono Float32 PCM at `sampleRate`. */
 export function diarize(abi, model, pcm, sampleRate, { profile = 'offline', maxSpeakers = 8 } = {}) {
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0) throw new RangeError('Invalid PCM sample rate');
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0xffffffff) throw new RangeError('Invalid PCM sample rate');
   return callJson(abi, 'diarization_run_alloc', [model.handle, pcm, abi.size(pcm.length), sampleRate, profileId(profile), speakerLimit(maxSpeakers)]);
 }
 

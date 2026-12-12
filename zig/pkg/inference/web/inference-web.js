@@ -1164,6 +1164,18 @@ export class InferenceWeb {
     return this._worker;
   }
 
+  // A restarted worker reuses numeric stream IDs. Never forward old
+  // audio or a stale close to the replacement worker or model.
+  _diarizationGuard() {
+    const worker = this._requireDiarizationWorker();
+    const generation = this._diarizationGeneration;
+    return (closing = false) => {
+      if (worker === this._worker && generation === this._diarizationGeneration) return true;
+      if (closing) return false;
+      throw new DOMException('Diarization model changed', 'AbortError');
+    };
+  }
+
   /**
    * Load config.json, processor_config.json and either model.safetensors or
    * NVIDIA's GGUF export (*.gguf), as a Map or object of Blobs.
@@ -1177,10 +1189,12 @@ export class InferenceWeb {
     }
     // NVIDIA's Sortformer GGUF carries its configuration; anything else needs config.json.
     if (!map.has('config.json') && !gguf) throw new Error('Diarization bundle is missing config.json');
+    this._diarizationGeneration = Symbol();
     return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
   }
 
   unloadDiarizationBundle() {
+    this._diarizationGeneration = Symbol();
     if (this._worker) return this._workerCall('diarization-unload');
   }
 
@@ -1189,8 +1203,9 @@ export class InferenceWeb {
    * @param {{audio: Blob|ArrayBuffer|Uint8Array, profile?: string, max_speakers?: number}} request
    */
   async diarize({ audio, profile = 'offline', max_speakers = 8 }) {
-    this._requireDiarizationWorker();
+    const check = this._diarizationGuard();
     const decoded = await this._decodeAudioSource(audio);
+    check();
     const pcm = _monoFromInterleaved(decoded.samples, decoded.channels);
     return this._workerCall('diarization-run', { pcm, sampleRate: decoded.sampleRate, options: { profile, maxSpeakers: max_speakers } }, [pcm.buffer]).then(r => r.result);
   }
@@ -1200,15 +1215,22 @@ export class InferenceWeb {
    * that became final (never revised); `finish` with the rest.
    */
   async openDiarizationStream({ profile = 'low_latency', max_speakers = 8 } = {}) {
-    this._requireDiarizationWorker();
+    const check = this._diarizationGuard();
     const { stream } = await this._workerCall('diarization-stream-open', { options: { profile, maxSpeakers: max_speakers } });
+    check();
     return {
-      push: (pcm16k) => {
+      push: async (pcm16k) => {
+        check();
         const copy = Float32Array.from(pcm16k);
         return this._workerCall('diarization-stream-push', { stream, pcm: copy }, [copy.buffer]).then(r => r.result);
       },
-      finish: () => this._workerCall('diarization-stream-finish', { stream }).then(r => r.result),
-      close: () => this._workerCall('diarization-stream-close', { stream }),
+      finish: async () => {
+        check();
+        return this._workerCall('diarization-stream-finish', { stream }).then(r => r.result);
+      },
+      close: async () => {
+        if (check(true)) return this._workerCall('diarization-stream-close', { stream });
+      },
     };
   }
 
@@ -2176,6 +2198,7 @@ export class InferenceWeb {
    * Terminate the inference worker (worker mode only).
    */
   destroy(reason) {
+    this._diarizationGeneration = Symbol();
     this.wasm = null;
     this.abi = null;
     this._whisper = null;

@@ -503,6 +503,7 @@ fn cloneTranscriptionResponse(
         .text = if (response.text) |value| try alloc.dupe(u8, value) else null,
         .language = null,
         .duration_ms = response.duration_ms,
+        .speakers_saturated = response.speakers_saturated,
         .segments = null,
         .speakers = null,
     };
@@ -900,8 +901,10 @@ test "media ABI clones consumer-owned result identities" {
         .duration_ms = 10,
         .segments = &segments,
         .speakers = &speakers,
+        .speakers_saturated = true,
     });
     defer transcribing.deinitResponse(std.testing.allocator, &transcription);
+    try std.testing.expect(transcription.speakers_saturated.?);
     try std.testing.expectEqualStrings("hello", transcription.text.?);
     try std.testing.expectEqualStrings("speaker-1", transcription.segments.?[0].speaker.?);
     try std.testing.expectEqualStrings("hello", transcription.segments.?[0].words.?[0].word.?);

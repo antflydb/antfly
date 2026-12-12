@@ -47,7 +47,7 @@ pub const Coordinates = struct {
     pub fn validate(self: Coordinates) !void {
         const timed = self.kind == .audio or self.kind == .video;
         if (self.speaker) |id| if (!timed or id.index >= 8) return error.InvalidChunkCoordinates;
-        if (self.speakers) |set| if (!timed or (self.speaker != null and set.bits & (@as(u8, 1) << @intCast(self.speaker.?.index)) == 0)) return error.InvalidChunkCoordinates;
+        if (self.speakers) |set| if (!timed or (self.speaker != null and set.bits != (@as(u8, 1) << @intCast(self.speaker.?.index)))) return error.InvalidChunkCoordinates;
         if ((self.raster_width == null) != (self.raster_height == null)) return error.InvalidChunkCoordinates;
         if (self.raster_width) |width| if (width == 0 or self.raster_height.? == 0) return error.InvalidChunkCoordinates;
         if (self.region) |box| {
@@ -456,4 +456,13 @@ test "model chunk coordinates retain the full raster basis and reject inconsiste
     try std.testing.expectError(error.InvalidChunkCoordinates, coordinates.validate());
     try std.testing.expectError(error.InvalidChunkCoordinates, (Coordinates{ .kind = .text, .start_byte = 9, .end_byte = 8 }).validate());
     try std.testing.expectError(error.InvalidChunkCoordinates, (Coordinates{ .kind = .audio, .start_sample = 0, .end_sample = 100 }).validate());
+}
+
+test "a chunk with overlapping speakers cannot claim one exclusive speaker" {
+    var coordinates = Coordinates{ .kind = .audio, .speaker = .{ .index = 0 }, .speakers = .{ .bits = 1 } };
+    try coordinates.validate();
+    coordinates.speakers = .{ .bits = 3 };
+    try std.testing.expectError(error.InvalidChunkCoordinates, coordinates.validate());
+    coordinates.speaker = null;
+    try coordinates.validate();
 }

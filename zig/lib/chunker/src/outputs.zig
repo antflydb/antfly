@@ -269,6 +269,9 @@ pub const Result = struct {
                 var previous = start;
                 for (spans) |span| {
                     if (!std.unicode.utf8ValidateSlice(span.text) or span.start_ns < previous or span.end_ns < span.start_ns or span.end_ns > end) return error.InvalidChunkOutput;
+                    const config = target.speakerConfig();
+                    if (span.speaker) |id| if (id.index >= config.max_speakers or id.index >= diarization.max_speakers) return error.InvalidChunkOutput;
+                    if (span.speakers) |set| if (set.bits & ~config.mask() != 0) return error.InvalidChunkOutput;
                     previous = span.start_ns;
                 }
             },
@@ -278,10 +281,13 @@ pub const Result = struct {
                 const start = self.start_ns orelse return error.InvalidChunkOutput;
                 const end = self.end_ns orelse return error.InvalidChunkOutput;
                 var previous = start;
+                var last_end: [diarization.max_speakers]i64 = @splat(start);
                 for (spans) |span| {
                     // Ordered by start; spans of different speakers may overlap.
                     if (span.start_ns < previous or span.end_ns <= span.start_ns or span.end_ns > end) return error.InvalidChunkOutput;
-                    if (span.speaker.index >= target.speakerConfig().max_speakers) return error.InvalidChunkOutput;
+                    const index = span.speaker.index;
+                    if (index >= last_end.len or index >= target.speakerConfig().max_speakers or span.start_ns < last_end[index]) return error.InvalidChunkOutput;
+                    last_end[index] = span.end_ns;
                     previous = span.start_ns;
                 }
             },
@@ -606,6 +612,22 @@ test "model aware media diarization recipes bind the diarizer revision and setti
     var unordered = receipt;
     unordered.speaker_spans = &.{ receipt.speaker_spans.?[2], receipt.speaker_spans.?[0] };
     try std.testing.expectError(error.InvalidChunkOutput, unordered.validate(voices));
+    var duplicate = receipt;
+    duplicate.speaker_spans = &.{ receipt.speaker_spans.?[0], receipt.speaker_spans.?[1], .{ .start_ns = 8, .end_ns = 30, .speaker = .{ .index = 0 } } };
+    try std.testing.expectError(error.InvalidChunkOutput, duplicate.validate(voices));
+    var transcript = receipt;
+    transcript.name = target.name;
+    transcript.kind = target.kind;
+    transcript.model = target.model;
+    transcript.speaker_spans = null;
+    var phrase = Span{ .text = "hi", .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 3 }, .speakers = .{ .bits = 9 } };
+    transcript.spans = (&phrase)[0..1];
+    try transcript.validate(target);
+    phrase.speaker = .{ .index = 4 };
+    try std.testing.expectError(error.InvalidChunkOutput, transcript.validate(target));
+    phrase.speaker = null;
+    phrase.speakers = .{ .bits = 16 };
+    try std.testing.expectError(error.InvalidChunkOutput, transcript.validate(target));
     var too_many = receipt;
     too_many.speaker_spans = &.{.{ .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 4 } }};
     try std.testing.expectError(error.InvalidChunkOutput, too_many.validate(.{ .name = "voices", .kind = .diarize, .model = "speaker", .diarization = .{ .max_speakers = 4 } }));

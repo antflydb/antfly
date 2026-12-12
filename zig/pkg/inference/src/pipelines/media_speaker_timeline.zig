@@ -104,6 +104,21 @@ pub const ReadView = union(enum) {
             .flat => |spans| spans[i],
         };
     }
+    /// Union before an exclusive time boundary. Shared blocks already
+    /// carry cumulative masks, so only the last partial block is scanned.
+    pub fn seenBefore(self: ReadView, end: i64) u8 {
+        if (end <= 0) return 0;
+        const count = @min(self.len(), self.first(end - 1) + 1);
+        const full = if (self == .shared) count / block_size else 0;
+        var seen: u8 = if (full == 0) 0 else self.shared.blocks[full - 1].speakers_seen;
+        for (full * block_size..count) |i| {
+            const span = self.at(i);
+            if (span.start_ns >= end) break;
+            seen |= span.speakers;
+        }
+        return seen;
+    }
+
     pub fn coverage(self: ReadView) i64 {
         return if (self.len() == 0) 0 else self.at(self.len() - 1).end_ns;
     }
@@ -275,4 +290,17 @@ test "model aware media incremental speaker blocks respect small working budgets
     defer timeline_.deinit(a);
     for (0..block_size) |i| try timeline_.append(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speakers = @intCast(i % 2 + 1) });
     try std.testing.expectError(error.ChunkWorkingBudgetExceeded, timeline_.append(a, .{ .start_ns = block_size, .end_ns = block_size + 1, .speakers = 0b01 }));
+}
+
+test "diarization prefix masks stop at the requested window across block boundaries" {
+    const a = std.testing.allocator;
+    var timeline = Timeline{ .backing = a };
+    defer timeline.deinit(a);
+    for (0..block_size + 2) |i| {
+        try timeline.appendRecorded(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speakers = if (i == 0) 1 else if (i == block_size) 2 else if (i > block_size) 4 else 0 });
+    }
+    const view = ReadView{ .shared = timeline.view() };
+    try std.testing.expectEqual(1, view.seenBefore(block_size));
+    try std.testing.expectEqual(3, view.seenBefore(block_size + 1));
+    try std.testing.expectEqual(7, view.seenBefore(block_size + 2));
 }

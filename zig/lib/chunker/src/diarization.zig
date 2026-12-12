@@ -53,7 +53,9 @@ pub const SpeakerId = struct {
 
     pub fn parse(text: []const u8) !SpeakerId {
         if (!std.mem.startsWith(u8, text, "SPEAKER_") or text.len < 10 or text.len > 11) return error.InvalidSpeakerLabel;
+        for (text[8..]) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidSpeakerLabel;
         const index = std.fmt.parseInt(u8, text[8..], 10) catch return error.InvalidSpeakerLabel;
+        if (index >= max_speakers) return error.InvalidSpeakerLabel;
         return .{ .index = index };
     }
 
@@ -329,4 +331,12 @@ test "speaker timelines bound retained regions and validate configuration" {
     try std.testing.expectError(error.SpeakerTimelineTooLarge, timeline.append(std.testing.allocator, .{ .start_ns = max_spans, .end_ns = max_spans + 1, .speakers = 0 }));
     try std.testing.expectError(error.InvalidDiarizationConfig, (Config{ .max_speakers = 9 }).validate());
     try std.testing.expectEqual(@as(u8, 0b111), (Config{ .max_speakers = 3 }).mask());
+}
+
+test "media speaker labels must fit the source speaker mask" {
+    try std.testing.expectEqual(7, (try SpeakerId.parse("SPEAKER_07")).index);
+    for ([_][]const u8{ "SPEAKER_08", "SPEAKER_255", "SPEAKER_+1", "SPEAKER_0_1" }) |bad| {
+        try std.testing.expectError(error.InvalidSpeakerLabel, SpeakerId.parse(bad));
+    }
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(SpeakerId, std.testing.allocator, "\"SPEAKER_08\"", .{}));
 }

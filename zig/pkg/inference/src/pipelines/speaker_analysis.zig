@@ -82,7 +82,7 @@ pub const Analyzer = struct {
     window_context: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config: model.Config, requested: Options, backend: Backend) !Analyzer {
-        if (requested.max_speakers == 0) return error.InvalidDiarizationConfig;
+        if (requested.max_speakers == 0 or requested.max_speakers > model.max_speakers) return error.InvalidDiarizationConfig;
         // A limit is an upper bound: a 4-speaker Sortformer reports at most 4
         // whatever the default of 8 asks for.
         var options = requested;
@@ -707,4 +707,22 @@ test "analysis checkpoints resume exactly" {
     var rejected = try Analyzer.init(a, testConfig(), .{}, stub.backend());
     defer rejected.deinit();
     try std.testing.expectError(error.InvalidSpeakerCheckpoint, rejected.restore(corrupt));
+}
+
+test "live speakers advance on group-aligned packets before EOF" {
+    const a = std.testing.allocator;
+    const pcm = try testAudio(a, 2 * sample_rate);
+    defer a.free(pcm);
+    var stub = try Stub.calibrated(a, pcm);
+    try std.testing.expectError(error.InvalidDiarizationConfig, Analyzer.init(a, testConfig(), .{ .max_speakers = 9 }, stub.backend()));
+    var live = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2);
+    defer live.deinit();
+    var packets = std.mem.window(f32, pcm, 320, 320);
+    while (packets.next()) |packet| {
+        try live.feed(packet);
+        try std.testing.expect(live.pending.items.len <= 640);
+    }
+    try std.testing.expect(live.coveredMs() > 0);
+    try live.finish();
+    try std.testing.expectEqual(2000, live.coveredMs());
 }

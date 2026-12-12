@@ -56,6 +56,17 @@ let ctrl = null;  // Int32Array view of control region (first 16 ints)
 let extraction = null;
 let whisper = null;
 let diarizer = null;
+let diarizerLoad = null;
+
+function resetDiarizer() {
+  diarizerLoad?.abort();
+  diarizerLoad = null;
+  for (const stream of diarizationStreams.values()) stream.close();
+  diarizationStreams.clear();
+  if (diarizer) unloadDiarizer(abi, diarizer);
+  diarizer = null;
+}
+
 let parakeet = null;
 const diarizationStreams = new Map();
 let nextDiarizationStream = 1;
@@ -1352,15 +1363,23 @@ self.onmessage = async (e) => {
 
       case 'diarization-load': {
         const files = e.data.files;
-        if (diarizer) unloadDiarizer(abi, diarizer);
-        diarizer = null;
-        diarizer = await loadDiarizer({
+        resetDiarizer();
+        const controller = new AbortController();
+        diarizerLoad = controller;
+        const loaded = await loadDiarizer({
+          signal: controller.signal,
           abi,
           config: files.get('config.json'),
           processor: files.get('processor_config.json'),
           weights: blobReader(files.get('model.safetensors') ?? [...files].find(([name]) => name.endsWith('.gguf'))?.[1]),
           onProgress: progress => self.postMessage({ type: 'progress', id, ...progress }),
         });
+        if (controller.signal.aborted) {
+          unloadDiarizer(abi, loaded);
+          controller.signal.throwIfAborted();
+        }
+        diarizerLoad = null;
+        diarizer = loaded;
         self.postMessage({ type: 'diarization-load-done', id, model: { format: diarizer.format, weightBytes: diarizer.weightBytes, tensorCount: diarizer.tensorCount } });
         break;
       }
@@ -1399,10 +1418,7 @@ self.onmessage = async (e) => {
         break;
       }
       case 'diarization-unload': {
-        for (const stream of diarizationStreams.values()) stream.close();
-        diarizationStreams.clear();
-        if (diarizer) unloadDiarizer(abi, diarizer);
-        diarizer = null;
+        resetDiarizer();
         self.postMessage({ type: 'diarization-unload-done', id });
         break;
       }

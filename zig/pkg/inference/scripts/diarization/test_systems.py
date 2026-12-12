@@ -241,6 +241,11 @@ def test_cam_baseline_mocked_response(monkeypatch, tmp_path):
 
     assert captured["url"] == "http://localhost:8080/chunk"
     assert captured["json"]["outputs"]["targets"][0]["kind"] == "diarize"
+    # The server rejects a boundary that names a model instead of a target.
+    assert (
+        captured["json"]["outputs"]["boundary_model"]
+        == captured["json"]["outputs"]["targets"][0]["name"]
+    )
     assert [(s.speaker, s.start, s.end) for s in result.segments] == [
         ("SPEAKER_00", 0.0, 1.0),
         ("SPEAKER_01", 1.0, 2.0),
