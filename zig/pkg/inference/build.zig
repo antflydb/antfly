@@ -778,6 +778,13 @@ pub fn build(b: *std.Build) void {
     const cuda_artifacts_check_step = b.step("cuda-artifacts-check", "Verify checked-in CUDA artifacts with CUDA 13.2");
     cuda_artifacts_check_step.dependOn(&cuda_artifacts_freshness_check.step);
 
+    const metal_artifacts_check = b.addSystemCommand(&.{ "bash", "scripts/regen-metal-artifacts.sh", "--check" });
+    metal_artifacts_check.has_side_effects = true;
+    b.step("metal-artifacts-check", "Verify precompiled Metal libraries match their runtime inputs and load on this Mac").dependOn(&metal_artifacts_check.step);
+    const metal_artifacts_inputs_check = b.addSystemCommand(&.{ "bash", "scripts/regen-metal-artifacts.sh", "--check-inputs" });
+    metal_artifacts_inputs_check.has_side_effects = true;
+    b.step("metal-artifacts-inputs-check", "Verify precompiled Metal libraries match their runtime inputs (no GPU)").dependOn(&metal_artifacts_inputs_check.step);
+
     const quant_kernel_cuda_attention_diff_step = b.step(
         "quant-kernel-cuda-attention-diff",
         "Run raw handwritten-vs-generated CUDA decode-attention differential checks",
@@ -1488,7 +1495,7 @@ pub fn build(b: *std.Build) void {
     q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
     q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "e48cf991af265cc9" });
+    q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "5ec3b176f182de" });
     q4_mmv_ffn_workload_route_check.step.dependOn(&q4_mmv_fallback_route_check.step);
     const q4_mmv_route_check_step = b.step(
         "test-metal-q4-0-mmv-routes",
@@ -1500,10 +1507,10 @@ pub fn build(b: *std.Build) void {
     }
 
     const q4_pair_mmv_variants = [_]struct { name: []const u8, hash: []const u8 }{
-        .{ .name = "nr4-nsg2", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr8-nsg2", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr4-nsg4", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr8-nsg4", .hash = "1b8993f8509b5da" },
+        .{ .name = "nr4-nsg2", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr8-nsg2", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr4-nsg4", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr8-nsg4", .hash = "578c27c76c7b17d5" },
     };
     var q4_pair_route_tail: *std.Build.Step = undefined;
     for (q4_pair_mmv_variants, 0..) |variant, variant_index| {
@@ -1511,7 +1518,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
         check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
-        check.addArg("--skip-unless-apple-m4");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", variant.name, "--expect-output-hash", variant.hash });
         if (variant_index != 0) check.step.dependOn(q4_pair_route_tail);
         q4_pair_route_tail = &check.step;
@@ -1520,24 +1527,24 @@ pub fn build(b: *std.Build) void {
     q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
     q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
     q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
-    q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-m4");
-    q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "1b8993f8509b5da" });
+    q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-simdgroup");
+    q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "578c27c76c7b17d5" });
     q4_pair_mmv_auto_route_check.step.dependOn(q4_pair_route_tail);
 
     const q4_pair_mmv_kill_switch_check = b.addRunArtifact(metal_bench_exe);
     q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
     q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
     q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
-    q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-m4");
-    q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "e48cf991af265cc9" });
+    q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-simdgroup");
+    q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "5ec3b176f182de" });
     q4_pair_mmv_kill_switch_check.step.dependOn(&q4_pair_mmv_auto_route_check.step);
 
     const q4_pair_mm_cases = [_]struct { variant: []const u8, rows: []const u8, route: []const u8, hash: []const u8 }{
-        .{ .variant = "m32-n64", .rows = "32", .route = "m32-n64-aligned", .hash = "e1941e94e89fba88" },
-        .{ .variant = "m32-n32", .rows = "32", .route = "m32-n32-aligned", .hash = "e1941e94e89fba88" },
-        .{ .variant = "m32-n64", .rows = "31", .route = "m32-n64-tail", .hash = "74bf31c81f60ad14" },
-        .{ .variant = "m32-n32", .rows = "31", .route = "m32-n32-tail", .hash = "74bf31c81f60ad14" },
-        .{ .variant = "m32-n64", .rows = "2003", .route = "m32-n64-tail", .hash = "34e1a1753b4c4dfe" },
+        .{ .variant = "m32-n64", .rows = "32", .route = "m32-n64-aligned", .hash = "4adc384530e4faa3" },
+        .{ .variant = "m32-n32", .rows = "32", .route = "m32-n32-aligned", .hash = "4adc384530e4faa3" },
+        .{ .variant = "m32-n64", .rows = "31", .route = "m32-n64-tail", .hash = "b14573b8a0ef3073" },
+        .{ .variant = "m32-n32", .rows = "31", .route = "m32-n32-tail", .hash = "b14573b8a0ef3073" },
+        .{ .variant = "m32-n64", .rows = "2003", .route = "m32-n64-tail", .hash = "27483fa90beee10c" },
     };
     q4_pair_route_tail = &q4_pair_mmv_kill_switch_check.step;
     for (q4_pair_mm_cases) |case| {
@@ -1545,7 +1552,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
         check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
-        check.addArg("--skip-unless-apple-m4");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mm-route", case.route, "--expect-output-hash", case.hash });
         check.step.dependOn(q4_pair_route_tail);
         q4_pair_route_tail = &check.step;
@@ -1573,7 +1580,7 @@ pub fn build(b: *std.Build) void {
         const check = b.addRunArtifact(metal_bench_exe);
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
-        check.addArg("--skip-unless-apple-m4");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
@@ -1588,7 +1595,7 @@ pub fn build(b: *std.Build) void {
         const check = b.addRunArtifact(metal_bench_exe);
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
-        check.addArg("--skip-unless-apple-m4");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-pair-mm-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;

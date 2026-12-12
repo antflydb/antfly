@@ -734,7 +734,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
             ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
                 (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
-            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and
             platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
             platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
             platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
@@ -6689,7 +6689,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
             admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
             gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.isM4Max() and
+            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
     else
         false;

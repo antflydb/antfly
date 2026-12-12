@@ -149,12 +149,12 @@ const Config = struct {
     expect_q4_pair_mm_route: ?Q4PairMmRoute = null,
     expect_q4_pair_mm_fallbacks: ?usize = null,
     expect_output_hash: ?u64 = null,
-    skip_unless_apple_m4: bool = false,
+    skip_unless_apple_simdgroup: bool = false,
 };
 
 fn usage() void {
     std.debug.print(
-        \\usage: zig build inference-metal-bench -- [--mode linear|q6-linear|q6-argmax|head-rope|pair|qkv|split-qkv|ffn|ple] [--q4-k] [--q4-k-f16-mps|--q4-k-bf16] [--compare-q6-high-row] [--compare-q4-e2b-disabled-baseline] [--rows N] [--in N] [--out N] [--kv-out N] [--warmup N] [--iters N] [--ops-per-frame N] [--weight-slots N] [--planned-linear-scope] [--expect-q4-route aligned|aligned-tail|unrolled] [--expect-q4-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-mmv-auto] [--expect-q4-mmv-fallbacks N] [--expect-q4-pair-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-pair-mmv-fallbacks N] [--expect-q4-pair-mm-route m32-n64-aligned|m32-n64-tail|m32-n32-aligned|m32-n32-tail] [--expect-q4-pair-mm-fallbacks N] [--expect-output-hash HEX] [--skip-unless-apple-m4]
+        \\usage: zig build inference-metal-bench -- [--mode linear|q6-linear|q6-argmax|head-rope|pair|qkv|split-qkv|ffn|ple] [--q4-k] [--q4-k-f16-mps|--q4-k-bf16] [--compare-q6-high-row] [--compare-q4-e2b-disabled-baseline] [--rows N] [--in N] [--out N] [--kv-out N] [--warmup N] [--iters N] [--ops-per-frame N] [--weight-slots N] [--planned-linear-scope] [--expect-q4-route aligned|aligned-tail|unrolled] [--expect-q4-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-mmv-auto] [--expect-q4-mmv-fallbacks N] [--expect-q4-pair-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-pair-mmv-fallbacks N] [--expect-q4-pair-mm-route m32-n64-aligned|m32-n64-tail|m32-n32-aligned|m32-n32-tail] [--expect-q4-pair-mm-fallbacks N] [--expect-output-hash HEX] [--skip-unless-apple-simdgroup]
         \\
     , .{});
 }
@@ -183,8 +183,8 @@ fn parseArgs(args: []const [:0]const u8) !Config {
             cfg.expect_q4_mmv_auto = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--skip-unless-apple-m4")) {
-            cfg.skip_unless_apple_m4 = true;
+        if (std.mem.eql(u8, arg, "--skip-unless-apple-simdgroup")) {
+            cfg.skip_unless_apple_simdgroup = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--q4-k")) {
@@ -276,25 +276,18 @@ fn parseArgs(args: []const [:0]const u8) !Config {
     return cfg;
 }
 
-fn isQualifiedAppleM4() !bool {
-    var device: metal_runtime.MetalDeviceInfo = .{};
-    if (metal_runtime.antfly_metal_device_info_get(&device) != 0) return error.MetalDeviceInfoUnavailable;
-    var device_name_buffer: [256]u8 = undefined;
-    const device_name_len = metal_runtime.antfly_metal_copy_device_name(null, 0);
-    if (device_name_len == 0 or device_name_len > device_name_buffer.len or
-        metal_runtime.antfly_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
-    {
-        return error.MetalDeviceInfoUnavailable;
-    }
-    const device_name = device_name_buffer[0..device_name_len];
-    return device.apple_gpu_family == 9 and std.mem.startsWith(u8, device_name, "Apple M4");
+fn isAppleSimdgroupDevice() bool {
+    return metal_runtime.antfly_metal_apple_simdgroup_device_default() != 0;
 }
 
-fn expectedAutoQ4MmvVariant(cfg: Config) !Q4MmvVariant {
-    const exact_m4 = try isQualifiedAppleM4();
+// Mirrors the runtime's automatic Q4_0 MMV portfolio selection.
+fn expectedAutoQ4MmvVariant(cfg: Config) Q4MmvVariant {
+    const aligned_projection = cfg.out_dim % 16 == 0 and
+        (cfg.in_dim == 1536 or cfg.in_dim == 2560 or cfg.out_dim == 1536 or cfg.out_dim == 2560);
+    if (aligned_projection) return .nr4_nsg4;
     const gemma4_ffn = (cfg.in_dim == 2560 and cfg.out_dim == 10240) or
         (cfg.in_dim == 10240 and cfg.out_dim == 2560);
-    if (exact_m4 and gemma4_ffn) return .nr4_nsg2;
+    if (isAppleSimdgroupDevice() and gemma4_ffn) return .nr4_nsg2;
     return if (cfg.in_dim <= 4096 and cfg.out_dim <= 4096) .nr4_nsg2 else .nr8_nsg2;
 }
 
@@ -1052,8 +1045,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (!metal_runtime.metalDeviceAvailable()) return error.MetalDeviceUnavailable;
-    if (cfg.skip_unless_apple_m4 and !try isQualifiedAppleM4()) {
-        std.debug.print("metal_q4_0_bench: skipped (requires qualified Apple M4 device)\n", .{});
+    if (cfg.skip_unless_apple_simdgroup and !isAppleSimdgroupDevice()) {
+        std.debug.print("metal_q4_0_bench: skipped (requires an Apple SIMD-group Metal device)\n", .{});
         return;
     }
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -1296,7 +1289,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const expected_q4_mmv_variant = if (cfg.expect_q4_mmv_auto)
-        try expectedAutoQ4MmvVariant(cfg)
+        expectedAutoQ4MmvVariant(cfg)
     else
         cfg.expect_q4_mmv_variant;
     if (expected_q4_mmv_variant) |expected_variant| {

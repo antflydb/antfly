@@ -436,6 +436,140 @@ seed/update, attention, FFN, PLE, scalar output scale, and reusable layer
 scratch. The decode layer contract owns per-layer output scale the same way,
 as part of the layer rather than a frontend post-block multiply.
 
+### Shader Libraries
+
+Each runtime Metal library ships precompiled. `scripts/regen-metal-artifacts.sh`
+compiles every library the runtime builds from a fixed source into a metallib:
+the shared shader library in its fast and precise forms, and the tiled
+projection, tensor program, gated delta, GLiDE, MPP gate, relative attention
+training and MTP head libraries. The metallibs are stored LZFSE-compressed in
+`src/backends/metal_artifacts/` and embedded with `#embed`. Compression favors
+load speed, like the CUDA fatbin's `--compress-mode=speed`: the 5 MB shader
+metallib becomes 1.2 MB and decompresses in milliseconds. The ten artifacts
+embed 2.5 MB.
+
+`antfly_metal_new_library` (`src/backends/metal_precompiled.h`) replaces
+`newLibraryWithSource:`. It loads an artifact only when the SHA-256 of the
+request's complete compile input matches. That input is the source text,
+language version, math mode, floating-point function mode and preprocessor
+macros. Kernel edits, environment overrides that add macros and unset
+language versions miss, and the runtime compiles from source as before. Every
+precompiled site therefore pins its language version: the unset default
+follows the running OS (Metal 3.2 on macOS 15, 4.0 on 26, 4.1 on 27). The
+shared library pins 3.2, the release deployment target.
+
+Measured on an M4 Max with a cold OS shader cache:
+
+| Stage | Source compile | Precompiled |
+|---|---:|---:|
+| Shared fast + precise libraries | 3.3 s + 3.2 s | 15 ms + 10 ms |
+| 300 shared-library pipelines, cold backend | 5.0 s serial | 0.65 s concurrent |
+
+Warm, both paths take about 8 ms per library. The source path relies on the
+OS cache, which is keyed by executable identity and evicted under pressure.
+The A4B qualification measured 2 s model loads after another engine ran and
+9.4 s on a new executable identity.
+
+Runtime creation compiles the fast and precise libraries concurrently when it
+needs both. It also builds every catalog pipeline the runtime can bind
+concurrently before the ordered bindings read the per-library cache.
+
+Precompiled GPU binaries (`MTLBinaryArchive` from `metal-tt`) are not
+shipped. An archive covers one GPU architecture: the shared fast library for
+`applegpu_g16s` alone is 10.5 MB (2.6 MB LZFSE), and covering the M1 through
+M5 families would add roughly 160 MB. The OS backend cache and concurrent
+pipeline creation keep cold pipeline creation near a second.
+
+Controls:
+
+| Variable | Effect |
+|---|---|
+| `ANTFLY_INFERENCE_METAL_PRECOMPILED=0` | Compile every library from source |
+| `ANTFLY_INFERENCE_METAL_PRECOMPILED_TRACE=1` | Log each artifact hit, miss and load failure |
+
+#### Measuring cold starts
+
+The OS keeps two caches: source to AIR, and AIR to GPU code per function. A
+benchmark that misses only one of them undercounts the cold cost.
+
+- A comment or nonce in the source does not change the AIR, and a
+  preprocessor macro changes only the kernels that use it. Neither makes the
+  pipeline stage cold. To compile every pipeline cold, change something global
+  to the library, such as the language version or math mode.
+- A newly built binary can keep missing the source cache for several launches
+  before its entries persist. Repeat a launch until its time is stable before
+  calling it warm.
+- `ANTFLY_INFERENCE_METAL_PRECOMPILED=0` measures the source path in the same
+  binary.
+
+#### Objective-C blocks
+
+Do not assign a `__block` C struct with a strong Objective-C member from inside
+a dispatched block. ARC over-releases the member after the block copy. Running
+with `NSZombieEnabled=YES` shows the use of the freed object. Use separate
+`__block` variables, as `antfly_metal_prepare_shared_libraries` does.
+
+#### Precise math
+
+The precise library and every other precise runtime library use safe
+arithmetic with precise floating-point functions, set through
+`antfly_metal_set_precise_math` (`src/backends/metal_compile_options.h`).
+Setting `mathMode = MTLMathModeSafe` alone leaves `exp`, `tanh` and the other
+functions in fast mode. `scripts/packaging/test_metal_compile_options.py`
+rejects that pattern in the runtime sources. The offline equivalent is
+`-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise`. The generated
+kernel compiler identity names this contract, so qualified generated kernels
+compiled under an earlier contract are retired.
+
+#### Device policy
+
+Kernel schedules do not depend on the device name. A schedule measured faster
+on one Apple GPU is the default on every Apple GPU, behind its environment
+rollback. Hardware requirements are expressed as capabilities: Apple GPU
+family 7 for SIMD-group kernels, macOS 26.1 for Metal 4 tensor operations,
+and pipeline width and threadgroup memory checks. The only device-name checks
+left reproduce Apple MPS arithmetic, which MPS chooses per chip
+(`metal_runtime.isM4Max` and `antfly_mps_bf16_matches_qualified_device`).
+
+#### Regenerating artifacts
+
+Regenerate after editing any precompiled kernel source or its compile options:
+
+```sh
+cd zig/pkg/inference
+scripts/regen-metal-artifacts.sh --write
+```
+
+`--write` builds a tool that reads the runtime's own input builders, compiles
+each input with `xcrun metal` and `xcrun metallib`, compresses the results,
+writes `metal_artifacts/metal_artifacts.h`, and checks that each artifact
+loads and builds all of its pipelines. The tool refuses to run with any
+`ANTFLY_` variable set, because overrides change the inputs. The output is
+deterministic.
+
+Two checks cover a missed regeneration. A stale artifact never loads, but the
+affected library then compiles from source on every cold start.
+
+- `zig build metal-artifacts-check` verifies that every artifact matches its
+  current input, then loads each one and builds its pipelines on this Mac.
+- `zig build metal-artifacts-inputs-check` verifies only the inputs and needs
+  no GPU or Xcode. The Apple video workflow runs it on macOS 15 and 26.
+
+The Metal compiler is not part of the Command Line Tools. Install Xcode, then
+its separately downloaded Metal Toolchain. Installing Xcode needs an Apple ID:
+
+```sh
+brew install xcodes aria2
+xcodes install --latest --experimental-unxip --select  # prompts for Apple ID and 2FA
+sudo xcodebuild -license accept
+xcodebuild -downloadComponent MetalToolchain
+xcrun metal --version                                  # Apple metal version ...
+```
+
+Installing Xcode from the App Store and running the last three commands works
+too. `xcrun -f metal-tt` locates the GPU binary translator in the same
+toolchain.
+
 ### Backend Primitives
 
 Metal should expose a small set of structural backend primitives:
@@ -632,11 +766,10 @@ off.
 
 ### M4 Serving Defaults
 
-These serving defaults apply only on an Apple M4-family Metal device (Apple GPU
-family 9 and a device name starting with `Apple M4`); CPU and other Apple
-generations keep their prior defaults, and the explicit enable flags remain
-available for qualification elsewhere. Device qualification is independent of
-the prepared-frame rollback switches.
+These serving defaults apply on Apple GPU family 7 and later, the SIMD-group
+capability they require (see Device policy). CPU and other GPUs keep their
+prior defaults. Device eligibility is independent of the prepared-frame
+rollback switches.
 
 | Feature | Default eligibility | Set to `0` to roll back |
 |---|---|---|
@@ -662,8 +795,8 @@ Q8_0 short requests ran at 1.03–1.17× llama.cpp throughput (95% lower bound);
 Gemma4 E2B QAT long-input greedy TTFT fell 59% (19.9 s → 8.1 s) and short
 sampled decode rose 2.66× (20.3 → 54.0 tok/s) with greedy decode unchanged
 within ±1% and every greedy output hash identical. The historical absolute
-long-sampling targets (55 tok/s, 7 s TTFT) remain unmet. M4 Pro/Max share the
-device policy but were not measured.
+long-sampling targets (55 tok/s, 7 s TTFT) remain unmet. Other Apple GPUs share
+the policy but were not measured.
 
 > **Relocated:** The full qualification receipt (protocol, per-cell results,
 > soak, artifact hashes) → [history/metal/serving-defaults-m4-2026-10.md](../../../docs/design/inference/history/metal/serving-defaults-m4-2026-10.md).

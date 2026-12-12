@@ -178,14 +178,14 @@ pub const Decoder = struct {
 
     pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
         var result = try loadFrom(a, runtime, .{ .gguf = source }, false);
-        var gpu_name: [64]u8 = undefined;
-        const length = metal.antfly_metal_copy_device_name(&gpu_name, gpu_name.len);
-        const tuned = length <= gpu_name.len and std.mem.eql(u8, gpu_name[0..length], "Apple M4 Pro");
+        // Serving uses the measured packed-expert and matrix schedules on every
+        // Apple GPU; ANTFLY_METAL_DENSE_BF16_MATRIX and
+        // ANTFLY_METAL_ROUTED_EXPERT_MMA roll them back.
         for (&result.layers) |*layer| {
-            layer.experts.tuned_packed = tuned;
-            layer.attention.prefer_matrix = tuned;
+            layer.experts.tuned_packed = true;
+            layer.attention.prefer_matrix = true;
             for (&layer.controllers) |*slot| if (slot.*) |*controller| {
-                controller.prefer_matrix = tuned;
+                controller.prefer_matrix = true;
             };
         }
         var device: metal.MetalDeviceInfo = .{};

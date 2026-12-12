@@ -37,8 +37,6 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
             fprintf(stderr, "Packed Q4 cache check requires macOS 26.1\n");
             return 0;
         }
-        // Exercise the M4 Pro route on this M4 Max with an actual Metal queue.
-        runtime->apple_m4_pro = YES;
         runtime->workload_profile_active = 1;
         id<MTLBuffer> weights[2];
         for (size_t bank = 0; bank < 2; ++bank) {
