@@ -131,7 +131,9 @@ when the selected generation is incomplete or missing. Live and cold retirement
 use that same selection to archive the sealed history and native snapshot.
 The archive verifies the sealed cut before reclaiming the selected journal.
 The generation pointer continues to fence the root after reclamation.
-Reclaiming superseded generations remains open.
+Normal startup settles the selected pointer and verifies the WAL, snapshot,
+and application cursor before reclaiming superseded WAL directories. An
+incomplete selected generation leaves the prior generation on disk.
 
 `ReplicaLog.writeCaughtUpVoter` stages the committed prefix covered by a newer
 snapshot from an authenticated voter in the same ordered configuration. It
@@ -152,8 +154,10 @@ authenticated snapshot hint. Other followers can still advance the local
 prefix. Placement reconciliation checks current admission and probes the donor
 again before taking the lagging voter offline. It reopens the voter through
 normal startup after the attempt, which also resolves an ambiguous selection.
-Snapshot repair currently runs on the reconciliation worker. Recompaction of
-snapshot-restored generations remains open.
+Snapshot repair currently runs on the reconciliation worker. A subsequent
+offline compaction copies the restored voter's durable cursor and result
+journal into the new generation. Startup uses the existing projection and
+verifies the copied cursor before dropping the previous generation.
 
 ## Peer transport and application
 

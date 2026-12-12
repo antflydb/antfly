@@ -233,21 +233,21 @@ pub fn Replica(comptime voters: usize) type {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
             if (options.mode != .recover or options.projection.no_sync)
                 return error.DurableCompactionRequired;
-            const self = try openReplica(host, options, null);
+            const self = try openReplica(host, options, recoverySuccessor(options));
             defer self.deinit();
             const a = self.alloc;
             const io = self.genesis.io;
             const root = self.genesis.dir;
-            // A restored generation owns its result journal and cursor.
-            // Rewriting it must preserve that cursor's selected location.
-            if (self.checkpoint.dir.handle != root.handle) return error.CompactionCheckpointRelocationRequired;
             const cut: qp.membership.Anchor = .{ .index = self.log.committed, .hash = self.log.prefix_hash };
             const applied = try self.checkpoint.appliedIndex(self.log.config.group);
             if (applied == 0) return error.ApplicationSnapshotUnavailable;
             const pin = try self.checkpoint.pinNativeSnapshot(a, &self.log, applied, staged_snapshot_limit);
             defer pin.deinit();
             const anchor: qp.membership.Anchor = .{ .index = pin.cut.index, .hash = pin.cut.prefix };
-            const generation = try voter_wal.Generation.stage(io, root, cut, anchor);
+            const generation = if (self.checkpoint.dir.handle == root.handle)
+                try voter_wal.Generation.stage(io, root, cut, anchor)
+            else
+                try voter_wal.Generation.stageCheckpointCopy(io, root, cut, anchor);
             var publishing = false;
             errdefer if (!publishing) root.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root);
@@ -275,7 +275,12 @@ pub fn Replica(comptime voters: usize) type {
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
                 a.free(try readVoterSnapshot(a, io, dir, &log, generation, key));
-                try self.checkpoint.confirmCompactedVoting(&log);
+                if (generation.checkpoint == .copied) {
+                    try self.checkpoint.copyForCompaction(dir, &log);
+                    var checkpoint = try Checkpoint.openWithResults(io, dir, &log, self.machine.stateMachine(), .recover, self.results.observer());
+                    defer checkpoint.deinit();
+                    try checkpoint.confirmCompactedVoting(&log);
+                } else try self.checkpoint.confirmCompactedVoting(&log);
             }
             publishing = true;
             try generation.publish(io, root);
@@ -284,11 +289,11 @@ pub fn Replica(comptime voters: usize) type {
         /// Select a newer snapshot and WAL while the replica has no routes.
         /// Normal open resumes installation from this local package before
         /// committing any new votes or exposing the application.
-        pub fn catchUpOffline(host: *table.TableHost, options: Options, successor: ?Successor, donor_node: u64, context: operation.RequestContext) !bool {
+        pub fn catchUpOffline(host: *table.TableHost, options: Options, donor_node: u64, context: operation.RequestContext) !bool {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
             if (options.mode != .recover or options.projection.no_sync or !options.projection.native_source_delegate)
                 return error.DurableCompactionRequired;
-            const self = try openReplica(host, options, successor);
+            const self = try openReplica(host, options, recoverySuccessor(options));
             defer self.deinit();
             const a = self.alloc;
             const io = self.genesis.io;
@@ -337,6 +342,11 @@ pub fn Replica(comptime voters: usize) type {
             publishing = true;
             try generation.publish(io, root);
             return true;
+        }
+
+        fn recoverySuccessor(options: Options) ?Successor {
+            const active = options.authority.assignment.successor orelse return null;
+            return .{ .plan = active.plan, .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash }, .max_replay_entries = 0 };
         }
 
         /// Use a separate epoch directory and storage projection. Its local
@@ -561,7 +571,7 @@ pub fn Replica(comptime voters: usize) type {
             const generation = try voter_wal.Generation.read(io, self.genesis.dir);
             if (generation) |selected| {
                 if (self.genesis.pending) return error.InvalidReplicaEnrollment;
-                if (selected.installs_snapshot) {
+                if (selected.checkpoint != .root) {
                     if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
                     if (options.projection.no_sync or !options.projection.native_source_delegate)
                         return error.DurableCompactionRequired;
@@ -648,7 +658,7 @@ pub fn Replica(comptime voters: usize) type {
                     const root_lock = try @import("../replication/replica_root.zig").lockReplica(io, old);
                     defer root_lock.close(io);
                     const old_generation = try voter_wal.Generation.read(io, old);
-                    const old_checkpoint = if (old_generation != null and old_generation.?.installs_snapshot)
+                    const old_checkpoint = if (old_generation != null and old_generation.?.checkpoint != .root)
                         try old_generation.?.openDir(io, old)
                     else
                         null;
@@ -667,11 +677,12 @@ pub fn Replica(comptime voters: usize) type {
                 empty.deinit();
             }
             const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config) else false;
-            self.checkpoint = if (generation != null and generation.?.installs_snapshot) checkpoint: {
+            self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
                 const observer = self.results.observer();
-                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, voter_snapshot.?, peer_config.key, staged_snapshot_limit, generation.?.snapshot.index);
+                if (generation.?.checkpoint == .install_snapshot)
+                    try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, voter_snapshot.?, peer_config.key, staged_snapshot_limit, generation.?.snapshot.index);
                 break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
@@ -712,6 +723,11 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
+            if (generation) |selected|
+                selected.reclaimSuperseded(io, self.genesis.dir) catch |err| {
+                    if (err == error.Canceled) return err;
+                    std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
+                };
             self.peer = .{
                 .alloc = a,
                 .io = io,

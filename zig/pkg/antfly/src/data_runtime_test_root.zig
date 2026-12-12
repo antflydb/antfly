@@ -1321,11 +1321,13 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 const parked = "snapshot-parked";
                 try std.Io.Dir.renamePreserve(generation_dir, voter_wal.snapshot_name, generation_dir, parked, io);
                 try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
+                try replica_dir.access(io, voter_wal.wal_name, .{});
                 try std.testing.expectError(error.ReadUnavailable, table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "missing-compaction-snapshot"));
                 try std.Io.Dir.renamePreserve(generation_dir, parked, generation_dir, voter_wal.snapshot_name, io);
             }
             second_replica = try Replica.open(&table_host, &peer_routes, options);
             second_serving = true;
+            try std.testing.expectError(error.FileNotFound, second_replica.genesis.dir.access(std.testing.io, "wal", .{}));
             try std.testing.expectEqual(@as(u64, 4), second_replica.log.compacted_snapshot.?.index);
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
@@ -1971,7 +1973,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try archive.reclaimOriginalWal(a, options.root);
             const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
             defer replica_dir.close(io);
-            try replica_dir.access(io, "wal", .{});
+            // Even an unrelated WAL directory cannot override the selector.
+            try replica_dir.createDir(io, "wal", .default_dir);
             try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
             try std.testing.expectEqual(@as(?[]const u8, null), try Archive.publishRetired(a, io, cold_root, options.root, catalog_identity, config, seal_cut, planned_digest, peer_config, options.executor, &cold_name));
         }
@@ -2516,6 +2519,38 @@ const QuePaxaWorkHandoff = struct {
         opened -= 1;
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
+        try lagging.expectRow(io, "{\"count\":4}");
+
+        // A voter recovered from a remote image can compact again. Preserve
+        // its old checkpoint until the new generation survives verification.
+        const voter_wal = @import("quepaxa/voter_wal.zig");
+        const replica_dir = try std.Io.Dir.cwd().openDir(io, lagging.layout.root_dir, .{});
+        defer replica_dir.close(io);
+        const restored = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+        try std.testing.expect(restored.checkpoint == .install_snapshot);
+        try std.testing.expectError(error.FileNotFound, replica_dir.access(io, voter_wal.wal_name, .{}));
+        const recompaction_cut = try lagging.replica.appliedIndex();
+        var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
+        reopened_options.mode = .recover;
+        lagging.host.retire(group);
+        try Replica.compactOffline(lagging.table_host, reopened_options);
+        const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+        try std.testing.expect(compacted.checkpoint == .copied);
+        try std.testing.expectEqual(recompaction_cut, compacted.snapshot.index);
+        const compacted_dir = try compacted.openDir(io, replica_dir);
+        defer compacted_dir.close(io);
+        const cursor = "quepaxa-applied.v1";
+        const parked = "parked-cursor";
+        try std.Io.Dir.renamePreserve(compacted_dir, cursor, compacted_dir, parked, io);
+        try std.testing.expectError(error.FileNotFound, Replica.open(lagging.table_host, &network.router, reopened_options));
+        try replica_dir.access(io, &restored.name(), .{});
+        try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "missing copied cursor"));
+        try std.Io.Dir.renamePreserve(compacted_dir, parked, compacted_dir, cursor, io);
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &restored.name(), .{}));
+        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
         try lagging.expectRow(io, "{\"count\":4}");
     }
 

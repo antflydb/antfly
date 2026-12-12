@@ -335,12 +335,8 @@ pub const Host = struct {
                 const donor = (try opened.snapshotRepairDonor(context)) orelse return;
                 var offline = self.replicaOptions(R, options);
                 offline.mode = .recover;
-                const successor: ?R.Successor = if (offline.authority.assignment.successor) |active|
-                    .{ .plan = active.plan, .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash }, .max_replay_entries = 0 }
-                else
-                    null;
                 self.retire(group);
-                _ = try R.catchUpOffline(host, offline, successor, donor, context);
+                _ = try R.catchUpOffline(host, offline, donor, context);
             },
         }
     }

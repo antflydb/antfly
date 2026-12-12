@@ -235,10 +235,17 @@ test "QuePaxa voter WAL publication selects a complete generation" {
     };
 
     try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
+    try std.testing.expectError(error.InvalidVoterWalGeneration, reopened.reclaimSuperseded(io, tmp.dir));
+    try tmp.dir.access(io, &reopened.name(), .{});
+    try tmp.dir.createDir(io, "quepaxa-wal-operator-file", .default_dir);
+    try successor.reclaimSuperseded(io, tmp.dir);
+    try successor.reclaimSuperseded(io, tmp.dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, &reopened.name(), .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, voter_wal.wal_name, .{}));
+    try tmp.dir.access(io, "quepaxa-wal-operator-file", .{});
     try tmp.dir.deleteTree(io, &successor.name());
     const unavailable = (try Generation.read(io, tmp.dir)).?;
     try std.testing.expectError(error.FileNotFound, unavailable.openDir(io, tmp.dir));
-    try tmp.dir.access(io, voter_wal.wal_name, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = voter_wal.selected_name, .data = "incomplete pointer" });
     try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
 }

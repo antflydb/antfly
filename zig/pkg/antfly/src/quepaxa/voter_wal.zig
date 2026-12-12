@@ -22,13 +22,14 @@ pub const selected_name = "quepaxa-voter-wal.v1";
 pub const snapshot_name = "quepaxa-compaction-snapshot.v1";
 pub const wal_name = "wal";
 const shared_checkpoint_magic = "QWG1";
-const local_checkpoint_magic = "QWG2";
+const install_snapshot_magic = "QWG2";
+const copied_checkpoint_magic = "QWG3";
 
 pub const Generation = struct {
     id: [16]u8,
     cut: Anchor,
     snapshot: Anchor,
-    installs_snapshot: bool = false,
+    checkpoint: enum { root, install_snapshot, copied } = .root,
 
     const prefix = "quepaxa-wal-";
     const Name = [prefix.len + 32]u8;
@@ -56,10 +57,12 @@ pub const Generation = struct {
         var bytes: [encoded_size]u8 = undefined;
         if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len)
             return error.InvalidVoterWalGeneration;
-        const installs_snapshot = if (std.mem.eql(u8, bytes[0..4], local_checkpoint_magic))
-            true
-        else if (std.mem.eql(u8, bytes[0..4], shared_checkpoint_magic))
-            false
+        const checkpoint: @FieldType(Generation, "checkpoint") = if (std.mem.eql(u8, bytes[0..4], shared_checkpoint_magic))
+            .root
+        else if (std.mem.eql(u8, bytes[0..4], install_snapshot_magic))
+            .install_snapshot
+        else if (std.mem.eql(u8, bytes[0..4], copied_checkpoint_magic))
+            .copied
         else
             return error.InvalidVoterWalGeneration;
         var checksum: [32]u8 = undefined;
@@ -69,7 +72,7 @@ pub const Generation = struct {
             .id = bytes[4..20].*,
             .cut = .{ .index = std.mem.readInt(u64, bytes[20..28], .little), .hash = bytes[28..60].* },
             .snapshot = .{ .index = std.mem.readInt(u64, bytes[60..68], .little), .hash = bytes[68..100].* },
-            .installs_snapshot = installs_snapshot,
+            .checkpoint = checkpoint,
         };
         try result.validate();
         return result;
@@ -78,7 +81,7 @@ pub const Generation = struct {
     fn validate(self: Generation) !void {
         if (self.snapshot.index == 0 or self.snapshot.index > self.cut.index)
             return error.InvalidVoterWalGeneration;
-        if (self.installs_snapshot and self.snapshot.index != self.cut.index)
+        if (self.checkpoint == .install_snapshot and self.snapshot.index != self.cut.index)
             return error.InvalidVoterWalGeneration;
         if (self.snapshot.index == self.cut.index and !std.mem.eql(u8, &self.snapshot.hash, &self.cut.hash))
             return error.InvalidVoterWalGeneration;
@@ -91,7 +94,11 @@ pub const Generation = struct {
 
     /// This generation owns the checkpoint and results for the restored image.
     pub fn stageSnapshotInstall(io: std.Io, root: std.Io.Dir, snapshot: Anchor) !Generation {
-        return createStagingDirectory(io, root, .{ .id = undefined, .cut = snapshot, .snapshot = snapshot, .installs_snapshot = true });
+        return createStagingDirectory(io, root, .{ .id = undefined, .cut = snapshot, .snapshot = snapshot, .checkpoint = .install_snapshot });
+    }
+
+    pub fn stageCheckpointCopy(io: std.Io, root: std.Io.Dir, cut: Anchor, snapshot: Anchor) !Generation {
+        return createStagingDirectory(io, root, .{ .id = undefined, .cut = cut, .snapshot = snapshot, .checkpoint = .copied });
     }
 
     fn createStagingDirectory(io: std.Io, root: std.Io.Dir, staged: Generation) !Generation {
@@ -128,7 +135,11 @@ pub const Generation = struct {
         try fs.syncDirectoryHandlePortable(io, root);
 
         var bytes: [encoded_size]u8 = undefined;
-        bytes[0..4].* = if (self.installs_snapshot) local_checkpoint_magic.* else shared_checkpoint_magic.*;
+        bytes[0..4].* = switch (self.checkpoint) {
+            .root => shared_checkpoint_magic.*,
+            .install_snapshot => install_snapshot_magic.*,
+            .copied => copied_checkpoint_magic.*,
+        };
         bytes[4..20].* = self.id;
         std.mem.writeInt(u64, bytes[20..28], self.cut.index, .little);
         bytes[28..60].* = self.cut.hash;
@@ -141,5 +152,32 @@ pub const Generation = struct {
         try atomic.file.sync(io);
         try atomic.replace(io);
         try fs.syncDirectoryHandlePortable(io, root);
+    }
+
+    /// Called under the root lock after verifying the selected WAL, snapshot
+    /// and application. Settle the selector before deleting any older WAL.
+    /// Each selected generation owns its image and any local cursor files.
+    pub fn reclaimSuperseded(self: Generation, io: std.Io, root: std.Io.Dir) !void {
+        if (!std.meta.eql(try read(io, root), @as(?Generation, self))) return error.InvalidVoterWalGeneration;
+        try fs.syncDirectoryHandlePortable(io, root);
+        const scan = try root.openDir(io, ".", .{ .iterate = true });
+        defer scan.close(io);
+        const selected = self.name();
+        var entries = scan.iterate();
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory or std.mem.eql(u8, entry.name, &selected)) continue;
+            if (std.mem.eql(u8, entry.name, wal_name) or isGenerationName(entry.name))
+                try root.deleteTree(io, entry.name);
+        }
+        try fs.syncDirectoryHandlePortable(io, root);
+    }
+
+    fn isGenerationName(candidate: []const u8) bool {
+        if (candidate.len != @sizeOf(Name) or !std.mem.startsWith(u8, candidate, prefix)) return false;
+        for (candidate[prefix.len..]) |digit| switch (digit) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        };
+        return true;
     }
 };

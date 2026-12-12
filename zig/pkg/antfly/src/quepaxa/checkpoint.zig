@@ -399,9 +399,28 @@ pub const CheckpointedApply = struct {
         if (self.application != log.config.application or self.base_index != 0 or index > cut.index or
             !std.meta.eql(self.hash, try log.prefixHash(index))) return error.WrongApplicationHistory;
         if (try exists(self.io, target)) return;
-        const results = self.results orelse return error.ApplicationResultsUnavailable;
         if (self.resume_result and index == cut.index) return error.WrongApplicationHistory;
-        const length = try results.prefixBytes(index + @intFromBool(self.resume_result));
+        try self.copyCursor(target, index, context);
+    }
+
+    /// Copy the durable apply cursor and outcomes to a private WAL generation
+    /// that will use the same physical projection. Startup revalidates the
+    /// copy against that WAL before it admits votes.
+    pub fn copyForCompaction(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !void {
+        const index = try self.appliedIndex(log.config.group);
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation) or
+            self.base_index != base or self.snapshot_state == .pending or index > log.committed or
+            (self.resume_result and index == log.committed) or
+            !std.meta.eql(self.hash, try log.prefixHash(index)))
+            return error.WrongApplicationHistory;
+        if (try exists(self.io, target)) return error.PathAlreadyExists;
+        try self.copyCursor(target, index, .{});
+    }
+
+    fn copyCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
         var file = try target.createFileAtomic(self.io, results_mod.Results.filename, .{ .replace = true });
         defer file.deinit(self.io);
         var buffer: [16 * 1024]u8 = undefined;
