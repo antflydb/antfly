@@ -634,7 +634,7 @@ describe("Search component", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Code" }));
     const code = await screen.findByRole("group", { name: "React code" });
     expect(code.textContent).toContain('fields={["title"]}');
-    expect(code.textContent).toContain('placeholder="Filter Words..."');
+    expect(code.textContent).toContain('placeholder={"Filter Words..."}');
     expect(address()).toContain("view=code");
     expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
 

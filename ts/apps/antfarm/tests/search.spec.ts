@@ -366,7 +366,7 @@ test("a search component follows the form, is tried and copied as code", async (
   await content(page).getByRole("radio", { name: "Code" }).click();
   const code = content(page).getByRole("group", { name: "React code" });
   await expect(code).toContainText('fields={["title"]}');
-  await expect(code).toContainText('placeholder="Filter Category..."');
+  await expect(code).toContainText('placeholder={"Filter Category..."}');
   await expect(content(page).getByRole("button", { name: "Copy code" })).toBeVisible();
 
   await content(page).getByRole("radio", { name: "Raw" }).click();

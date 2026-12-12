@@ -4,6 +4,12 @@
  * `@antfly/components`.
  */
 
+import {
+  jsStringArray,
+  jsStringLiteral,
+  jsxStringArrayProp,
+  jsxStringProp,
+} from "@/lib/code-literals";
 import { tablePagePath } from "@/lib/routes";
 import { splitFields } from "@/lib/search";
 import { rowId } from "@/lib/search-filters";
@@ -190,19 +196,18 @@ export function thumbnailClassName(size: ThumbnailSize): string {
   return THUMBNAIL_SIZES.find((entry) => entry.value === size)?.className ?? "w-24 h-24";
 }
 
-function quoted(values: string[]): string {
-  return `[${values.map((value) => JSON.stringify(value)).join(", ")}]`;
-}
-
-/** The React code of a component, as a person copies it into their app. */
+/**
+ * The React code of a component, as a person copies it into their app. Every
+ * string from the form or the address is written as a string literal in braces.
+ */
 export function componentCode(spec: ComponentSpec): string {
   const facets = spec.facets
     .map(
       (facet) => `        <Facet
-          id=${JSON.stringify(facet.id)}
-          fields={${quoted([facet.field])}}
+          ${jsxStringProp("id", facet.id)}
+          ${jsxStringArrayProp("fields", [facet.field])}
           seeMore="See more"
-          placeholder=${JSON.stringify(`Filter ${facet.title}...`)}
+          ${jsxStringProp("placeholder", `Filter ${facet.title}...`)}
         />`
     )
     .join("\n");
@@ -210,21 +215,21 @@ export function componentCode(spec: ComponentSpec): string {
   const searchProps = spec.semantic
     ? `
         searchBoxId="main"
-        semanticIndexes={${quoted(spec.vectorIndexes)}}
+        ${jsxStringArrayProp("semanticIndexes", spec.vectorIndexes)}
         limit={${spec.limit}}`
     : `
         searchBoxId="main"
-        fields={${quoted(spec.searchFields)}}`;
+        ${jsxStringArrayProp("fields", spec.searchFields)}`;
 
   const autosuggest = spec.autosuggest
     ? `
         <Autosuggest${
           spec.autosuggest.vectorIndexes
             ? `
-          semanticIndexes={${quoted(spec.autosuggest.vectorIndexes)}}`
+          ${jsxStringArrayProp("semanticIndexes", spec.autosuggest.vectorIndexes)}`
             : ""
         }
-          fields={${quoted(spec.autosuggest.fields)}}
+          ${jsxStringArrayProp("fields", spec.autosuggest.fields)}
           limit={${spec.autosuggest.limit}}
           minChars={${spec.autosuggest.minChars}}
         />`
@@ -240,12 +245,12 @@ export function componentCode(spec: ComponentSpec): string {
             ? data.map(({ _source, _id }) => {${
               results.thumbnailField
                 ? `
-                const thumbnailUrl = _source ? _source[${JSON.stringify(results.thumbnailField)}] : null;`
+                const thumbnailUrl = _source ? _source[${jsStringLiteral(results.thumbnailField)}] : null;`
                 : ""
             }${
               results.titleField
                 ? `
-                const title = _source ? _source[${JSON.stringify(results.titleField)}] : null;`
+                const title = _source ? _source[${jsStringLiteral(results.titleField)}] : null;`
                 : ""
             }
                 return (
@@ -253,7 +258,7 @@ export function componentCode(spec: ComponentSpec): string {
                     <div className="flex gap-4">${
                       results.thumbnailField
                         ? `
-                      <div className="shrink-0 ${thumbnailClassName(results.thumbnailSize)} bg-muted rounded-lg overflow-hidden flex items-center justify-center">
+                      <div ${jsxStringProp("className", `shrink-0 ${thumbnailClassName(results.thumbnailSize)} bg-muted rounded-lg overflow-hidden flex items-center justify-center`)}>
                         {thumbnailUrl ? (
                           <img src={String(thumbnailUrl)} alt="" className="w-full h-full object-cover" />
                         ) : (
@@ -273,7 +278,7 @@ export function componentCode(spec: ComponentSpec): string {
                         {_source &&${
                           results.fields.length > 0
                             ? `
-                          ${quoted(results.fields)}.map((field) => {
+                          ${jsStringArray(results.fields)}.map((field) => {
                             const value = _source[field];
                             return value !== undefined ? (
                               <div key={field} className="text-sm">
@@ -312,7 +317,7 @@ export function componentCode(spec: ComponentSpec): string {
 
 export default function MySearchComponent() {
   return (
-    <Antfly url=${JSON.stringify(spec.url)} table=${JSON.stringify(spec.table)}>
+    <Antfly ${jsxStringProp("url", spec.url)} ${jsxStringProp("table", spec.table)}>
       <QueryBox id="main" mode="live">${autosuggest}
       </QueryBox>
 ${facets}${resultsCode}

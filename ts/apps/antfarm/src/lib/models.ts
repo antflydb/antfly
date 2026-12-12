@@ -17,6 +17,7 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
+import { shellQuote } from "@/lib/code-literals";
 import { huggingFaceRepoId } from "@/lib/huggingface-model-ref";
 import { INFERENCE_MODEL_GROUP_TYPES, INFERENCE_MODEL_GROUPS } from "@/lib/inference-model-tasks";
 import { GATEWAY_PATH, MODELS_PATH, modelPath, PLAYGROUND } from "@/lib/routes";
@@ -399,11 +400,6 @@ const VARIANT_CLI_NAMES: Record<QuantizationType, string> = {
   "i4-cuda": "int4-cuda",
 };
 
-/** A name as a shell takes it: letters, numbers, dashes, underscores, dots, slashes and colons. */
-function shellSafe(text: string): string {
-  return text.replace(/[^a-zA-Z0-9\-_./:]/g, "");
-}
-
 /**
  * The command that downloads a model in one variant: the recommended one
  * unless another is named. Null for a model the command line cannot download.
@@ -413,13 +409,12 @@ export function downloadCommand(
   variant: QuantizationType | undefined = recommendedVariant(model.variants)
 ): string | null {
   if (model.allowDownloads !== true || model.sourceUrl === "") return null;
-  const source = shellSafe(model.source);
+  // The source and type come from the server, so each is quoted as one shell word.
+  // The variant name comes from a fixed table.
   if (model.inRegistry) {
-    return variant
-      ? `antfly inference pull ${source}:${variant}`
-      : `antfly inference pull ${source}`;
+    return `antfly inference pull ${shellQuote(variant ? `${model.source}:${variant}` : model.source)}`;
   }
-  const command = `antfly inference pull ${source} --type ${model.type}`;
+  const command = `antfly inference pull ${shellQuote(model.source)} --type ${shellQuote(model.type)}`;
   return variant ? `${command} --variant ${VARIANT_CLI_NAMES[variant]}` : command;
 }
 
