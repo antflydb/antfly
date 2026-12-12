@@ -17,7 +17,9 @@
 //! catalog files are needed to decode rows; fresh targets rebuild projections.
 const std = @import("std");
 const backups = @import("backups.zig");
-const native = @import("antfly_local_sources").storage_db_native_backup;
+const local = @import("antfly_local_sources");
+const native = local.storage_db_native_backup;
+const directory_key = local.common_directory_key;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const Sha = std.crypto.hash.sha2.Sha256;
@@ -170,18 +172,14 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
                 else => return read_err,
             };
             errdefer alloc.free(fetched);
-            var digest: [32]u8 = undefined;
-            Sha.hash(fetched, &digest, .{});
-            if (fetched.len != source.native_manifest_size_bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), source.native_manifest_sha256)) return error.BackupArtifactIntegrityMismatch;
+            try requireNativeManifestDigest(source, fetched);
             try writeAtomic(alloc, io, manifest_path, fetched);
             break :blk fetched;
         },
         else => return err,
     };
     defer alloc.free(raw);
-    var manifest_digest: [32]u8 = undefined;
-    Sha.hash(raw, &manifest_digest, .{});
-    if (raw.len != source.native_manifest_size_bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(manifest_digest, .lower), source.native_manifest_sha256)) return error.BackupArtifactIntegrityMismatch;
+    try requireNativeManifestDigest(source, raw);
     var loaded = try native.parseManifestBytes(alloc, raw);
     if (source.repository_schema_digest != null) {
         const origin = loaded.value().primary.origin orelse {
@@ -295,8 +293,56 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         }
         try save(alloc, io, root, checkpoint);
     }
+    const retained = try std.fs.path.join(alloc, &.{ root, "files", retained_native_manifest });
+    defer alloc.free(retained);
+    try writeAtomic(alloc, io, retained, raw);
     keep = true;
     return loaded;
+}
+
+const retained_native_manifest = "restore-source.native-manifest";
+
+fn requireNativeManifestDigest(source: @import("../metadata/restore_staging.zig").SourceArtifact, bytes: []const u8) !void {
+    var digest: [32]u8 = undefined;
+    Sha.hash(bytes, &digest, .{});
+    if (bytes.len != source.native_manifest_size_bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), source.native_manifest_sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
+/// The restore plan pins the native manifest. That manifest pins the whole
+/// source envelope, so its owner may be used only after both hashes match.
+/// A reopened decoder repeats this bounded verification before calling KMS.
+pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, work_root: []const u8, source: @import("../metadata/restore_staging.zig").SourceArtifact) !?[]u8 {
+    if (source.format != .native or source.native_manifest_size_bytes == 0) return null;
+    const retained_path = try std.fs.path.join(alloc, &.{ decoder, retained_native_manifest });
+    defer alloc.free(retained_path);
+    const raw = native.readFileAlloc(alloc, io, retained_path, native.max_manifest_bytes) catch |err| switch (err) {
+        error.FileNotFound => old: {
+            // Previously materialized decoders kept the manifest beside the
+            // progress journal. A restart can still authenticate those bytes.
+            const previous = try std.fs.path.join(alloc, &.{ work_root, native.manifest_file_name });
+            defer alloc.free(previous);
+            break :old try native.readFileAlloc(alloc, io, previous, native.max_manifest_bytes);
+        },
+        else => return err,
+    };
+    defer alloc.free(raw);
+    try requireNativeManifestDigest(source, raw);
+    var manifest = try native.parseManifestBytes(alloc, raw);
+    defer manifest.deinit();
+    const expected = for (manifest.value().artifacts) |artifact| {
+        if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "primary-lsm/" ++ directory_key.basename)) break artifact;
+    } else return null;
+    const envelope_path = try std.fs.path.join(alloc, &.{ decoder, expected.install_path });
+    defer alloc.free(envelope_path);
+    const encoded = try native.readFileAlloc(alloc, io, envelope_path, directory_key.max_envelope_bytes);
+    defer alloc.free(encoded);
+    var digest: [32]u8 = undefined;
+    Sha.hash(encoded, &digest, .{});
+    if (encoded.len != expected.size_bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected.sha256))
+        return error.BackupArtifactIntegrityMismatch;
+    const view = try local.common_secret_record.decode(encoded);
+    return try alloc.dupe(u8, view.identity.key);
 }
 
 /// A deterministic existing-generation sibling survives loss of the worker

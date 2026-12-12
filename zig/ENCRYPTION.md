@@ -93,10 +93,18 @@ restore with encrypted QuePaxa journals, catalog and data projections,
 snapshot transfer, and table primaries. The drill recovered both tables
 through coordinator loss and a data voter restart and checked the
 relational index results at every data endpoint. Ordinary document backup
-and restore passed on the same CLI. The native-format mixed restore now
-reaches import, where the staging reader reports `LsmDirectoryKeyRequired`
-for the archived primary. That reader needs recovery credentials for the
-source directory envelope before native checkpoint recovery can be qualified.
+and restore passed on the same CLI.
+
+The stripped macOS arm64 CLI `0989ece3f46f` passed the native and portable
+mixed restore drills with the same QuePaxa encryption settings. The native
+reader verifies the pinned manifest and archived directory envelope before
+opening the copied encrypted primary read-only. It uses the historical key
+through the data worker's directory provider. Restored rows commit under
+the destination primary's own key. The owner suite covered independent
+archive and destination wrapping keys, resume after reopening, and rejection
+of a modified manifest, a modified envelope, and an unavailable archive key.
+The native restore depends on recovering the archived wrapping key with the
+deployed recovery identity.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 ## Implementation coverage

@@ -56,10 +56,38 @@ fn snapshotRecord(source: Source) backups.ShardSnapshot {
     };
 }
 
+fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, path: []const u8, directory_owner: *?[]u8) !db.DB {
+    const work_root = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
+    defer alloc.free(work_root);
+    directory_owner.* = try @import("../api/restore_materialization.zig").nativeDirectoryOwner(alloc, env.io, path, work_root, input.source.?.artifact);
+    errdefer if (directory_owner.*) |owner| {
+        alloc.free(owner);
+        directory_owner.* = null;
+    };
+    var opts: db.OpenOptions = .{
+        .backend_runtime = env.runtime,
+        .resource_manager = target.core.index_manager.resource_manager,
+        .identity_namespace = input.scope.source_namespace,
+        .prefer_existing_identity_namespace = false,
+        .open_mode = .query_readonly,
+        .primary_only_readonly = true,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    if (directory_owner.*) |owner| {
+        const primary = target.core.primary_store_owner.lsmBackend() orelse return error.LsmDirectoryKeyRequired;
+        const mounted = primary.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
+        // Use the mounted provider's retained keys with the verified source
+        // owner. The target's owner identity and its write policy stay local.
+        opts.primary_backend.lsm.directory_key = .{ .io = mounted.io, .provider = mounted.provider, .owner = owner };
+    }
+    return db.DB.open(alloc, path, opts);
+}
+
 /// Build a source decoder once per scope, using the existing generation
 /// staging/publish protocol. Replays open the same immutable decoder; they do
 /// not download or hash the corpus for each 128-row import page.
-fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
+fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
     const source = input.source.?;
     source_next_offset.* = if (source.peer_descriptor) |descriptor| descriptor.total_bytes else 0;
     const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{env.cache_path});
@@ -147,7 +175,9 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
         const files = try std.fmt.allocPrint(alloc, "{s}/files", .{work_path});
         defer alloc.free(files);
         if (!try materialization.hasScope(alloc, env.io, files, input.scope)) {
-            var decoder = try db.DB.open(alloc, files, .{ .backend_runtime = env.runtime, .identity_namespace = input.scope.source_namespace, .prefer_existing_identity_namespace = false, .primary_backend = .{ .lsm = .{} }, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+            var directory_owner: ?[]u8 = null;
+            defer if (directory_owner) |owner| alloc.free(owner);
+            var decoder = try openSourceDecoder(alloc, env, target, input, files, &directory_owner);
             {
                 defer decoder.close();
                 try requireRepositorySchema(alloc, &decoder, source.artifact);
@@ -470,9 +500,11 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
             var page_pinned = false;
             defer if (page_pinned) cache.unpin(env.io);
             var one_shot_decoder: ?*db.DB = null;
+            var one_shot_directory_owner: ?[]u8 = null;
             defer if (one_shot_decoder) |decoder| {
                 decoder.close();
                 target.alloc.destroy(decoder);
+                if (one_shot_directory_owner) |owner| target.alloc.free(owner);
             };
             var page = page: {
                 try cache.mutex.lock(env.io);
@@ -480,25 +512,28 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 cache.expireLocked(env.io);
                 if (cache.getLocked(cache_key) == null) {
                     cache.clearLocked();
-                    if (!try ensureSource(alloc, env, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
+                    if (!try ensureSource(alloc, env, target, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
                     // The owner cache outlives this request arena. Both the
                     // wrapper and its LSM allocations belong to the resident
                     // target allocator, including one-shot fallback cleanup.
                     const decoder = try target.alloc.create(db.DB);
                     var opened = false;
                     var transferred = false;
+                    var directory_owner: ?[]u8 = null;
                     defer if (!transferred) {
                         if (opened) decoder.close();
                         target.alloc.destroy(decoder);
+                        if (directory_owner) |owner| target.alloc.free(owner);
                     };
-                    decoder.* = try db.DB.open(target.alloc, env.cache_path, .{ .backend_runtime = env.runtime, .resource_manager = target.core.index_manager.resource_manager, .identity_namespace = input.scope.source_namespace, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+                    decoder.* = try openSourceDecoder(target.alloc, env, target, input, env.cache_path, &directory_owner);
                     opened = true;
-                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, target.stable_address)) {
+                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, directory_owner, target.stable_address)) {
                         // No idle timer on this stable owner: preserve bounded
                         // lease lifetime by using the verified decoder once.
                         // Keep it alive through Raft proposal: prepared batch
                         // values may still refer to source-owned buffers.
                         one_shot_decoder = decoder;
+                        one_shot_directory_owner = directory_owner;
                         transferred = true;
                         break :page if (program) |compiled| try target.prepareRewriteStagingPage(alloc, input.scope, decoder, input.max_rows, context.cancellation, compiled) else try target.prepareRestoreStagingPage(alloc, input.scope, decoder, input.max_rows, context.cancellation);
                     }
@@ -696,7 +731,7 @@ test "restore owner verified decoder is reused across pages and terminal cleanup
 }
 
 test "restore owner independent repository snapshot resumes without a synthetic cohort seal and preserves source identity and schema" {
-    try testVerifiedDecoderOrigin(true, true);
+    try testVerifiedDecoderOrigin(true, true, false);
 }
 
 test "restore owner verified decoder portable resumes and preserves vector projections" {
@@ -1219,11 +1254,15 @@ fn requireRepositorySchema(alloc: std.mem.Allocator, decoder: *db.DB, artifact: 
     if (!std.mem.eql(u8, &actual, &expected)) return error.BackupIntegrityFailure;
 }
 
-fn testVerifiedDecoder(comptime portable: bool) !void {
-    return testVerifiedDecoderOrigin(portable, false);
+test "restore owner verified decoder authenticates an encrypted native checkpoint across reopen" {
+    try testVerifiedDecoderOrigin(false, false, true);
 }
 
-fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool) !void {
+fn testVerifiedDecoder(comptime portable: bool) !void {
+    return testVerifiedDecoderOrigin(portable, false, false);
+}
+
+fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool, comptime encrypted: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1239,7 +1278,22 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer runtime.deinit();
     const source_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 };
     const target_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 12, .shard_id = 102, .range_id = 102 };
-    var source = try db.DB.open(alloc, source_path, .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    const keyring_path = try std.fs.path.join(alloc, &.{ root, "keys.json" });
+    defer alloc.free(keyring_path);
+    const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    var source_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path, .wrapping_key_id = "archive" };
+    var target_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    const target_entry = "{\"id\":\"destination\",\"key\":\"" ++ "3131313131313131313131313131313131313131313131313131313131313131" ++ "\"}";
+    const archive_entry = "{\"id\":\"archive\",\"key\":\"" ++ "2323232323232323232323232323232323232323232323232323232323232323" ++ "\"}";
+    const keyring = "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "," ++ archive_entry ++ "]}";
+    if (encrypted) {
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, keyring_path, .{ .permissions = .fromMode(0o600) });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, keyring);
+    }
+    var source_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    if (encrypted) source_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = source_keys.provider(), .owner = "archive-primary" };
+    var source = try db.DB.open(alloc, source_path, source_options);
     defer source.close();
     const row_schema =
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"v":{"type":"integer"},"embedding":{"type":"array","items":{"type":"number"}}},"additionalProperties":false}}}}
@@ -1276,7 +1330,8 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer integrity.deinit(alloc);
     var artifact_digest: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
-    const target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    var target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    if (encrypted) target_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = target_keys.provider(), .owner = "destination-primary" };
     var target = try db.DB.open(alloc, target_path, target_options);
     var target_open = true;
     defer if (target_open) target.close();
@@ -1426,6 +1481,23 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     target = try db.DB.open(alloc, target_path, target_options);
     target_open = true;
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
+    if (encrypted) {
+        const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
+        for ([_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename }) |name| {
+            const path = try std.fs.path.join(alloc, &.{ cache_path, name });
+            defer alloc.free(path);
+            const bytes = try native_backup.readFileAlloc(alloc, std.testing.io, path, native_backup.max_manifest_bytes);
+            defer alloc.free(bytes);
+            bytes[bytes.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
+            try std.testing.expectError(error.BackupArtifactIntegrityMismatch, executeResident(alloc, &target, env, resume_request, .{}));
+            bytes[bytes.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
+        }
+        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "]}");
+        try std.testing.expectError(error.Unavailable, executeResident(alloc, &target, env, resume_request, .{}));
+        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, keyring);
+    }
     for (0..5) |_| {
         last = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 }, .{});
         if (last.phase == .imported) break;
