@@ -22,6 +22,40 @@ const Spool = @import("restore_spool.zig").Spool;
 const spool_mod = @import("restore_spool.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 
+const native = local.storage_db_native_backup;
+const staging = local.storage_db_restore_staging_contract;
+const repository = @import("backups.zig");
+
+pub fn findArtifact(manifest: *const native.Manifest, path: []const u8) ?native.Artifact {
+    for (manifest.artifacts) |artifact| {
+        if (std.mem.eql(u8, artifact.path, path)) return artifact;
+    }
+    return null;
+}
+
+pub fn stepPinnedPart(alloc: std.mem.Allocator, io: std.Io, location: *repository.BackupLocation, snapshot_path: []const u8, artifact: native.Artifact, scope: staging.Scope, root: []const u8, protection: ?local.common_directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !?Spool {
+    const directory = try std.fs.path.join(alloc, &.{ root, "logical-inputs", artifact.path });
+    defer alloc.free(directory);
+    const from = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_path, artifact.path });
+    defer alloc.free(from);
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, artifact.sha256) catch return error.InvalidNativeBackupManifest;
+
+    try fs.createDirPathPortable(io, directory);
+    var spool = try Spool.open(alloc, io, directory, artifact.size_bytes, protection);
+    errdefer spool.deinit();
+    const materialization = @import("restore_materialization.zig");
+    if (!try materialization.stepVerifiedDownload(alloc, io, location, .{
+        .path = from,
+        .size = artifact.size_bytes,
+        .digest = digest,
+    }, scope, directory, &spool, cancellation, byte_budget)) {
+        spool.deinit();
+        return null;
+    }
+    return spool;
+}
+
 pub const Inputs = struct {
     alloc: std.mem.Allocator,
     io: std.Io,

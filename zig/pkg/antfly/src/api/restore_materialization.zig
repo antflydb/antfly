@@ -92,8 +92,8 @@ fn forgetLegacyNativeProgress(alloc: std.mem.Allocator, io: std.Io, root: []cons
     if (removed) try fs.syncDirPortable(io, root);
 }
 
-/// Returns a parsed, authenticated manifest only once all decoder files are
-/// durable. Every unsuccessful slice retains its verified byte/hash prefix.
+/// Returns an authenticated logical manifest for the logical downloader, or a
+/// physical manifest once its decoder files are durable.
 pub fn step(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !?native.LoadedManifest {
     return stepWithBudget(alloc, io, location, source, scope, root, null, cancellation, chunk_bytes);
 }
@@ -116,6 +116,23 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
 pub fn stepPortableDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
     if (byte_budget == 0 or byte_budget > chunk_bytes or source.format != .portable or
         !std.mem.eql(u8, &scope.source_artifact_digest, &source.artifact_sha256)) return error.RestoreSourceProofMissing;
+    return stepVerifiedDownload(alloc, io, location, .{
+        .path = source.snapshot_path,
+        .size = source.artifact_size_bytes,
+        .digest = source.artifact_sha256,
+    }, scope, root, artifact, cancellation, byte_budget);
+}
+
+pub const Download = struct {
+    path: []const u8,
+    size: u64,
+    digest: staging.Digest,
+};
+
+/// The caller pins the download declaration, either directly in the restore
+/// scope or through an authenticated native manifest.
+pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: Download, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
+    if (byte_budget == 0 or byte_budget > chunk_bytes or artifact.total != source.size) return error.InvalidBackupRange;
     try cancellation.check();
     const state_path = try std.fmt.allocPrint(alloc, "{s}/progress", .{root});
     defer alloc.free(state_path);
@@ -152,26 +169,26 @@ pub fn stepPortableDownload(alloc: std.mem.Allocator, io: std.Io, location: *bac
             checkpoint = try parseTransferCheckpoint(alloc, bytes[0 .. bytes.len - 32]);
         }
     }
-    if (!std.mem.eql(u8, &checkpoint.scope, &scope.digest()) or checkpoint.file > 1 or checkpoint.offset > source.artifact_size_bytes or
+    if (!std.mem.eql(u8, &checkpoint.scope, &scope.digest()) or checkpoint.file > 1 or checkpoint.offset > source.size or
         (artifact.cipher != null and tail_len != if (checkpoint.file == 0) checkpoint.offset % spool_mod.block_bytes else 0))
         return error.InvalidRestoreSourceCheckpoint;
     const physical_size = (try artifact.file.stat(io)).size;
     if (physical_size < try artifact.physicalSize(checkpoint.offset)) return error.InvalidRestoreSourceCheckpoint;
     if (checkpoint.file == 0) {
         var hash = try checkpoint.hash();
-        const bytes = try backups.readFileRangeFromLocationUsingIo(alloc, io, location, source.snapshot_path, source.artifact_size_bytes, checkpoint.offset, byte_budget, cancellation);
+        const bytes = try backups.readFileRangeFromLocationUsingIo(alloc, io, location, source.path, source.size, checkpoint.offset, byte_budget, cancellation);
         defer {
             if (artifact.cipher != null) std.crypto.secureZero(u8, bytes);
             alloc.free(bytes);
         }
-        tail_len = try artifact.append(checkpoint.offset, bytes, tail);
+        if (bytes.len != 0) tail_len = try artifact.append(checkpoint.offset, bytes, tail);
         hash.update(bytes);
         checkpoint.setHash(hash);
-        if (checkpoint.offset == source.artifact_size_bytes) {
+        if (checkpoint.offset == source.size) {
             var digest: [32]u8 = undefined;
             hash.final(&digest);
-            if (!std.mem.eql(u8, &digest, &source.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
-            try artifact.file.setLength(io, try artifact.physicalSize(source.artifact_size_bytes));
+            if (!std.mem.eql(u8, &digest, &source.digest)) return error.BackupArtifactIntegrityMismatch;
+            try artifact.file.setLength(io, try artifact.physicalSize(source.size));
             checkpoint.file = 1;
         }
         try artifact.file.sync(io);
@@ -195,11 +212,11 @@ pub fn stepPortableDownload(alloc: std.mem.Allocator, io: std.Io, location: *bac
         } else try save(alloc, io, state_path, checkpoint, null);
         return false;
     }
-    if (checkpoint.offset != source.artifact_size_bytes or physical_size != try artifact.physicalSize(source.artifact_size_bytes)) return error.InvalidRestoreSourceCheckpoint;
+    if (checkpoint.offset != source.size or physical_size != try artifact.physicalSize(source.size)) return error.InvalidRestoreSourceCheckpoint;
     var finished_hash = try checkpoint.hash();
     var finished_digest: [32]u8 = undefined;
     finished_hash.final(&finished_digest);
-    if (!std.mem.eql(u8, &finished_digest, &source.artifact_sha256)) return error.InvalidRestoreSourceCheckpoint;
+    if (!std.mem.eql(u8, &finished_digest, &source.digest)) return error.InvalidRestoreSourceCheckpoint;
     return true;
 }
 
@@ -276,6 +293,13 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     }
     var keep = false;
     defer if (!keep) loaded.deinit();
+    // Logical archives use the authenticated spool and record decoder.
+    // Source-vector generations still require the historical tree reader.
+    if (std.mem.eql(u8, loaded.value().primary.artifact_format, "antfly-kv-stream")) {
+        if (!native.supportsLogicalRestoreDecoder(loaded.value())) return error.UnsupportedBackupFormat;
+        keep = true;
+        return loaded;
+    }
     if (source.cohort_seal) |seal| {
         const receipt_path = try std.fmt.allocPrint(alloc, "{s}/backup-seal-receipt.json", .{root});
         defer alloc.free(receipt_path);
@@ -296,9 +320,6 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         defer alloc.free(receipt);
         _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, io, root, seal);
     }
-    // Physical LSM checkpoints are independently readable. Logical backups
-    // use the shared portable/logical importer, not an invented physical codec.
-    if (!std.mem.eql(u8, loaded.value().primary.artifact_format, "antfly-lsm-checkpoint")) return error.UnsupportedBackupFormat;
     const protected_path = try std.fs.path.join(alloc, &.{ root, native_protected_progress_name });
     defer alloc.free(protected_path);
     const checkpoint_path = if (protection != null) protected_path else try std.fs.path.join(alloc, &.{ root, "progress" });
@@ -405,7 +426,16 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     return loaded;
 }
 
-const retained_native_manifest = "restore-source.native-manifest";
+pub const retained_native_manifest = "restore-source.native-manifest";
+
+pub fn readPinnedNativeManifest(alloc: std.mem.Allocator, io: std.Io, root: []const u8, source: @import("../metadata/restore_staging.zig").SourceArtifact) ![]u8 {
+    const path = try std.fs.path.join(alloc, &.{ root, native.manifest_file_name });
+    defer alloc.free(path);
+    const bytes = try native.readFileAlloc(alloc, io, path, native.max_manifest_bytes);
+    errdefer alloc.free(bytes);
+    try requireNativeManifestDigest(source, bytes);
+    return bytes;
+}
 
 fn requireNativeManifestDigest(source: @import("../metadata/restore_staging.zig").SourceArtifact, bytes: []const u8) !void {
     var digest: [32]u8 = undefined;

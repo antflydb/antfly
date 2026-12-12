@@ -23,6 +23,8 @@ pub const NativeLogicalInput = struct {
     journal: ?*const FileReader = null,
     descriptor: ?[]const u8 = null,
     cohort_receipt: ?[]const u8 = null,
+    manifest: ?*const @import("db/native_backup.zig").Manifest = null,
+    repository_schema_digest: ?[32]u8 = null,
 };
 pub const Plan = struct {
     format: Format,

@@ -30094,6 +30094,14 @@ pub const DB = struct {
         try finishSnapshotRuntimeRepair(alloc, path, staged_opts);
     }
 
+    pub fn requireRestoreRepositorySchema(self: *DB, alloc: Allocator, expected: [32]u8) !void {
+        const schema = (try self.getSchemaJson(alloc)) orelse return error.RestoreSourceProofMissing;
+        defer alloc.free(schema);
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(schema, &actual, .{});
+        if (!std.mem.eql(u8, &actual, &expected)) return error.BackupIntegrityFailure;
+    }
+
     /// Materialize, validate and close a disposable source decoder as one owner
     /// operation. The caller retains staging authority and publishes only after
     /// this returns; file handles, DB/store state and IO adapters never escape.
@@ -30113,17 +30121,27 @@ pub const DB = struct {
         switch (plan.format) {
             .native => {
                 if (plan.native_logical) |input| {
-                    if (decoder_opts.primary_backend != .lsm or decoder_opts.primary_backend.lsm.directory_key == null)
+                    if (decoder_opts.primary_backend != .lsm or
+                        (input.manifest == null and decoder_opts.primary_backend.lsm.directory_key == null))
                         return error.InvalidBackupRequest;
+                    if (input.manifest) |manifest| {
+                        if (!native_backup.supportsLogicalRestoreDecoder(manifest)) return error.UnsupportedBackupFormat;
+                        if (input.repository_schema_digest != null) {
+                            const origin = manifest.primary.origin orelse return error.RestoreSourceProofMissing;
+                            const namespace = origin.namespace orelse return error.RestoreSourceProofMissing;
+                            if (!namespace.eql(plan.expected_namespace)) return error.BackupIntegrityFailure;
+                        }
+                    }
                     if (plan.cohort_seal) |seal| {
                         const receipt = input.cohort_receipt orelse return error.FileNotFound;
                         _ = try @import("native_backup_seal.zig").exportedBytesFromReceipt(alloc, receipt, seal);
                     }
-                    try restoreSnapshotStoreTo(alloc, "", path, decoder_opts, null, io, plan.cancellation, null, .{ .identity_preserving = plan.expected_namespace }, input);
+                    try restoreSnapshotStoreTo(alloc, "", path, decoder_opts, null, io, plan.cancellation, input.manifest, .{ .identity_preserving = plan.expected_namespace }, input);
                     decoder_opts.open_mode = .query_readonly;
                     decoder_opts.primary_only_readonly = true;
                     var decoder = try DB.open(alloc, path, decoder_opts);
                     defer decoder.close();
+                    if (input.repository_schema_digest) |digest| try decoder.requireRestoreRepositorySchema(alloc, digest);
                     try plan.cancellation.check();
                     return;
                 }

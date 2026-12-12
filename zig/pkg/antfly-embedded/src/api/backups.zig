@@ -3395,7 +3395,9 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
     const raw = capture.bytes orelse return null;
     var manifest = try native_backup.parseManifestBytes(alloc, raw);
     defer manifest.deinit();
-    if (!std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint") or capture.receipt_size > 4096) return null;
+    if (capture.receipt_size > 4096) return null;
+    if (!std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint") and
+        !native_backup.supportsLogicalRestoreDecoder(manifest.value())) return null;
     if (require_namespace) {
         const origin = manifest.value().primary.origin orelse return null;
         if (origin.namespace == null) return null;

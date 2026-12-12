@@ -1142,6 +1142,16 @@ fn validatePrimary(primary: Primary) !void {
     }
 }
 
+/// The logical decoder reads the primary records and legacy change journal.
+/// An archive with external source vectors still needs its physical tree.
+pub fn supportsLogicalRestoreDecoder(manifest: *const Manifest) bool {
+    if (!std.mem.eql(u8, manifest.primary.artifact_format, "antfly-kv-stream")) return false;
+    for (manifest.artifacts) |artifact| {
+        if (std.mem.startsWith(u8, artifact.path, "source-vectors/")) return false;
+    }
+    return true;
+}
+
 fn validatePrimaryInventory(manifest: *const Manifest) !void {
     const physical = std.mem.eql(u8, manifest.primary.artifact_format, "antfly-lsm-checkpoint");
     const has_store = manifestContainsArtifact(manifest, "store.bin");

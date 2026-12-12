@@ -135,8 +135,19 @@ rejected missing and mismatched receipts before publication. An injected
 generation manifest fails the expected tree checksum before fallback can
 run. The stripped macOS arm64 CLI `b903fe69e923` passed the older
 whole-tree native crash-recovery cases on Raft and QuePaxa and the portable
-QuePaxa case. Source trees outside this path keep their existing
-recovery-volume staging requirements.
+QuePaxa case.
+
+A pinned native logical manifest lets the owner verify the store and optional
+legacy change journal independently. Protected destinations write both inputs
+and their transfer cursors as ciphertext. The decoder checks the captured
+origin and any repository schema proof before publication. Owner tests resumed
+a bounded transfer after a cold reopen, rejected damage to the encrypted
+spool before publication, and finished importing with the repository
+unavailable once the decoder had been published. They also exercised a
+destination without a keyring. Archives with external source-vector files
+still require the historical tree restore path and an encrypted staging
+volume. The stripped macOS arm64 CLI `04bc98ee2882` passed the two native
+crash-recovery cases and the portable QuePaxa regression after this change.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a
