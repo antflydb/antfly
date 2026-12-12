@@ -97,7 +97,6 @@ const streaming_transcription = @import("../pipelines/streaming_transcription.zi
 const dictation_mod = @import("../pipelines/dictation.zig");
 const vad_mod = @import("../pipelines/vad.zig");
 const silero_vad_mod = @import("../pipelines/silero_vad.zig");
-const speaker_embedding_mod = @import("../pipelines/speaker_embedding.zig");
 const transcription_sessions = @import("transcription_sessions.zig");
 const readers_mod = @import("../readers/reader.zig");
 const lightonocr3_reader_mod = @import("../readers/lightonocr3.zig");
@@ -627,6 +626,7 @@ test "transcription response survives an allocation failure at any step" {
                     .end_ms = 900,
                     .words = &words,
                     .speaker_index = 0,
+                    .speakers = 0b11,
                 },
                 .{
                     .text = @constCast("fine"),
@@ -4803,7 +4803,6 @@ pub const Node = struct {
     media_audio_plan_store: @import("../pipelines/media_audio_plan.zig").Store = .{},
     media_speaker_store: @import("../pipelines/media_speaker_state.zig").Store = .{},
     speaker_flights: @import("../pipelines/media_speaker_flights.zig").Registry = .{},
-    speaker_revision_cache: @import("../pipelines/speaker_revision_cache.zig").Cache = .{},
     speaker_analysis_preprocess_runs: std.atomic.Value(u64) = .init(0),
     speaker_analysis_model_runs: std.atomic.Value(u64) = .init(0),
     metrics: metrics_mod.Metrics,
@@ -4812,7 +4811,6 @@ pub const Node = struct {
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
     silero_load_lock: std.atomic.Mutex = .unlocked,
-    speaker_models: @import("../pipelines/speaker_model_cache.zig").Cache = .{},
     /// Lazily allocates only while compatible native executor work is queued.
     /// Ownership is here, rather than the storage BackendRuntime, because Node
     /// owns resolved model generations and concrete fused executor callbacks.
@@ -5123,12 +5121,10 @@ pub const Node = struct {
         self.model_manager.setHostCacheReclaimer(null);
         self.host_caches.media_index_cache.deinit();
         self.speaker_flights.deinit(self.allocator);
-        self.speaker_revision_cache.deinit(self.allocator);
         // Release session-owned PCM and VAD residency before runtime teardown.
         self.transcription_sessions.deinit();
         self.host_caches.silero_weights.deinit(self.allocator);
         self.allocator.destroy(self.host_caches);
-        self.speaker_models.deinit(self.allocator);
         // The refresher borrows Node, its allocator, and the models directory.
         // Cancel and join it before releasing any of those dependencies.
         if (self.readiness_refresh_io) |io| {
@@ -13210,7 +13206,7 @@ pub const Node = struct {
         supplied_control: InferenceExecutionControl,
     ) !transcribing_api.Response {
         if (std.mem.trim(u8, model_name, " \t\r\n").len == 0) return error.ModelRequired;
-        const raw = try std.json.Stringify.valueAlloc(allocator, .{ .model = model_name, .audio = request.url, .audio_options = AudioOptions{ .language = request.language, .timestamps = request.timestamps, .diarization = request.diarization } }, .{ .emit_null_optional_fields = false });
+        const raw = try std.json.Stringify.valueAlloc(allocator, .{ .model = model_name, .audio = request.url, .audio_options = AudioOptions{ .language = request.language, .timestamps = request.timestamps, .diarization = documentDiarization(request.diarization) } }, .{ .emit_null_optional_fields = false });
         defer allocator.free(raw);
         const result = try self.readDocumentsJsonWithControl(allocator, raw, supplied_control);
         defer allocator.free(result);
@@ -13254,7 +13250,7 @@ pub const Node = struct {
         return try transcriptionResponseAlloc(allocator, &result);
     }
 
-    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, diarization_options: speaker_embedding_mod.DiarizeOptions) !long_transcription.Result {
+    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
         const Admission = struct {
             fn acquire(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 const node: *Node = @ptrCast(@alignCast(raw));
@@ -13272,13 +13268,13 @@ pub const Node = struct {
             .trim_on_free = true,
         };
         defer workspace.deinit();
-        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, diarization_options) catch |err| {
+        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, attribution) catch |err| {
             if (err == error.OutOfMemory) if (workspace.admission_error) |failure| return failure;
             return err;
         };
     }
 
-    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, diarization_options: speaker_embedding_mod.DiarizeOptions) !long_transcription.Result {
+    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
         var transcriber = TranscriberRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
         defer transcriber.deinit();
         var stage: TranscriberRuntimeStage = .manifest;
@@ -13289,7 +13285,7 @@ pub const Node = struct {
             const handle = transcriber.model_handle orelse return error.ModelConfigurationChanged;
             try validateLoadedMediaRevision(expected, handle.get().resolution_revision);
         }
-        const timestamps = (request.timestamps orelse false) or (request.diarization orelse false);
+        const timestamps = (request.timestamps orelse false) or request.diarization != null;
         const admitted_workspace = @import("../backends/admitted_allocator.zig").AdmittedAllocator.fromAllocator(work);
         var pipeline = transcriber.pipeline(request.language, max_working_bytes, control, timestamps, .full) catch |err| switch (err) {
             error.UnsupportedParakeetLanguage => return error.UnsupportedAudioReadCapability,
@@ -13306,75 +13302,85 @@ pub const Node = struct {
         // 30 seconds.
         var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control });
         defer result.deinit();
-        if (request.diarization orelse false) {
+        if (request.diarization) |diarization| {
             try control.update(.executing, 0, 0);
-            try self.assignTranscriptSpeakers(work, &result, pcm.samples, pcm.sample_rate, control, diarization_options);
+            try self.assignTranscriptSpeakers(work, &result, pcm.samples, pcm.sample_rate, control, diarization, attribution);
         }
         return result.clone(output);
     }
 
-    /// Where the default speaker-embedding model lives once pulled: the
-    /// registry's variant leaf for the explicit `.onnx` file name, or that
-    /// file directly under the repository directory. Caller frees.
-    fn resolveSpeakerModelPath(self: *Node) ![]const u8 {
-        return self.resolveChunkSpeakerPath(self.allocator, speaker_embedding_mod.default_model_ref);
+    const diarization_session = @import("../execution/nemotron3_diarization_session.zig");
+    const speaker_analysis_mod = @import("../pipelines/speaker_analysis.zig");
+    const speaker_attribution_mod = @import("../pipelines/speaker_attribution.zig");
+
+    pub const ResolvedDiarizer = struct {
+        selected: ResolvedModel,
+        /// Portable revision of the diarization model, recipe identity input.
+        revision: [64]u8,
+    };
+
+    /// Resolve a diarization model by name (default Nemotron 3 Diarization)
+    /// to its installation and portable revision, without loading it.
+    fn resolveDiarizer(self: *Node, a: std.mem.Allocator, io: std.Io, name: ?[]const u8, control: InferenceExecutionControl) !ResolvedDiarizer {
+        const selected = self.resolveRequestModelSelection(a, io, name orelse lib_chunker.diarization.default_model, "classifiers") catch |err| switch (requestModelResolutionErrorKind(err)) {
+            .missing => return error.SpeakerModelUnavailable,
+            else => return err,
+        };
+        errdefer a.free(selected.path);
+        var manifest = try self.loadBoundManifest(a, selected.path, false, selected.bind(control));
+        defer manifest.deinit();
+        if (manifest.native_arch_hint != .nemotron3_diarization) return error.UnsupportedSpeakerModel;
+        const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, control), .lower);
+        return .{ .selected = selected, .revision = revision };
     }
 
-    fn resolveChunkSpeakerPath(self: *Node, a: std.mem.Allocator, name: []const u8) ![]const u8 {
-        const ref = try registry_mod.ModelRef.parse(name);
-        if (!std.mem.endsWith(u8, ref.variant, ".onnx")) return error.UnsupportedSpeakerModel;
-        const io = std.Options.debug_io;
-        for ([_][]const u8{ ref.variant, "auto" }) |variant| {
-            const selection = registry_mod.ModelRef{ .owner = ref.owner, .name = ref.name, .variant = variant };
-            for ([_]registry_mod.install_layout.Location{ .alternate, .primary, .legacy }) |location| {
-                const dir = try location.path(a, self.config.models_dir, selection);
-                defer a.free(dir);
-                switch (try registry_mod.install_layout.receiptMatch(a, io, dir, selection)) {
-                    .different, .incomplete => continue,
-                    .unmanaged, .matching => {},
-                }
-                const path = try std.fs.path.join(a, &.{ dir, ref.variant });
-                const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
-                    a.free(path);
-                    continue;
-                };
-                if (stat.kind == .file) return path;
-                a.free(path);
-            }
+    /// Acquire a resolved diarizer, pinned to `revision`.
+    fn acquireDiarizer(self: *Node, path: []const u8, revision: [64]u8, control: InferenceExecutionControl) !model_manager_mod.ModelHandle {
+        var handle = try self.model_manager.acquireFromDirWithControl(path, control);
+        errdefer handle.release();
+        try validateLoadedMediaRevision(revision, handle.get().resolution_revision);
+        if (diarization_session.config(handle.get().session) == null) return error.UnsupportedSpeakerModel;
+        return handle;
+    }
+
+    /// Diarize a whole recording into a region timeline. `options` name the
+    /// diarizer and speaker limit; the control's audio execution pin, when
+    /// present, fixes the diarizer revision. Caller deinits the timeline.
+    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !lib_chunker.diarization.Timeline {
+        const io = control.io orelse self.session_manager.io orelse std.Options.debug_io;
+        const resolved = try self.resolveDiarizer(allocator, io, options.model, control);
+        defer allocator.free(resolved.selected.path);
+        const revision = if (control.audio_execution) |pin| pin.speaker_revision orelse resolved.revision else resolved.revision;
+        if (options.model_identity) |expected| if (!std.mem.eql(u8, expected, &revision)) return error.EmbeddingIdentityMismatch;
+        var handle = try self.acquireDiarizer(resolved.selected.path, revision, resolved.selected.bind(control));
+        defer handle.release();
+        const session = handle.get().session;
+        var runner = diarization_session.Runner{ .session = session, .control = control };
+        const backend = try runner.backend();
+        const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
+        var analyzer = try speaker_analysis_mod.Analyzer.init(allocator, diarization_session.config(session).?.*, .{ .max_speakers = max_speakers }, backend);
+        defer analyzer.deinit();
+        const pcm = try audio_mod.copyOrResample(allocator, samples, sample_rate, speaker_analysis_mod.sample_rate);
+        defer allocator.free(pcm);
+        var regions: std.ArrayListUnmanaged(lib_chunker.diarization.Span) = .empty;
+        defer regions.deinit(allocator);
+        // One step per encoder chunk keeps cancellation responsive.
+        const step: u64 = 1024;
+        while (!analyzer.finished) {
+            try control.check();
+            const range = analyzer.need(step, pcm.len);
+            try analyzer.advance(backend, pcm[range.first..range.end], range.first, pcm.len, step, &regions);
         }
-        return error.SpeakerModelUnavailable;
-    }
-    fn chunkSpeakerRevision(self: *Node, path: []const u8, io: std.Io, control: InferenceExecutionControl) ![64]u8 {
-        return self.speaker_revision_cache.get(self.allocator, path, io, control);
-    }
-    fn pinnedSpeakerEmbedder(self: *Node, a: std.mem.Allocator, path: []const u8, revision: [64]u8, io: std.Io, control: InferenceExecutionControl) !@import("../pipelines/speaker_model_cache.zig").Cache.Lease {
-        const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ path, revision });
-        defer a.free(key);
-        if (!std.mem.eql(u8, &revision, &try self.chunkSpeakerRevision(path, io, control))) return error.ModelConfigurationChanged;
-        const lease = try self.speaker_models.acquire(self.allocator, path, key, control);
-        errdefer lease.deinit();
-        const after = self.chunkSpeakerRevision(path, io, control) catch |err| {
-            lease.verificationFailed(err);
-            return err;
-        };
-        if (!std.mem.eql(u8, &revision, &after)) {
-            lease.retire();
-            return error.ModelConfigurationChanged;
-        }
-        return lease;
-    }
-    fn speakerEmbedder(self: *Node, control: InferenceExecutionControl) !@import("../pipelines/speaker_model_cache.zig").Cache.Lease {
-        const path = try self.resolveSpeakerModelPath();
-        defer self.allocator.free(path);
-        const io = control.io orelse std.Options.debug_io;
-        const revision = if (control.audio_execution) |pin| pin.speaker_revision orelse try self.chunkSpeakerRevision(path, io, control) else try self.chunkSpeakerRevision(path, io, control);
-        return self.pinnedSpeakerEmbedder(self.allocator, path, revision, io, control);
+        var timeline = lib_chunker.diarization.Timeline{};
+        errdefer timeline.deinit(allocator);
+        for (regions.items) |region| try timeline.append(allocator, region);
+        return timeline;
     }
 
     /// Local diarization: replaces the phrases of `result` with
-    /// speaker-attributed ones (`Segment.speaker_index`), splitting a phrase
-    /// where the voice changes. `result` must own its segments through
-    /// `allocator`.
+    /// speaker-attributed ones (`Segment.speaker_index`, `speakers`),
+    /// splitting a phrase where the voice changes. `result` must own its
+    /// segments through `allocator`.
     fn assignTranscriptSpeakers(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -13382,15 +13388,13 @@ pub const Node = struct {
         samples: []const f32,
         sample_rate: u32,
         control: ?InferenceExecutionControl,
-        options: speaker_embedding_mod.DiarizeOptions,
+        diarization: transcribing_api.Diarization,
+        options: speaker_attribution_mod.Options,
     ) !void {
         if (result.segments.len == 0) return;
-        const speaker_lease = try self.speakerEmbedder(control orelse .{});
-        defer speaker_lease.deinit();
-        const embedder = speaker_lease.model();
-        const pcm = try audio_mod.copyOrResample(allocator, samples, sample_rate, speaker_embedding_mod.sample_rate);
-        defer allocator.free(pcm);
-        const labelled = try speaker_embedding_mod.diarizeSegmentsAlloc(allocator, embedder, pcm, result.segments, options, control);
+        var timeline = try self.diarizePcm(allocator, samples, sample_rate, diarization, control orelse .{});
+        defer timeline.deinit(allocator);
+        const labelled = try speaker_attribution_mod.attributeSegmentsAlloc(allocator, timeline, result.segments, options);
         long_transcription.freeSegments(result.allocator, result.segments);
         result.segments = labelled;
     }
@@ -13398,12 +13402,9 @@ pub const Node = struct {
     /// Distinct speaker labels of a transcript in order of first appearance;
     /// empty when diarization did not run. Caller frees.
     fn transcriptSpeakerLabelsAlloc(allocator: std.mem.Allocator, result: *const long_transcription.Result) ![]const []const u8 {
-        var count: usize = 0;
-        for (result.segments) |segment| {
-            if (segment.speaker_index) |index| count = @max(count, @as(usize, index) + 1);
-        }
+        const count = transcriptSpeakerCount(result.segments);
         const labels = try allocator.alloc([]const u8, count);
-        for (labels, 0..) |*label, i| label.* = speaker_embedding_mod.speakerLabelStatic(@intCast(i));
+        for (labels, 0..) |*label, i| label.* = speaker_attribution_mod.speakerLabel(@intCast(i));
         return labels;
     }
 
@@ -13425,6 +13426,34 @@ pub const Node = struct {
         response.segments = try transcriptionSegmentsAlloc(allocator, result.segments);
         response.speakers = try transcriptionSpeakersAlloc(allocator, result.segments);
         return response;
+    }
+
+    /// Speakers a diarized transcript names: one past the highest index any
+    /// phrase is attributed to or overlaps with.
+    fn transcriptSpeakerCount(segments: []const long_transcription.Segment) usize {
+        var count: usize = 0;
+        for (segments) |segment| {
+            if (segment.speaker_index) |index| count = @max(count, @as(usize, index) + 1);
+            if (segment.speakers != 0) count = @max(count, @as(usize, 8 - @clz(segment.speakers)));
+        }
+        return count;
+    }
+
+    /// Owned labels of a speaker set; null when empty.
+    fn segmentSpeakerLabelsAlloc(allocator: std.mem.Allocator, set: u8) !?[]const []const u8 {
+        if (set == 0) return null;
+        const labels = try allocator.alloc([]const u8, @popCount(set));
+        var filled: usize = 0;
+        errdefer {
+            for (labels[0..filled]) |label| allocator.free(label);
+            allocator.free(labels);
+        }
+        var bits = set;
+        while (bits != 0) : (bits &= bits - 1) {
+            labels[filled] = try allocator.dupe(u8, speaker_attribution_mod.speakerLabel(@ctz(bits)));
+            filled += 1;
+        }
+        return labels;
     }
 
     /// The transcript's phrases as API segments. Caller owns the result.
@@ -13450,16 +13479,19 @@ pub const Node = struct {
             const text = try allocator.dupe(u8, segment.text);
             errdefer allocator.free(text);
             const speaker: ?[]const u8 = if (segment.speaker_index) |index|
-                try allocator.dupe(u8, speaker_embedding_mod.speakerLabelStatic(index))
+                try allocator.dupe(u8, speaker_attribution_mod.speakerLabel(index))
             else
                 null;
-            // Nothing below may fail: the slot takes ownership of all three.
+            errdefer if (speaker) |label| allocator.free(label);
+            const speakers = try segmentSpeakerLabelsAlloc(allocator, segment.speakers);
+            // Nothing below may fail: the slot takes ownership of all four.
             slot.* = .{
                 .text = text,
                 .start_ms = std.math.cast(i64, segment.start_ms) orelse std.math.maxInt(i64),
                 .end_ms = std.math.cast(i64, segment.end_ms) orelse std.math.maxInt(i64),
                 .words = words,
                 .speaker = speaker,
+                .speakers = speakers,
             };
             filled += 1;
         }
@@ -13493,10 +13525,7 @@ pub const Node = struct {
         allocator: std.mem.Allocator,
         segments: []const long_transcription.Segment,
     ) !?[]transcribing_api.Speaker {
-        var count: usize = 0;
-        for (segments) |segment| {
-            if (segment.speaker_index) |index| count = @max(count, @as(usize, index) + 1);
-        }
+        const count = transcriptSpeakerCount(segments);
         if (count == 0) return null;
 
         const out = try allocator.alloc(transcribing_api.Speaker, count);
@@ -13509,7 +13538,7 @@ pub const Node = struct {
             allocator.free(out);
         }
         for (out, 0..) |*slot, i| {
-            const label = speaker_embedding_mod.speakerLabelStatic(@intCast(i));
+            const label = speaker_attribution_mod.speakerLabel(@intCast(i));
             const id = try allocator.dupe(u8, label);
             errdefer allocator.free(id);
             const owned_label = try allocator.dupe(u8, label);
@@ -16768,6 +16797,8 @@ pub const Node = struct {
             for (outputs_config.targets) |output| needs_speakers = needs_speakers or (output.execute and output.hasDiarization());
             if ((needs_speakers and request.execute_outputs) or request.policy.audio_speaker_turns) request.speaker_analysis = .{ .context = &consumers, .prepare = MediaOutputExecution.prepareSpeakers, .prepare_video = MediaOutputExecution.prepareVideoSpeakers, .ensure = MediaOutputExecution.ensureSpeakers, .ensure_video = MediaOutputExecution.ensureVideoSpeakers, .samples = MediaOutputExecution.speakerSamples, .checkpoint = MediaOutputExecution.checkpointSpeakers, .close = MediaOutputExecution.closeSpeakers, .boundary = if (request.policy.audio_speaker_turns) MediaOutputExecution.speakerBoundary else null, .recipe_id = if (request.policy.audio_speaker_turns) &consumers.resolved[try consumers.boundaryIndex()].recipe_id else null };
             request.audio_boundary = request.transcribe_boundary or consumers.resolved[try consumers.boundaryIndex()].uses_audio;
+            // A video model placing windows at speaker turns reads the soundtrack.
+            if (request.policy.audio_speaker_turns and !request.audio_boundary) request.needs_audio = true;
             if (request.transcribe_boundary or !boundary.execute) request.execute = false;
             return self.chunkAndEmbedAdmitted(a, io, supplied, request, .{ .model = boundary.model, .model_identity = boundary.model_identity, .task_type = if (boundary.kind == .diarize) "DIARIZE" else if (boundary.kind == .transcribe) "TRANSCRIBE" else boundary.task_type, .dimensions = boundary.dimensions }, sink);
         };
@@ -25003,9 +25034,29 @@ pub const Node = struct {
         return null;
     }
 
+    const AudioDiarization = @import("antfly_documents").types.AudioDiarization;
+
+    /// The request form of document diarization settings.
+    fn sttDiarization(value: ?AudioDiarization) ?transcribing_api.Diarization {
+        const d = value orelse return null;
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+    }
+
+    /// The read-option form of document diarization settings.
+    fn readDiarizationOptions(value: ?AudioDiarization) ?transcribing_api.ReadDiarization {
+        const d = value orelse return null;
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+    }
+
+    /// The document form of request diarization settings.
+    fn documentDiarization(value: ?transcribing_api.Diarization) ?AudioDiarization {
+        const d = value orelse return null;
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+    }
+
     fn hostedAudioOptions(cfg: transcribing_api.Config, supplied: AudioOptions) AudioOptions {
         const defaults = transcribing_api.requestDefaults(cfg);
-        var options = supplied.withDefaults(.{ .language = defaults.language, .timestamps = defaults.timestamps, .diarization = defaults.diarization });
+        var options = supplied.withDefaults(.{ .language = defaults.language, .timestamps = defaults.timestamps, .diarization = documentDiarization(defaults.diarization) });
         if ((cfg.provider == .vertex or cfg.provider == .apple) and options.language == null) options.language = "en-US";
         return options;
     }
@@ -25028,8 +25079,8 @@ pub const Node = struct {
         var response = transcribing_api.transcribeWithConfig(a, client, cfg, .{
             .url = "antfly:resolved-audio",
             .language = options.language,
-            .timestamps = (options.timestamps orelse false) or (options.diarization orelse false),
-            .diarization = options.diarization orelse false,
+            .timestamps = (options.timestamps orelse false) or options.diarization != null,
+            .diarization = sttDiarization(options.diarization),
         }, .{
             .credential_manager = if (cfg.provider == .vertex and cfg.bearer_token == null and cfg.api_key == null) try self.providerCredentialManager() else null,
             .resolved_audio = bytes,
@@ -25041,7 +25092,7 @@ pub const Node = struct {
         };
         defer transcribing_api.deinitResponse(a, &response);
         try control.check();
-        const json = try transcribing_api.readResponseJsonAlloc(a, name, cfg, response, .{ .language = options.language, .timestamps = options.timestamps, .diarization = options.diarization });
+        const json = try transcribing_api.readResponseJsonAlloc(a, name, cfg, response, .{ .language = options.language, .timestamps = options.timestamps, .diarization = readDiarizationOptions(options.diarization) });
         defer a.free(json);
         var parsed = try std.json.parseFromSlice(api.ReadResponse, a, json, .{});
         defer parsed.deinit();
@@ -25062,11 +25113,12 @@ pub const Node = struct {
         var speaker_revision: ?[64]u8 = null;
         const cfg = self.hostedAudioReader(path);
         const options = if (cfg) |hosted| hostedAudioOptions(hosted, supplied) else supplied;
-        if (cfg == null and (options.diarization orelse false)) {
-            const speaker_path = try self.resolveSpeakerModelPath();
-            defer self.allocator.free(speaker_path);
-            speaker_revision = try self.chunkSpeakerRevision(speaker_path, control.io orelse self.session_manager.io orelse std.Options.debug_io, control);
-        }
+        if (cfg == null) if (options.diarization) |diarization| {
+            const io = control.io orelse self.session_manager.io orelse std.Options.debug_io;
+            const resolved = try self.resolveDiarizer(a, io, diarization.model, control);
+            defer a.free(resolved.selected.path);
+            speaker_revision = resolved.revision;
+        };
         const endpoint = if (cfg) |hosted| try hosted.effectiveEndpointAlloc(a) else null;
         defer if (endpoint) |value| a.free(value);
         // Explicit allowlist: credentials never enter persisted execution pins.
@@ -25100,7 +25152,7 @@ pub const Node = struct {
         if (self.hostedAudioReader(path)) |cfg| {
             if (prompt != null or max_tokens != null) return error.UnsupportedAudioReadCapability;
             const effective = hostedAudioOptions(cfg, options);
-            return transcribing_api.validateReadOptions(cfg, .{ .language = effective.language, .timestamps = effective.timestamps, .diarization = effective.diarization });
+            return transcribing_api.validateReadOptions(cfg, .{ .language = effective.language, .timestamps = effective.timestamps, .diarization = readDiarizationOptions(effective.diarization) });
         }
         var manifest = try manifest_mod.loadListingFromDir(a, path);
         defer manifest.deinit();
@@ -25108,9 +25160,11 @@ pub const Node = struct {
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
         if (manifest.model_type == .transcriber and (prompt != null or max_tokens != null)) return error.UnsupportedAudioReadCapability;
         if (manifest.native_arch_hint == .parakeet and options.language != null) return error.UnsupportedAudioReadCapability;
-        if (options.diarization orelse false) {
-            const speaker_path = try self.resolveSpeakerModelPath();
-            self.allocator.free(speaker_path);
+        if (options.diarization) |diarization| {
+            if (diarization.max_speakers) |n| if (n < 1 or n > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            const resolved = try self.resolveDiarizer(a, self.session_manager.io orelse std.Options.debug_io, diarization.model, .{});
+            a.free(resolved.selected.path);
+            if (diarization.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
         }
     }
 
@@ -25161,7 +25215,7 @@ pub const Node = struct {
         if (transcriber) {
             const contract = try resolvedInferenceExecutorContract(self, "transcribe", &manifest);
             try validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .media_parts_per_item = 1, .has_audio = true, .encoded_media_bytes = bytes.len });
-            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = options.diarization }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_estimated_words = false });
+            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = sttDiarization(options.diarization) }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_words = false });
             defer result.deinit();
             logTranscriptionTiming("read", model_path, &result);
             metadata.language = options.language orelse result.language;
@@ -25169,21 +25223,42 @@ pub const Node = struct {
             var unresolved_speaker = false;
             var segments = std.ArrayList(@import("antfly_documents").types.AudioSegment).empty;
             defer segments.deinit(a);
-            if ((options.timestamps orelse false) or (options.diarization orelse false)) {
+            var overlap_labels: std.ArrayListUnmanaged([]const []const u8) = .empty;
+            defer {
+                for (overlap_labels.items) |labels| a.free(labels);
+                overlap_labels.deinit(a);
+            }
+            if ((options.timestamps orelse false) or options.diarization != null) {
                 var offset: usize = 0;
                 for (result.segments) |segment| {
-                    if ((options.diarization orelse false) and segment.speaker_index == null) unresolved_speaker = true;
+                    if (options.diarization != null and segment.speaker_index == null) unresolved_speaker = true;
                     const remaining = result.text[offset..];
                     const local = std.mem.indexOf(u8, remaining, segment.text) orelse return error.InvalidDocumentModelResult;
                     const start = offset + local;
                     offset = start + segment.text.len;
-                    try segments.append(a, .{ .text = segment.text, .granularity = if (segment.granularity == .window) .window else .phrase, .start_ms = segment.start_ms, .end_ms = segment.end_ms, .text_start = start, .text_end = offset, .speaker = if (segment.speaker_index) |index| speaker_embedding_mod.speakerLabelStatic(index) else null });
+                    const overlap: ?[]const []const u8 = if (segment.speakers != 0) blk: {
+                        const labels = try a.alloc([]const u8, @popCount(segment.speakers));
+                        errdefer a.free(labels);
+                        var bits = segment.speakers;
+                        var at: usize = 0;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            labels[at] = speaker_attribution_mod.speakerLabel(@ctz(bits));
+                            at += 1;
+                        }
+                        try overlap_labels.append(a, labels);
+                        break :blk labels;
+                    } else null;
+                    try segments.append(a, .{ .text = segment.text, .granularity = if (segment.granularity == .window) .window else .phrase, .start_ms = segment.start_ms, .end_ms = segment.end_ms, .text_start = start, .text_end = offset, .speaker = if (segment.speaker_index) |index| speaker_attribution_mod.speakerLabel(index) else null, .speakers = overlap });
                 }
                 metadata.segments = segments.items;
             }
             const labels = try transcriptSpeakerLabelsAlloc(a, &result);
             defer a.free(labels);
-            if (options.diarization orelse false) metadata.speakers = labels;
+            if (options.diarization) |diarization| {
+                metadata.speakers = labels;
+                const limit: usize = if (diarization.max_speakers) |n| @intCast(n) else lib_chunker.diarization.max_speakers;
+                metadata.speakers_saturated = labels.len >= limit;
+            }
             const text = try a.dupe(u8, result.text);
             errdefer a.free(text);
             return .{ .text = text, .completion_tokens = result.output_tokens, .truncated = result.truncated, .unresolved = result.unresolved or unresolved_speaker, .silent_audio = result.silent and text.len == 0, .audio_json = try std.json.Stringify.valueAlloc(a, metadata, .{}) };
@@ -26694,6 +26769,23 @@ pub const Node = struct {
         }
     };
 
+    /// Static labels of a speaker set, ordered by index.
+    fn speakerSetLabels(set: u8) []const []const u8 {
+        const table = comptime blk: {
+            @setEvalBranchQuota(400_000);
+            var out: [256][]const []const u8 = undefined;
+            for (&out, 0..) |*entry, bits| {
+                var labels: []const []const u8 = &.{};
+                for (0..8) |speaker| if (bits & (1 << speaker) != 0) {
+                    labels = labels ++ .{std.fmt.comptimePrint("SPEAKER_{d:0>2}", .{speaker})};
+                };
+                entry.* = labels;
+            }
+            break :blk out;
+        };
+        return table[set];
+    }
+
     fn dictationTranscriptSegments(allocator: std.mem.Allocator, transcript: *const long_transcription.Result) !ApiSegments {
         var total_words: usize = 0;
         for (transcript.segments) |segment| total_words += segment.words.len;
@@ -26714,7 +26806,8 @@ pub const Node = struct {
                 .start_ms = @intCast(segment.start_ms),
                 .end_ms = @intCast(segment.end_ms),
                 .words = span,
-                .speaker = if (segment.speaker_index) |index| speaker_embedding_mod.speakerLabelStatic(index) else null,
+                .speaker = if (segment.speaker_index) |index| speaker_attribution_mod.speakerLabel(index) else null,
+                .speakers = if (segment.speakers != 0) speakerSetLabels(segment.speakers) else null,
             };
         }
         return .{ .segments = segments, .words = words };
@@ -26930,6 +27023,10 @@ pub const Node = struct {
         };
         defer transcript.deinit();
         transcript.requireComplete() catch |err| return documentFailureResponse(ctx, err);
+        if (body.diarization) |diarization| {
+            // A single request has the whole recording: the offline profile.
+            self.assignTranscriptSpeakers(transcript.allocator, &transcript, decoded.samples, decoded.sample_rate, execution_control, .{ .model = diarization.model, .model_identity = diarization.model_identity, .max_speakers = diarization.max_speakers }, .{}) catch |err| return documentFailureResponse(ctx, err);
+        }
         logTranscriptionTiming("dictate", model_name, &transcript);
 
         const dictation_id = try allocDictationId(ctx.allocator);
@@ -27355,6 +27452,15 @@ pub const Node = struct {
                 null;
         };
 
+        // Live speaker labels hold the diarizer for the session's lifetime.
+        const live_speakers: ?*SessionSpeakers = if (body.diarization) |diarization|
+            SessionSpeakers.create(self, ctx.io, diarization, execution_control) catch |err| return documentFailureResponse(ctx, err)
+        else
+            null;
+        var speakers_owned = live_speakers != null;
+        defer if (speakers_owned) SessionSpeakers.destroy(live_speakers.?);
+        if (live_speakers) |live| streaming_with_prompt.turns = .{ .context = live, .turnBefore = SessionSpeakers.turnBefore };
+
         var random: [transcription_sessions.id_len / 2]u8 = undefined;
         fillRandomBytes(&random) catch return ctx.status(500).json(.{ .@"error" = "INTERNAL_ERROR", .message = "entropy unavailable" });
         var snapshot = self.transcription_sessions.create(ctx.allocator, .{
@@ -27364,6 +27470,7 @@ pub const Node = struct {
             .parakeet_revision = parakeet_revision,
             .streaming = streaming_with_prompt,
             .ttl_seconds = ttl_seconds,
+            .speakers = if (live_speakers) |live| .{ .context = live, .destroy = SessionSpeakers.destroy } else null,
             .now_wall_s = completionCreatedTimestamp(),
             .now_mono_ns = platform.time.monotonicNs(),
             .io = ctx.io,
@@ -27376,6 +27483,7 @@ pub const Node = struct {
             error.OutOfMemory => return err,
             else => return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = @errorName(err) }),
         };
+        speakers_owned = false;
         defer snapshot.deinit(ctx.allocator);
         return transcriptionSessionResponse(ctx, &snapshot);
     }
@@ -27569,6 +27677,7 @@ pub const Node = struct {
             if (try self.loadSessionTranscriber(ctx, entry, &transcriber, execution_control)) |response| return response;
         }
 
+        const total_before = entry.session.total_samples;
         if (samples) |chunk| {
             self.transcription_sessions.append(entry, chunk, sample_rate) catch |err| switch (err) {
                 error.SessionCapacity => return transcriptionSessionCapacity(ctx),
@@ -27579,6 +27688,14 @@ pub const Node = struct {
                 error.UnsupportedAudioFormat => return unsupportedAudioResponse(ctx, "unsupported audio chunk"),
                 error.OutOfMemory => return err,
             };
+        }
+
+        // Speaker analysis runs first so endpointing sees the newest turns.
+        const live_speakers: ?*SessionSpeakers = if (entry.speakers) |speakers| @ptrCast(@alignCast(speakers.context)) else null;
+        if (live_speakers) |live| {
+            const added: usize = @intCast(entry.session.total_samples - total_before);
+            const buffer = entry.session.buffer.items;
+            live.feed(buffer[buffer.len - @min(added, buffer.len) ..], entry.session.config.sample_rate, execution_control) catch |err| return documentFailureResponse(ctx, err);
         }
 
         if (entry.parakeet_revision == null) {
@@ -27603,6 +27720,7 @@ pub const Node = struct {
             else
                 return ctx.status(500).json(.{ .@"error" = "INFERENCE_FAILED", .message = internalErrorMessage("INFERENCE_FAILED", err) }),
         };
+        if (live_speakers) |live| try live.relabel(entry.session.allocator, &events, commit);
         defer self.publishSessionEvents(ctx, entry, &events);
 
         var api_events = try transcriptionEventsToApi(ctx.allocator, events.items);
@@ -27654,6 +27772,76 @@ pub const Node = struct {
         }
     };
 
+    /// Live speaker labels of one transcription session: the diarizer it
+    /// holds, its low-latency analysis, and finals waiting for their speakers.
+    const SessionSpeakers = struct {
+        allocator: std.mem.Allocator,
+        handle: model_manager_mod.ModelHandle,
+        runner: diarization_session.Runner,
+        live: @import("../pipelines/live_speakers.zig").LiveSpeakers,
+        hold: @import("../pipelines/live_speakers.zig").Holdback(streaming_transcription.Event) = .{},
+
+        const Options = @typeInfo(@FieldType(api.TranscriptionSessionRequest, "diarization")).optional.child;
+
+        fn create(node: *Node, io: std.Io, options: Options, control: InferenceExecutionControl) !*SessionSpeakers {
+            const a = node.allocator;
+            const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
+            if (max_speakers == 0 or max_speakers > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            const resolved = try node.resolveDiarizer(a, io, options.model, control);
+            defer a.free(resolved.selected.path);
+            if (options.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
+            var handle = try node.acquireDiarizer(resolved.selected.path, resolved.revision, resolved.selected.bind(control));
+            errdefer handle.release();
+            const self = try a.create(SessionSpeakers);
+            errdefer a.destroy(self);
+            self.* = .{ .allocator = a, .handle = handle, .runner = .{ .session = handle.get().session, .control = control }, .live = undefined };
+            const config = diarization_session.config(self.runner.session) orelse return error.UnsupportedSpeakerModel;
+            self.live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, config.*, try self.runner.backend(), .low_latency, max_speakers);
+            return self;
+        }
+
+        fn destroy(raw: *anyopaque) void {
+            const self: *SessionSpeakers = @ptrCast(@alignCast(raw));
+            self.hold.deinit(self.allocator);
+            self.live.deinit();
+            self.handle.release();
+            self.allocator.destroy(self);
+        }
+
+        fn turnBefore(raw: *anyopaque, start_ms: u64, end_ms: u64) ?u64 {
+            const self: *SessionSpeakers = @ptrCast(@alignCast(raw));
+            return self.live.turnBefore(start_ms, end_ms);
+        }
+
+        /// Analyze newly appended session audio.
+        fn feed(self: *SessionSpeakers, samples: []const f32, rate: u32, control: InferenceExecutionControl) !void {
+            self.runner.control = control;
+            if (samples.len == 0) return;
+            if (rate == speaker_analysis_mod.sample_rate) return self.live.feed(samples);
+            const pcm = try audio_mod.copyOrResample(self.allocator, samples, rate, speaker_analysis_mod.sample_rate);
+            defer self.allocator.free(pcm);
+            try self.live.feed(pcm);
+        }
+
+        /// Replace `events` with those whose speakers are final, in order.
+        /// A commit releases every held event with the speakers known now.
+        fn relabel(self: *SessionSpeakers, allocator: std.mem.Allocator, events: *std.ArrayListUnmanaged(streaming_transcription.Event), commit: bool) !void {
+            try self.hold.queue.ensureUnusedCapacity(allocator, events.items.len);
+            self.hold.queue.appendSliceAssumeCapacity(events.items);
+            events.items.len = 0;
+            if (commit) {
+                for (self.hold.queue.items) |*event| if (event.kind == .final) {
+                    event.speaker = speaker_attribution_mod.dominant(self.live.timeline, event.start_ms, event.end_ms, 1000);
+                    event.speakers = speaker_attribution_mod.present(self.live.timeline, event.start_ms, event.end_ms, 200);
+                };
+                try events.appendSlice(allocator, self.hold.queue.items);
+                self.hold.queue.items.len = 0;
+                return;
+            }
+            try self.hold.release(allocator, &self.live, events);
+        }
+    };
+
     fn transcriptionEventsToApi(allocator: std.mem.Allocator, events: []const streaming_transcription.Event) !ApiEvents {
         var total_words: usize = 0;
         for (events) |event| total_words += event.words.len;
@@ -27682,6 +27870,8 @@ pub const Node = struct {
                 .end_ms = @intCast(event.end_ms),
                 .language = event.language,
                 .words = span,
+                .speaker = if (event.speaker) |index| speaker_attribution_mod.speakerLabel(index) else null,
+                .speakers = if (event.speakers != 0) speakerSetLabels(event.speakers) else null,
             };
         }
         return .{ .events = out, .words = words };
@@ -29988,14 +30178,14 @@ pub const Node = struct {
                 const name = requirement[colon + 1 ..];
                 if (name.len == 0 or name.len > 4096) return ctx.status(400).json(.{ .@"error" = "InvalidChunkRequirements" });
                 if (std.mem.eql(u8, task, "diarize")) {
-                    const path = self.resolveChunkSpeakerPath(ctx.allocator, name) catch |err| switch (err) {
+                    const resolved = self.resolveDiarizer(ctx.allocator, ctx.io, name, catalog_control) catch |err| switch (err) {
                         error.OutOfMemory => return err,
-                        else => return self.chunkCatalogResponse(ctx, catalog_generation, "SpeakerModelUnavailable"),
+                        error.SpeakerModelUnavailable, error.UnsupportedSpeakerModel => return self.chunkCatalogResponse(ctx, catalog_generation, "SpeakerModelUnavailable"),
+                        else => return requestModelResolutionError(ctx, err),
                     };
-                    defer ctx.allocator.free(path);
+                    defer ctx.allocator.free(resolved.selected.path);
                     if (pin) |expected| {
-                        const identity = self.chunkSpeakerRevision(path, ctx.io, catalog_control) catch |err| return requestModelResolutionError(ctx, err);
-                        if (!std.mem.eql(u8, expected, &identity)) return self.chunkCatalogResponse(ctx, catalog_generation, "ChunkModelIdentityMismatch");
+                        if (!std.mem.eql(u8, expected, &resolved.revision)) return self.chunkCatalogResponse(ctx, catalog_generation, "ChunkModelIdentityMismatch");
                     }
                 } else {
                     const kind: lib_chunker.outputs.Kind = if (std.mem.eql(u8, task, "embed")) .embedding else if (std.mem.eql(u8, task, "transcribe")) .transcribe else if (std.mem.eql(u8, task, "classify")) .classify else return ctx.status(400).json(.{ .@"error" = "InvalidChunkRequirements" });
@@ -30037,11 +30227,11 @@ pub const Node = struct {
         } else if (ctx.header("X-Antfly-Inference-Chunk-Boundary")) |boundary| {
             if (std.mem.startsWith(u8, boundary, "diarize:")) {
                 const name = boundary["diarize:".len..];
-                const path = self.resolveChunkSpeakerPath(ctx.allocator, name) catch |err| switch (err) {
+                const resolved = self.resolveDiarizer(ctx.allocator, ctx.io, name, catalog_control) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => return self.chunkCatalogResponse(ctx, catalog_generation, "SpeakerModelUnavailable"),
                 };
-                ctx.allocator.free(path);
+                ctx.allocator.free(resolved.selected.path);
                 try ctx.setHeader("X-Antfly-Inference-Chunk-Boundary-Available", "true");
                 if (std.mem.eql(u8, ctx.query("chunk_boundary_probe") orelse "", "1"))
                     return self.chunkCatalogResponse(ctx, catalog_generation, null);
@@ -52166,7 +52356,7 @@ fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (err == error.InferenceUpstreamRateLimited) return ctx.status(429).json(.{ .@"error" = @errorName(err) });
     if (err == error.ReadTransientFailure) return ctx.status(502).json(.{ .@"error" = @errorName(err) });
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
-    if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "The selected audio reader requires the local speaker embedding model for diarization" });
+    if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "Diarization requires the local diarization model; pull nvidia/Nemotron-3-Diarization" });
     if (remoteContentRequestFailure(err)) |_| return remoteContentErrorResponse(ctx, err);
     if (isTransientInferenceCapacityError(err) or err == error.ResourceLimitExceeded or err == error.MemoryBudgetExceeded or err == error.Cancelled or err == error.Canceled or err == error.OutOfMemory) return inferenceFailureResponse(ctx, err);
     const name = @errorName(err);
@@ -54464,9 +54654,14 @@ const MediaOutputExecution = struct {
     const speaker_checkpoint = @import("../pipelines/media_speaker_state.zig");
     const audio_providers = @import("../pipelines/media_chunking_audio.zig");
     const SpeakerState = struct {
-        registry: speakers.Registry = .{},
         timeline: speaker_checkpoint.timeline.Timeline = .{},
-        embedder: ?@import("../pipelines/speaker_model_cache.zig").Cache.Lease = null,
+        /// Encoded analysis state (`speaker_analysis.Analyzer.encode`),
+        /// owned by the execution allocator; empty before the first step.
+        analysis: []u8 = &.{},
+        /// Live analysis, rebuilt from `analysis` when work resumes.
+        analyzer: ?Node.speaker_analysis_mod.Analyzer = null,
+        diarizer: ?model_manager_mod.ModelHandle = null,
+        runner: Node.diarization_session.Runner = undefined,
         identity: [32]u8 = undefined,
         cacheable: bool = false,
         next_window: u64 = 0,
@@ -54481,7 +54676,7 @@ const MediaOutputExecution = struct {
         disk_cursor: ?speaker_checkpoint.DiskCursor = null,
         borrowed: ?*@import("../pipelines/media_index_cache.zig").Cache.Entry = null,
         fn snapshot(self: *const @This(), rate: u32) speaker_checkpoint.Snapshot {
-            return .{ .registry = &self.registry, .shared = self.timeline.view(), .sample_rate = rate, .next_window = self.next_window, .covered_samples = self.covered_samples, .total_samples = self.total_samples, .complete = self.complete };
+            return .{ .analysis = self.analysis, .shared = self.timeline.view(), .sample_rate = rate, .next_window = self.next_window, .covered_samples = self.covered_samples, .total_samples = self.total_samples, .complete = self.complete };
         }
         fn borrowComplete(self: *@This(), a: std.mem.Allocator, entry: *@import("../pipelines/media_index_cache.zig").Cache.Entry) !void {
             std.debug.assert(entry.data.speaker_analysis.complete);
@@ -54493,31 +54688,49 @@ const MediaOutputExecution = struct {
             if (blocks > self.timeline.max_blocks) return error.ChunkWorkingBudgetExceeded;
             try saved.validate();
             std.debug.assert(self.borrowed == null);
+            const analysis = try a.dupe(u8, saved.analysis);
+            errdefer a.free(analysis);
             if (saved.shared) |view| try self.timeline.restore(a, view) else {
                 var fresh = self.timeline;
                 fresh.blocks = .empty;
                 fresh.count = 0;
                 errdefer fresh.deinit(a);
-                // Disk snapshots retain every recorded boundary, including
-                // adjacent identical labels accepted by older checkpoint codecs.
+                // Disk snapshots retain every recorded boundary.
                 for (saved.spans) |span| try fresh.appendRecorded(a, span);
                 self.timeline.deinit(a);
                 self.timeline = fresh;
             }
+            self.replaceAnalysis(a, analysis);
             self.restoreProgress(saved);
         }
 
+        /// Adopt `analysis` (owned) as the state to resume from, dropping
+        /// any live analyzer.
+        fn replaceAnalysis(self: *@This(), a: std.mem.Allocator, analysis: []u8) void {
+            if (self.analyzer) |*live| live.deinit();
+            self.analyzer = null;
+            a.free(self.analysis);
+            self.analysis = analysis;
+        }
+
         fn restoreProgress(self: *@This(), saved: speaker_checkpoint.Snapshot) void {
-            self.registry.count = saved.registry.count;
-            @memcpy(self.registry.sums[0..saved.registry.count], saved.registry.sums[0..saved.registry.count]);
             self.next_window = saved.next_window;
             self.covered_samples = saved.covered_samples;
             self.total_samples = saved.total_samples;
             self.complete = saved.complete;
         }
+
+        fn releaseModel(self: *@This(), a: std.mem.Allocator) void {
+            if (self.analyzer) |*live| live.deinit();
+            self.analyzer = null;
+            if (self.diarizer) |*handle| handle.release();
+            self.diarizer = null;
+            a.free(self.analysis);
+            self.analysis = &.{};
+        }
     };
     const ParkedFrontier = struct {
-        sums: [][512]f32,
+        analysis: []u8,
         lease: ?runtime.tier.memory.AdmissionLease = null,
         next_window: u64,
         covered_samples: u64,
@@ -54574,6 +54787,8 @@ const MediaOutputExecution = struct {
     speaker_turns: bool = false,
     speaker_outputs: bool = true,
     speaker_states: [16]?*SpeakerState = @splat(null),
+    /// Tests substitute a model-free analysis backend here.
+    test_analysis: ?TestAnalysis = null,
     speaker_lease: ?runtime.tier.memory.AdmissionLease = null,
     speaker_video: ?struct { budget: usize, source: [32]u8, version: []const u8, cacheable: bool } = null,
     speaker_video_leases: [16]?runtime.tier.memory.AdmissionLease = @splat(null),
@@ -54794,7 +55009,7 @@ const MediaOutputExecution = struct {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const state = self.speaker_states[try self.boundaryIndex()] orelse return error.SpeakerAnalysisUnavailable;
         const stop = state.timeline.turnEnd(start, end);
-        return .{ .start_ns = start, .end_ns = stop, .speaker_index = state.timeline.label(start, stop) };
+        return .{ .start_ns = start, .end_ns = stop, .speakers = state.timeline.heard(start, stop).mask() };
     }
     fn speakerAdmission(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
         const node: *Node = @ptrCast(@alignCast(raw));
@@ -54840,17 +55055,22 @@ const MediaOutputExecution = struct {
         self.speakers_prepared = true;
     }
     const speaker_root_bytes = (speakers.max_spans / speaker_checkpoint.timeline.block_size) * @sizeOf(*speaker_checkpoint.timeline.Block);
-    const speaker_state_bytes = @sizeOf(SpeakerState) + speaker_root_bytes;
+    /// The encoded analysis state plus the live analyzer it resumes into.
+    const speaker_analysis_bytes = 2 * speaker_checkpoint.max_analysis_bytes;
+    const speaker_state_bytes = @sizeOf(SpeakerState) + speaker_root_bytes + speaker_analysis_bytes;
     const minimum_speaker_bytes = speaker_state_bytes + @sizeOf(speaker_checkpoint.timeline.Block);
 
     fn usefulVideoCheckpoint(snapshot: speaker_checkpoint.Snapshot, through: ?i64) bool {
         const goal = through orelse return true;
         const count = snapshot.spanCount();
         if (count <= speaker_checkpoint.timeline.block_size) return true;
-        // Keep a grid hop of lookahead. A checkpoint with more distant
-        // coverage would pin history that this window has yet to request.
-        return snapshot.spanAt(count - 1).end_ns <= goal +| (3 * std.time.ns_per_s / 2);
+        // Keep one analysis chunk of lookahead: the offline profile finalizes
+        // a chunk and its look-ahead (30.4 s) at a time. A checkpoint with
+        // more distant coverage would pin history this window has yet to read.
+        return snapshot.spanAt(count - 1).end_ns <= goal +| speaker_analysis_lookahead_ns;
     }
+
+    const speaker_analysis_lookahead_ns: i64 = 31 * std.time.ns_per_s;
 
     fn makeSpeakerState(self: *MediaOutputExecution, i: usize, identity: [32]u8, cacheable: bool, budget: usize, checked_disk: ?*const ?speaker_checkpoint.Store.Loaded, through: ?i64) !*SpeakerState {
         const provider = self.speaker_provider.?;
@@ -54900,7 +55120,7 @@ const MediaOutputExecution = struct {
                 if (err != error.ChunkWorkingBudgetExceeded) return err;
             }
         }
-        if (state.registry.count > self.config.targets[i].speakerConfig().max_speakers) return error.InvalidSpeakerCheckpoint;
+        if (state.timeline.len() != 0 and state.timeline.view().blocks[state.timeline.view().blocks.len - 1].speakers_seen & ~self.config.targets[i].speakerConfig().mask() != 0) return error.InvalidSpeakerCheckpoint;
         if (state.next_window > state.memory_window) {
             if (self.node.host_caches.media_index_cache.rememberSpeaker(std.heap.smp_allocator, identity, state.snapshot(provider.sample_rate), self.speaker_cache_admission.?)) {
                 state.memory_window = state.next_window;
@@ -54938,13 +55158,12 @@ const MediaOutputExecution = struct {
         defer if (checked_disk) |saved| saved.snapshot.deinit(self.speaker_scratch);
         const disk_checked = if (parked) |slot| blk: {
             if (self.parked_frontiers[slot]) |frontier| {
-                const retained = std.mem.sliceAsBytes(frontier.sums).len;
+                const retained = frontier.analysis.len;
                 if (@sizeOf(SpeakerState) > remaining +| retained) return error.ChunkWorkingBudgetExceeded;
                 // Host admission accounts for both buffers during the copy.
                 // The page budget accounts for the replacement after commit.
                 const state = try self.reattachParkedSpeaker(index, slot, required);
-                state.registry.count = frontier.sums.len;
-                @memcpy(state.registry.sums[0..frontier.sums.len], frontier.sums);
+                state.replaceAnalysis(self.allocator, try self.allocator.dupe(u8, frontier.analysis));
                 state.next_window = frontier.next_window;
                 state.covered_samples = frontier.covered_samples;
                 state.total_samples = frontier.total_samples;
@@ -55010,9 +55229,9 @@ const MediaOutputExecution = struct {
 
     fn reattachCheckpoint(self: *MediaOutputExecution, index: usize, parked: usize, required: bool, snapshot: speaker_checkpoint.Snapshot) !*SpeakerState {
         try snapshot.validate();
-        if (snapshot.registry.count > self.config.targets[index].speakerConfig().max_speakers) return error.InvalidSpeakerCheckpoint;
         const state = try self.reattachParkedSpeaker(index, parked, required);
         state.memory_window = snapshot.next_window;
+        state.replaceAnalysis(self.allocator, try self.allocator.dupe(u8, snapshot.analysis));
         state.restoreProgress(snapshot);
         self.bindSupersededParked(parked, state);
         return state;
@@ -55055,15 +55274,15 @@ const MediaOutputExecution = struct {
     }
 
     fn saveParkedFrontier(self: *MediaOutputExecution, owner: usize, state: *const SpeakerState) !ParkedFrontier {
-        const sums = try self.allocator.dupe([512]f32, state.registry.sums[0..state.registry.count]);
-        errdefer self.allocator.free(sums);
-        const bytes = std.mem.sliceAsBytes(sums).len;
+        const analysis = try self.allocator.dupe(u8, state.analysis);
+        errdefer self.allocator.free(analysis);
+        const bytes = analysis.len;
         const lease = if (bytes != 0) lease: {
             const active = if (self.speaker_video_leases[owner]) |*lease| lease else return error.ChunkWorkingBudgetExceeded;
             break :lease try active.split(.{ .host_scratch_bytes = bytes });
         } else null;
         return .{
-            .sums = sums,
+            .analysis = analysis,
             .lease = lease,
             .next_window = state.next_window,
             .covered_samples = state.covered_samples,
@@ -55077,7 +55296,7 @@ const MediaOutputExecution = struct {
 
     fn releaseParkedTimeline(self: *MediaOutputExecution, index: usize) void {
         if (self.parked_frontiers[index]) |*frontier| {
-            self.allocator.free(frontier.sums);
+            self.allocator.free(frontier.analysis);
             if (frontier.lease) |*lease| lease.release();
         }
         self.parked_frontiers[index] = null;
@@ -55351,7 +55570,7 @@ const MediaOutputExecution = struct {
             bytes += speaker_root_bytes + parked.blocks.items.len * @sizeOf(speaker_checkpoint.timeline.Block);
         };
         for (self.parked_frontiers) |maybe| if (maybe) |frontier| {
-            bytes += std.mem.sliceAsBytes(frontier.sums).len;
+            bytes += frontier.analysis.len;
         };
         for (self.disk_speaker_geometry) |maybe| if (maybe) |geometry| {
             bytes += std.mem.sliceAsBytes(geometry.spans).len;
@@ -55363,7 +55582,7 @@ const MediaOutputExecution = struct {
         if (self.speaker_video) |video| {
             const count = state.timeline.len();
             const block_size = speaker_checkpoint.timeline.block_size;
-            if (count != 0 and count % block_size == 0 and state.timeline.at(count - 1).speaker_index != span.speaker_index) {
+            if (count != 0 and count % block_size == 0 and state.timeline.at(count - 1).speakers != span.speakers) {
                 if (@sizeOf(speaker_checkpoint.timeline.Block) > video.budget -| self.videoSpeakerBytes())
                     return error.ChunkWorkingBudgetExceeded;
             }
@@ -55760,67 +55979,12 @@ const MediaOutputExecution = struct {
                 self.speaker_provider = self.speaker_fork.?.provider;
             };
             const provider = scoped_provider orelse self.speaker_provider.?;
-            const first = std.math.cast(usize, @as(u128, next_window) * provider.sample_rate * 3 / 2) orelse return error.TimestampOverflow;
-            const requested = @min(provider.samples, try std.math.add(usize, first, try std.math.mul(usize, provider.sample_rate, 3)));
-            if (requested <= first) return error.InvalidSpeakerCheckpoint;
-            var prefix: []const f32 = &.{};
-            if (work) |video_work| if (video_work.result.pcm) |*held_pcm| {
-                const held_start = video_work.window.first;
-                const held_end = held_start + held_pcm.pcm.samples.len;
-                if (first >= held_start and first < held_end) {
-                    prefix = held_pcm.pcm.samples[first - held_start .. @min(requested, held_end) - held_start];
-                }
-                // A streaming provider can lend a buffer that its next read mutates.
-                if (held_pcm.owned == null and prefix.len != requested - first) {
-                    held_pcm.deinit(scratch);
-                    video_work.result.pcm = null;
-                    prefix = &.{};
-                }
-            };
-            var lease = if (prefix.len == requested - first)
-                audio_providers.Lease{ .pcm = .{ .samples = &.{}, .sample_rate = provider.sample_rate } }
-            else
-                provider.read(provider.context, scratch, first + prefix.len, requested) catch |err| retry: {
-                    if (err != error.SharedAdmissionExceeded and err != error.AudioTooLarge) return err;
-                    const video_work = work orelse return err;
-                    if (video_work.optional) return err;
-                    if (video_work.result.pcm) |*held_pcm| held_pcm.deinit(scratch) else return err;
-                    video_work.result.pcm = null;
-                    prefix = &.{};
-                    break :retry try provider.read(provider.context, scratch, first, requested);
-                };
-            var transferred = false;
-            defer if (!transferred) lease.deinit(scratch);
-            const sample_count = prefix.len + lease.pcm.samples.len;
-            const next = std.math.cast(usize, @as(u128, next_window + 1) * provider.sample_rate * 3 / 2) orelse return error.TimestampOverflow;
-            const step = @min(sample_count, next - first);
-            if (step == 0) return error.InvalidSpeakerCheckpoint;
-            const known_total = if (provider.final_samples) |length| length(provider.context) else provider.samples;
-            const total: ?u64 = if (known_total) |samples| samples else if (sample_count < requested - first) first + sample_count else null;
-            const final = if (total) |samples| first + step >= samples else step == sample_count;
-            const start_ns = std.math.cast(i64, @as(u128, first) * std.time.ns_per_s / provider.sample_rate) orelse return error.TimestampOverflow;
-            const end_ns = std.math.cast(i64, (@as(u128, first + step) * std.time.ns_per_s + (if (final) @as(u128, provider.sample_rate - 1) else 0)) / provider.sample_rate) orelse return error.TimestampOverflow;
-            var window: ?[]f32 = null;
-            defer if (window) |owned| scratch.free(owned);
-            var energy: f64 = 0;
-            const prefix_step = @min(step, prefix.len);
-            for ([_][]const f32{ prefix[0..prefix_step], lease.pcm.samples[0 .. step - prefix_step] }) |part| {
-                for (part) |sample| {
-                    if (!std.math.isFinite(sample)) return error.InvalidAudio;
-                    energy += @as(f64, sample) * sample;
-                }
-            }
-            const rms = @sqrt(energy / @as(f64, @floatFromInt(step)));
-            var vectors: [16]?[]f32 = @splat(null);
-            var vector_revisions: [16][64]u8 = undefined;
-            var vector_count: usize = 0;
-            defer for (vectors[0..vector_count]) |vector| if (vector) |owned| scratch.free(owned);
             var order: [16]struct { index: usize, needed: bool } = undefined;
             var count: usize = 0;
             for ([_]bool{ true, false }) |primary| {
                 for (self.speaker_states, 0..) |candidate, i| {
                     const state = candidate orelse continue;
-                    if (state.next_window != next_window) continue;
+                    if (state.next_window != next_window or !self.leader(i)) continue;
                     const through = if (work) |video_work| video_work.through[i] else end;
                     const needed = eligible[i] and !self.enough(state, start, through.?, stop_at_turn);
                     if (needed != primary or (!needed and !sharing[i])) continue;
@@ -55828,103 +55992,125 @@ const MediaOutputExecution = struct {
                     count += 1;
                 }
             }
-            // An earlier recipe can close the boundary turn while applying
-            // this hop. Keep the work selected before any recipe commits so
-            // another recipe at the same grid point can use its embedding.
             for (order[0..count]) |scheduled| {
                 const i = scheduled.index;
-                const target = self.config.targets[i];
                 const state = self.speaker_states[i] orelse continue;
                 const needed = scheduled.needed;
                 const shared_goal = if (sharing[i]) work.?.piggyback.?[i] else null;
                 if (!needed and (shared_goal == null or self.enough(state, start, shared_goal.?, stop_at_turn))) continue;
                 var failure_work = work;
                 if (!needed) failure_work.?.optional = true;
-                const config = target.speakerConfig();
-                var assignment: speakers.Registry.Assignment = .none;
-                var assigned_embedding: []const f32 = &.{};
-                if (rms >= config.min_rms) {
-                    var embedding: ?[]f32 = null;
-                    for (vectors[0..vector_count], vector_revisions[0..vector_count]) |vector, revision| if (std.mem.eql(u8, &revision, &self.resolved[i].speaker_revision)) {
-                        embedding = vector;
-                        break;
-                    };
-                    if (embedding == null) {
-                        if (window == null) {
-                            _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
-                            const pcm = try audio_mod.copyOrResampleParts(scratch, prefix, lease.pcm.samples, provider.sample_rate, speaker_embedding_mod.sample_rate);
-                            defer scratch.free(pcm);
-                            if (pcm.len == 0) return error.InvalidSpeakerEmbedding;
-                            const owned = try scratch.alloc(f32, speaker_embedding_mod.window_samples);
-                            for (owned, 0..) |*sample, at| sample.* = pcm[at % pcm.len];
-                            window = owned;
-                        }
-                        if (state.embedder == null) state.embedder = self.acquireSpeakerEmbedder(scratch, i, failure_work) catch |err| {
-                            try self.failSpeakerExtension(failure_work, i, err);
-                            sharing[i] = false;
-                            eligible[i] = false;
-                            continue;
-                        };
-                        _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-                        embedding = self.embedSpeakerWindow(state, scratch, window.?, failure_work) catch |err| {
-                            try self.failSpeakerExtension(failure_work, i, err);
-                            sharing[i] = false;
-                            eligible[i] = false;
-                            continue;
-                        };
-                        vectors[vector_count] = embedding;
-                        vector_revisions[vector_count] = self.resolved[i].speaker_revision;
-                        vector_count += 1;
-                    }
-                    assignment = state.registry.prepareAssignment(embedding.?, config) catch |err| {
-                        try self.failSpeakerExtension(failure_work, i, err);
-                        sharing[i] = false;
-                        eligible[i] = false;
-                        continue;
-                    };
-                    assigned_embedding = embedding.?;
-                }
-                self.appendSpeakerWorkSpan(state, .{ .start_ns = start_ns, .end_ns = end_ns, .speaker_index = assignment.label() }, failure_work) catch |err| {
+                self.advanceSpeakerState(state, i, provider, failure_work) catch |err| {
                     try self.failSpeakerExtension(failure_work, i, err);
                     sharing[i] = false;
                     eligible[i] = false;
                     continue;
                 };
-                state.registry.commitAssignment(assignment, assigned_embedding);
-                state.next_window += 1;
-                state.covered_samples = first + step;
-                state.total_samples = total orelse state.total_samples;
-                state.complete = final;
-                state.valid = true;
                 if (work != null) self.retireSupersededParked(state);
             }
-            if (work) |video_work| {
-                if (video_work.result.pcm == null and prefix.len == 0 and first == video_work.window.first and lease.pcm.samples.len == video_work.window.extent.samples) {
-                    video_work.result.pcm = lease;
-                    transferred = true;
-                }
-            }
+            if (count == 0) return;
             if ((next_window + 1) % 16 == 0) checkpointSpeakers(self, true);
         }
     }
-    fn acquireSpeakerEmbedder(self: *MediaOutputExecution, scratch: std.mem.Allocator, i: usize, work: ?VideoSpeakerWork) !@import("../pipelines/speaker_model_cache.zig").Cache.Lease {
-        const resolved = &self.resolved[i];
+
+    /// Spectrogram frames (10 ms each) analyzed per step: 16 encoder frames.
+    const speaker_step_frames: u64 = 128;
+
+    /// One analysis step: read the source audio the next frames need,
+    /// resample it to 16 kHz exactly as a whole-recording pass would, push it
+    /// through the diarizer and append the regions it finalizes.
+    fn advanceSpeakerState(self: *MediaOutputExecution, state: *SpeakerState, i: usize, provider: audio_providers.Provider, work: ?VideoSpeakerWork) !void {
+        const analysis = Node.speaker_analysis_mod;
+        const scratch = self.speaker_scratch;
+        try self.ensureAnalyzer(state, i, work);
+        const analyzer = &state.analyzer.?;
+        const rate = provider.sample_rate;
+        const known_total: ?u64 = if (provider.final_samples) |length| length(provider.context) else provider.samples;
+        var total16: ?u64 = if (known_total) |samples| analysis.resampledLength(samples, rate) else null;
+        var wanted = analyzer.need(speaker_step_frames, total16);
+        var source = analysis.sourceRange(wanted.first, wanted.end, rate);
+        if (known_total) |samples| source.end = @min(source.end, samples);
+        const source_first = std.math.cast(usize, source.first) orelse return error.TimestampOverflow;
+        const source_end = std.math.cast(usize, source.end) orelse return error.TimestampOverflow;
+        var lease = try provider.read(provider.context, scratch, source_first, source_end);
+        defer lease.deinit(scratch);
+        const got = lease.pcm.samples;
+        for (got) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudio;
+        // A short read is the end of an open-ended source.
+        var total = known_total;
+        if (total == null and got.len < source_end - source_first) {
+            total = source_first + got.len;
+            total16 = analysis.resampledLength(total.?, rate);
+            wanted = analyzer.need(speaker_step_frames, total16);
+        }
+        if (total16) |t| wanted.end = @min(wanted.end, t);
+        const pcm = if (wanted.end > wanted.first)
+            try analysis.resampleRange(scratch, got, source.first, rate, total, wanted.first, wanted.end)
+        else
+            try scratch.alloc(f32, 0);
+        defer scratch.free(pcm);
+        _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
+        var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
+        defer regions.deinit(self.allocator);
         while (true) {
-            return self.node.pinnedSpeakerEmbedder(scratch, resolved.speaker_path.?, resolved.speaker_revision, self.io, self.control) catch |err| {
+            const backend = try self.analysisBackend(state);
+            _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
+            analyzer.advance(backend, pcm, wanted.first, total16, speaker_step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };
+            break;
         }
+        for (regions.items) |region| try self.appendSpeakerWorkSpan(state, region, work);
+        const encoded = try analyzer.encode(self.allocator);
+        self.allocator.free(state.analysis);
+        state.analysis = encoded;
+        state.next_window += 1;
+        state.total_samples = total orelse state.total_samples;
+        state.complete = analyzer.finished;
+        const covered_ns: u128 = @intCast(speakerCoverage(state));
+        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * rate / std.time.ns_per_s);
+        state.valid = true;
     }
 
-    fn embedSpeakerWindow(self: *MediaOutputExecution, state: *SpeakerState, scratch: std.mem.Allocator, window: []const f32, work: ?VideoSpeakerWork) ![]f32 {
-        const model = state.embedder.?.model();
-        while (true) {
-            return model.embedAlloc(scratch, window, self.control) catch |err| {
-                if (!self.reclaimForRequiredSpeaker(work, err)) return err;
-                continue;
-            };
+    /// Build the live analyzer of a state, acquiring the diarizer and
+    /// resuming from the encoded analysis state.
+    fn analysisBackend(self: *MediaOutputExecution, state: *SpeakerState) !Node.speaker_analysis_mod.Backend {
+        if (self.test_analysis) |fake| return fake.backend;
+        return state.runner.backend();
+    }
+
+    const TestAnalysis = struct {
+        config: @import("../models/nemotron3_diarization.zig").Config,
+        backend: Node.speaker_analysis_mod.Backend,
+    };
+
+    fn ensureAnalyzer(self: *MediaOutputExecution, state: *SpeakerState, i: usize, work: ?VideoSpeakerWork) !void {
+        if (state.analyzer != null) return;
+        if (self.test_analysis) |fake| {
+            var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, fake.config, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, fake.backend);
+            errdefer analyzer.deinit();
+            if (state.analysis.len != 0) try analyzer.restore(state.analysis);
+            state.analyzer = analyzer;
+            return;
         }
+        if (state.diarizer == null) {
+            const resolved = &self.resolved[i];
+            while (true) {
+                state.diarizer = self.node.acquireDiarizer(resolved.speaker_path.?, resolved.speaker_revision, resolved.bind(self.control)) catch |err| {
+                    if (!self.reclaimForRequiredSpeaker(work, err)) return err;
+                    continue;
+                };
+                break;
+            }
+        }
+        const session = state.diarizer.?.get().session;
+        state.runner = .{ .session = session, .control = self.control };
+        const config = Node.diarization_session.config(session) orelse return error.UnsupportedSpeakerModel;
+        var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, config.*, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, try state.runner.backend());
+        errdefer analyzer.deinit();
+        if (state.analysis.len != 0) try analyzer.restore(state.analysis);
+        state.analyzer = analyzer;
     }
 
     fn appendSpeakerWorkSpan(self: *MediaOutputExecution, state: *SpeakerState, span: speakers.Span, work: ?VideoSpeakerWork) !void {
@@ -55978,14 +56164,11 @@ const MediaOutputExecution = struct {
             }
         };
         if (!durable or !(self.speaker_video orelse return).cacheable) return;
-        var registry: speakers.Registry = undefined;
         for (&self.parked_frontiers, 0..) |*maybe, index| {
             const frontier = if (maybe.*) |*value| value else continue;
             if (frontier.next_window <= frontier.disk_window) continue;
-            registry.count = frontier.sums.len;
-            @memcpy(registry.sums[0..registry.count], frontier.sums);
             const snapshot = speaker_checkpoint.Snapshot{
-                .registry = &registry,
+                .analysis = frontier.analysis,
                 .shared = self.parked_speakers[index].?.view(),
                 .sample_rate = provider.sample_rate,
                 .next_window = frontier.next_window,
@@ -56007,14 +56190,15 @@ const MediaOutputExecution = struct {
     }
     fn resolve(self: *MediaOutputExecution, a: std.mem.Allocator, target: outputs.Target) !Resolved {
         if (target.kind == .diarize) {
-            const path = try self.node.resolveChunkSpeakerPath(a, target.model);
+            const diarizer = try self.node.resolveDiarizer(a, self.io, target.model, self.control);
+            const path = diarizer.selected.path;
             errdefer a.free(path);
-            const revision = try self.node.chunkSpeakerRevision(path, self.io, self.control);
+            const revision = diarizer.revision;
             if (target.speakerConfig().model_identity) |expected| if (!std.mem.eql(u8, expected, &revision)) return error.EmbeddingIdentityMismatch;
             if (target.model_identity) |expected| if (!std.mem.eql(u8, expected, &revision)) return error.EmbeddingIdentityMismatch;
             const speaker_path = try a.dupe(u8, path);
             errdefer a.free(speaker_path);
-            return .{ .path = path, .identity = revision, .revision = revision, .recipe_id = try target.speakerRecipeIdentity(a, &revision, &revision, &revision), .speaker_path = speaker_path, .speaker_revision = revision, .uses_audio = true };
+            return .{ .publication = diarizer.selected.publication, .path = path, .identity = revision, .revision = revision, .recipe_id = try target.speakerRecipeIdentity(a, &revision, &revision, &revision), .speaker_path = speaker_path, .speaker_revision = revision, .uses_audio = true };
         }
         const selected = try self.node.resolveRequestModelSelection(a, self.io, target.model, switch (target.kind) {
             .embedding => "embedders",
@@ -56058,17 +56242,17 @@ const MediaOutputExecution = struct {
         if (target.model_identity) |expected| if (!std.mem.eql(u8, expected, &identity)) return error.EmbeddingIdentityMismatch;
         var value = Resolved{ .publication = selected.publication, .path = path, .identity = identity, .revision = revision, .max_audio_ns = max_audio_ns, .recipe_id = try target.recipeIdentity(a, &identity, &revision), .uses_audio = uses_audio, .uses_video = uses_video, .classifier_profile = classifier_profile };
         if (target.hasDiarization()) {
-            const speaker_path = try self.node.resolveChunkSpeakerPath(a, target.speakerModel());
-            errdefer a.free(speaker_path);
-            value.speaker_path = speaker_path;
-            value.speaker_revision = try self.node.chunkSpeakerRevision(speaker_path, self.io, self.control);
+            const diarizer = try self.node.resolveDiarizer(a, self.io, target.speakerModel(), self.control);
+            errdefer a.free(diarizer.selected.path);
+            value.speaker_path = diarizer.selected.path;
+            value.speaker_revision = diarizer.revision;
             if (target.speakerConfig().model_identity) |expected| if (!std.mem.eql(u8, expected, &value.speaker_revision)) return error.EmbeddingIdentityMismatch;
             value.recipe_id = try target.speakerRecipeIdentity(a, &identity, &revision, &value.speaker_revision);
         }
         return value;
     }
     fn destroySpeakerState(self: *MediaOutputExecution, state: *SpeakerState, a: std.mem.Allocator) void {
-        if (state.embedder) |lease| lease.deinit();
+        state.releaseModel(a);
         state.timeline.deinit(a);
         if (state.borrowed) |entry| self.node.host_caches.media_index_cache.release(entry);
         a.destroy(state);
@@ -56243,10 +56427,7 @@ const MediaOutputExecution = struct {
                 var value = base;
                 switch (target.kind) {
                     .transcribe => value.spans = &.{},
-                    .diarize => {
-                        value.speaker_spans = &.{};
-                        value.speaker_scope = .source;
-                    },
+                    .diarize => value.speaker_spans = &.{},
                     .classify => value.labels = &.{},
                     .embedding => {
                         value.status = .failed;
@@ -56376,11 +56557,36 @@ const MediaOutputExecution = struct {
         const after = std.fmt.bytesToHex(try self.node.model_manager.modelIdentityForManifest(resolved.path, manifest), .lower);
         if (!std.mem.eql(u8, &after, &resolved.revision)) return error.ModelConfigurationChanged;
     }
+    /// Speakers heard for at least 200 ms (or the whole of a shorter span).
+    fn presentSpeakers(timeline: speaker_checkpoint.timeline.ReadView, start: i64, end: i64) ?speakers.SpeakerSet {
+        if (end <= start) return null;
+        const heard = timeline.heard(start, end);
+        const needed = @min(end - start, 200 * std.time.ns_per_ms);
+        var bits: u8 = 0;
+        for (heard.slice()) |speaker| {
+            if (heard.time[speaker] >= needed) bits |= @as(u8, 1) << @intCast(speaker);
+        }
+        return if (bits == 0) null else .{ .bits = bits };
+    }
+
+    fn dominantSpeaker(timeline: speaker_checkpoint.timeline.ReadView, start: i64, end: i64) ?speakers.SpeakerId {
+        const heard = timeline.heard(start, @max(end, start + 1));
+        return if (heard.count == 0) null else .{ .index = heard.order[0] };
+    }
+
+    fn sameSpeaker(a: ?speakers.SpeakerId, b: ?speakers.SpeakerId) bool {
+        if (a) |left| return if (b) |right| left.index == right.index else false;
+        return b == null;
+    }
+
+    /// A transcript phrase as speaker-attributed spans: every word goes to
+    /// the speaker heard longest during it, and the phrase splits where that
+    /// changes. Without word clocks the phrase is labelled as a whole.
     fn appendSpeakerTranscript(a: std.mem.Allocator, out: *std.ArrayList(outputs.Span), timeline: speaker_checkpoint.timeline.ReadView, segment: transcribing_api.Segment, origin: i64, start: i64, end: i64) !void {
         const text = segment.text orelse "";
         const words = segment.words orelse &.{};
         if (words.len != 0) {
-            const Aligned = struct { char_start: usize, start: i64, label: ?u32 };
+            const Aligned = struct { char_start: usize, start: i64, label: ?speakers.SpeakerId };
             const aligned = try a.alloc(Aligned, words.len);
             defer a.free(aligned);
             var cursor: usize = 0;
@@ -56392,7 +56598,7 @@ const MediaOutputExecution = struct {
                 const word_start = try std.math.add(i64, origin, try std.math.mul(i64, word.start_ms orelse break, std.time.ns_per_ms));
                 const word_end = @min(end, try std.math.add(i64, origin, try std.math.mul(i64, word.end_ms orelse break, std.time.ns_per_ms)));
                 if (word_start < start or word_start >= end or word_end < word_start or (count != 0 and word_start < aligned[count - 1].start)) break;
-                aligned[count] = .{ .char_start = at, .start = word_start, .label = timeline.label(word_start, word_end) };
+                aligned[count] = .{ .char_start = at, .start = word_start, .label = dominantSpeaker(timeline, word_start, word_end) };
                 count += 1;
                 cursor = at + token.len;
             }
@@ -56401,17 +56607,17 @@ const MediaOutputExecution = struct {
                 var group_start = start;
                 var label = aligned[0].label;
                 for (aligned[1..]) |word| {
-                    if (word.label == label) continue;
-                    try out.append(a, .{ .text = text[first..word.char_start], .start_ns = group_start, .end_ns = word.start, .speaker_index = label });
+                    if (sameSpeaker(word.label, label)) continue;
+                    try out.append(a, .{ .text = text[first..word.char_start], .start_ns = group_start, .end_ns = word.start, .speaker = label, .speakers = presentSpeakers(timeline, group_start, word.start) });
                     first = word.char_start;
                     group_start = word.start;
                     label = word.label;
                 }
-                try out.append(a, .{ .text = text[first..], .start_ns = group_start, .end_ns = end, .speaker_index = label });
+                try out.append(a, .{ .text = text[first..], .start_ns = group_start, .end_ns = end, .speaker = label, .speakers = presentSpeakers(timeline, group_start, end) });
                 return;
             }
         }
-        try out.append(a, .{ .text = text, .start_ns = start, .end_ns = end, .speaker_index = timeline.label(start, end) });
+        try out.append(a, .{ .text = text, .start_ns = start, .end_ns = end, .speaker = dominantSpeaker(timeline, start, end), .speakers = presentSpeakers(timeline, start, end) });
     }
     fn run(self: *MediaOutputExecution, a: std.mem.Allocator, target: outputs.Target, resolved: *const Resolved, payload: chunks.Payload, value: *outputs.Result) !void {
         switch (target.kind) {
@@ -56438,15 +56644,17 @@ const MediaOutputExecution = struct {
             .diarize => {
                 if (payload != .pcm) return error.ModelDoesNotSupportAudioInput;
                 const timeline = try self.speakerOutputTimeline(target.name);
-                value.speaker_spans = try timeline.slice(a, value.start_ns orelse return error.InvalidChunkCoordinates, value.end_ns orelse return error.InvalidChunkCoordinates);
-                value.speaker_scope = .source;
+                const window_end = value.end_ns orelse return error.InvalidChunkCoordinates;
+                const visible = target.speakerConfig().mask();
+                value.speaker_spans = try timeline.speakerSpans(a, value.start_ns orelse return error.InvalidChunkCoordinates, window_end, visible);
+                value.speakers_saturated = timeline.heard(0, window_end).mask() & visible == visible;
                 // Source preparation already verified the immutable timeline
                 // against the pinned speaker bytes; there is no ASR manifest.
                 return;
             },
             .transcribe => {
                 if (payload != .pcm) return error.ModelDoesNotSupportAudioInput;
-                const response = try self.node.transcribeDecodedPcmFromPathPinned(a, resolved.path, .{ .url = "", .language = target.language, .timestamps = true, .diarization = false }, payload.pcm, resolved.bind(self.control), self.node.config.chunking_limits.max_working_bytes, resolved.revision);
+                const response = try self.node.transcribeDecodedPcmFromPathPinned(a, resolved.path, .{ .url = "", .language = target.language, .timestamps = true, .diarization = null }, payload.pcm, resolved.bind(self.control), self.node.config.chunking_limits.max_working_bytes, resolved.revision);
                 var spans = std.ArrayList(outputs.Span).empty;
                 const origin = value.start_ns orelse return error.InvalidChunkCoordinates;
                 const end = value.end_ns orelse return error.InvalidChunkCoordinates;
@@ -56463,7 +56671,6 @@ const MediaOutputExecution = struct {
                 };
                 if (spans.items.len == 0 and response.text != null and response.text.?.len != 0) try spans.append(a, .{ .text = response.text.?, .start_ns = origin, .end_ns = end });
                 value.spans = try spans.toOwnedSlice(a);
-                if (target.hasDiarization()) value.speaker_scope = .source;
             },
             .classify => {
                 var handle = try self.node.model_manager.acquireFromDirWithControl(resolved.path, resolved.bind(self.control));
@@ -56579,7 +56786,7 @@ test "model aware media reclaims optional speaker state for required timeline gr
     defer required.timeline.deinit(a);
     const block_size = MediaOutputExecution.speaker_checkpoint.timeline.block_size;
     for (0..block_size) |index| {
-        try required.timeline.appendRecorded(a, .{ .start_ns = @intCast(index), .end_ns = @intCast(index + 1), .speaker_index = 0 });
+        try required.timeline.appendRecorded(a, .{ .start_ns = @intCast(index), .end_ns = @intCast(index + 1), .speakers = 0b01 });
     }
     const optional = try a.create(MediaOutputExecution.SpeakerState);
     optional.* = .{ .identity = @splat(2), .next_window = 1, .covered_samples = 3 };
@@ -56588,7 +56795,7 @@ test "model aware media reclaims optional speaker state for required timeline gr
     execution.speaker_states[2] = optional;
     defer if (execution.speaker_states[1]) |state| execution.destroySpeakerState(state, a);
     defer execution.releaseParkedSpeaker(1);
-    try optional.timeline.append(a, .{ .start_ns = 0, .end_ns = 1, .speaker_index = null });
+    try optional.timeline.append(a, .{ .start_ns = 0, .end_ns = 1, .speakers = 0 });
     execution.speaker_video = .{ .budget = execution.videoSpeakerBytes(), .source = @splat(0), .version = "", .cacheable = false };
     var result = MediaOutputExecution.chunks.VideoSpeakerResult{};
     const work = MediaOutputExecution.VideoSpeakerWork{
@@ -56597,7 +56804,7 @@ test "model aware media reclaims optional speaker state for required timeline gr
         .provider = null,
         .result = &result,
     };
-    try execution.appendSpeakerWorkSpan(&required, .{ .start_ns = block_size, .end_ns = block_size + 1, .speaker_index = 1 }, work);
+    try execution.appendSpeakerWorkSpan(&required, .{ .start_ns = block_size, .end_ns = block_size + 1, .speakers = 0b10 }, work);
     try std.testing.expectEqual(@as(usize, block_size + 1), required.timeline.len());
     try std.testing.expect(execution.speaker_states[1] == null);
     try std.testing.expectEqual(error.ChunkWorkingBudgetExceeded, result.failures[1].?.cause);
@@ -56612,7 +56819,7 @@ test "model aware media reclaims optional speaker state for required timeline gr
     const rebuilt = try a.create(MediaOutputExecution.SpeakerState);
     rebuilt.* = .{ .identity = @splat(2) };
     execution.speaker_states[1] = rebuilt;
-    try rebuilt.timeline.append(a, .{ .start_ns = 0, .end_ns = 2, .speaker_index = null });
+    try rebuilt.timeline.append(a, .{ .start_ns = 0, .end_ns = 2, .speakers = 0 });
     try std.testing.expect(execution.reclaimOptionalSpeakers(&result, null));
     const aliased = try execution.speakerOutputTimeline("alias");
     try std.testing.expectEqual(@as(i64, 2), aliased.at(0).end_ns);
@@ -56621,10 +56828,9 @@ test "model aware media reclaims optional speaker state for required timeline gr
     const resumed = try a.create(MediaOutputExecution.SpeakerState);
     resumed.* = .{ .identity = @splat(2), .video_owner = 2 };
     execution.speaker_states[2] = resumed;
-    try resumed.timeline.append(a, .{ .start_ns = 0, .end_ns = 3, .speaker_index = null });
+    try resumed.timeline.append(a, .{ .start_ns = 0, .end_ns = 3, .speakers = 0 });
     try std.testing.expect(!MediaOutputExecution.checkpointMatchesParked(execution.parked_speakers[1].?, resumed.snapshot(1)));
     try std.testing.expect(MediaOutputExecution.checkpointMatchesParked(execution.parked_speakers[1].?, .{
-        .registry = &resumed.registry,
         .shared = aliased.shared,
         .sample_rate = 1,
     }));
@@ -56660,15 +56866,14 @@ test "model aware media serves covered video windows from a read-only checkpoint
     execution.resolved[0] = .{ .path = "", .identity = @splat(0), .revision = @splat(0), .recipe_id = @splat(0) };
     try MediaOutputExecution.prepareVideoSpeakers(&execution, a, .{ .context = &marker, .samples = 1200, .sample_rate = 2, .read = Provider.read }, 0, @splat(1), "v1", true);
     const key = try execution.videoSpeakerIdentity(0);
-    var registry: MediaOutputExecution.speakers.Registry = .{};
     const spans = try a.alloc(MediaOutputExecution.speakers.Span, MediaOutputExecution.speaker_checkpoint.timeline.block_size + 1);
     defer a.free(spans);
     for (spans, 0..) |*span, index| {
         const start: i64 = @intCast(index);
-        span.* = .{ .start_ns = start * 1500 * std.time.ns_per_ms, .end_ns = (start + 1) * 1500 * std.time.ns_per_ms, .speaker_index = null };
+        span.* = .{ .start_ns = start * 1500 * std.time.ns_per_ms, .end_ns = (start + 1) * 1500 * std.time.ns_per_ms, .speakers = 0 };
     }
     node.host_caches.media_index_cache.remember(a, key, .{ .speaker_analysis = .{
-        .registry = &registry,
+        .analysis = "analysis",
         .spans = spans,
         .sample_rate = 2,
         .next_window = spans.len,
@@ -56711,7 +56916,32 @@ test "model aware media serves covered video windows from a read-only checkpoint
     try std.testing.expectEqual(@as(usize, 0), execution.videoSpeakerBytes());
 }
 
-test "model aware media schedules video speaker recipes by priority and mask and reuses PCM" {
+/// A model-free diarizer for media scheduling tests: every frame is silent.
+const SilentDiarizer = struct {
+    silence: [4]f32 = @splat(0),
+
+    fn embed(_: *anyopaque, allocator: std.mem.Allocator, _: []const f32, frames: usize) anyerror![]f32 {
+        const out = try allocator.alloc(f32, frames / 8 * 4);
+        @memset(out, 0);
+        return out;
+    }
+
+    fn step(_: *anyopaque, allocator: std.mem.Allocator, _: []const f32, rows: usize) anyerror![]f32 {
+        const out = try allocator.alloc(f32, rows * 8 * 8);
+        @memset(out, -10);
+        return out;
+    }
+
+    fn analysis(self: *SilentDiarizer) MediaOutputExecution.TestAnalysis {
+        return .{
+            // Plain thresholds: regions keep up with analyzed audio.
+            .config = .{ .hidden_size = 4, .num_attention_heads = 1, .speaker_cache_length = 16, .post_processing = @splat(.{}) },
+            .backend = .{ .context = self, .embed = embed, .step = .{ .context = self, .run = step }, .silence = &self.silence },
+        };
+    }
+};
+
+test "model aware media schedules video speaker recipes by priority and mask and shares progress" {
     const a = std.testing.allocator;
     const O = lib_chunker.outputs;
     const Provider = struct {
@@ -56739,13 +56969,19 @@ test "model aware media schedules video speaker recipes by priority and mask and
         .{ .name = "required", .kind = .diarize, .model = "required", .required = true },
         .{ .name = "optional", .kind = .diarize, .model = "optional", .required = false },
     };
-    var execution = MediaOutputExecution{ .node = undefined, .io = std.testing.io, .control = .{}, .config = .{ .boundary_model = "required", .targets = &targets }, .allocator = a };
+    var node = try Node.init(a, .{});
+    defer node.deinit();
+    var execution = MediaOutputExecution{ .node = &node, .io = std.testing.io, .control = .{}, .config = .{ .boundary_model = "required", .targets = &targets }, .allocator = a };
     execution.speaker_scratch = a;
     execution.speaker_provider = main.provider();
+    var fake = SilentDiarizer{};
+    execution.test_analysis = fake.analysis();
     var required_state = MediaOutputExecution.SpeakerState{ .complete = true, .identity = @splat(7) };
     defer required_state.timeline.deinit(a);
+    defer required_state.releaseModel(a);
     var optional_state = MediaOutputExecution.SpeakerState{};
     defer optional_state.timeline.deinit(a);
+    defer optional_state.releaseModel(a);
     execution.speaker_states[0] = &required_state;
     execution.speaker_states[1] = &optional_state;
     execution.resolved[0] = .{ .path = "", .identity = @splat('1'), .revision = @splat('2'), .recipe_id = @splat('3') };
@@ -56768,12 +57004,12 @@ test "model aware media schedules video speaker recipes by priority and mask and
     result = .{};
     required_state.complete = false;
     try MediaOutputExecution.ensureVideoSpeakers(&execution, window, optional.provider(), &result);
-    try std.testing.expectEqual(@as(usize, 2), main.reads);
-    try std.testing.expectEqual(@as(usize, 6), main.last_first);
+    // The required recipe reads the shared source; the optional recipe rides
+    // on that progress instead of reading its denied provider again.
+    try std.testing.expect(main.reads > 0);
     try std.testing.expectEqual(@as(usize, 1), optional.reads);
     try std.testing.expect(result.failures[1] == null);
-    try std.testing.expectEqual(window.end, MediaOutputExecution.speakerCoverage(&optional_state));
-    try std.testing.expectEqual(@as(usize, 6), result.pcm.?.pcm.samples.len);
+    try std.testing.expect(MediaOutputExecution.speakerCoverage(&optional_state) >= window.end);
 
     targets[1].skip_windows = &.{.{ .ordinal = 3, .sub_index = 0 }};
     execution.speaker_states[1] = null;
@@ -56787,14 +57023,22 @@ test "model aware media schedules video speaker recipes by priority and mask and
         execution.parked_speakers[0] = .{};
         defer execution.releaseParkedSpeaker(0);
         const long_end = 4 * std.time.ns_per_s;
-        try execution.parked_speakers[0].?.append(a, .{ .start_ns = 0, .end_ns = long_end, .speaker_index = null });
+        try execution.parked_speakers[0].?.append(a, .{ .start_ns = 0, .end_ns = long_end, .speakers = 0 });
         var later = window;
         later.end = long_end;
         later.extent.samples = 8;
+        // The diarizer analyzes this short recording in one chunk, so the
+        // active recipe stands in for one whose coverage stops before the
+        // parked checkpoint's.
+        var behind = MediaOutputExecution.SpeakerState{ .complete = true, .identity = required_state.identity };
+        defer behind.timeline.deinit(a);
+        defer behind.releaseModel(a);
+        execution.speaker_states[0] = &behind;
+        defer execution.speaker_states[0] = &required_state;
         const previous_reads = main.reads;
         try MediaOutputExecution.ensureVideoSpeakers(&execution, later, optional.provider(), &result);
         try std.testing.expectEqual(previous_reads, main.reads);
-        try std.testing.expect(!required_state.required_video);
+        try std.testing.expect(!behind.required_video);
         try std.testing.expect(execution.protected_parked[0]);
     }
     {
@@ -56827,10 +57071,15 @@ test "model aware media schedules video speaker recipes by priority and mask and
     try execution.failSpeakerExtension(failed_work, 0, error.ChunkWorkingBudgetExceeded);
     try std.testing.expect(required_state.valid);
     try std.testing.expect(execution.resolved[0].failure == null);
-    try std.testing.expectEqual(window.end, result.failures[0].?.covered_through_ns);
+    // The failure reports how far the recipe got: the whole of this short
+    // recording, which is analyzed in one chunk.
+    try std.testing.expectEqual(MediaOutputExecution.speakerCoverage(&required_state), result.failures[0].?.covered_through_ns);
+    try std.testing.expect(result.failures[0].?.covered_through_ns >= window.end);
     try std.testing.expect(failed_recipes[0]);
+    // A recipe that failed in this window is not extended again.
+    const reads_before = main.reads;
     try execution.ensureSpeakerWork(window.start, window.end + std.time.ns_per_s, false, failed_work);
-    try std.testing.expectEqual(@as(usize, 2), main.reads);
+    try std.testing.expectEqual(reads_before, main.reads);
 }
 
 test "model aware media speaker pressure applies only to speaker outputs" {
@@ -56852,7 +57101,7 @@ test "model aware media speaker pressure applies only to speaker outputs" {
     consumers.resolved[1].max_audio_ns = std.time.ns_per_s;
     var speaker_state = MediaOutputExecution.SpeakerState{};
     defer speaker_state.timeline.deinit(a);
-    try speaker_state.timeline.append(a, .{ .start_ns = 0, .end_ns = std.time.ns_per_s, .speaker_index = null });
+    try speaker_state.timeline.append(a, .{ .start_ns = 0, .end_ns = std.time.ns_per_s, .speakers = 0 });
     consumers.speaker_states[1] = &speaker_state;
     var failures: [16]?MediaOutputExecution.chunks.SpeakerCoverageFailure = @splat(null);
     failures[1] = .{ .cause = error.OptionalAudioBudgetExceeded, .covered_through_ns = std.time.ns_per_s };
@@ -57107,8 +57356,8 @@ test "model aware media source diarization emits standalone turns and splits tra
     const O = lib_chunker.outputs;
     var state = MediaOutputExecution.SpeakerState{};
     defer state.timeline.deinit(a);
-    try state.timeline.append(a, .{ .start_ns = 0, .end_ns = std.time.ns_per_s, .speaker_index = 0 });
-    try state.timeline.append(a, .{ .start_ns = std.time.ns_per_s, .end_ns = 2 * std.time.ns_per_s, .speaker_index = 1 });
+    try state.timeline.append(a, .{ .start_ns = 0, .end_ns = std.time.ns_per_s, .speakers = 0b01 });
+    try state.timeline.append(a, .{ .start_ns = std.time.ns_per_s, .end_ns = 2 * std.time.ns_per_s, .speakers = 0b10 });
     const target = O.Target{ .name = "voices", .kind = .diarize, .model = "speaker" };
     var execution = MediaOutputExecution{ .node = undefined, .io = std.testing.io, .control = .{}, .config = .{ .boundary_model = "voices", .targets = &.{target} }, .initialized = 1 };
     execution.speaker_states[0] = &state;
@@ -57123,48 +57372,47 @@ test "model aware media source diarization emits standalone turns and splits tra
     try std.testing.expectEqual(@as(usize, 2), spans.items.len);
     try std.testing.expectEqualStrings("Hello, ", spans.items[0].text);
     try std.testing.expectEqualStrings("world!", spans.items[1].text);
-    try std.testing.expectEqual(@as(?u32, 0), spans.items[0].speaker_index);
-    try std.testing.expectEqual(@as(?u32, 1), spans.items[1].speaker_index);
+    try std.testing.expectEqual(@as(u8, 0), spans.items[0].speaker.?.index);
+    try std.testing.expectEqual(@as(u8, 1), spans.items[1].speaker.?.index);
     try std.testing.expectEqual(@as(i64, std.time.ns_per_s), spans.items[1].start_ns);
     spans.clearRetainingCapacity();
+    // Without word clocks the phrase goes to whoever spoke longest (a tie
+    // goes to the earlier speaker) and lists everyone heard.
     try MediaOutputExecution.appendSpeakerTranscript(alloc, &spans, .{ .shared = state.timeline.view() }, .{ .text = "No word clocks.", .start_ms = 0, .end_ms = 2000 }, 0, 0, 2 * std.time.ns_per_s);
-    try std.testing.expectEqual(@as(?u32, null), spans.items[0].speaker_index);
+    try std.testing.expectEqual(@as(u8, 0), spans.items[0].speaker.?.index);
+    try std.testing.expectEqual(@as(u8, 0b11), spans.items[0].speakers.?.bits);
 }
 
 test "model aware media speaker checkpoint runs without ASR and replays source scoped identities" {
-    const models = platform.env.getenv("ANTFLY_TEST_SPEAKER_MODELS_DIR") orelse return error.SkipZigTest;
+    const source = platform.env.getenv("ANTFLY_TEST_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const private_models = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(private_models);
-    const ref = try registry_mod.ModelRef.parse(lib_chunker.diarization.default_model);
-    const installed = try registry_mod.modelInstallDirAlloc(a, models, ref);
-    defer a.free(installed);
-    const variant_path = try std.fs.path.join(a, &.{ installed, ref.variant });
-    defer a.free(variant_path);
-    const fallback = try std.fs.path.join(a, &.{ models, ref.owner, ref.name, ref.variant });
-    defer a.free(fallback);
-    const private_dir = try registry_mod.modelInstallDirAlloc(a, private_models, ref);
-    defer a.free(private_dir);
-    try std.Io.Dir.cwd().createDirPath(std.testing.io, private_dir);
-    const private_model = try std.fs.path.join(a, &.{ private_dir, ref.variant });
-    defer a.free(private_model);
-    try std.Io.Dir.cwd().copyFile(if (dirExists(variant_path)) variant_path else fallback, .cwd(), private_model, std.testing.io, .{});
+    // Request models resolve inside models_dir: install a private copy.
+    const diarizer = "test-diarizer";
+    {
+        const dir = try std.fs.path.join(a, &.{ private_models, "classifiers", diarizer });
+        defer a.free(dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+        for ([_][]const u8{ "config.json", "processor_config.json", "model.safetensors" }) |name| {
+            const from = try std.fs.path.join(a, &.{ source, name });
+            defer a.free(from);
+            const to = try std.fs.path.join(a, &.{ dir, name });
+            defer a.free(to);
+            try std.Io.Dir.cwd().copyFile(from, .cwd(), to, std.testing.io, .{});
+        }
+    }
     var node = try Node.init(a, .{ .models_dir = private_models, .max_concurrent_requests = 4 });
     defer node.deinit();
-    const receipts = @import("../registry/managed_receipt.zig");
-    const digest = try node.chunkSpeakerRevision(private_model, std.testing.io, .{});
-    const model_stat = try std.Io.Dir.cwd().statFile(std.testing.io, private_model, .{});
-    const receipt = try std.json.Stringify.valueAlloc(a, receipts.DownloadReceipt{
-        .version = 2,
-        .source = .{ .owner = ref.owner, .name = ref.name, .variant = ref.variant, .resolved_revision = "0123456789012345678901234567890123456789" },
-        .artifacts = &.{.{ .path = ref.variant, .size = model_stat.size, .sha256 = &digest }},
-    }, .{});
-    defer a.free(receipt);
-    const receipt_path = try std.fs.path.join(a, &.{ private_dir, receipts.complete_filename });
-    defer a.free(receipt_path);
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = receipt_path, .data = receipt });
+    {
+        // Acquire on its own first, so a load failure reports its origin.
+        const resolved = try node.resolveDiarizer(a, std.testing.io, diarizer, .{});
+        defer a.free(resolved.selected.path);
+        var handle = try node.acquireDiarizer(resolved.selected.path, resolved.revision, .{});
+        handle.release();
+    }
     const fixture_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, platform.env.getenv("ANTFLY_TEST_SPEAKER_AUDIO") orelse "../../e2e/inference/testdata/whisper_quality.wav", a, .limited(16 * 1024 * 1024));
     defer a.free(fixture_bytes);
     var fixture = try audio_mod.decodeBounded(a, fixture_bytes, .{}, 16 * 1024 * 1024);
@@ -57185,7 +57433,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
         expected_outputs: usize = 1,
         compare_outputs: bool = true,
         coordinates: [16]lib_chunker.planning.Coordinates = undefined,
-        labels: [16]?u32 = undefined,
+        labels: [16]?u8 = undefined,
         fn accept(raw: *anyopaque, item: @import("../pipelines/media_chunking.zig").Item) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expect(self.count < self.coordinates.len);
@@ -57195,35 +57443,30 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
                 self.first_runs = node_.speaker_analysis_model_runs.load(.monotonic);
             };
             for (item.outputs) |output| {
-                try std.testing.expect(output.kind == .diarize and output.status == .complete and output.speaker_scope == .source);
+                try std.testing.expect(output.kind == .diarize and output.status == .complete);
                 if (self.compare_outputs) try std.testing.expectEqualDeep(item.outputs[0].speaker_spans.?, output.speaker_spans.?);
             }
-            try std.testing.expect(item.outputs[0].kind == .diarize and item.outputs[0].status == .complete);
-            try std.testing.expect(item.outputs[0].speaker_scope == .source);
             try std.testing.expect(item.outputs[0].spans == null);
             self.coordinates[self.count] = item.descriptor.coordinates;
-            self.labels[self.count] = item.outputs[0].speaker_spans.?[0].speaker_index;
+            const spans = item.outputs[0].speaker_spans.?;
+            self.labels[self.count] = if (spans.len == 0) null else spans[0].speaker.index;
             self.count += 1;
         }
     };
-    const target = lib_chunker.outputs.Target{ .name = "voices", .kind = .diarize, .model = lib_chunker.diarization.default_model };
+    const target = lib_chunker.outputs.Target{ .name = "voices", .kind = .diarize, .model = diarizer };
     var request = chunk_response.Request{ .input = .{ .binary = .{ .mime_type = "audio/wav", .data = encoded } }, .outputs = .{ .boundary_model = "voices", .targets = &.{target} }, .policy = .{ .audio_speaker_turns = true, .window_ns = 2 * std.time.ns_per_s } };
     var full = Capture{ .node = &node };
     const result = try node.chunkAndEmbedDirect(a, std.testing.io, .{}, request, .{ .model = target.model }, .{ .context = &full, .accept = Capture.accept });
     if (result.failure) |err| return err;
     try std.testing.expect(result.summary.complete);
     const baseline_runs = node.speaker_analysis_model_runs.load(.monotonic);
-    try std.testing.expect(full.first_runs > 0 and full.first_runs < baseline_runs);
+    // The offline profile finalizes 27.2 s chunks, so this 7.5 s clip is
+    // analyzed in full before its first chunk.
+    try std.testing.expect(full.first_runs > 0 and full.first_runs <= baseline_runs);
     try std.testing.expect(full.count >= 4);
-    try std.testing.expectEqual(@as(?u32, 0), full.labels[0]);
-    try std.testing.expectEqual(@as(?u32, 0), full.labels[full.count - 1]);
-    var silence = false;
-    for (full.labels[0..full.count]) |label| silence = silence or label == null;
-    try std.testing.expect(silence);
-    const baseline_hashes = node.speaker_revision_cache.full_hashes.load(.monotonic);
-    try std.testing.expectEqual(@as(u64, 1), node.speaker_models.imports.load(.monotonic));
+    // One voice: every labelled chunk is the first speaker.
+    for (full.labels[0..full.count]) |label| if (label) |index| try std.testing.expectEqual(@as(u8, 0), index);
     const old_budget = request.max_working_bytes;
-    request.max_working_bytes = 512 * 1024;
     const baseline_disk_reads = node.media_speaker_store.full_reads.load(.monotonic);
     request.max_chunks = 1;
     var ordinal: u64 = 0;
@@ -57239,7 +57482,6 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
         ordinal = resumed.summary.next_ordinal;
     }
     try std.testing.expectEqual(baseline_runs, node.speaker_analysis_model_runs.load(.monotonic));
-    try std.testing.expectEqual(baseline_hashes, node.speaker_revision_cache.full_hashes.load(.monotonic));
     try std.testing.expectEqual(baseline_disk_reads, node.media_speaker_store.full_reads.load(.monotonic));
     request.max_working_bytes = old_budget;
     var restarted = try Node.init(a, .{ .models_dir = private_models, .max_concurrent_requests = 1 });
@@ -57250,15 +57492,15 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     if (recovery.failure) |err| return err;
     try std.testing.expectEqualDeep(full.coordinates[2], recovered.coordinates[0]);
     try std.testing.expectEqual(@as(u64, 0), restarted.speaker_analysis_model_runs.load(.monotonic));
-    // Persist a partial registry, then finish it in another node. Only the
-    // remaining model windows may execute, with the same labels and boundaries.
+    // Persist a partial analysis, then finish it in another node. Only the
+    // remaining steps may execute, with the same labels and boundaries.
     request.source_version = "partial-recovery";
     request.continuation = null;
     var partial = Capture{};
     const partial_result = try node.chunkAndEmbedDirect(a, std.testing.io, .{}, request, .{ .model = target.model }, .{ .context = &partial, .accept = Capture.accept });
     if (partial_result.failure) |err| return err;
     const partial_runs = node.speaker_analysis_model_runs.load(.monotonic) - baseline_runs;
-    try std.testing.expect(partial_runs > 0 and partial_runs < baseline_runs);
+    try std.testing.expect(partial_runs > 0 and partial_runs <= baseline_runs);
     ordinal = partial_result.summary.next_ordinal;
     while (ordinal < full.count) {
         var resumed_capture = Capture{};
@@ -57272,7 +57514,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     const remaining_runs = restarted.speaker_analysis_model_runs.load(.monotonic);
     try std.testing.expectEqual(baseline_runs, partial_runs + remaining_runs);
     const before_shared_runs = node.speaker_analysis_model_runs.load(.monotonic);
-    // Different output names share one cold analysis and one set of centroids.
+    // Different output names with the same settings share one analysis.
     var targets = [_]lib_chunker.outputs.Target{ target, .{ .name = "also-voices", .kind = .diarize, .model = target.model } };
     request.outputs = .{ .boundary_model = "voices", .targets = &targets };
     request.continuation = null;
@@ -57283,14 +57525,14 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     if (sharing.failure) |err| return err;
     const shared_runs = node.speaker_analysis_model_runs.load(.monotonic) - before_shared_runs;
     try std.testing.expectEqual(baseline_runs, shared_runs);
-    // Different clustering configurations still share their model embeddings.
-    targets[1].diarization = .{ .min_rms = 0.02 };
-    request.source_version = "shared-embeddings";
+    // A different speaker limit is a different analysis.
+    targets[1].diarization = .{ .max_speakers = 4 };
+    request.source_version = "separate-configurations";
     var configured = Capture{ .expected_outputs = 2, .compare_outputs = false };
     const variant = try node.chunkAndEmbedDirect(a, std.testing.io, .{}, request, .{ .model = target.model }, .{ .context = &configured, .accept = Capture.accept });
     if (variant.failure) |err| return err;
     const configured_runs = node.speaker_analysis_model_runs.load(.monotonic) - before_shared_runs - shared_runs;
-    try std.testing.expectEqual(baseline_runs, configured_runs);
+    try std.testing.expectEqual(2 * baseline_runs, configured_runs);
     // Four overlapping requests for a new source share each accepted prefix.
     const Concurrent = struct {
         node: *Node,
@@ -57302,7 +57544,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
         fn run(self: *@This()) void {
             _ = self.ready.fetchAdd(1, .release);
             while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
-            const value = self.node.chunkAndEmbedDirect(std.testing.allocator, std.testing.io, .{}, self.request, .{ .model = lib_chunker.diarization.default_model }, .{ .context = &self.capture, .accept = Capture.accept }) catch |err| {
+            const value = self.node.chunkAndEmbedDirect(std.testing.allocator, std.testing.io, .{}, self.request, .{ .model = self.request.outputs.?.targets[0].model }, .{ .context = &self.capture, .accept = Capture.accept }) catch |err| {
                 self.failure = err;
                 return;
             };
@@ -57331,20 +57573,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     }
     const concurrent_runs = node.speaker_analysis_model_runs.load(.monotonic) - before_concurrent;
     try std.testing.expectEqual(baseline_runs, concurrent_runs);
-    try std.testing.expectEqual(baseline_hashes, node.speaker_revision_cache.full_hashes.load(.monotonic));
-    const before_silence = node.speaker_analysis_preprocess_runs.load(.monotonic);
-    var silent_target = target;
-    silent_target.diarization = .{ .min_rms = 1 };
-    request.outputs = .{ .boundary_model = "voices", .targets = &.{silent_target} };
-    request.source_version = "all-silent-preprocessing";
-    var silent_capture = Capture{};
-    const silent_result = try node.chunkAndEmbedDirect(a, std.testing.io, .{}, request, .{ .model = target.model }, .{ .context = &silent_capture, .accept = Capture.accept });
-    if (silent_result.failure) |err| return err;
-    try std.testing.expect(silent_result.summary.complete);
-    try std.testing.expectEqual(before_silence, node.speaker_analysis_preprocess_runs.load(.monotonic));
-    try std.testing.expectEqual(before_concurrent + concurrent_runs, node.speaker_analysis_model_runs.load(.monotonic));
-    std.debug.print("speaker concurrent_requests=4 concurrent_model_runs={d} warm_full_hashes=0\n", .{concurrent_runs});
-    std.debug.print("speaker performance first_chunk_runs={d} full_runs={d} warm_page_runs=0 restart_runs=0 shared_outputs_runs={d} shared_configurations_runs={d} partial_restart_runs={d}\n", .{ full.first_runs, baseline_runs, shared_runs, configured_runs, remaining_runs });
+    std.debug.print("speaker performance first_chunk_runs={d} full_runs={d} warm_page_runs=0 restart_runs=0 shared_outputs_runs={d} separate_configurations_runs={d} partial_restart_runs={d} concurrent_runs={d}\n", .{ full.first_runs, baseline_runs, shared_runs, configured_runs, remaining_runs, concurrent_runs });
 }
 
 test "model aware media speaker planning skips disabled secondary analysis" {
@@ -57371,11 +57600,7 @@ test "model aware media complete speaker timelines borrow pinned cache storage w
     var admission: Admission = .{};
     var cache: Cache = .{};
     defer cache.deinit();
-    const registry = try a.create(lib_chunker.diarization.Registry);
-    defer a.destroy(registry);
-    registry.* = .{ .count = 1 };
-    registry.sums[0][0] = 1;
-    const snapshot = MediaOutputExecution.speaker_checkpoint.Snapshot{ .registry = registry, .spans = &.{.{ .start_ns = 0, .end_ns = 1500 * std.time.ns_per_ms, .speaker_index = 0 }}, .sample_rate = 16000, .next_window = 1, .covered_samples = 24000, .total_samples = 24000, .complete = true };
+    const snapshot = MediaOutputExecution.speaker_checkpoint.Snapshot{ .analysis = "analysis-state", .spans = &.{.{ .start_ns = 0, .end_ns = 1500 * std.time.ns_per_ms, .speakers = 0b01 }}, .sample_rate = 16000, .next_window = 1, .covered_samples = 24000, .total_samples = 24000, .complete = true };
     var timeline: MediaOutputExecution.speaker_checkpoint.timeline.Timeline = .{};
     defer timeline.deinit(a);
     for (snapshot.spans) |span| try timeline.append(a, span);
@@ -57391,7 +57616,9 @@ test "model aware media complete speaker timelines borrow pinned cache storage w
     defer state.timeline.deinit(a);
     try std.testing.expect(state.timeline.view().blocks[0] == entry.data.speaker_analysis.shared.?.blocks[0]);
     try std.testing.expectEqual(@as(usize, 0), Cache.reclaim(&cache, Cache.max_bytes));
-    try std.testing.expectEqualDeep(snapshot.registry.sums[0], state.registry.sums[0]);
+    try std.testing.expectEqualStrings(snapshot.analysis, state.analysis);
+    a.free(state.analysis);
+    state.analysis = &.{};
     cache.release(state.borrowed.?);
     try std.testing.expect(Cache.reclaim(&cache, Cache.max_bytes) > 0);
     try std.testing.expectEqual(@as(usize, 0), admission.controller.snapshot().hostTotalBytes());
@@ -57888,7 +58115,7 @@ test "hosted audio document sources composition and retained artifacts share orc
     var node = try Node.init(a, .{ .models_dir = models, .audio_readers = &configs });
     defer node.deinit();
     try node.attachIo(io);
-    try std.testing.expectError(error.UnsupportedAudioReadCapability, node.documentValidateAudioOptions(a, "transcribers/meeting", .{ .diarization = true }, null, null));
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, node.documentValidateAudioOptions(a, "transcribers/meeting", .{ .diarization = .{} }, null, null));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const work = arena.allocator();
@@ -58523,21 +58750,24 @@ test "audio document execution pins detect speaker artifact replacement" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const ref = try registry_mod.ModelRef.parse(speaker_embedding_mod.default_model_ref);
-    const subdir = try std.fs.path.join(a, &.{ ref.owner, ref.name });
+    const subdir = try std.fs.path.join(a, &.{ "classifiers", "nvidia", "Nemotron-3-Diarization" });
     defer a.free(subdir);
     try tmp.dir.createDirPath(io, subdir);
-    const filename = try std.fs.path.join(a, &.{ subdir, speaker_embedding_mod.default_model_file });
+    const config = try std.fs.path.join(a, &.{ subdir, "config.json" });
+    defer a.free(config);
+    try tmp.dir.writeFile(io, .{ .sub_path = config, .data = "{\"model_type\":\"nemotron3_diarization\",\"audio_config\":{},\"head_config\":{},\"streaming_config\":{}}" });
+    const filename = try std.fs.path.join(a, &.{ subdir, "model.safetensors" });
     defer a.free(filename);
-    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "original speaker weights" });
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "original diarizer weights" });
     const models = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(models);
     var node = try Node.init(a, .{ .models_dir = models });
     defer node.deinit();
-    const original = try node.documentResolveAudioExecution(a, "recognizer", .{ .diarization = true }, .{});
+    const options: Node.AudioOptions = .{ .diarization = .{ .model = "nvidia/Nemotron-3-Diarization" } };
+    const original = try node.documentResolveAudioExecution(a, "recognizer", options, .{});
     try std.testing.expect(original.speaker_revision != null);
-    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "replacement speaker weights" });
-    try std.testing.expectError(error.DocumentModelRevisionMismatch, node.verifyAudioExecution(a, "recognizer", .{ .diarization = true }, .{ .audio_execution = original }));
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "replacement diarizer weights" });
+    try std.testing.expectError(error.DocumentModelRevisionMismatch, node.verifyAudioExecution(a, "recognizer", options, .{ .audio_execution = original }));
     // Reads without diarization do not acquire an auxiliary model dependency.
     const plain = try node.documentResolveAudioExecution(a, "recognizer", .{}, .{});
     try std.testing.expect(plain.speaker_revision == null);

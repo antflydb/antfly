@@ -16078,23 +16078,27 @@ paths:
 
         each source. A `diarize` target returns source-scoped `speaker_spans`
 
-        without ASR. On transcription outputs, `diarize: true` enables the same
+        (which may overlap) without ASR. On transcription outputs, a
 
-        source-scoped voice identities. Set `policy.audio_speaker_turns: true`
+        `diarization` object labels phrases with the same source-scoped
 
-        with a diarization-enabled boundary target to split audio at detected
+        speakers. Set `policy.audio_speaker_turns: true` with a
 
-        turns while respecting model limits. Speaker analysis runs before the
+        diarization-enabled boundary target to close audio or video windows
 
-        first chunk only as far as that chunk requires; matching outputs share
+        at speaker turns while respecting model limits. Speaker analysis runs
 
-        embeddings and timelines. Continuations reuse cached speaker state and
+        before the first chunk only as far as that chunk requires; matching
 
-        boundary directories, with durable checkpoints for recovery. Adding speaker
+        outputs share one timeline. Continuations reuse cached speaker state
 
-        annotations alone preserves parent IDs; enabling speaker boundaries
+        and boundary directories, with durable checkpoints for recovery.
 
-        binds the speaker model revision and settings into the plan.
+        Adding speaker annotations alone preserves parent IDs; enabling
+
+        speaker boundaries binds the diarizer revision and settings into the
+
+        plan.
 
 
         ## Models
@@ -33094,13 +33098,16 @@ components:
           type: string
           description: The extraction unit this chunk belongs to, e.g. `page:000003`.
         _speaker:
-          description: Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
-          oneOf:
-            - type: string
-              pattern: ^SPEAKER_[0-9]{1,3}$
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+          type: string
+          pattern: ^SPEAKER_[0-9]{1,3}$
+        _speakers:
+          description: Every diarized speaker heard in the chunk, ordered by speaking time.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{1,3}$
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
@@ -33280,13 +33287,16 @@ components:
           type: integer
           minimum: 0
         speaker:
-          description: '`SPEAKER_NN` or a speaker index.'
-          oneOf:
-            - type: string
-              pattern: ^SPEAKER_[0-9]{1,3}$
-            - type: integer
-              minimum: 0
-              maximum: 254
+          description: Dominant speaker of the span, `SPEAKER_NN`.
+          type: string
+          pattern: ^SPEAKER_[0-9]{1,3}$
+        speakers:
+          description: Every speaker heard during the span; more than one for overlapping speech.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{1,3}$
     Transform:
       type: object
       required:
@@ -44999,46 +45009,30 @@ components:
           default: false
           description: Return explicit per-chunk failures and gaps instead of aborting on the first non-retryable
             embedding failure.
-    ChunkDiarizationConfig:
+    DiarizationConfig:
       type: object
-      description: Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows.
-        Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned.
-        Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position
-        checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct
-        the required prefix deterministically.
+      additionalProperties: false
+      description: Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization).
+        Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00,
+        SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping
+        speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
+        labels and speakers_saturated=true.
       properties:
         model:
           type: string
-          description: Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize
-            the target model selects the speaker model.
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+            For kind=diarize outputs the target model selects the diarizer.
         model_identity:
           type: string
           pattern: ^[0-9a-f]{64}$
-          description: Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription
-            model.
-        similarity_threshold:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.45
-        ambiguity_margin:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.03
-        min_rms:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.01
+          description: Optional SHA-256 pin of the diarization model revision.
         max_speakers:
           type: integer
           minimum: 1
-          maximum: 64
-          default: 64
+          maximum: 8
+          description: Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of
+            further voices is attributed to the existing speakers.
     ChunkOutputTarget:
       type: object
       required:
@@ -45100,15 +45094,12 @@ components:
           minimum: 1
         language:
           type: string
-        diarize:
-          type: boolean
-          default: false
-          description: Convenience option on transcription outputs; enables source-wide diarization with
-            the default speaker model.
         diarization:
-          description: Speaker settings for diarize or transcribe outputs; also accepted on the selected
-            audio embedding boundary with audio_speaker_turns=true.
-          $ref: '#/components/schemas/ChunkDiarizationConfig'
+          x-go-type-skip-optional-pointer: false
+          description: Speaker diarization for transcribe outputs, and settings for diarize outputs; also
+            accepted on the selected audio embedding boundary with audio_speaker_turns=true. Present (even
+            empty) enables diarization on a transcribe output.
+          $ref: '#/components/schemas/DiarizationConfig'
         top_k:
           type: integer
           minimum: 1
@@ -45195,10 +45186,11 @@ components:
         audio_speaker_turns:
           type: boolean
           default: false
-          description: Split audio chunks at detected speaker transitions, additionally respecting the
-            boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and
-            zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis
-            runs even with execute=false because these boundaries depend on audio inference.
+          description: Close chunks at detected speaker transitions, within the boundary model's minimum
+            and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack);
+            silence between turns is not a transition. Requires a diarization-enabled boundary target,
+            zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan
+            identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
         audio_pause_ns:
           type: integer
           format: int64
@@ -46540,6 +46532,26 @@ components:
             additional reader calls per affected page. Requires visible marks separable by whitespace
             and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
             to disable. Changing this execution limit preserves published generations.
+    TranscriberDiarizationConfig:
+      type: object
+      additionalProperties: false
+      description: 'Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance,
+        at most 8, with overlapping speech reported. Present (even empty) enables it.'
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+        model_identity:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Optional SHA-256 pin of the diarization model revision.
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
+            unlabelled.
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -46617,10 +46629,12 @@ components:
           description: Request timestamped transcript segments so chunks carry recording offsets. Providers
             without segment timing return plain text.
         diarization:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          default: false
-          description: Request speaker labels on transcript segments where the provider supports them.
+          x-go-type-skip-optional-pointer: false
+          description: 'Label transcript phrases with their speakers. Present (even empty) enables diarization:
+            locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports
+            speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone
+            who did.'
+          $ref: '#/components/schemas/TranscriberDiarizationConfig'
         max_download_bytes:
           x-go-type-skip-optional-pointer: true
           type: integer
@@ -46770,13 +46784,13 @@ components:
             in generated artifact identity.
         transcriber:
           $ref: '#/components/schemas/TranscriberEnrichmentConfig'
-          description: 'Typed shorthand for a transcription asset enrichment. Only valid with kind=asset
+          description: Typed shorthand for a transcription asset enrichment. Only valid with kind=asset
             and without producer; Antfly expands it into a document_extraction producer whose audio route
             transcribes each recording with this speech-to-text provider. The produced units carry the
             transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that
-            consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases
-            also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type
-            defaults to application/json.'
+            consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases
+            also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized
+            chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json.
     FullTextArtifactIndexSource:
       type: object
       additionalProperties: false
@@ -59433,7 +59447,14 @@ components:
         speaker:
           type: string
           nullable: true
-          description: Speaker label when diarization was requested and established.
+          description: Dominant speaker of the segment when diarization was requested and established.
+        speakers:
+          type: array
+          nullable: true
+          items:
+            type: string
+          description: Every speaker heard during the segment when diarization was requested; more than
+            one for overlapping speech.
     InferenceAudioReadMetadata:
       type: object
       required:
@@ -59468,6 +59489,11 @@ components:
           nullable: true
           items:
             type: string
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the
+            diarizer separates (8), so some labels may be merged.
     InferenceReadRequest:
       type: object
       required:
@@ -60054,6 +60080,12 @@ components:
             type: string
           maxItems: 256
           description: Preferred spellings for names and terms the recognizer tends to miss.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency
+            diarizer profile and sends labels only on finished segments, never revising them; a speaker
+            change closes the open segment. A single response uses the offline profile.
+          $ref: '#/components/schemas/DiarizationConfig'
         context:
           type: string
           maxLength: 4096
@@ -60117,8 +60149,14 @@ components:
           description: Word spans estimated inside the phrase by distributing its duration over word lengths.
         speaker:
           type: string
-          description: Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization
+          description: Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization
             or when the phrase had no usable audio.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during the phrase; more than one for overlapping speech. Absent
+            without diarization.
     InferenceDictationTranscript:
       type: object
       required:
@@ -60301,6 +60339,13 @@ components:
           minimum: 1
           maximum: 30000
           description: Continuous speech that forces a segment boundary. Default 25000.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label final events with their speaker using the 1.04 s low-latency diarizer profile.
+            Partial events carry no speaker; final events carry it once the diarizer has heard past the
+            segment end, and labels are never revised. A speaker change closes the open segment like silence
+            does.
+          $ref: '#/components/schemas/DiarizationConfig'
         emit_partials:
           type: boolean
           default: true
@@ -60441,6 +60486,15 @@ components:
           items:
             $ref: '#/components/schemas/InferenceDictationWord'
           description: Word spans on the session timeline. Empty for partial events.
+        speaker:
+          type: string
+          description: Dominant speaker of a final event when the session diarizes. Absent on partial
+            events.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during a final event; more than one for overlapping speech.
     InferenceTranscriptionStreamMessage:
       type: object
       description: >
@@ -74157,12 +74211,19 @@ components:
       description: Original-source coordinates; time intervals are half-open integer nanoseconds and text
         spans are UTF-8 byte offsets.
       properties:
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned
-            intervals.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted
+            when nobody or several people spoke.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{2}$
+          description: Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking
+            time.
         kind:
           type: string
           enum:
@@ -74284,6 +74345,8 @@ components:
       required:
         - start_ns
         - end_ns
+        - speaker
+      description: One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
       properties:
         start_ns:
           type: integer
@@ -74291,12 +74354,10 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped voice index in order of first appearance; absent for silence or ambiguous
-            audio.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: Source-scoped speaker in order of first appearance.
     ChunkTranscriptSpan:
       type: object
       required:
@@ -74312,12 +74373,17 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped when the output carries speaker_scope=source. Older receipts without
-            that marker use sub-window-local numbering.
+        speaker:
+          type: string
+          pattern: ^SPEAKER_[0-9]{2}$
+          description: Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^SPEAKER_[0-9]{2}$
+          description: Every speaker heard during the phrase, more than one for overlapping speech.
     ChunkOutputLabel:
       type: object
       required:
@@ -74345,19 +74411,18 @@ components:
         speaker_model_revision:
           type: string
           pattern: ^[0-9a-f]{64}$
-          description: SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity
-            for diarization and paired transcription or embedding boundaries.
-        speaker_scope:
-          type: string
-          enum:
-            - source
-          description: Speaker indices are shared across all windows of this source and diarization recipe.
+          description: SHA-256 revision of the diarization model used for this output. Included in recipe
+            identity for diarization and paired transcription or embedding boundaries.
         speaker_spans:
           type: array
           items:
             $ref: '#/components/schemas/ChunkSpeakerSpan'
-          description: Timed voice annotations for kind=diarize, including unassigned intervals. No transcript
-            is required.
+          description: Speech of each speaker in this window for kind=diarize, ordered by start then speaker.
+            Spans may overlap; silence has no span. No transcript is required.
+        speakers_saturated:
+          type: boolean
+          description: Every speaker slot of the diarizer has been used in this source so far; the recording
+            may hold more voices than it can separate.
         name:
           type: string
         kind:
@@ -75150,13 +75215,33 @@ components:
       oneOf:
         - $ref: '#/components/schemas/InferenceDecideRequest'
         - $ref: '#/components/schemas/GeneratedDecideRequest'
+    AudioDiarizationOptions:
+      type: object
+      additionalProperties: false
+      description: 'Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance,
+        at most 8, with overlapping speech reported. Present (even empty) enables it.'
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+        model_identity:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Optional SHA-256 pin of the diarization model revision.
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
+            unlabelled.
     AudioReadOptions:
       type: object
       additionalProperties: false
       description: Recognition options, checked against every selected backend and fallback before inference.
         Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription
-        up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted
-        to satisfy an option.
+        up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole.
+        No backend is substituted to satisfy an option.
       properties:
         language:
           type: string
@@ -75170,11 +75255,12 @@ components:
           description: Request phrase timestamps in milliseconds relative to the original source recording.
             Defaults to false. Does not imply word alignment.
         diarization:
-          type: boolean
           x-go-type-skip-optional-pointer: false
-          description: Request speaker labels and temporal segments. Defaults to false. Whisper requires
-            the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp
-            decoding.
+          description: Request speaker labels (SPEAKER_00, ... in order of first appearance) from the
+            local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp
+            decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A
+            missing diarization model is an explicit error.
+          $ref: '#/components/schemas/AudioDiarizationOptions'
     DocumentSource:
       type: object
       additionalProperties: false

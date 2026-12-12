@@ -4,6 +4,9 @@ import type {
   InferenceRequest,
   InferenceState,
   LayaRequestV2,
+  ModelFamily,
+  ParakeetTranscribeRequest,
+  RuntimeArchitecture,
 } from "../src/index.js";
 
 async function contracts(client: Inference) {
@@ -133,3 +136,22 @@ async function transcriptionResult(inference: Inference) {
   void text;
 }
 void transcriptionResult;
+
+async function parakeetTranscription(inference: Inference) {
+  const family: ModelFamily = "parakeet";
+  const architecture: RuntimeArchitecture = "parakeet";
+  const request: ParakeetTranscribeRequest = {
+    audio: new Blob(["audio"]),
+    dictionary: ["Antfly", "Kwabena Osei"] as const,
+  };
+  const result = await inference.transcribe(request);
+  const entries: number | undefined = result.value.dictionary_entries_used;
+  // @ts-expect-error Parakeet has no Whisper prompt.
+  const prompt: ParakeetTranscribeRequest = { audio: new Blob(), prompt: "" };
+  // @ts-expect-error Parakeet has no decoder token budget.
+  const budget: ParakeetTranscribeRequest = { audio: new Blob(), max_tokens: 8 };
+  // @ts-expect-error Dictionary entries are text.
+  inference.transcribe({ audio: new Blob(), dictionary: [1] });
+  void [family, architecture, entries, prompt, budget];
+}
+void parakeetTranscription;

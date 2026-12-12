@@ -1,7 +1,13 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 export type WeightPrecision = "q8_0" | "q4_k" | "q4_0" | "fp32" | "fp16_encoder" | "fp16" | "bf16";
 export type Backend = "auto" | "wasm" | "webgpu";
-export type RuntimeArchitecture = "span" | "boundary" | "modernbert" | "embedding" | "whisper";
+export type RuntimeArchitecture =
+  | "span"
+  | "boundary"
+  | "modernbert"
+  | "embedding"
+  | "whisper"
+  | "parakeet";
 export type ModelFamily =
   | "gliner2"
   | "gliner25"
@@ -10,7 +16,8 @@ export type ModelFamily =
   | "opendecider"
   | "embedding"
   | "glide"
-  | "whisper";
+  | "whisper"
+  | "parakeet";
 export type InferenceTask = "extract" | "decide" | "embed" | "transcribe";
 export type DecisionKind = "choice" | "multi_choice" | "score" | "predicate";
 export type ModelCapabilities = Readonly<{
@@ -463,19 +470,31 @@ export type EmbeddingResponse = {
   usage: { input_tokens: number; output_tokens: number };
 };
 /** Text-only greedy transcription of one audio window, at most 30 seconds.
- * The default budget is 96 new tokens, bounded by the model's target positions.
- * `prompt` is text the model treats as preceding the audio: earlier transcript,
- * or names and terms to expect. It biases spelling and style and is not
- * returned. Only its last tokens are used, up to half the target positions
- * less one (223 for OpenAI checkpoints), and they count against `max_tokens`'s bound.
- * The runtime reads the last 8,192 UTF-16 code units and rejects control tokens
- * such as `<|endoftext|>` within that text. */
+ * Whisper's default budget is 96 new tokens, bounded by target positions.
+ * Whisper treats `prompt` as preceding text: earlier transcript, or names and
+ * terms to expect. It biases spelling and style and is not returned. Only its
+ * last tokens are used, up to half the target positions less one (223 for
+ * OpenAI checkpoints), and they count against `max_tokens`'s bound. The runtime
+ * reads the last 8,192 UTF-16 code units and rejects control tokens within it.
+ * Parakeet rejects both `prompt` and `max_tokens`; use `dictionary` with TDT. */
 export type TranscribeRequest = {
   audio: Blob | ArrayBuffer | Uint8Array;
   max_tokens?: number;
   prompt?: string;
+  /** Names and terms for Parakeet TDT, for this request only. Up to 1,024
+   * entries of at most 128 UTF-8 bytes each; single-token entries are skipped. */
+  dictionary?: readonly string[];
 };
-export type TranscribeResponse = { text: string };
+/** Parakeet TDT accepts audio and a dictionary, not Whisper decoder controls. */
+export type ParakeetTranscribeRequest = Omit<TranscribeRequest, "max_tokens" | "prompt"> & {
+  max_tokens?: never;
+  prompt?: never;
+};
+export type TranscribeResponse = {
+  text: string;
+  /** Entries the decoder could use after filtering; present for Parakeet. */
+  dictionary_entries_used?: number;
+};
 export type ModelInspection = {
   family: ModelFamily;
   architecture: RuntimeArchitecture | "embedding";

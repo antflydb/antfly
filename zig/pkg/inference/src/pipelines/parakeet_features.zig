@@ -13,12 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! NeMo/FastConformer log-mel features (`ParakeetFeatureExtractor`).
+//! NeMo log-mel features (`ParakeetFeatureExtractor`,
+//! `NemotronAsrStreamingFeatureExtractor`).
 //!
 //! Pre-emphasis, a centered zero-padded STFT with a symmetric Hann window of
 //! `win_length` samples centered in `n_fft`, the power spectrum through a
-//! Slaney-normalized Slaney-scale filterbank, `ln(x + 2^-24)`, then
-//! per-feature mean/variance normalization over the valid frames.
+//! Slaney-normalized Slaney-scale filterbank, `ln(x + 2^-24)`, then, for
+//! Parakeet, per-feature mean/variance normalization over the valid frames.
 //!
 //! The output is time-major `[frames, n_mels]`. Only valid frames are
 //! returned: the trailing frame the reference extractor emits and masks to
@@ -64,74 +65,168 @@ pub fn minChunkSamples(config: parakeet.Config) usize {
     return 2 * @as(usize, config.hop_length);
 }
 
+/// Front-end parameters shared by the NeMo feature extractors.
+pub const LogMelConfig = struct {
+    sampling_rate: u32 = 16000,
+    n_fft: u32 = 512,
+    win_length: u32 = 400,
+    hop_length: u32 = 160,
+    num_mel_bins: u32 = 80,
+    preemphasis: f32 = 0.97,
+    /// Per-feature mean/variance normalization over the valid frames.
+    normalize: bool = true,
+};
+
 pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32) !Features {
     return computeWithControl(allocator, config, samples, null);
 }
 
 pub fn computeWithControl(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32, control: ?Control) !Features {
-    if (control) |active| try active.check();
-    const n_fft: usize = config.n_fft;
-    const hop: usize = config.hop_length;
-    const n_mels: usize = config.num_mel_bins;
-    const n_freq = n_fft / 2 + 1;
-    const frames = validFrames(config, samples.len);
-    if (frames < 2) return error.AudioTooShort;
-    for (samples) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
+    return computeLogMelWithControl(allocator, .{
+        .sampling_rate = config.sampling_rate,
+        .n_fft = config.n_fft,
+        .win_length = config.win_length,
+        .hop_length = config.hop_length,
+        .num_mel_bins = config.num_mel_bins,
+        .preemphasis = config.preemphasis,
+    }, samples, control);
+}
 
-    // Pre-emphasis, then center padding of n_fft/2 zeros on both sides.
-    const pad = n_fft / 2;
-    const padded = try allocator.alloc(f32, samples.len + 2 * pad);
-    defer allocator.free(padded);
-    @memset(padded, 0);
-    const body = padded[pad..][0..samples.len];
-    body[0] = samples[0];
-    for (1..samples.len) |i| body[i] = samples[i] - config.preemphasis * samples[i - 1];
+/// Window, filterbank and FFT plan shared by every frame of one front end.
+pub const LogMelPlan = struct {
+    allocator: std.mem.Allocator,
+    config: LogMelConfig,
+    window: []f32,
+    filters: []f32,
+    spans: [][2]usize,
+    fft: generic.FftPlan,
+    power: []f32,
+    segment: []f32,
 
-    // torch.hann_window(win_length, periodic=False) centered in n_fft.
-    const window = try allocator.alloc(f32, n_fft);
-    defer allocator.free(window);
-    @memset(window, 0);
-    const win: usize = config.win_length;
-    const offset = (n_fft - win) / 2;
-    for (0..win) |i| {
-        const phase = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(win - 1));
-        window[offset + i] = @floatCast(0.5 - 0.5 * @cos(phase));
+    pub fn init(allocator: std.mem.Allocator, config: LogMelConfig) !LogMelPlan {
+        const n_fft: usize = config.n_fft;
+        const n_mels: usize = config.num_mel_bins;
+        const n_freq = n_fft / 2 + 1;
+        // torch.hann_window(win_length, periodic=False) centered in n_fft.
+        const window = try allocator.alloc(f32, n_fft);
+        errdefer allocator.free(window);
+        @memset(window, 0);
+        const win: usize = config.win_length;
+        const offset = (n_fft - win) / 2;
+        for (0..win) |i| {
+            const phase = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(win - 1));
+            window[offset + i] = @floatCast(0.5 - 0.5 * @cos(phase));
+        }
+        const filters = try generic.melFilterbankWithScale(allocator, @intCast(n_mels), @intCast(n_fft), config.sampling_rate, 0, 0, .slaney);
+        errdefer allocator.free(filters);
+        var fft = try generic.FftPlan.init(allocator, n_fft);
+        errdefer fft.deinit(allocator);
+        const power = try allocator.alloc(f32, n_freq);
+        errdefer allocator.free(power);
+        const segment = try allocator.alloc(f32, n_fft);
+        errdefer allocator.free(segment);
+        // Each triangular filter is zero outside one span of bins; terms
+        // outside it add exact zeros, so the dot product runs over the span.
+        const spans = try allocator.alloc([2]usize, n_mels);
+        for (spans, 0..) |*span, m| {
+            const filter = filters[m * n_freq ..][0..n_freq];
+            var lo: usize = 0;
+            while (lo < n_freq and filter[lo] == 0) lo += 1;
+            var hi: usize = n_freq;
+            while (hi > lo and filter[hi - 1] == 0) hi -= 1;
+            span.* = .{ lo, hi };
+        }
+        return .{ .allocator = allocator, .config = config, .window = window, .filters = filters, .spans = spans, .fft = fft, .power = power, .segment = segment };
     }
 
-    const filters = try generic.melFilterbankWithScale(allocator, @intCast(n_mels), @intCast(n_fft), config.sampling_rate, 0, 0, .slaney);
-    defer allocator.free(filters);
-    var plan = try generic.FftPlan.init(allocator, n_fft);
-    defer plan.deinit(allocator);
-    const power = try allocator.alloc(f32, n_freq);
-    defer allocator.free(power);
-
-    // Each triangular filter is zero outside one span of bins; terms outside
-    // it add exact zeros, so the dot product runs over the span alone.
-    const spans = try allocator.alloc([2]usize, n_mels);
-    defer allocator.free(spans);
-    for (spans, 0..) |*span, m| {
-        const filter = filters[m * n_freq ..][0..n_freq];
-        var lo: usize = 0;
-        while (lo < n_freq and filter[lo] == 0) lo += 1;
-        var hi: usize = n_freq;
-        while (hi > lo and filter[hi - 1] == 0) hi -= 1;
-        span.* = .{ lo, hi };
+    pub fn deinit(self: *LogMelPlan) void {
+        self.allocator.free(self.window);
+        self.allocator.free(self.filters);
+        self.allocator.free(self.spans);
+        self.fft.deinit(self.allocator);
+        self.allocator.free(self.power);
+        self.allocator.free(self.segment);
     }
 
-    const out = try allocator.alloc(f32, frames * n_mels);
-    errdefer allocator.free(out);
-    for (0..frames) |frame| {
-        if (frame % 32 == 0) if (control) |active| try active.check();
-        try plan.powerSpectrumWindowed(padded[frame * hop ..][0..n_fft], window, power);
-        const row = out[frame * n_mels ..][0..n_mels];
-        for (row, spans, 0..) |*value, span, m| {
-            const filter = filters[m * n_freq ..][span[0]..span[1]];
+    /// Log-mel row of one frame from `n_fft` pre-emphasized samples.
+    pub fn frame(self: *LogMelPlan, segment: []const f32, row: []f32) !void {
+        const n_freq = self.config.n_fft / 2 + 1;
+        try self.fft.powerSpectrumWindowed(segment, self.window, self.power);
+        for (row, self.spans, 0..) |*value, span, m| {
+            const filter = self.filters[m * n_freq ..][span[0]..span[1]];
             var sum: f64 = 0;
-            for (filter, power[span[0]..span[1]]) |f, p| sum += @as(f64, f) * @as(f64, p);
+            for (filter, self.power[span[0]..span[1]]) |f, p| sum += @as(f64, f) * @as(f64, p);
             value.* = @log(@as(f32, @floatCast(sum)) + log_zero_guard);
         }
     }
 
+    /// First sample a frame reads, including the pre-emphasis predecessor.
+    pub fn firstSample(self: *const LogMelPlan, first_frame: u64) u64 {
+        return (first_frame * self.config.hop_length) -| (self.config.n_fft / 2 + 1);
+    }
+
+    /// End (exclusive) of the samples a frame reads.
+    pub fn endSample(self: *const LogMelPlan, last_frame: u64) u64 {
+        return last_frame * self.config.hop_length + self.config.n_fft / 2;
+    }
+
+    /// Rows `[first, first + count)` of the features one full pass over a
+    /// recording of `total` samples would produce. `pcm` holds the samples
+    /// from `pcm_start` on and must cover `firstSample(first)` through
+    /// `endSample(first + count - 1)` (clipped to the recording). Caller frees.
+    pub fn rangeAlloc(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) ![]f32 {
+        return self.rangeAllocWithControl(allocator, pcm, pcm_start, total, first, count, null);
+    }
+
+    /// `rangeAlloc` that checks `control` every 32 frames.
+    pub fn rangeAllocWithControl(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, control: ?Control) ![]f32 {
+        const n_fft: usize = self.config.n_fft;
+        const hop: u64 = self.config.hop_length;
+        const n_mels: usize = self.config.num_mel_bins;
+        if (count == 0) return allocator.alloc(f32, 0);
+        const need_lo = self.firstSample(first);
+        const need_hi = @min(total, self.endSample(first + count - 1));
+        if (pcm_start > need_lo or pcm_start + pcm.len < need_hi) return error.InvalidInputShape;
+        for (pcm) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
+        const out = try allocator.alloc(f32, count * n_mels);
+        errdefer allocator.free(out);
+        const pre = self.config.preemphasis;
+        for (0..count) |i| {
+            if (i % 32 == 0) if (control) |active| try active.check();
+            const center = (first + i) * hop;
+            for (self.segment, 0..) |*value, k| {
+                const position = @as(i128, center) + @as(i128, k) - @as(i128, n_fft / 2);
+                if (position < 0 or position >= total) {
+                    value.* = 0;
+                    continue;
+                }
+                const at: u64 = @intCast(position);
+                const index: usize = @intCast(at - pcm_start);
+                const x = pcm[index];
+                value.* = if (at == 0) x else x - pre * pcm[index - 1];
+            }
+            try self.frame(self.segment, out[i * n_mels ..][0..n_mels]);
+        }
+        return out;
+    }
+};
+
+pub fn computeLogMel(allocator: std.mem.Allocator, config: LogMelConfig, samples: []const f32) !Features {
+    return computeLogMelWithControl(allocator, config, samples, null);
+}
+
+pub fn computeLogMelWithControl(allocator: std.mem.Allocator, config: LogMelConfig, samples: []const f32, control: ?Control) !Features {
+    if (control) |active| try active.check();
+    const hop: usize = config.hop_length;
+    const n_mels: usize = config.num_mel_bins;
+    const frames = samples.len / hop;
+    if (frames < 2) return error.AudioTooShort;
+    var plan = try LogMelPlan.init(allocator, config);
+    defer plan.deinit();
+    const out = try plan.rangeAllocWithControl(allocator, samples, 0, samples.len, 0, frames, control);
+    errdefer allocator.free(out);
+
+    if (!config.normalize) return .{ .data = out, .frames = frames, .n_mels = n_mels };
     // Per-feature normalization with the unbiased variance.
     const count: f64 = @floatFromInt(frames);
     for (0..n_mels) |m| {
@@ -170,6 +265,28 @@ test "parakeet features normalize each mel bin over valid frames" {
         try std.testing.expectApproxEqAbs(@as(f64, 0), mean / 100.0, 1e-4);
     }
     try std.testing.expectError(error.AudioTooShort, compute(a, config, samples[0..200]));
+}
+
+test "ranged log-mel rows match one full pass" {
+    const a = std.testing.allocator;
+    const config = LogMelConfig{ .num_mel_bins = 32, .normalize = false };
+    const samples = try a.alloc(f32, 8000);
+    defer a.free(samples);
+    for (samples, 0..) |*s, i| s.* = 0.4 * @sin(@as(f32, @floatFromInt(i)) * 0.013) + 0.1 * @sin(@as(f32, @floatFromInt(i * i % 977)));
+    var whole = try computeLogMel(a, config, samples);
+    defer whole.deinit(a);
+    var plan = try LogMelPlan.init(a, config);
+    defer plan.deinit();
+    // Frames 20..30 from just the samples they read.
+    const lo = plan.firstSample(20);
+    const hi = plan.endSample(29);
+    const rows = try plan.rangeAlloc(a, samples[lo..hi], lo, samples.len, 20, 10);
+    defer a.free(rows);
+    try std.testing.expectEqualSlices(f32, whole.data[20 * 32 .. 30 * 32], rows);
+    // The last frames read past the end of the recording as zeros.
+    const tail = try plan.rangeAlloc(a, samples[plan.firstSample(48)..], plan.firstSample(48), samples.len, 48, 2);
+    defer a.free(tail);
+    try std.testing.expectEqualSlices(f32, whole.data[48 * 32 .. 50 * 32], tail);
 }
 
 test "chunks split long audio into equal pieces" {

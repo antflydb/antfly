@@ -48,7 +48,7 @@ TurboQuant builds on the existing paged KV cache substrate:
 | KV dtype and block storage | `src/runtime/kv/pool.zig` | Existing formats quantize on write and dequantize on read. |
 | Sequence and block table management | `src/runtime/kv/manager.zig` | Sequence IDs and block tables remain the owner of paging. |
 | Native paged attention | `src/ops/native_compute.zig` | `gqaPagedAttentionDirect` dispatches to a compressed-key path for TurboQuant dtypes. |
-| WASM/WebGPU cached attention | `web/shaders/gqa_cached_attention.wgsl` | Dense K/V storage and f32 scoring for the non-compressed dtypes. |
+| WASM/WebGPU cached attention | `web/shaders/generated/tile_flash_attention*.wgsl` | Dense K/V storage and f32 scoring for the non-compressed dtypes (generated flash attention). |
 | Paged attention benchmark | `src/bench/paged_attention.zig` | Dtype sweep including `polar4`/`turbo3`. |
 | Post-prefill compaction | `src/runtime/kv/compaction.zig` | Token-count compression stacks with KV quantization. |
 | User configuration | `src/pipelines/generation.zig`, `src/native_smoke.zig` | `--cache-dtype` / `cache_dtype` expose the experimental formats. |

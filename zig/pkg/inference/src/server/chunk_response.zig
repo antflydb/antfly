@@ -42,10 +42,23 @@ pub fn wirePolicy(policy: planning.Policy) WirePolicy {
     inline for (@typeInfo(planning.Policy).@"struct".field_names) |name| @field(result, name) = if (@TypeOf(@field(policy, name)) == bool) @field(policy, name) else @intCast(@field(policy, name));
     return result;
 }
+const speakerLabel = @import("../pipelines/speaker_attribution.zig").speakerLabel;
+
 pub fn coordinates(a: std.mem.Allocator, value: planning.Coordinates) !WireCoordinates {
     var result = WireCoordinates{ .kind = @tagName(value.kind) };
-    inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "speaker_index", "raster_width", "raster_height" }) |name| {
+    inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "raster_width", "raster_height" }) |name| {
         if (@field(value, name)) |number| @field(result, name) = std.math.cast(i64, number) orelse return error.InvalidChunkCoordinates;
+    }
+    if (value.speaker) |id| result.speaker = speakerLabel(id.index);
+    if (value.speakers) |set| {
+        const labels = try a.alloc([]const u8, @popCount(set.bits));
+        var bits = set.bits;
+        var at: usize = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            labels[at] = speakerLabel(@ctz(bits));
+            at += 1;
+        }
+        result.speakers = labels;
     }
     if (value.picture_basis) |basis| result.picture_basis = @tagName(basis);
     if (value.selected_pictures) |pictures| {

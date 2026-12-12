@@ -36,6 +36,8 @@ const ExecutionControl = @import("../execution_control.zig").InferenceExecutionC
 pub const TranscribeOptions = struct {
     control: ?ExecutionControl = null,
     max_tokens: ?usize = null,
+    /// `DictionaryBias.sequences` in this model's token ids: names to prefer. Empty for none. TDT only.
+    dictionary_sequences: []const i32 = &.{},
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -45,6 +47,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const parakeet = @import("../models/parakeet.zig");
+const parakeet_dictionary = @import("parakeet_dictionary.zig");
 
 pub const Config = parakeet.Config;
 
@@ -95,6 +98,31 @@ const Weights = struct {
         return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
+    pub const Fused = enum { silu, relu, scale };
+
+    /// `prefix.weight` and `prefix.bias` with an activation or scale in one
+    /// backend operation, or null when the backend has none.
+    fn linearFused(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, comptime fmt: []const u8, args: anytype, fused: Fused, scale_value: f32) !?CT {
+        const slot = switch (fused) {
+            .silu => self.cb.vtable.linearSilu != null,
+            .relu => self.cb.vtable.linearRelu != null,
+            .scale => self.cb.vtable.linearScaled != null,
+        };
+        if (!slot) return null;
+        var span = if (self.clock) |clock| try clock.start() else null;
+        const w = try self.get(fmt ++ ".weight", args);
+        defer self.cb.free(w);
+        const b = try self.get(fmt ++ ".bias", args);
+        defer self.cb.free(b);
+        const out = switch (fused) {
+            .silu => try self.cb.linearSilu(input, w, b, rows, in_dim, out_dim),
+            .relu => try self.cb.linearRelu(input, w, b, rows, in_dim, out_dim),
+            .scale => try self.cb.linearScaled(input, w, b, rows, in_dim, out_dim, scale_value),
+        };
+        if (out != null) if (span) |*value| try value.charge("linear_ns");
+        return out;
+    }
+
     fn layerNorm(self: *Weights, input: CT, dim: usize, comptime fmt: []const u8, args: anytype) !CT {
         const g = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(g);
@@ -127,17 +155,13 @@ const AddNorm = struct { sum: CT, normed: CT };
 /// Verify the checkpoint contains the tensors the configured encoder and
 /// decoder will read. Backends retain ownership of their weight stores.
 pub fn validateWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
-    const Check = struct {
-        fn one(ctx: @TypeOf(context), name: []const u8) !void {
-            if (!contains(ctx, name)) return error.MissingWeight;
-        }
+    try validateEncoderWeights(config, context, contains);
+    try validateHeadWeights(config, context, contains);
+}
 
-        fn pair(ctx: @TypeOf(context), comptime prefix: []const u8, args: anytype, bias: bool) !void {
-            var buf: [128]u8 = undefined;
-            try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".weight", args));
-            if (bias) try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".bias", args));
-        }
-    };
+/// The FastConformer encoder's tensors alone.
+pub fn validateEncoderWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
+    const Check = checks(@TypeOf(context), contains);
     try Check.pair(context, "encoder.subsampling.layers.0", .{}, true);
     for (1..config.subsamplingLayers()) |stage| {
         const depthwise = 2 + 3 * (stage - 1);
@@ -161,6 +185,24 @@ pub fn validateWeights(config: Config, context: anytype, comptime contains: fn (
             try Check.one(context, try std.fmt.bufPrint(&buf, "encoder.layers.{d}.{s}", .{ layer, name }));
         }
     }
+}
+
+fn checks(comptime Context: type, comptime contains: fn (Context, []const u8) bool) type {
+    return struct {
+        fn one(ctx: Context, name: []const u8) !void {
+            if (!contains(ctx, name)) return error.MissingWeight;
+        }
+
+        fn pair(ctx: Context, comptime prefix: []const u8, args: anytype, bias: bool) !void {
+            var buf: [128]u8 = undefined;
+            try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".weight", args));
+            if (bias) try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".bias", args));
+        }
+    };
+}
+
+fn validateHeadWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
+    const Check = checks(@TypeOf(context), contains);
     switch (config.head) {
         .ctc => try Check.pair(context, "ctc_head", .{}, true),
         .tdt => {
@@ -275,6 +317,7 @@ pub const PositionCache = struct {
         if (t > max_frames) return false;
         const capacity = switch (cb.kind()) {
             .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), 64)),
+            .wasm => @min(max_frames, @max(t, self.warm_frames)),
             else => t,
         };
         const slots = try self.allocator.alloc(?CT, layers);
@@ -307,11 +350,35 @@ const PositionProjection = struct {
 /// Run the encoder over time-major log-mel features `[frames, n_mels]` and
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
 pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
+    var clock = Clock.init(cb, sections);
+    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    return encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, sections == null, position_cache, convolution_cache, control);
+}
+
+/// The subsampled, projected (and, with `scale_input`, scaled) input of the
+/// Conformer layers, `[frames, hidden]` resident on the backend.
+pub const Subsampled = struct { hidden: CT, frames: usize };
+
+/// Stage one of `encoderForward`: the convolutional subsampling of
+/// time-major log-mel features `[frames, n_mels]`.
+pub fn subsample(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize) !Subsampled {
+    var clock = Clock.init(cb, null);
+    return subsampleClocked(cb, config, features, frames, &clock);
+}
+
+/// Stage two of `encoderForward`: the Conformer layers over `input`
+/// `[frames, hidden]`, with relative positions over those frames. Takes
+/// ownership of `input`.
+pub fn encodeLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, frames: usize) !CT {
+    var clock = Clock.init(cb, null);
+    return encodeLayersClocked(cb, allocator, config, input, frames, &clock, true, null, null, null);
+}
+
+fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize, clock: *Clock) !Subsampled {
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
-    var clock = Clock.init(cb, sections);
-    var w = Weights{ .cb = cb, .clock = &clock };
+    var w = Weights{ .cb = cb, .clock = clock };
 
     // 1. Subsampling: treat features as a one-channel [frames, mels] image.
     const channels: usize = config.subsampling_conv_channels;
@@ -320,7 +387,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     const padding = (kernel - 1) / 2;
     var height = frames;
     var width = mels;
-    var x = subsample: {
+    const x = subsample: {
         var hidden = blk: {
             const image = try cb.fromFloat32Shape(features, &shapeI32(.{ 1, 1, frames, mels }));
             defer cb.free(image);
@@ -368,9 +435,16 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
         defer cb.free(projected);
         break :subsample try scale(cb, projected, @sqrt(@as(f32, @floatFromInt(d))), t * d);
     };
-    const t = height;
     errdefer cb.free(x);
     try clock.lap("subsampling_ns");
+    return .{ .hidden = x, .frames = height };
+}
+
+fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, t: usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
+    const d: usize = config.hidden_size;
+    var w = Weights{ .cb = cb, .clock = clock };
+    var x = input;
+    errdefer cb.free(x);
 
     // 2. Relative positions, shared by every layer, projected per layer
     // unless the cache already holds that layer's projection.
@@ -384,10 +458,11 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
 
     // 3. Conformer blocks.
     // Keep several layers in flight on Metal without retaining the scratch for
-    // the full encoder. The first run fills the immutable convolution cache
-    // outside a frame because folding needs host readback.
+    // the full encoder; on WebGPU each frame's end submits its layers. The
+    // first run fills the immutable convolution cache outside a frame because
+    // folding needs host readback.
     const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
-    const batch_commands = cb.kind() == .metal and sections == null and
+    const batch_commands = (cb.kind() == .metal or cb.kind() == .wasm) and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
         try positions.ensureTable(cb, allocator);
@@ -401,7 +476,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
             frame = try cb.decoderRuntimeBeginFrame();
             if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         }
-        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, t, &clock);
+        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, t, clock);
         cb.free(x);
         x = next;
         if (frame and ((layer + 1) % layers_per_frame == 0 or layer + 1 == config.num_hidden_layers)) {
@@ -494,11 +569,22 @@ fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: us
     const d: usize = config.hidden_size;
     const ff: usize = config.intermediate_size;
     const which_name = std.fmt.comptimePrint("{d}", .{which});
-    const up = try w.linear(normed, t, d, ff, config.attention_bias, "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear1", .{layer});
+    const first = "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear1";
+    const second = "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear2";
+    // Backends with fused epilogues run each projection in one operation.
+    if (config.attention_bias) fused: {
+        const act = try w.linearFused(normed, t, d, ff, first, .{layer}, .silu, 0) orelse break :fused;
+        defer cb.free(act);
+        if (try w.linearFused(act, t, ff, d, second, .{layer}, .scale, 0.5)) |out| return out;
+        const down = try w.linear(act, t, ff, d, true, second, .{layer});
+        defer cb.free(down);
+        return scale(cb, down, 0.5, t * d);
+    }
+    const up = try w.linear(normed, t, d, ff, config.attention_bias, first, .{layer});
     defer cb.free(up);
     const act = try cb.silu(up);
     defer cb.free(act);
-    const down = try w.linear(act, t, ff, d, config.attention_bias, "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear2", .{layer});
+    const down = try w.linear(act, t, ff, d, config.attention_bias, second, .{layer});
     defer cb.free(down);
     return scale(cb, down, 0.5, t * d);
 }
@@ -863,14 +949,20 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     // Pointwise conv to 2D channels, then GLU over the channel halves.
     const expanded = try w.linear(input, t, d, 2 * d, bias, "encoder.layers.{d}.conv.pointwise_conv1", .{layer});
     defer cb.free(expanded);
-    const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
-    defer cb.free(glu);
 
     // Depthwise conv over time with batch norm folded into its weights, then
     // SiLU.
     var span = if (w.clock) |clock| try clock.start() else null;
     const folded = if (cache) |owner| try owner.get(cb, allocator, config, w, layer) else try prepareDepthwise(cb, allocator, config, w, layer);
     defer if (cache == null) folded.deinit(cb);
+    // GLU, depthwise conv, batch norm and SiLU in one backend operation.
+    if (try cb.gatedDepthwiseSilu(expanded, folded.channel_major, folded.bias, t, d, folded.kernel)) |activated| {
+        defer cb.free(activated);
+        if (span) |*value| try value.charge("depthwise_ns");
+        return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+    }
+    const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
+    defer cb.free(glu);
     const padding = if (folded.time_major == null or folded.kernel == 1) null else if (cache) |owner|
         try owner.getPadding(cb, allocator, folded.kernel, d)
     else
@@ -1275,7 +1367,64 @@ fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
 
-/// Greedy token-and-duration transducer decoding.
+/// One speculative phrase, not a general beam. Save the predictor only at
+/// the first change, then rerun from the original token if no phrase ends.
+const DictionarySearch = struct {
+    const max_span_frames = 18;
+    const max_speculative_tokens = 32;
+    const max_rejected_decoder_steps = 12;
+
+    const Checkpoint = struct {
+        frame: usize,
+        symbols: u32,
+        token_count: usize,
+        plain: u32,
+        duration: u32,
+        step: usize,
+    };
+
+    state: parakeet_dictionary.State = .{},
+    saved_state: parakeet_dictionary.State = .{},
+    saved_predictor: ?[]f32 = null,
+    pending: ?Checkpoint = null,
+    rewind: bool = false,
+    rejected_steps: usize = 0,
+
+    fn deinit(self: *DictionarySearch, allocator: std.mem.Allocator) void {
+        self.state.deinit(allocator);
+        self.saved_state.deinit(allocator);
+        if (self.saved_predictor) |memory| allocator.free(memory);
+    }
+
+    fn begin(self: *DictionarySearch, allocator: std.mem.Allocator, predictor: *const Predictor, saved: Checkpoint) !void {
+        const n = predictor.hidden.len;
+        if (self.saved_predictor == null) self.saved_predictor = try allocator.alloc(f32, 2 * n + predictor.output.len);
+        const memory = self.saved_predictor.?;
+        @memcpy(memory[0..n], predictor.hidden);
+        @memcpy(memory[n..][0..n], predictor.cell);
+        @memcpy(memory[2 * n ..], predictor.output);
+        try self.saved_state.matches.resize(allocator, self.state.matches.items.len);
+        @memcpy(self.saved_state.matches.items, self.state.matches.items);
+        self.pending = saved;
+    }
+
+    fn rollback(self: *DictionarySearch, predictor: *Predictor, steps: usize) Checkpoint {
+        const saved = self.pending.?;
+        const n = predictor.hidden.len;
+        const memory = self.saved_predictor.?;
+        @memcpy(predictor.hidden, memory[0..n]);
+        @memcpy(predictor.cell, memory[n..][0..n]);
+        @memcpy(predictor.output, memory[2 * n ..]);
+        std.mem.swap(parakeet_dictionary.State, &self.state, &self.saved_state);
+        self.rejected_steps += steps - saved.step;
+        self.pending = null;
+        self.rewind = false;
+        return saved;
+    }
+};
+
+/// Greedy token-and-duration transducer decoding. With a dictionary, confirm
+/// a changed token against the rest of its phrase before committing it.
 pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing, options: TranscribeOptions) ![]Token {
     const now = @import("antfly_platform").time.monotonicNs;
     const h: usize = config.decoder_hidden_size;
@@ -1308,24 +1457,75 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var frame: usize = 0;
     var symbols: u32 = 0;
     var steps: usize = 0;
-    while (frame < t) {
+    var dictionary: DictionarySearch = .{};
+    defer dictionary.deinit(allocator);
+    const blank = config.blank_token_id;
+    const sequences = options.dictionary_sequences;
+    while (frame < t or dictionary.pending != null) {
         if (options.control) |active| try active.check();
-        steps += 1;
-        mark = now();
-        const enc_row = projected[frame * h ..][0..h];
-        for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
-        const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
-        defer cb.free(joint_ct);
-        const logits_ct = try cb.linear(joint_ct, head_w, head_b, 1, h, outputs);
-        defer cb.free(logits_ct);
-        const logits = try cb.toFloat32(logits_ct, allocator);
-        defer allocator.free(logits);
-        if (logits.len != outputs) return error.InvalidOutputShape;
-        const id: u32 = @intCast(argmax(logits[0..v]));
-        var duration = config.durations[argmax(logits[v..outputs])];
-        joint_ns += now() -| mark;
-        if (id != config.blank_token_id) {
-            try options.checkToken(tokens.items.len);
+        var id: u32 = undefined;
+        var duration: u32 = undefined;
+        if (dictionary.rewind or frame >= t) {
+            const saved = dictionary.rollback(&predictor, steps);
+            tokens.shrinkRetainingCapacity(saved.token_count);
+            frame = saved.frame;
+            symbols = saved.symbols;
+            id = saved.plain;
+            duration = saved.duration;
+            if (id != blank and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
+                _ = try dictionary.state.advance(allocator, sequences, id, 0, true);
+            }
+        } else {
+            steps += 1;
+            mark = now();
+            const enc_row = projected[frame * h ..][0..h];
+            for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
+            const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
+            defer cb.free(joint_ct);
+            const logits_ct = try cb.linear(joint_ct, head_w, head_b, 1, h, outputs);
+            defer cb.free(logits_ct);
+            const logits = try cb.toFloat32(logits_ct, allocator);
+            defer allocator.free(logits);
+            if (logits.len != outputs) return error.InvalidOutputShape;
+            const plain: u32 = @intCast(argmax(logits[0..v]));
+            id = plain;
+            duration = config.durations[argmax(logits[v..outputs])];
+            if (sequences.len != 0 and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
+                var complete = false;
+                id = dictionary.state.choose(sequences, logits[0..v], plain, blank);
+                if (id != blank) {
+                    const tentative = plain != id and dictionary.pending == null;
+                    if (tentative) try dictionary.begin(allocator, &predictor, .{
+                        .frame = frame,
+                        .symbols = symbols,
+                        .token_count = tokens.items.len,
+                        .plain = plain,
+                        .duration = duration,
+                        .step = steps,
+                    });
+                    complete = try dictionary.state.advance(allocator, sequences, id, logits[plain] - logits[id], dictionary.pending == null);
+                }
+                if (dictionary.pending) |saved| {
+                    if (complete) {
+                        dictionary.pending = null;
+                        dictionary.state.matches.clearRetainingCapacity();
+                    } else if (dictionary.state.matches.items.len == 0 or
+                        frame - saved.frame >= DictionarySearch.max_span_frames or
+                        tokens.items.len - saved.token_count >= DictionarySearch.max_speculative_tokens)
+                    {
+                        dictionary.rewind = true;
+                        joint_ns += now() -| mark;
+                        continue;
+                    }
+                }
+            }
+            joint_ns += now() -| mark;
+        }
+        if (id != blank) {
+            // Speculative tokens skip the cap because a rollback discards them.
+            // A confirming token clears `pending` first, so the cap still
+            // counts the whole committed phrase.
+            if (dictionary.pending == null) try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
             mark = now();
             try predictor.step(id);
@@ -1373,7 +1573,7 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     const tokens = switch (config.head) {
         .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
         .tdt => blk: {
-            // Transfer the encoder result once for the sequential Metal TDT
+            // Transfer the encoder result once for a host-side TDT
             // predictor. Its small GEMVs otherwise require a device round trip
             // for every token and duration decision.
             const decoder = host_decoder orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing, options);

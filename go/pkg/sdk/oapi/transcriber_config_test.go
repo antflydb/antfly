@@ -58,7 +58,7 @@ func TestTranscriberEnrichmentConfigKeepsSetOptions(t *testing.T) {
 		Provider:         "vertex",
 		Model:            "long",
 		LanguageCode:     "en",
-		Diarization:      true,
+		Diarization:      &TranscriberDiarizationConfig{MaxSpeakers: 4},
 		MaxDownloadBytes: 4096,
 		Timestamps:       &timestampsOff,
 	})
@@ -69,7 +69,8 @@ func TestTranscriberEnrichmentConfigKeepsSetOptions(t *testing.T) {
 	if err := json.Unmarshal(encoded, &fields); err != nil {
 		t.Fatalf("decode transcriber config: %v", err)
 	}
-	if fields["diarization"] != true {
+	diarization, ok := fields["diarization"].(map[string]any)
+	if !ok || diarization["max_speakers"] != float64(4) {
 		t.Fatalf("diarization = %v in %s", fields["diarization"], encoded)
 	}
 	if fields["max_download_bytes"].(float64) != 4096 {

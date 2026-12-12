@@ -434,15 +434,17 @@ paths:
 
         Named `outputs` independently embed, transcribe, classify, or diarize
         each source. A `diarize` target returns source-scoped `speaker_spans`
-        without ASR. On transcription outputs, `diarize: true` enables the same
-        source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-        with a diarization-enabled boundary target to split audio at detected
-        turns while respecting model limits. Speaker analysis runs before the
-        first chunk only as far as that chunk requires; matching outputs share
-        embeddings and timelines. Continuations reuse cached speaker state and
-        boundary directories, with durable checkpoints for recovery. Adding speaker
-        annotations alone preserves parent IDs; enabling speaker boundaries
-        binds the speaker model revision and settings into the plan.
+        (which may overlap) without ASR. On transcription outputs, a
+        `diarization` object labels phrases with the same source-scoped
+        speakers. Set `policy.audio_speaker_turns: true` with a
+        diarization-enabled boundary target to close audio or video windows
+        at speaker turns while respecting model limits. Speaker analysis runs
+        before the first chunk only as far as that chunk requires; matching
+        outputs share one timeline. Continuations reuse cached speaker state
+        and boundary directories, with durable checkpoints for recovery.
+        Adding speaker annotations alone preserves parent IDs; enabling
+        speaker boundaries binds the diarizer revision and settings into the
+        plan.
 
         ## Models
 
@@ -2999,7 +3001,12 @@ components:
         end_ms: {type: integer, format: int64, minimum: 0, description: Exclusive end in milliseconds relative to the original recording.}
         text_start: {type: integer, format: int64, minimum: 0, description: Start UTF-8 byte offset in the containing read result text.}
         text_end: {type: integer, format: int64, minimum: 0, description: Exclusive end UTF-8 byte offset in the containing read result text.}
-        speaker: {type: string, nullable: true, description: Speaker label when diarization was requested and established.}
+        speaker: {type: string, nullable: true, description: Dominant speaker of the segment when diarization was requested and established.}
+        speakers:
+          type: array
+          nullable: true
+          items: {type: string}
+          description: Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
     AudioReadMetadata:
       type: object
       required: [duration_ms]
@@ -3016,6 +3023,10 @@ components:
           type: array
           nullable: true
           items: {type: string}
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     ReadRequest:
       type: object
       required:
@@ -3459,6 +3470,10 @@ components:
             type: string
           maxItems: 256
           description: Preferred spellings for names and terms the recognizer tends to miss.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency diarizer profile and sends labels only on finished segments, never revising them; a speaker change closes the open segment. A single response uses the offline profile.
+          $ref: '../shared/chunking.yaml#/components/schemas/DiarizationConfig'
         context:
           type: string
           maxLength: 4096
@@ -3520,7 +3535,12 @@ components:
           description: Word spans estimated inside the phrase by distributing its duration over word lengths.
         speaker:
           type: string
-          description: Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+          description: Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during the phrase; more than one for overlapping speech. Absent without diarization.
     DictationTranscript:
       type: object
       required:
@@ -3688,6 +3708,10 @@ components:
           minimum: 1
           maximum: 30000
           description: Continuous speech that forces a segment boundary. Default 25000.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label final events with their speaker using the 1.04 s low-latency diarizer profile. Partial events carry no speaker; final events carry it once the diarizer has heard past the segment end, and labels are never revised. A speaker change closes the open segment like silence does.
+          $ref: '../shared/chunking.yaml#/components/schemas/DiarizationConfig'
         emit_partials:
           type: boolean
           default: true
@@ -3826,6 +3850,14 @@ components:
           items:
             $ref: '#/components/schemas/DictationWord'
           description: Word spans on the session timeline. Empty for partial events.
+        speaker:
+          type: string
+          description: Dominant speaker of a final event when the session diarizes. Absent on partial events.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during a final event; more than one for overlapping speech.
     TranscriptionStreamMessage:
       type: object
       description: |

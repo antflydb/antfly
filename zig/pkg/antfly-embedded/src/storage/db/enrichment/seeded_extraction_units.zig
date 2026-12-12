@@ -46,6 +46,7 @@ pub fn unitAlloc(alloc: Allocator, seed: artifact_seeds.ExtractionUnit, unit_id:
         .start_ms = span.start_ms,
         .end_ms = span.end_ms,
         .speaker_index = span.speaker,
+        .speakers = span.speakers,
     };
     return .{
         .unit_id = id,

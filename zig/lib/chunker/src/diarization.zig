@@ -13,21 +13,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Source-scoped, append-only speaker identities and bounded turn timelines.
+//! Source-scoped speaker timelines. A timeline is a contiguous run of
+//! regions from time 0, each holding the set of speakers active in it (a bit
+//! per speaker, numbered in order of first appearance). An empty set is
+//! silence; several bits are overlapping speech. Per-speaker spans, which
+//! may overlap, are derived from the regions.
 const std = @import("std");
-pub const default_model = "csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx";
-pub const algorithm = "antfly-speaker-timeline-v1";
+/// The repository also ships a NeMo-named GGUF; the transformers checkpoint
+/// is the supported payload, so the default names it explicitly.
+pub const default_model = "nvidia/Nemotron-3-Diarization:safetensors";
+pub const algorithm = "antfly-speaker-activity-v1";
+pub const max_speakers = 8;
 pub const max_spans = 65536;
 pub const Config = struct {
     model: ?[]const u8 = null,
     model_identity: ?[]const u8 = null,
-    similarity_threshold: f32 = 0.45,
-    ambiguity_margin: f32 = 0.03,
-    min_rms: f32 = 0.01,
-    max_speakers: u8 = 64,
+    max_speakers: u8 = max_speakers,
     pub fn validate(self: Config) !void {
-        for ([_]f32{ self.similarity_threshold, self.ambiguity_margin, self.min_rms }) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidDiarizationConfig;
-        if (self.max_speakers == 0 or self.max_speakers > 64) return error.InvalidDiarizationConfig;
+        if (self.max_speakers == 0 or self.max_speakers > max_speakers) return error.InvalidDiarizationConfig;
         if (self.model_identity) |identity| {
             var digest: [32]u8 = undefined;
             if (identity.len != 64) return error.InvalidDiarizationConfig;
@@ -35,91 +38,242 @@ pub const Config = struct {
         }
         if (self.model) |model| if (model.len == 0 or model.len > 4096) return error.InvalidDiarizationConfig;
     }
+    /// Bits of the speakers this configuration reports.
+    pub fn mask(self: Config) u8 {
+        return if (self.max_speakers >= 8) 0xff else (@as(u8, 1) << @intCast(self.max_speakers)) - 1;
+    }
 };
-pub const Span = struct { start_ns: i64, end_ns: i64, speaker_index: ?u32 = null };
-/// Online centroids never merge or renumber previous speakers. A source replay
-/// visits the same fixed grid in order, independent of parent/output windows.
-pub const Registry = struct {
-    sums: [64][512]f32 = @splat(@splat(0)),
-    count: usize = 0,
-    pub const Assignment = union(enum) {
-        none,
-        update: u32,
-        insert: u32,
+/// A speaker index serialized as its label, `"SPEAKER_NN"`.
+pub const SpeakerId = struct {
+    index: u8,
 
-        pub fn label(self: Assignment) ?u32 {
-            return switch (self) {
-                .none => null,
-                .update, .insert => |index| index,
+    pub fn label(self: SpeakerId, buf: *[16]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "SPEAKER_{d:0>2}", .{self.index}) catch unreachable;
+    }
+
+    pub fn parse(text: []const u8) !SpeakerId {
+        if (!std.mem.startsWith(u8, text, "SPEAKER_") or text.len < 10 or text.len > 11) return error.InvalidSpeakerLabel;
+        const index = std.fmt.parseInt(u8, text[8..], 10) catch return error.InvalidSpeakerLabel;
+        return .{ .index = index };
+    }
+
+    pub fn jsonStringify(self: SpeakerId, writer: anytype) !void {
+        var buf: [16]u8 = undefined;
+        try writer.write(self.label(&buf));
+    }
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !SpeakerId {
+        const text = try std.json.innerParse([]const u8, a, source, options);
+        return parse(text) catch error.UnexpectedToken;
+    }
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !SpeakerId {
+        _ = a;
+        _ = options;
+        if (source != .string) return error.UnexpectedToken;
+        return parse(source.string) catch error.UnexpectedToken;
+    }
+};
+
+/// A set of speakers serialized as an array of labels, ordered by index.
+pub const SpeakerSet = struct {
+    bits: u8 = 0,
+
+    pub fn jsonStringify(self: SpeakerSet, writer: anytype) !void {
+        try writer.beginArray();
+        var bits = self.bits;
+        while (bits != 0) : (bits &= bits - 1) try writer.write(SpeakerId{ .index = @ctz(bits) });
+        try writer.endArray();
+    }
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !SpeakerSet {
+        const ids = try std.json.innerParse([]const SpeakerId, a, source, options);
+        return fromIds(ids);
+    }
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !SpeakerSet {
+        const ids = try std.json.innerParseFromValue([]const SpeakerId, a, source, options);
+        return fromIds(ids);
+    }
+
+    fn fromIds(ids: []const SpeakerId) !SpeakerSet {
+        var bits: u8 = 0;
+        for (ids) |id| {
+            if (id.index >= max_speakers) return error.UnexpectedToken;
+            bits |= @as(u8, 1) << @intCast(id.index);
+        }
+        return .{ .bits = bits };
+    }
+};
+
+/// One timeline region: the speakers active throughout `[start_ns, end_ns)`.
+pub const Span = struct {
+    start_ns: i64,
+    end_ns: i64,
+    speakers: u8 = 0,
+
+    /// The speaker alone in this region, if exactly one.
+    pub fn single(self: Span) ?u8 {
+        return if (@popCount(self.speakers) == 1) @ctz(self.speakers) else null;
+    }
+};
+/// One continuous stretch of one speaker's speech.
+pub const SpeakerSpan = struct { start_ns: i64, end_ns: i64, speaker: SpeakerId };
+
+/// Speakers heard in a range, ordered by speaking time (ties by index).
+pub const Heard = struct {
+    order: [max_speakers]u8 = undefined,
+    count: u8 = 0,
+    /// Speaking time per speaker index, in nanoseconds.
+    time: [max_speakers]i64 = @splat(0),
+
+    pub fn slice(self: *const Heard) []const u8 {
+        return self.order[0..self.count];
+    }
+    /// The one speaker heard, if exactly one.
+    pub fn single(self: Heard) ?u8 {
+        return if (self.count == 1) self.order[0] else null;
+    }
+    pub fn mask(self: Heard) u8 {
+        var bits: u8 = 0;
+        for (self.order[0..self.count]) |speaker| bits |= @as(u8, 1) << @intCast(speaker);
+        return bits;
+    }
+};
+
+/// Read access shared by in-memory and block-backed timelines.
+pub fn Queries(comptime Self: type) type {
+    return struct {
+        /// Index of the first region ending after `start`.
+        pub fn first(self: Self, start: i64) usize {
+            var lo: usize = 0;
+            var hi = self.len();
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.at(mid).end_ns <= start) lo = mid + 1 else hi = mid;
+            }
+            return lo;
+        }
+
+        /// Everyone who spoke in `[start, end)`, by speaking time.
+        pub fn heard(self: Self, start: i64, end: i64) Heard {
+            var time: [max_speakers]i64 = @splat(0);
+            var i = self.first(start);
+            while (i < self.len()) : (i += 1) {
+                const span = self.at(i);
+                if (span.start_ns >= end) break;
+                const overlap = @min(end, span.end_ns) - @max(start, span.start_ns);
+                if (overlap <= 0) continue;
+                var bits = span.speakers;
+                while (bits != 0) : (bits &= bits - 1) time[@ctz(bits)] += overlap;
+            }
+            var out = Heard{ .time = time };
+            for (0..max_speakers) |speaker| if (time[speaker] > 0) {
+                out.order[out.count] = @intCast(speaker);
+                out.count += 1;
             };
+            std.sort.insertion(u8, out.order[0..out.count], &time, struct {
+                fn longer(totals: *const [max_speakers]i64, a: u8, b: u8) bool {
+                    if (totals[a] != totals[b]) return totals[a] > totals[b];
+                    return a < b;
+                }
+            }.longer);
+            return out;
+        }
+
+        /// The one speaker heard in `[start, end)`, if exactly one.
+        pub fn label(self: Self, start: i64, end: i64) ?u8 {
+            if (start >= end) return null;
+            return self.heard(start, end).single();
+        }
+
+        /// End of the turn containing `start`, capped at `end`: the start of
+        /// the first later region whose (non-empty) speaker set differs from
+        /// the last non-empty set at or after `start`. Silence is not a turn;
+        /// a change across a pause is placed at the middle of the pause.
+        pub fn turnEnd(self: Self, start: i64, end: i64) i64 {
+            var i = self.first(start);
+            var current: u8 = 0;
+            var silence_start: ?i64 = null;
+            while (i < self.len()) : (i += 1) {
+                const span = self.at(i);
+                if (span.start_ns >= end) break;
+                if (span.speakers == 0) {
+                    if (silence_start == null) silence_start = @max(start, span.start_ns);
+                    continue;
+                }
+                if (current != 0 and span.speakers != current) {
+                    const cut = if (silence_start) |gap| gap + @divFloor(span.start_ns - gap, 2) else span.start_ns;
+                    return @min(end, @max(cut, start + 1));
+                }
+                current = span.speakers;
+                silence_start = null;
+            }
+            return end;
+        }
+
+        /// Per-speaker spans in `[start, end)`, ordered by start then
+        /// speaker, restricted to the speakers in `visible`.
+        pub fn speakerSpans(self: Self, a: std.mem.Allocator, start: i64, end: i64, visible: u8) ![]SpeakerSpan {
+            var out: std.ArrayList(SpeakerSpan) = .empty;
+            errdefer out.deinit(a);
+            var open: [max_speakers]?i64 = @splat(null);
+            var i = self.first(start);
+            var cursor = start;
+            while (i < self.len()) : (i += 1) {
+                const span = self.at(i);
+                if (span.start_ns >= end) break;
+                const lo = @max(start, span.start_ns);
+                const hi = @min(end, span.end_ns);
+                for (0..max_speakers) |speaker| {
+                    const active = (span.speakers & visible) & (@as(u8, 1) << @intCast(speaker)) != 0;
+                    if (active and open[speaker] == null) open[speaker] = lo;
+                    if (!active) if (open[speaker]) |from| {
+                        try out.append(a, .{ .start_ns = from, .end_ns = lo, .speaker = .{ .index = @intCast(speaker) } });
+                        open[speaker] = null;
+                    };
+                }
+                cursor = hi;
+            }
+            for (open, 0..) |maybe, speaker| if (maybe) |from| {
+                try out.append(a, .{ .start_ns = from, .end_ns = cursor, .speaker = .{ .index = @intCast(speaker) } });
+            };
+            std.mem.sort(SpeakerSpan, out.items, {}, struct {
+                fn less(_: void, x: SpeakerSpan, y: SpeakerSpan) bool {
+                    if (x.start_ns != y.start_ns) return x.start_ns < y.start_ns;
+                    return x.speaker.index < y.speaker.index;
+                }
+            }.less);
+            return out.toOwnedSlice(a);
         }
     };
+}
 
-    pub fn prepareAssignment(self: *const Registry, embedding: []const f32, config: Config) !Assignment {
-        try config.validate();
-        if (embedding.len != 512) return error.InvalidSpeakerEmbedding;
-        var norm: f64 = 0;
-        for (embedding) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSpeakerEmbedding;
-            norm += @as(f64, v) * v;
-        }
-        if (norm < 1e-12) return .none;
-        var best: ?usize = null;
-        var score: f64 = -1;
-        var second: f64 = -1;
-        for (self.sums[0..self.count], 0..) |sum, i| {
-            var dot: f64 = 0;
-            var length: f64 = 0;
-            for (sum, embedding) |s, v| {
-                dot += @as(f64, s) * v;
-                length += @as(f64, s) * s;
-            }
-            const similarity = dot / @sqrt(length * norm);
-            if (similarity > score) {
-                second = score;
-                score = similarity;
-                best = i;
-            } else second = @max(second, similarity);
-        }
-        if (score >= config.similarity_threshold) {
-            if (score - second < config.ambiguity_margin) return .none;
-            return .{ .update = @intCast(best.?) };
-        }
-        if (self.count >= config.max_speakers) return .none;
-        return .{ .insert = @intCast(self.count) };
-    }
-
-    pub fn commitAssignment(self: *Registry, assignment: Assignment, embedding: []const f32) void {
-        switch (assignment) {
-            .none => {},
-            .update => |index| {
-                for (&self.sums[index], embedding) |*s, v| s.* = 0.9 * s.* + 0.1 * v;
-            },
-            .insert => |index| {
-                std.debug.assert(index == self.count);
-                @memcpy(&self.sums[index], embedding);
-                self.count += 1;
-            },
-        }
-    }
-
-    pub fn assign(self: *Registry, embedding: []const f32, config: Config) !?u32 {
-        const assignment = try self.prepareAssignment(embedding, config);
-        self.commitAssignment(assignment, embedding);
-        return assignment.label();
-    }
-};
 pub const Timeline = struct {
     spans: std.ArrayList(Span) = .empty,
+    const Q = Queries(Timeline);
+    pub const first = Q.first;
+    pub const heard = Q.heard;
+    pub const label = Q.label;
+    pub const turnEnd = Q.turnEnd;
+    pub const speakerSpans = Q.speakerSpans;
+
     pub fn deinit(self: *Timeline, a: std.mem.Allocator) void {
         self.spans.deinit(a);
     }
+    pub fn len(self: Timeline) usize {
+        return self.spans.items.len;
+    }
+    pub fn at(self: Timeline, i: usize) Span {
+        return self.spans.items[i];
+    }
+    /// Append a contiguous region; equal adjacent sets merge.
     pub fn append(self: *Timeline, a: std.mem.Allocator, span: Span) !void {
         if (span.start_ns < 0 or span.end_ns <= span.start_ns) return error.InvalidSpeakerTimeline;
         if (self.spans.items.len != 0) {
             const last = &self.spans.items[self.spans.items.len - 1];
             if (last.end_ns != span.start_ns) return error.InvalidSpeakerTimeline;
-            if (last.speaker_index == span.speaker_index) {
+            if (last.speakers == span.speakers) {
                 last.end_ns = span.end_ns;
                 return;
             }
@@ -127,73 +281,52 @@ pub const Timeline = struct {
         if (self.spans.items.len >= max_spans) return error.SpeakerTimelineTooLarge;
         try self.spans.append(a, span);
     }
-    pub fn first(self: Timeline, start: i64) usize {
-        var lo: usize = 0;
-        var hi = self.spans.items.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (self.spans.items[mid].end_ns <= start) lo = mid + 1 else hi = mid;
-        }
-        return lo;
-    }
-    pub fn label(self: Timeline, start: i64, end: i64) ?u32 {
-        const i = self.first(start);
-        if (start >= end or i == self.spans.items.len) return null;
-        const span = self.spans.items[i];
-        return if (span.start_ns <= start and span.end_ns >= end) span.speaker_index else null;
-    }
-    pub fn turnEnd(self: Timeline, start: i64, end: i64) i64 {
-        const i = self.first(start);
-        return if (i < self.spans.items.len) @min(end, self.spans.items[i].end_ns) else end;
-    }
-    pub fn slice(self: Timeline, a: std.mem.Allocator, start: i64, end: i64) ![]const Span {
-        var out: std.ArrayList(Span) = .empty;
-        errdefer out.deinit(a);
-        for (self.spans.items[self.first(start)..]) |span| {
-            if (span.start_ns >= end) break;
-            try out.append(a, .{ .start_ns = @max(start, span.start_ns), .end_ns = @min(end, span.end_ns), .speaker_index = span.speaker_index });
-        }
-        return out.toOwnedSlice(a);
-    }
 };
-test "speaker timeline keeps returning voices source scoped and uncertain voices unassigned" {
-    var registry = Registry{};
-    var a: [512]f32 = @splat(0);
-    a[0] = 1;
-    var b: [512]f32 = @splat(0);
-    b[1] = 1;
-    try std.testing.expectEqual(@as(?u32, 0), try registry.assign(&a, .{}));
-    try std.testing.expectEqual(@as(?u32, 1), try registry.assign(&b, .{}));
-    try std.testing.expectEqual(@as(?u32, 0), try registry.assign(&a, .{}));
-    var mixed: [512]f32 = @splat(0);
-    mixed[0] = 0.707;
-    mixed[1] = 0.707;
-    try std.testing.expectEqual(@as(?u32, null), try registry.assign(&mixed, .{}));
+
+test "speaker timeline reports overlap, turn ends across pauses and per-speaker spans" {
+    const a = std.testing.allocator;
     var timeline = Timeline{};
-    defer timeline.deinit(std.testing.allocator);
-    try timeline.append(std.testing.allocator, .{ .start_ns = 0, .end_ns = 10, .speaker_index = 0 });
-    try timeline.append(std.testing.allocator, .{ .start_ns = 10, .end_ns = 20, .speaker_index = 0 });
-    try timeline.append(std.testing.allocator, .{ .start_ns = 20, .end_ns = 30, .speaker_index = 1 });
-    try std.testing.expectEqual(@as(usize, 2), timeline.spans.items.len);
-    try std.testing.expectEqual(@as(i64, 20), timeline.turnEnd(5, 29));
-    try std.testing.expectEqual(@as(?u32, null), timeline.label(5, 29));
-    const page = try timeline.slice(std.testing.allocator, 15, 25);
-    defer std.testing.allocator.free(page);
-    try std.testing.expectEqual(@as(i64, 15), page[0].start_ns);
-    try std.testing.expectEqual(@as(i64, 25), page[1].end_ns);
+    defer timeline.deinit(a);
+    // 0: speaker 0, 10-20: silence, 20-30: speakers 0 and 1, 30-40: speaker 1.
+    try timeline.append(a, .{ .start_ns = 0, .end_ns = 5, .speakers = 0b01 });
+    try timeline.append(a, .{ .start_ns = 5, .end_ns = 10, .speakers = 0b01 });
+    try timeline.append(a, .{ .start_ns = 10, .end_ns = 20, .speakers = 0 });
+    try timeline.append(a, .{ .start_ns = 20, .end_ns = 30, .speakers = 0b11 });
+    try timeline.append(a, .{ .start_ns = 30, .end_ns = 40, .speakers = 0b10 });
+    try std.testing.expectEqual(@as(usize, 4), timeline.len());
+    try std.testing.expectEqual(@as(?u8, 0), timeline.label(0, 15));
+    try std.testing.expectEqual(@as(?u8, null), timeline.label(0, 40));
+    const all = timeline.heard(0, 40);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, all.slice());
+    // Speaker 0 then the overlap: the cut sits in the middle of the pause.
+    try std.testing.expectEqual(@as(i64, 15), timeline.turnEnd(0, 40));
+    try std.testing.expectEqual(@as(i64, 30), timeline.turnEnd(20, 40));
+    const spans = try timeline.speakerSpans(a, 0, 40, 0xff);
+    defer a.free(spans);
+    try std.testing.expectEqualSlices(SpeakerSpan, &.{
+        .{ .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 0 } },
+        .{ .start_ns = 20, .end_ns = 30, .speaker = .{ .index = 0 } },
+        .{ .start_ns = 20, .end_ns = 40, .speaker = .{ .index = 1 } },
+    }, spans);
+    const visible = try timeline.speakerSpans(a, 25, 40, 0b01);
+    defer a.free(visible);
+    try std.testing.expectEqualSlices(SpeakerSpan, &.{.{ .start_ns = 25, .end_ns = 30, .speaker = .{ .index = 0 } }}, visible);
+    const json = try std.json.Stringify.valueAlloc(a, visible, .{});
+    defer a.free(json);
+    try std.testing.expectEqualStrings("[{\"start_ns\":25,\"end_ns\":30,\"speaker\":\"SPEAKER_00\"}]", json);
+    const parsed = try std.json.parseFromSlice([]SpeakerSpan, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), parsed.value[0].speaker.index);
+    const set_json = try std.json.Stringify.valueAlloc(a, SpeakerSet{ .bits = 0b101 }, .{});
+    defer a.free(set_json);
+    try std.testing.expectEqualStrings("[\"SPEAKER_00\",\"SPEAKER_02\"]", set_json);
 }
 
-test "speaker timelines bound retained turns and leave excess speakers unassigned" {
-    var registry = Registry{};
-    var first: [512]f32 = @splat(0);
-    first[0] = 1;
-    var other: [512]f32 = @splat(0);
-    other[1] = 1;
-    try std.testing.expectEqual(@as(?u32, 0), try registry.assign(&first, .{ .max_speakers = 1 }));
-    try std.testing.expectEqual(@as(?u32, null), try registry.assign(&other, .{ .max_speakers = 1 }));
-    try std.testing.expectError(error.InvalidDiarizationConfig, (Config{ .similarity_threshold = std.math.nan(f32) }).validate());
+test "speaker timelines bound retained regions and validate configuration" {
     var timeline = Timeline{};
     defer timeline.deinit(std.testing.allocator);
-    for (0..max_spans) |i| try timeline.append(std.testing.allocator, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speaker_index = @intCast(i % 2) });
-    try std.testing.expectError(error.SpeakerTimelineTooLarge, timeline.append(std.testing.allocator, .{ .start_ns = max_spans, .end_ns = max_spans + 1, .speaker_index = 0 }));
+    for (0..max_spans) |i| try timeline.append(std.testing.allocator, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speakers = @intCast(i % 2) });
+    try std.testing.expectError(error.SpeakerTimelineTooLarge, timeline.append(std.testing.allocator, .{ .start_ns = max_spans, .end_ns = max_spans + 1, .speakers = 0 }));
+    try std.testing.expectError(error.InvalidDiarizationConfig, (Config{ .max_speakers = 9 }).validate());
+    try std.testing.expectEqual(@as(u8, 0b111), (Config{ .max_speakers = 3 }).mask());
 }

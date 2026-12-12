@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -18,14 +18,15 @@ class ChunkTranscriptSpan:
         text (str):
         start_ns (int):
         end_ns (int):
-        speaker_index (int | Unset): Source-scoped when the output carries speaker_scope=source. Older receipts without
-            that marker use sub-window-local numbering.
+        speaker (str | Unset): Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+        speakers (list[str] | Unset): Every speaker heard during the phrase, more than one for overlapping speech.
     """
 
     text: str
     start_ns: int
     end_ns: int
-    speaker_index: int | Unset = UNSET
+    speaker: str | Unset = UNSET
+    speakers: list[str] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -35,7 +36,11 @@ class ChunkTranscriptSpan:
 
         end_ns = self.end_ns
 
-        speaker_index = self.speaker_index
+        speaker = self.speaker
+
+        speakers: list[str] | Unset = UNSET
+        if not isinstance(self.speakers, Unset):
+            speakers = self.speakers
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -46,8 +51,10 @@ class ChunkTranscriptSpan:
                 "end_ns": end_ns,
             }
         )
-        if speaker_index is not UNSET:
-            field_dict["speaker_index"] = speaker_index
+        if speaker is not UNSET:
+            field_dict["speaker"] = speaker
+        if speakers is not UNSET:
+            field_dict["speakers"] = speakers
 
         return field_dict
 
@@ -60,13 +67,16 @@ class ChunkTranscriptSpan:
 
         end_ns = d.pop("end_ns")
 
-        speaker_index = d.pop("speaker_index", UNSET)
+        speaker = d.pop("speaker", UNSET)
+
+        speakers = cast(list[str], d.pop("speakers", UNSET))
 
         chunk_transcript_span = cls(
             text=text,
             start_ns=start_ns,
             end_ns=end_ns,
-            speaker_index=speaker_index,
+            speaker=speaker,
+            speakers=speakers,
         )
 
         chunk_transcript_span.additional_properties = d

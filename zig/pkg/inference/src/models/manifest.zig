@@ -250,6 +250,7 @@ pub const NativeArchHint = enum {
     none,
     whisper,
     parakeet,
+    nemotron3_diarization,
     clip,
     clap,
     florence,
@@ -2390,6 +2391,12 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin = .config;
         return;
     }
+    // Speaker diarizers are frame classifiers over audio, like VAD models.
+    if (manifest.native_arch_hint == .nemotron3_diarization) {
+        manifest.model_type = .classifier;
+        manifest.model_type_origin = .config;
+        return;
+    }
     if (manifest.model_type != .embedder) return;
     if (manifest.native_arch_hint == .florence or
         std.mem.eql(u8, manifest.config_model_arch, "vision-encoder-decoder") or
@@ -2583,6 +2590,10 @@ fn applyGgufTokenizerMetadata(
             // directories.
             if (manifest.config_model_arch.len == 0) {
                 manifest.config_model_arch = try allocator.dupe(u8, arch);
+            }
+            // NVIDIA's Sortformer GGUF export carries its whole configuration.
+            if (std.mem.eql(u8, arch, "sortformer") and manifest.native_arch_hint == .none) {
+                manifest.native_arch_hint = .nemotron3_diarization;
             }
             if (std.mem.eql(u8, arch, "inkling2_loop")) {
                 inline for (.{ .{ "embedding_length", "hidden_size" }, .{ "context_length", "max_position_embeddings" }, .{ "block_count", "num_hidden_layers" }, .{ "expert_feed_forward_length", "intermediate_size" } }) |field| {
@@ -3245,6 +3256,8 @@ fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_
                 manifest.native_arch_hint = .whisper;
             } else if (@import("parakeet.zig").isParakeetModel(s)) {
                 manifest.native_arch_hint = .parakeet;
+            } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
@@ -3417,6 +3430,8 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
                 manifest.native_arch_hint = .whisper;
             } else if (@import("parakeet.zig").isParakeetModel(s)) {
                 manifest.native_arch_hint = .parakeet;
+            } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))

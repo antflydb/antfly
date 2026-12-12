@@ -2096,8 +2096,10 @@ pub const ChunkSeed = struct {
     _end_time_ms: ?f64 = null,
     /// The extraction unit this chunk belongs to, e.g. `page:000003`.
     _parent_unit_id: ?[]const u8 = null,
-    /// Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
-    _speaker: ?std.json.Value = null,
+    /// The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+    _speaker: ?[]const u8 = null,
+    /// Every diarized speaker heard in the chunk, ordered by speaking time.
+    _speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2109,6 +2111,7 @@ pub const ChunkSeed = struct {
         .{ "_end_time_ms", "_end_time_ms", true },
         .{ "_parent_unit_id", "_parent_unit_id", true },
         .{ "_speaker", "_speaker", true },
+        .{ "_speakers", "_speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2149,6 +2152,10 @@ pub const ChunkSeed = struct {
         }
         if (self._speaker) |value| {
             try jw.objectField("_speaker");
+            try jw.write(value);
+        }
+        if (self._speakers) |value| {
+            try jw.objectField("_speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -19567,8 +19574,10 @@ pub const TranscriptSpanSeed = struct {
     char_end: i64,
     start_ms: i64,
     end_ms: i64,
-    /// `SPEAKER_NN` or a speaker index.
-    speaker: ?std.json.Value = null,
+    /// Dominant speaker of the span, `SPEAKER_NN`.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard during the span; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -19577,6 +19586,7 @@ pub const TranscriptSpanSeed = struct {
         .{ "start_ms", "start_ms", false },
         .{ "end_ms", "end_ms", false },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -19599,6 +19609,10 @@ pub const TranscriptSpanSeed = struct {
         try jw.write(self.end_ms);
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();

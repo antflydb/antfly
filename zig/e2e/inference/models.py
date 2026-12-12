@@ -228,12 +228,13 @@ READER_MODELS = [
     ),
 ]
 
+# The local diarizer. Its repository also ships a NeMo-named GGUF, so the
+# transformers checkpoint is pulled explicitly.
 SPEAKER_MODEL = ModelSpec(
-    name="speaker-embedding",
-    repo="csukuangfj/speaker-embedding-models",
-    task="transcribers",
-    variant="3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-    extra_files=("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",),
+    name="nemotron-3-diarization",
+    repo="nvidia/Nemotron-3-Diarization",
+    task="classifiers",
+    variant="safetensors",
 )
 
 TRANSCRIBER_MODELS = [
@@ -1092,14 +1093,12 @@ def maybe_pull_missing_model(path: str, payload: dict | None, response) -> bool:
         return False
     body = payload if isinstance(payload, dict) else {}
     options = body.get("audio_options") or {}
-    diarization = bool(
-        (
-            path == "/ai/v1/read"
-            and isinstance(options, dict)
-            and options.get("diarization")
-        )
-        or (path == "/ai/v1/dictate" and body.get("diarization"))
-    )
+    # Diarization is requested by an options object (present means on).
+    diarization = (
+        path == "/ai/v1/read"
+        and isinstance(options, dict)
+        and options.get("diarization") is not None
+    ) or (path == "/ai/v1/dictate" and body.get("diarization") is not None)
     missing_speaker = False
     if diarization and response.status_code == 422:
         try:

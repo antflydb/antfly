@@ -50,6 +50,7 @@ pub const quant_kernel_catalog = @import("quant_kernel_catalog.zig");
 pub const quant_kernel_model_catalog = @import("quant_kernel_model_catalog.zig");
 pub const quant_recipe = @import("quant_recipe.zig");
 pub const quant_kernel_metal_renderer = @import("quant_kernel_metal_renderer.zig");
+pub const quant_kernel_wgsl_renderer = @import("quant_kernel_wgsl_renderer.zig");
 pub const model_runtime = @import("../execution/model_runtime.zig");
 pub const session_decoder = @import("../execution/session_decoder.zig");
 pub const decode_state_runtime = @import("../execution/decode_state_runtime.zig");
@@ -166,6 +167,7 @@ test {
     _ = quant_kernel_catalog;
     _ = quant_kernel_model_catalog;
     _ = quant_kernel_metal_renderer;
+    _ = quant_kernel_wgsl_renderer;
     _ = quant_recipe;
     _ = model_runtime;
     _ = session_decoder;

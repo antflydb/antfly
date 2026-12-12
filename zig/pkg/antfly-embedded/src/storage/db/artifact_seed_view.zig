@@ -51,7 +51,8 @@ fn exportTextBoxes(a: Allocator, items: []const std.json.Value) !std.json.Value 
     return .{ .array = out };
 }
 
-/// Stored transcript phrases with their speaker as the write names it.
+/// Stored transcript phrases with their speakers as the write names them:
+/// the stored dense indices become `SPEAKER_NN` labels.
 fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.Value {
     var out = std.json.Array.init(a);
     for (items) |item| {
@@ -60,10 +61,36 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         inline for (.{ "char_start", "char_end", "start_ms", "end_ms" }) |field| {
             if (item.object.get(field)) |value| try span.put(a, field, value);
         }
-        if (item.object.get("speaker_index")) |value| if (value != .null) try span.put(a, "speaker", value);
+        // Stored phrases carry a dense index (`speaker_index`, or `speaker`
+        // in seeded units); an already-labelled `speaker` passes through.
+        const speaker = item.object.get("speaker_index") orelse item.object.get("speaker");
+        if (speaker) |value| {
+            if (value == .string) try span.put(a, "speaker", value) else if (jsonInteger(value)) |index| if (index >= 0) try span.put(a, "speaker", .{ .string = try speakerLabel(a, @intCast(index)) });
+        }
+        if (item.object.get("speakers")) |value| if (jsonInteger(value)) |mask| if (mask != 0) {
+            var labels = std.json.Array.init(a);
+            var bits: u64 = @intCast(mask & 0xff);
+            while (bits != 0) : (bits &= bits - 1) try labels.append(.{ .string = try speakerLabel(a, @ctz(bits)) });
+            try span.put(a, "speakers", .{ .array = labels });
+        };
         try out.append(.{ .object = span });
     }
     return .{ .array = out };
+}
+
+/// Rows parse with `parse_numbers = false`, so stored integers arrive as
+/// number strings.
+fn jsonInteger(value: std.json.Value) ?i64 {
+    return switch (value) {
+        .integer => |integer| integer,
+        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch null,
+        else => null,
+    };
+}
+
+/// Unsigned: a signed integer with a width formats with a `+` sign.
+fn speakerLabel(a: Allocator, index: u64) ![]const u8 {
+    return std.fmt.allocPrint(a, "SPEAKER_{d:0>2}", .{index});
 }
 
 fn decodeRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
@@ -383,6 +410,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
             const unit_id = ref.unit_id;
             if (unit_id == null and (parsed.object.get("_parent_unit_id") != null or parsed.object.get("_parent_unit_key") != null)) continue;
             const speaker = parsed.object.get("_speaker");
+            const speakers = parsed.object.get("_speakers");
             try db_query_projection.normalizeChunkArtifactForQuery(a, &parsed);
             var chunk = std.json.ObjectMap.empty;
             try chunk.put(a, "_chunk_id", .{ .integer = ref.chunk_id orelse continue });
@@ -407,6 +435,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
             if (unit_id) |id| {
                 try chunk.put(a, "_parent_unit_id", .{ .string = id });
                 if (speaker) |label| if (label == .string) try chunk.put(a, "_speaker", label);
+                if (speakers) |list| if (list == .array) try chunk.put(a, "_speakers", list);
             }
             const set = try chunk_sets.getOrPut(a, ref.name);
             if (!set.found_existing) set.value_ptr.* = .{ .array = std.json.Array.init(a) };

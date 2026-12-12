@@ -171,6 +171,7 @@ pub fn chunksFromFieldsAlloc(comptime chunker: type, alloc: Allocator, fields: [
             .end_time_ms = field.end_time_ms,
         };
         if (comptime @hasField(chunker.Chunk, "speaker_index")) chunk.speaker_index = field.speaker;
+        if (comptime @hasField(chunker.Chunk, "speakers")) chunk.speakers = field.speakers;
         initialized += 1;
     }
     return chunks;

@@ -27,6 +27,11 @@ pub const Direct = struct {
         optional_bias: bool = false,
         guard_groups: bool = false,
         unsigned_bounds: bool = false,
+        /// Reads `dilation`/`dilation_h`/`dilation_w` params instead of the
+        /// unit-dilation literal. Callers that keep a fixed params ABI
+        /// (CUDA's shared conv2d struct has no dilation fields) leave this
+        /// false and get the identical unit-dilation schedule as before.
+        dilated: bool = false,
     };
     pub fn native(comptime p: Direct, comptime n: Native) []const u8 {
         return render(two, .{
@@ -35,8 +40,7 @@ pub const Direct = struct {
             .i = n.index,
             .output = n.output,
             .optional_bias = n.optional_bias,
-            .guard_groups = n.guard_groups and p.rank == .two,
-            .grouped = p.rank == .two,
+            .guard_groups = n.guard_groups,
             .unsigned_bounds = n.unsigned_bounds,
             .height = n.prefix ++ (if (p.rank == .one) "time_steps" else "height"),
             .width = if (p.rank == .one) "1u" else n.prefix ++ "width",
@@ -48,7 +52,9 @@ pub const Direct = struct {
             .stride_w = if (p.rank == .one) "1u" else n.prefix ++ "stride_w",
             .padding_h = n.prefix ++ (if (p.rank == .one) "padding" else "padding_h"),
             .padding_w = if (p.rank == .one) "0u" else n.prefix ++ "padding_w",
-            .groups = if (p.rank == .one) "1u" else n.prefix ++ "groups",
+            .groups = n.prefix ++ "groups",
+            .dilation_h = if (!n.dilated) "1u" else n.prefix ++ (if (p.rank == .one) "dilation" else "dilation_h"),
+            .dilation_w = if (!n.dilated or p.rank == .one) "1u" else n.prefix ++ "dilation_w",
         });
     }
 };
@@ -63,18 +69,17 @@ const two =
     \\    {{u}} oc = tmp % {{p}}out_channels;
     \\    {{u}} b = tmp / {{p}}out_channels;
     \\    {{u}} in_per_group = {{p}}in_channels / {{groups}};
-    \\{{#grouped}}    {{u}} out_per_group = {{p}}out_channels / {{groups}};
+    \\    {{u}} out_per_group = {{p}}out_channels / {{groups}};
     \\    {{u}} group = oc / out_per_group;
-    \\{{/grouped}}{{^grouped}}    {{u}} group = 0u;
-    \\{{/grouped}}
+    \\
     \\    float acc = {{#optional_bias}}{{p}}has_bias != 0u ? {{/optional_bias}}bias[oc]{{#optional_bias}} : 0.0f{{/optional_bias}};
     \\    for ({{u}} ig = 0; ig < in_per_group; ++ig) {
     \\        {{u}} ic = group * in_per_group + ig;
     \\        for ({{u}} ky = 0; ky < {{kernel_h}}; ++ky) {
-    \\            int iy = (int)(oy * {{stride_h}} + ky) - (int){{padding_h}};
+    \\            int iy = (int)(oy * {{stride_h}} + ky * {{dilation_h}}) - (int){{padding_h}};
     \\            if (iy < 0 || {{#unsigned_bounds}}({{u}})iy >= {{height}}{{/unsigned_bounds}}{{^unsigned_bounds}}iy >= (int){{height}}{{/unsigned_bounds}}) continue;
     \\            for ({{u}} kx = 0; kx < {{kernel_w}}; ++kx) {
-    \\                int ix = (int)(ox * {{stride_w}} + kx) - (int){{padding_w}};
+    \\                int ix = (int)(ox * {{stride_w}} + kx * {{dilation_w}}) - (int){{padding_w}};
     \\                if (ix < 0 || {{#unsigned_bounds}}({{u}})ix >= {{width}}{{/unsigned_bounds}}{{^unsigned_bounds}}ix >= (int){{width}}{{/unsigned_bounds}}) continue;
     \\                {{u}} x_idx = ((b * {{p}}in_channels + ic) * {{height}} + ({{u}})iy) * {{width}} + ({{u}})ix;
     \\                {{u}} w_idx = (((oc * in_per_group + ig) * {{kernel_h}} + ky) * {{kernel_w}}) + kx;

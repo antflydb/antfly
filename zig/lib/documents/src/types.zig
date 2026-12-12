@@ -154,10 +154,16 @@ pub const InheritedPart = struct {
 };
 /// Audio hints apply only to recognition. A language forces the decoder; omitted
 /// language is detected by backends that support detection. No cleanup is implied.
+/// Speaker diarization settings; present means diarize.
+pub const AudioDiarization = struct {
+    model: ?[]const u8 = null,
+    model_identity: ?[]const u8 = null,
+    max_speakers: ?i64 = null,
+};
 pub const AudioReadOptions = struct {
     language: ?[]const u8 = null,
     timestamps: ?bool = null,
-    diarization: ?bool = null,
+    diarization: ?AudioDiarization = null,
 
     pub fn withDefaults(self: @This(), defaults: @This()) @This() {
         return .{ .language = self.language orelse defaults.language, .timestamps = self.timestamps orelse defaults.timestamps, .diarization = self.diarization orelse defaults.diarization };
@@ -172,7 +178,10 @@ pub const AudioSegment = struct {
     /// Half-open UTF-8 byte range in the containing read result's text.
     text_start: usize,
     text_end: usize,
+    /// Dominant speaker of the segment.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the segment (overlapping speech).
+    speakers: ?[]const []const u8 = null,
 };
 pub const AudioMetadata = struct {
     /// Null when the recognizer cannot measure the recording duration.
@@ -182,6 +191,8 @@ pub const AudioMetadata = struct {
     /// Null means temporal alignment was not requested or is unavailable.
     segments: ?[]const AudioSegment = null,
     speakers: ?[]const []const u8 = null,
+    /// Diarization used every speaker slot; labels may be merged.
+    speakers_saturated: ?bool = null,
 };
 
 /// Identity of a model that supplied accepted text or corroborating evidence.

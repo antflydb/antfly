@@ -49,20 +49,15 @@ SHADERS_DIR = ROOT / "web" / "shaders"
 # under WebGPU's 256-thread minimum-required-limit.
 WORKGROUP_SIZE = 128
 
+# Formats with shared block recipes (q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k
+# and q2_k..q6_k) are not here: `zig build quant-kernel-codegen -- --write`
+# generates their GEMM and MMV shaders into web/shaders/generated/.
+#
 # Per-format dequant calling convention. Most kernels use (b_row, k_abs);
 # the older block-style ones split that into (b_row, block_idx, in_block) and
 # need a small wrapper. Keys are filename stems (without `matmul_transb_`).
 DEQUANT_SPECS: dict[str, dict] = {
     # Single-arg dequant(b_row, k_abs).
-    "q5_0": {"fn": "dequant_q5_0", "style": "kabs"},
-    "q5_1": {"fn": "dequant_q5_1", "style": "kabs"},
-    "q8_1": {"fn": "dequant_q8_1", "style": "kabs"},
-    "q2_k": {"fn": "dequant_q2_k", "style": "kabs"},
-    "q3_k": {"fn": "dequant_q3_k", "style": "kabs"},
-    "q4_k": {"fn": "dequant_q4_k", "style": "kabs"},
-    "q5_k": {"fn": "dequant_q5_k", "style": "kabs"},
-    "q6_k": {"fn": "dequant_q6_k", "style": "kabs"},
-    "q8_k": {"fn": "dequant_q8_k", "style": "kabs"},
     "iq4_xs": {"fn": "dequant_iq4_xs", "style": "kabs"},
     "i8_s": {"fn": "dequant_i8_s", "style": "kabs"},
     "q1_0": {"fn": "dequant_q1_0", "style": "kabs"},
@@ -79,9 +74,6 @@ DEQUANT_SPECS: dict[str, dict] = {
     "iq3_s": {"fn": "dequant_iq3_s", "style": "kabs"},
     # Block-split dequant(b_row, block_idx, in_block) with block_size values
     # per quantization block.
-    "q4_0": {"fn": "dequant_q4_0_block", "style": "split", "block": 32},
-    "q4_1": {"fn": "dequant_q4_1_block", "style": "split", "block": 32},
-    "q8_0": {"fn": "dequant_q8_0_block", "style": "split", "block": 32},
     "iq4_nl": {"fn": "dequant_iq4_nl_block", "style": "split", "block": 32},
 }
 

@@ -466,6 +466,14 @@
    }
   },
   {
+   "name": "antfly_apply_activation_multiply_ordered_f32",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_apply_add_1x",
    "family": "other",
    "generated": true,
@@ -1002,6 +1010,22 @@
    }
   },
   {
+   "name": "antfly_apply_routed_activation_pack",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_apply_routed_activation_pack_four",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_apply_scale_1x",
    "family": "other",
    "generated": true,
@@ -1163,6 +1187,22 @@
   },
   {
    "name": "antfly_attention_f32_prefill_tiled",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_attention_merge_normalized_f32_simd32",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_attention_relative_score_softmax_f32_simd32",
    "family": "attention",
    "generated": true,
    "source": {
@@ -2818,6 +2858,14 @@
    }
   },
   {
+   "name": "antfly_moe_slot_activation_pack_f32",
+   "family": "moe",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_moe_slot_q4_0_down",
    "family": "moe",
    "generated": true,
@@ -3026,7 +3074,23 @@
    }
   },
   {
+   "name": "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/ops/metal/generated/attention_prefill_flash.metal"
+   }
+  },
+  {
    "name": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/ops/metal/generated/attention_prefill_flash_hd512.metal"
+   }
+  },
+  {
+   "name": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads",
    "family": "attention",
    "generated": true,
    "source": {
@@ -3059,6 +3123,30 @@
   },
   {
    "name": "antfly_paged_gqa_f16_hd256_register_partials",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_paged_gqa_f16_hd512_split32",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_paged_gqa_f16_pair_hd256_sg2",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_paged_prefill_f16_hd256_ordered_query_pair",
    "family": "attention",
    "generated": true,
    "source": {
@@ -3708,6 +3796,14 @@
   {
    "name": "antfly_q4_0_pair_mmv_nr2_nsg4",
    "family": "fusion",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_q4_0_qkv_mmv_2q1k1v",
+   "family": "kv",
    "generated": true,
    "source": {
     "path": "zig/pkg/inference/src/backends/metal_kernels.m"
@@ -4866,6 +4962,22 @@
    }
   },
   {
+   "name": "antfly_rms_norm_rows_f32_packed4_ordered",
+   "family": "norm_rope",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_rms_norm_rows_triple_ordered_packed",
+   "family": "norm_rope",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_rms_residual_rms_f32_256",
    "family": "norm_rope",
    "generated": true,
@@ -5866,6 +5978,22 @@
    }
   },
   {
+   "name": "pack_f32_rows_f16",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "paged_attention_f16_compact_window",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "paged_attention_f16kv_hd256_q8_k32_skip_rescale",
    "family": "attention",
    "generated": true,
@@ -5890,7 +6018,47 @@
    }
   },
   {
+   "name": "q4_0_f16_grouped_projection_32x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_f16_routed_projection_32x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_f32_dense_pair_32x64",
+   "family": "fusion",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_f32_grouped_projection_16x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "q4_0_f32_grouped_projection_32x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_f32_grouped_projection_64x64",
    "family": "other",
    "generated": true,
    "source": {
@@ -5906,7 +6074,39 @@
    }
   },
   {
+   "name": "q4_0_f32_routed_projection_16x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "q4_0_f32_routed_projection_32x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_f32_routed_projection_64x64",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_indexed_weight_views",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "q4_0_paired_weight_views",
    "family": "other",
    "generated": true,
    "source": {
@@ -5938,14 +6138,6 @@
    }
   },
   {
-   "name": "swap_q4_projection_dimensions",
-   "family": "other",
-   "generated": true,
-   "source": {
-    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
-   }
-  },
-  {
    "name": "vision_pack_half",
    "family": "vision",
    "generated": true,
@@ -5955,6 +6147,14 @@
   },
   {
    "name": "write_q4_projection_directory",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "write_q4_split_tail_projection_directory",
    "family": "other",
    "generated": true,
    "source": {

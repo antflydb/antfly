@@ -42,7 +42,8 @@ extern "webgpu" fn gpu_copy_buffer_to_buffer(src: GpuBufferId, src_offset_bytes:
 extern "webgpu" fn gpu_matmul(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, m: u32, n: u32, k: u32) void;
 extern "webgpu" fn gpu_matmul_transb(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, m: u32, n: u32, k: u32) void;
 pub extern "webgpu" fn gpu_matmul_transb_f16(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, m: u32, n: u32, k: u32) void;
-pub extern "webgpu" fn gpu_modern_op(input: GpuBufferId, indices: GpuBufferId, out: GpuBufferId, len: u32, mode: u32, dim: u32, stride: u32, offset: u32, seq: u32, theta: f32) void;
+/// FastConformer relative-position attention (generated `tile_relative_attention_*`).
+pub extern "webgpu" fn gpu_relative_attention(q_content: GpuBufferId, q_position: GpuBufferId, k: GpuBufferId, v: GpuBufferId, positions: GpuBufferId, out: GpuBufferId, seq_len: u32, heads: u32, head_dim: u32, scale: f32) void;
 pub extern "webgpu" fn gpu_conv1d_im2col(input: GpuBufferId, out: GpuBufferId, len: u32, channels: u32, time: u32, kernel: u32, stride: u32, padding: u32, out_time: u32, time_major: u32) void;
 pub extern "webgpu" fn gpu_attention_local(q: GpuBufferId, k: GpuBufferId, v: GpuBufferId, mask: GpuBufferId, out: GpuBufferId, batch: u32, seq: u32, heads: u32, dim: u32, window: u32) void;
 extern "webgpu" fn gpu_add(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32) void;
@@ -63,15 +64,6 @@ extern "webgpu" fn gpu_tanh(input: GpuBufferId, out: GpuBufferId, len: u32) void
 extern "webgpu" fn gpu_abs(input: GpuBufferId, out: GpuBufferId, len: u32) void;
 extern "webgpu" fn gpu_erf(input: GpuBufferId, out: GpuBufferId, len: u32) void;
 extern "webgpu" fn gpu_gelu(input: GpuBufferId, out: GpuBufferId, len: u32) void;
-extern "webgpu" fn gpu_softmax(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void;
-extern "webgpu" fn gpu_log_softmax(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void;
-extern "webgpu" fn gpu_reduce_sum_last_dim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void;
-extern "webgpu" fn gpu_reduce_max_last_dim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void;
-extern "webgpu" fn gpu_reduce_mean_last_dim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void;
-extern "webgpu" fn gpu_reduce_sum(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: [*]const u32, out_shape: [*]const u32, reduced: [*]const u32, in_strides: [*]const u32, out_strides: [*]const u32, kept_axes: [*]const u32, reduced_axes: [*]const u32) void;
-extern "webgpu" fn gpu_reduce_max(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: [*]const u32, out_shape: [*]const u32, reduced: [*]const u32, in_strides: [*]const u32, out_strides: [*]const u32, kept_axes: [*]const u32, reduced_axes: [*]const u32) void;
-extern "webgpu" fn gpu_reduce_mean(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: [*]const u32, out_shape: [*]const u32, reduced: [*]const u32, in_strides: [*]const u32, out_strides: [*]const u32, kept_axes: [*]const u32, reduced_axes: [*]const u32) void;
-extern "webgpu" fn gpu_broadcast_in_dim(input: GpuBufferId, out: GpuBufferId, out_len: u32, out_rank: u32, in_rank: u32, target_shape: [*]const u32, input_shape: [*]const u32, axes: [*]const u32, out_strides: [*]const u32, in_strides: [*]const u32) void;
 extern "webgpu" fn gpu_attention(
     q: GpuBufferId,
     k: GpuBufferId,
@@ -229,16 +221,69 @@ extern "webgpu" fn gpu_matmul_transb_iq3_s_mmv(a: GpuBufferId, b_quant: GpuBuffe
 extern "webgpu" fn gpu_rms_norm(input: GpuBufferId, weight: GpuBufferId, out: GpuBufferId, total_rows: u32, dim: u32, eps_bits: u32) void;
 extern "webgpu" fn gpu_layer_norm(input: GpuBufferId, gamma: GpuBufferId, beta: GpuBufferId, out: GpuBufferId, total_rows: u32, dim: u32, eps_bits: u32) void;
 
+/// A generated WGSL kernel (`web/shaders/generated/<name>.wgsl`): `buffers`
+/// bind in order as storage, `params` binds after them as the uniform.
+extern "webgpu" fn gpu_flush() void;
+extern "webgpu" fn gpu_kernel(name: [*]const u8, name_len: u32, buffers: [*]const GpuBufferId, buffer_count: u32, params: [*]const u32, param_count: u32, groups_x: u32, groups_y: u32, groups_z: u32) void;
+
+pub fn kernel(name: []const u8, buffers: []const GpuBufferId, params: []const u32, groups: [3]u32) void {
+    gpu_kernel(name.ptr, @intCast(name.len), buffers.ptr, @intCast(buffers.len), params.ptr, @intCast(params.len), groups[0], groups[1], groups[2]);
+}
+
 pub fn isAvailable() bool {
     return gpu_is_available() != 0;
 }
 
+/// Freed buffers kept for reuse by exact size, so an op's output costs no
+/// bridge message once a step has run: a streaming step frees and recreates
+/// the same sizes every chunk. Commands run in queue order, so a reused
+/// buffer's earlier readers finish first. The WASM build is single-threaded.
+const pool_capacity = 1024;
+const pool_limit_bytes: u64 = 192 << 20;
+var pool_ids: [pool_capacity]GpuBufferId = undefined;
+var pool_sizes: [pool_capacity]u32 = undefined;
+var pool_len: usize = 0;
+var pool_bytes: u64 = 0;
+
 pub fn createBuffer(size_bytes: u32) GpuBufferId {
+    var i = pool_len;
+    while (i > 0) {
+        i -= 1;
+        if (pool_sizes[i] != size_bytes) continue;
+        const id = pool_ids[i];
+        pool_len -= 1;
+        pool_ids[i] = pool_ids[pool_len];
+        pool_sizes[i] = pool_sizes[pool_len];
+        pool_bytes -= size_bytes;
+        return id;
+    }
     return gpu_create_buffer(size_bytes);
+}
+
+/// Pool `id` (a buffer of `size_bytes`) for reuse, or release it.
+pub fn recycleBuffer(id: GpuBufferId, size_bytes: u32) void {
+    if (size_bytes == 0 or pool_len == pool_capacity or pool_bytes + size_bytes > pool_limit_bytes) return gpu_free_buffer(id);
+    pool_ids[pool_len] = id;
+    pool_sizes[pool_len] = size_bytes;
+    pool_len += 1;
+    pool_bytes += size_bytes;
 }
 
 pub fn freeBuffer(id: GpuBufferId) void {
     gpu_free_buffer(id);
+}
+
+/// Release every pooled buffer (a model unload).
+pub fn trimPool() void {
+    for (pool_ids[0..pool_len]) |id| gpu_free_buffer(id);
+    pool_len = 0;
+    pool_bytes = 0;
+}
+
+/// Submit queued commands now (a frame boundary) instead of at the next
+/// readback or when the queue fills.
+pub fn flush() void {
+    gpu_flush();
 }
 
 pub fn upload(id: GpuBufferId, data: []const u8) void {
@@ -331,42 +376,6 @@ pub fn erf(input: GpuBufferId, out: GpuBufferId, len: u32) void {
 
 pub fn gelu(input: GpuBufferId, out: GpuBufferId, len: u32) void {
     gpu_gelu(input, out, len);
-}
-
-pub fn softmax(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void {
-    gpu_softmax(input, out, rows, dim);
-}
-
-pub fn logSoftmax(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void {
-    gpu_log_softmax(input, out, rows, dim);
-}
-
-pub fn reduceSumLastDim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void {
-    gpu_reduce_sum_last_dim(input, out, rows, dim);
-}
-
-pub fn reduceMaxLastDim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void {
-    gpu_reduce_max_last_dim(input, out, rows, dim);
-}
-
-pub fn reduceMeanLastDim(input: GpuBufferId, out: GpuBufferId, rows: u32, dim: u32) void {
-    gpu_reduce_mean_last_dim(input, out, rows, dim);
-}
-
-pub fn reduceSum(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: []const u32, out_shape: []const u32, reduced: []const u32, in_strides: []const u32, out_strides: []const u32, kept_axes: []const u32, reduced_axes: []const u32) void {
-    gpu_reduce_sum(input, out, out_len, reduce_count, in_rank, out_rank, input_shape.ptr, out_shape.ptr, reduced.ptr, in_strides.ptr, out_strides.ptr, kept_axes.ptr, reduced_axes.ptr);
-}
-
-pub fn reduceMax(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: []const u32, out_shape: []const u32, reduced: []const u32, in_strides: []const u32, out_strides: []const u32, kept_axes: []const u32, reduced_axes: []const u32) void {
-    gpu_reduce_max(input, out, out_len, reduce_count, in_rank, out_rank, input_shape.ptr, out_shape.ptr, reduced.ptr, in_strides.ptr, out_strides.ptr, kept_axes.ptr, reduced_axes.ptr);
-}
-
-pub fn reduceMean(input: GpuBufferId, out: GpuBufferId, out_len: u32, reduce_count: u32, in_rank: u32, out_rank: u32, input_shape: []const u32, out_shape: []const u32, reduced: []const u32, in_strides: []const u32, out_strides: []const u32, kept_axes: []const u32, reduced_axes: []const u32) void {
-    gpu_reduce_mean(input, out, out_len, reduce_count, in_rank, out_rank, input_shape.ptr, out_shape.ptr, reduced.ptr, in_strides.ptr, out_strides.ptr, kept_axes.ptr, reduced_axes.ptr);
-}
-
-pub fn broadcastInDim(input: GpuBufferId, out: GpuBufferId, out_len: u32, out_rank: u32, in_rank: u32, target_shape: []const u32, input_shape: []const u32, axes: []const u32, out_strides: []const u32, in_strides: []const u32) void {
-    gpu_broadcast_in_dim(input, out, out_len, out_rank, in_rank, target_shape.ptr, input_shape.ptr, axes.ptr, out_strides.ptr, in_strides.ptr);
 }
 
 pub fn attention(

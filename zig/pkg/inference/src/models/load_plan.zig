@@ -862,6 +862,19 @@ pub fn estimateBaseModelLoadAdmission(
         };
     }
     const weights = try estimateModelArtifactBytes(man);
+    if (man.native_arch_hint == .nemotron3_diarization) {
+        switch (backend_runtime.backend) {
+            .native, .metal, .cuda => {},
+            .pjrt, .wasm => return error.UnsupportedBackend,
+        }
+        // Metal can retain mapped F32 weights alongside device allocations.
+        var plan = try nativeModelLoadAdmission(weights, backend_runtime.backend, .{});
+        if (backend_runtime.backend == .metal) {
+            plan.resident.host_weight_bytes = weights;
+            plan.peak.host_weight_bytes = try std.math.add(usize, plan.peak.host_weight_bytes, weights);
+        }
+        return plan;
+    }
     if (man.native_arch_hint == .parakeet) {
         const backend = switch (backend_runtime.backend) {
             .native => @import("../native_parakeet.zig").Backend.native,

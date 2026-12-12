@@ -99,6 +99,13 @@ pub const SpeakerAnalysis = struct {
     /// Only a selected speaker boundary affects parent identities.
     recipe_id: ?[]const u8 = null,
 };
+/// Stamp a turn's speakers on chunk coordinates: `speaker` when exactly
+/// one person spoke, `speakers` whenever anyone did.
+fn setTurnSpeakers(coordinates: *planning.Coordinates, set: u8) void {
+    coordinates.speaker = if (@popCount(set) == 1) .{ .index = @ctz(set) } else null;
+    coordinates.speakers = if (set == 0) null else .{ .bits = set };
+}
+
 pub const Request = struct {
     speaker_analysis: ?SpeakerAnalysis = null,
     audio_plan_store: ?@import("media_audio_plan.zig").Store.Context = null,
@@ -183,6 +190,8 @@ pub const Runner = struct {
     audio_provider: ?@import("media_chunking_audio.zig").Provider = null,
     audio_failure: ?anyerror = null,
     video_audio: ?*VideoAudio = null,
+    /// Runner ordinal of the video cursor's window 0.
+    video_ordinal_base: u64 = 0,
     pub fn init(a: std.mem.Allocator, request: Request, executor: Executor, control: Control, sink: Sink) !Runner {
         try control.check();
         if (request.outputs) |config| {
@@ -197,7 +206,6 @@ pub const Runner = struct {
         try request.policy.validate();
         try request.limits.validate();
         if (request.max_chunks > request.limits.max_chunks or request.max_working_bytes == 0) return error.InvalidChunkPolicy;
-        if (request.policy.audio_speaker_turns and !request.audio_boundary) return error.InvalidChunkPolicy;
         const bytes = switch (request.input) {
             .text => |text| text,
             .binary => |b| b.data,
@@ -208,6 +216,10 @@ pub const Runner = struct {
             .binary => |b| b.mime_type,
             .source => return error.UnresolvedChunkSource,
         };
+        // A video model can place its windows at turns of the soundtrack.
+        if (request.policy.audio_speaker_turns and !request.audio_boundary and
+            !(std.ascii.startsWithIgnoreCase(mime, "video/") and request.needs_audio and request.speaker_analysis != null and request.speaker_analysis.?.ensure_video != null))
+            return error.InvalidChunkPolicy;
         if (request.policy.audio_speaker_turns and (request.speaker_analysis == null or request.speaker_analysis.?.boundary == null)) return error.InvalidChunkPolicy;
         var planning_model = executor.model;
         const speaker_identity = if (request.speaker_analysis) |analysis| if (analysis.recipe_id) |recipe| try std.fmt.allocPrint(a, "{s}:speaker-turns:{s}", .{ executor.model.planning_identity, recipe }) else null else null;
@@ -316,17 +328,10 @@ pub const Runner = struct {
             output_payload.video.audio_failure = self.audio_failure;
             output_payload.video.speaker_failure = self.video_speaker_failure;
             if (self.audio_provider) |provider| {
-                if (provider.sample_rate == 0) return error.UnsupportedAudioFormat;
-                const start: u128 = @intCast(descriptor.coordinates.start_ns orelse return error.InvalidChunkCoordinates);
-                const end: u128 = @intCast(descriptor.coordinates.end_ns orelse return error.InvalidChunkCoordinates);
-                const first = std.math.cast(usize, @divFloor(start * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)) orelse return error.InvalidChunkCoordinates;
-                const last = std.math.cast(usize, @divFloor(end * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)) orelse return error.InvalidChunkCoordinates;
-                const known_samples = if (provider.final_samples) |final| final(provider.context) else provider.samples;
-                const extent = AudioExtent{
-                    .samples = @min(last, known_samples orelse provider.samples) -| first,
-                    .sample_rate = provider.sample_rate,
-                    .start_ns = std.math.cast(i64, @divFloor(@as(u128, first) * std.time.ns_per_s, provider.sample_rate)) orelse return error.InvalidChunkCoordinates,
-                };
+                const range = try soundtrackRange(provider, descriptor.coordinates.start_ns orelse return error.InvalidChunkCoordinates, descriptor.coordinates.end_ns orelse return error.InvalidChunkCoordinates);
+                const first = range.first;
+                const known_samples = range.known_samples;
+                const extent = range.extent;
                 // Streams can advertise a ceiling until EOF is known. Only
                 // synthesize skipped windows from an exact sample extent.
                 if (known_samples != null and extent.samples != 0 and !try self.audioReplayNeeded(ordinal, extent)) {
@@ -747,7 +752,7 @@ pub const Runner = struct {
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
                 speaker_cut = turn.end_ns < descriptor.coordinates.end_ns.?;
                 descriptor.coordinates.end_ns = turn.end_ns;
-                descriptor.coordinates.speaker_index = turn.speaker_index;
+                setTurnSpeakers(&descriptor.coordinates, turn.speakers);
                 cursor.offset_ns = turn.end_ns;
             }
             const first: usize = @intCast(@min(provider.samples, @divFloor(@as(u128, @intCast(descriptor.coordinates.start_ns.?)) * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)));
@@ -856,7 +861,7 @@ pub const Runner = struct {
                 if (last < actual_samples) descriptor.coordinates.end_ns = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
                 const analysis = self.request.speaker_analysis.?;
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
-                descriptor.coordinates.speaker_index = if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.speaker_index else null;
+                setTurnSpeakers(&descriptor.coordinates, if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.speakers else 0);
             }
             if (last < actual_samples) {
                 const stop: i64 = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
@@ -1444,6 +1449,80 @@ pub const Runner = struct {
         }
         return false;
     }
+    const SoundtrackRange = struct { first: usize, known_samples: ?usize, extent: AudioExtent };
+
+    /// Soundtrack samples of the video interval `[start_ns, end_ns)`.
+    fn soundtrackRange(provider: @import("media_chunking_audio.zig").Provider, start_ns: i64, end_ns: i64) !SoundtrackRange {
+        if (provider.sample_rate == 0) return error.UnsupportedAudioFormat;
+        const start: u128 = std.math.cast(u128, start_ns) orelse return error.InvalidChunkCoordinates;
+        const end: u128 = std.math.cast(u128, end_ns) orelse return error.InvalidChunkCoordinates;
+        const first = std.math.cast(usize, @divFloor(start * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)) orelse return error.InvalidChunkCoordinates;
+        const last = std.math.cast(usize, @divFloor(end * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)) orelse return error.InvalidChunkCoordinates;
+        const known_samples = if (provider.final_samples) |final| final(provider.context) else provider.samples;
+        return .{ .first = first, .known_samples = known_samples, .extent = .{
+            .samples = @min(last, known_samples orelse provider.samples) -| first,
+            .sample_rate = provider.sample_rate,
+            .start_ns = std.math.cast(i64, @divFloor(@as(u128, first) * std.time.ns_per_s, provider.sample_rate)) orelse return error.InvalidChunkCoordinates,
+        } };
+    }
+
+    /// A video model places its windows at speaker turns of the soundtrack.
+    fn videoTurns(self: *const Runner) bool {
+        return self.request.policy.audio_speaker_turns and !self.request.audio_boundary;
+    }
+
+    /// The cursor's next video window. With speaker turns, the window closes
+    /// at the first turn after the minimum window (one picture step), else
+    /// at the model's frame limit; turns inside the minimum window are
+    /// carried into it. A window that carries a turn or is cut at the limit
+    /// names no single `speaker`. When the soundtrack cannot be analyzed,
+    /// windows keep their fixed placement.
+    fn nextVideoWindow(self: *Runner, cursor: *planning.Temporal) !?planning.Descriptor {
+        var shape = (try cursor.next()) orelse return null;
+        if (!self.videoTurns()) return shape;
+        const start = shape.coordinates.start_ns.?;
+        const limit = shape.coordinates.end_ns.?;
+        try self.prepareVideoAudio();
+        const provider = self.audio_provider orelse return shape;
+        if (self.video_speaker_failure != null) return shape;
+        const analysis = self.request.speaker_analysis.?;
+        const range = try soundtrackRange(provider, start, limit);
+        if (range.extent.samples == 0) return shape;
+        var result: VideoSpeakerResult = .{};
+        defer if (result.pcm) |*lease| lease.deinit(self.allocator);
+        const owner = self.video_audio.?;
+        const optional_provider = if (!owner.optional_audio and owner.speaker_reader != null) owner.speaker_reader.?.provider() else null;
+        try analysis.ensure_video.?(analysis.context, .{ .ordinal = self.video_ordinal_base + shape.ordinal, .start = start, .end = limit, .extent = range.extent, .first = range.first }, optional_provider, &result);
+        if (result.failures[self.boundary_target_index] != null) return shape;
+        const minimum = @max(self.request.policy.step_ns, 1);
+        var stop = start;
+        var heard: u8 = 0;
+        var carried = false;
+        while (true) {
+            const turn = try analysis.boundary.?(analysis.context, stop, limit);
+            heard |= turn.speakers;
+            if (turn.end_ns <= stop) {
+                stop = limit;
+                break;
+            }
+            stop = turn.end_ns;
+            if (stop >= limit or stop - start >= minimum) break;
+            carried = true;
+        }
+        const cut_at_limit = stop >= limit and limit < cursor.end_ns;
+        if (stop < limit) {
+            const step = self.request.policy.step_ns;
+            const count: usize = @intCast(@divFloor(stop - start - 1, step) + 1);
+            shape.coordinates.end_ns = stop;
+            shape.coordinates.picture_count = @intCast(count);
+            shape.input_tokens = try std.math.mul(usize, count, cursor.picture_tokens);
+            cursor.offset_ns = stop;
+        }
+        setTurnSpeakers(&shape.coordinates, heard);
+        if (carried or cut_at_limit) shape.coordinates.speaker = null;
+        return shape;
+    }
+
     fn videoCursor(self: *const Runner, duration: i128) !planning.Temporal {
         const end = std.math.cast(i64, duration) orelse return error.TimestampOverflow;
         return .{ .kind = .video, .end_ns = end, .policy = self.request.policy, .model = self.executor.model, .picture_tokens = 142 };
@@ -1709,6 +1788,9 @@ pub const Runner = struct {
             return terminal.failure();
         };
         if (!self.request.validate_next_video_page or !self.stopped or self.request.max_chunks == 0 or self.summary.emitted < self.request.max_chunks) return;
+        // Turn-placed windows depend on speaker analysis; the next page
+        // places them again.
+        if (self.videoTurns()) return;
 
         // The batch scheduler may already have advanced its private cursor.
         // Seek from acknowledged coverage and validate without decoding.
@@ -1751,17 +1833,26 @@ pub const Runner = struct {
     fn emitVideoWindows(self: *Runner, source: VideoSource, cursor: *planning.Temporal) !void {
         const end = cursor.end_ns;
         try self.control.check();
-        try cursor.seekVideo(self.summary.start_ordinal -| self.ordinal);
+        self.video_ordinal_base = self.ordinal;
+        const turns = self.videoTurns();
+        if (turns) {
+            // Turn-placed windows are found again from the start of the
+            // source; analysis checkpoints make that cheap.
+            const target = self.summary.start_ordinal -| self.ordinal;
+            while (cursor.ordinal < target) _ = (try self.nextVideoWindow(cursor)) orelse break;
+        } else try cursor.seekVideo(self.summary.start_ordinal -| self.ordinal);
         self.ordinal += cursor.ordinal;
         const selective = if (self.request.outputs) |config| masked: {
             const boundary = try config.boundary();
             break :masked !boundary.execute or boundary.skip_windows.len != 0;
         } else false;
-        if (self.request.execute and !selective and self.executor.embed_video_batch != null) return self.videoBatches(source, cursor);
+        // Turn placement needs the soundtrack analyzed up to each window
+        // before it is planned, so windows are not prepared ahead.
+        if (self.request.execute and !selective and !turns and self.executor.embed_video_batch != null) return self.videoBatches(source, cursor);
         var slots = [_]VideoSlot{ .{}, .{} };
         defer for (&slots) |*slot| slot.deinit();
         var active: usize = 0;
-        slots[0].shape = (try cursor.next()) orelse return;
+        slots[0].shape = (try self.nextVideoWindow(cursor)) orelse return;
         while (true) {
             if (self.request.max_chunks != 0 and self.summary.emitted >= self.request.max_chunks) {
                 self.stopped = true;
@@ -1772,7 +1863,7 @@ pub const Runner = struct {
             if (!current.initialized) try self.prepareVideoSlot(source, current, true);
             current.payload.video.ahead = current.ahead;
             if (self.executor.prepare_video_outputs != null) try self.cacheVideoPreflight(current);
-            const next_shape = if (self.request.max_chunks != 0 and self.summary.emitted + 1 >= self.request.max_chunks) null else try cursor.next();
+            const next_shape = if (turns or (self.request.max_chunks != 0 and self.summary.emitted + 1 >= self.request.max_chunks)) null else try cursor.next();
             const next = &slots[active ^ 1];
             if (next_shape) |shape| next.shape = shape;
             var schedule = VideoSchedule{ .runner = self, .source = source, .next = if (next_shape != null) next else null, .cache_preflight = self.executor.prepare_video_outputs != null, .primary_ahead = !selective };
@@ -1785,6 +1876,15 @@ pub const Runner = struct {
             current.measured = null;
             if (!try self.emitReady(current.shape, current.payload, self.request.input.binary.mime_type, null, measured)) break;
             current.deinit();
+            if (turns) {
+                if (self.request.max_chunks != 0 and self.summary.emitted >= self.request.max_chunks) {
+                    if (cursor.offset_ns < end) self.stopped = true;
+                    break;
+                }
+                next.shape = (try self.nextVideoWindow(cursor)) orelse break;
+                active ^= 1;
+                continue;
+            }
             if (next_shape == null) {
                 if (self.request.max_chunks != 0 and self.summary.emitted >= self.request.max_chunks and cursor.offset_ns < end) self.stopped = true;
                 break;
@@ -3688,7 +3788,7 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         fn boundary(raw: *anyopaque, start: i64, end: i64) !chunker.diarization.Span {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const stop = self.timeline.turnEnd(start, end);
-            return .{ .start_ns = start, .end_ns = stop, .speaker_index = self.timeline.label(start, stop) };
+            return .{ .start_ns = start, .end_ns = stop, .speakers = self.timeline.heard(start, stop).mask() };
         }
         fn accept(raw: *anyopaque, item: Item) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3701,8 +3801,8 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         var cache = @import("media_index_cache.zig").Cache{};
         defer cache.deinit();
         defer fixture.timeline.deinit(a);
-        try fixture.timeline.append(a, .{ .start_ns = 0, .end_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .speaker_index = 0 });
-        try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .end_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .speaker_index = 1 });
+        try fixture.timeline.append(a, .{ .start_ns = 0, .end_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .speakers = 0b01 });
+        try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .end_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .speakers = 0b10 });
         try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .end_ns = 5000 * std.time.ns_per_ms });
         const samples = try a.alloc(f32, rate * 5);
         defer a.free(samples);
@@ -3718,13 +3818,15 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         var runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
         const full = try runner.run();
         try std.testing.expect(full.complete);
-        try std.testing.expectEqual(@as(usize, 4), fixture.count);
+        // The trailing pause is not a turn: it stays with the last speaker.
+        try std.testing.expectEqual(@as(usize, 3), fixture.count);
         try std.testing.expectEqual(@as(u64, rate * 3 / 2), fixture.coordinates[0].end_sample.?);
         const hard_end = @as(u64, rate * 3 / 2 + rate * 2);
         try std.testing.expect(fixture.coordinates[1].end_sample.? <= hard_end and fixture.coordinates[1].end_sample.? >= hard_end - 1);
-        try std.testing.expectEqual(@as(?u32, 0), fixture.coordinates[0].speaker_index);
-        try std.testing.expectEqual(@as(?u32, 1), fixture.coordinates[2].speaker_index);
-        try std.testing.expectEqual(@as(?u32, null), fixture.coordinates[3].speaker_index);
+        try std.testing.expectEqual(@as(?u8, 0), if (fixture.coordinates[0].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(?u8, 1), if (fixture.coordinates[1].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(?u8, 1), if (fixture.coordinates[2].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(u8, 0b10), fixture.coordinates[2].speakers.?.bits);
         for (fixture.coordinates[0..fixture.count], 0..) |coordinates, i| {
             try std.testing.expect(coordinates.end_ns.? - coordinates.start_ns.? <= 2 * std.time.ns_per_s);
             if (i != 0) try std.testing.expectEqual(fixture.coordinates[i - 1].end_sample, coordinates.start_sample);
@@ -3741,10 +3843,9 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         fixture.count = 0;
         runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
         try std.testing.expect((try runner.run()).complete);
-        try std.testing.expectEqual(@as(usize, 2), fixture.analysis_count);
+        try std.testing.expectEqual(@as(usize, 1), fixture.analysis_count);
         try std.testing.expectEqual(expected[2].start_ns.?, fixture.first_analysis);
         try std.testing.expectEqualDeep(expected[2], fixture.coordinates[0]);
-        try std.testing.expectEqualDeep(expected[3], fixture.coordinates[1]);
         request.speaker_analysis.?.recipe_id = "speaker-recipe2";
         try std.testing.expectError(error.StaleChunkContinuation, Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
         request.continuation = null;
@@ -4205,4 +4306,80 @@ test "model aware media builds WebM audio independently and budgets optional spe
         if (!partial) try std.testing.expect(owner.speaker_reader.?.source.?.optional_range);
     }
     try std.testing.expect(source.reads > 0);
+}
+
+test "model aware media video model windows close at soundtrack speaker turns" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        timeline: chunker.diarization.Timeline = .{},
+        coordinates: [16]planning.Coordinates = undefined,
+        count: usize = 0,
+        analyzed_through: i64 = 0,
+        fn prepare(_: *anyopaque, _: std.mem.Allocator, _: @import("media_chunking_audio.zig").Provider, _: usize, _: [32]u8, _: []const u8, _: bool) !void {}
+        fn ensureVideo(raw: *anyopaque, window: VideoSpeakerWindow, _: ?@import("media_chunking_audio.zig").Provider, _: *VideoSpeakerResult) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.analyzed_through = @max(self.analyzed_through, window.end);
+        }
+        fn boundary(raw: *anyopaque, start: i64, end: i64) !chunker.diarization.Span {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Turns are only known where the soundtrack was analyzed.
+            try std.testing.expect(end <= self.analyzed_through);
+            const stop = self.timeline.turnEnd(start, end);
+            return .{ .start_ns = start, .end_ns = stop, .speakers = self.timeline.heard(start, stop).mask() };
+        }
+        fn accept(raw: *anyopaque, item: Item) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.coordinates[self.count] = item.descriptor.coordinates;
+            self.count += 1;
+        }
+    };
+    const bytes = @embedFile("../testdata/video/codecs/hevc-aac.mp4");
+    // Four seconds of video, at most 32 pictures per window.
+    const step = 200 * std.time.ns_per_ms;
+    var fake = Qualification{};
+    var executor = fake.executor();
+    executor.model.max_frames = 32;
+    executor.model.context_tokens = 1_000_000;
+    // Fixed placement first, for the source's playback end.
+    var fixed = Fixture{};
+    var plain = try Runner.init(a, .{ .input = .{ .binary = .{ .mime_type = "video/mp4", .data = bytes } }, .execute = false, .policy = .{ .window_ns = 60 * std.time.ns_per_s, .step_ns = step } }, executor, .{}, .{ .context = &fixed, .accept = Fixture.accept });
+    try std.testing.expect((try plain.run()).complete);
+    try std.testing.expectEqual(@as(usize, 1), fixed.count);
+    const end = fixed.coordinates[0].end_ns.?;
+    try std.testing.expect(end > 4 * step);
+
+    var fixture = Fixture{};
+    defer fixture.timeline.deinit(a);
+    // Speaker 0, a turn too close to the start to cut (carried), then
+    // speaker 1 from the middle on.
+    const middle = @divFloor(end, 2);
+    try fixture.timeline.append(a, .{ .start_ns = 0, .end_ns = 100 * std.time.ns_per_ms, .speakers = 0b100 });
+    try fixture.timeline.append(a, .{ .start_ns = 100 * std.time.ns_per_ms, .end_ns = middle, .speakers = 0b01 });
+    try fixture.timeline.append(a, .{ .start_ns = middle, .end_ns = end, .speakers = 0b10 });
+    const request = Request{
+        .input = .{ .binary = .{ .mime_type = "video/mp4", .data = bytes } },
+        .execute = false,
+        .needs_audio = true,
+        .policy = .{ .window_ns = 60 * std.time.ns_per_s, .step_ns = step, .audio_speaker_turns = true },
+        .speaker_analysis = .{ .context = &fixture, .prepare = Fixture.prepare, .prepare_video = Fixture.prepare, .ensure_video = Fixture.ensureVideo, .boundary = Fixture.boundary, .recipe_id = "speaker-recipe1" },
+    };
+    var runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
+    try std.testing.expect((try runner.run()).complete);
+    try std.testing.expectEqual(@as(usize, 2), fixture.count);
+    const first = fixture.coordinates[0];
+    try std.testing.expectEqual(@as(i64, 0), first.start_ns.?);
+    try std.testing.expectEqual(middle, first.end_ns.?);
+    // The carried turn leaves the first window with no single speaker.
+    try std.testing.expect(first.speaker == null);
+    try std.testing.expectEqual(@as(u8, 0b101), first.speakers.?.bits);
+    try std.testing.expectEqual(@as(u32, @intCast(@divFloor(middle - 1, step) + 1)), first.picture_count.?);
+    const second = fixture.coordinates[1];
+    try std.testing.expectEqual(middle, second.start_ns.?);
+    try std.testing.expectEqual(end, second.end_ns.?);
+    try std.testing.expectEqual(@as(?u8, 1), if (second.speaker) |id| id.index else null);
+
+    // Video-model turns need the soundtrack and a video speaker analysis.
+    var no_audio = request;
+    no_audio.needs_audio = false;
+    try std.testing.expectError(error.InvalidChunkPolicy, Runner.init(a, no_audio, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
 }

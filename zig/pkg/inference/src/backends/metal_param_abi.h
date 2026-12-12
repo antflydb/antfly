@@ -272,7 +272,7 @@
 
 #define ANTFLY_METAL_ABI_FIELDS_conv1d_f32(F) \
     F(u32, batch) F(u32, in_channels) F(u32, out_channels) F(u32, time_steps) F(u32, kernel_size) F(u32, stride) \
-    F(u32, padding) F(u32, out_time) F(u32, has_bias) F(u32, reserved0) F(u32, reserved1) F(u32, reserved2)
+    F(u32, padding) F(u32, out_time) F(u32, has_bias) F(u32, dilation) F(u32, groups) F(u32, reserved2)
 
 #define ANTFLY_METAL_ABI_FIELDS_conv1d_im2col(F) \
     F(u32, batch) F(u32, in_channels) F(u32, time_steps) F(u32, kernel_size) F(u32, stride) F(u32, padding) \
@@ -281,6 +281,6 @@
 #define ANTFLY_METAL_ABI_FIELDS_conv2d_f32(F) \
     F(u32, batch) F(u32, in_channels) F(u32, out_channels) F(u32, height) F(u32, width) F(u32, kernel_h) \
     F(u32, kernel_w) F(u32, stride_h) F(u32, stride_w) F(u32, padding_h) F(u32, padding_w) F(u32, groups) \
-    F(u32, out_h) F(u32, out_w) F(u32, has_bias) F(u32, reserved0)
+    F(u32, out_h) F(u32, out_w) F(u32, has_bias) F(u32, dilation_h) F(u32, dilation_w)
 
 // quant-kernel-codegen:end scalar Metal ABI

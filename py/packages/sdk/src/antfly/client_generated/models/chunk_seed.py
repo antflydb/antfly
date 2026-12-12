@@ -35,7 +35,8 @@ class ChunkSeed:
             field_start_time_ms (float | Unset):
             field_end_time_ms (float | Unset):
             field_parent_unit_id (str | Unset): The extraction unit this chunk belongs to, e.g. `page:000003`.
-            field_speaker (int | str | Unset): Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
+            field_speaker (str | Unset): The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+            field_speakers (list[str] | Unset): Every diarized speaker heard in the chunk, ordered by speaking time.
     """
 
     field_content: str
@@ -45,7 +46,8 @@ class ChunkSeed:
     field_start_time_ms: float | Unset = UNSET
     field_end_time_ms: float | Unset = UNSET
     field_parent_unit_id: str | Unset = UNSET
-    field_speaker: int | str | Unset = UNSET
+    field_speaker: str | Unset = UNSET
+    field_speakers: list[str] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,11 +65,11 @@ class ChunkSeed:
 
         field_parent_unit_id = self.field_parent_unit_id
 
-        field_speaker: int | str | Unset
-        if isinstance(self.field_speaker, Unset):
-            field_speaker = UNSET
-        else:
-            field_speaker = self.field_speaker
+        field_speaker = self.field_speaker
+
+        field_speakers: list[str] | Unset = UNSET
+        if not isinstance(self.field_speakers, Unset):
+            field_speakers = self.field_speakers
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -90,6 +92,8 @@ class ChunkSeed:
             field_dict["_parent_unit_id"] = field_parent_unit_id
         if field_speaker is not UNSET:
             field_dict["_speaker"] = field_speaker
+        if field_speakers is not UNSET:
+            field_dict["_speakers"] = field_speakers
 
         return field_dict
 
@@ -110,12 +114,9 @@ class ChunkSeed:
 
         field_parent_unit_id = d.pop("_parent_unit_id", UNSET)
 
-        def _parse_field_speaker(data: object) -> int | str | Unset:
-            if isinstance(data, Unset):
-                return data
-            return cast(int | str | Unset, data)
+        field_speaker = d.pop("_speaker", UNSET)
 
-        field_speaker = _parse_field_speaker(d.pop("_speaker", UNSET))
+        field_speakers = cast(list[str], d.pop("_speakers", UNSET))
 
         chunk_seed = cls(
             field_content=field_content,
@@ -126,6 +127,7 @@ class ChunkSeed:
             field_end_time_ms=field_end_time_ms,
             field_parent_unit_id=field_parent_unit_id,
             field_speaker=field_speaker,
+            field_speakers=field_speakers,
         )
 
         chunk_seed.additional_properties = d

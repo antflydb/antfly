@@ -29,8 +29,11 @@ const audio = @import("../pipelines/audio.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const WeightPool = @import("weight_pool.zig").WeightPool;
+const nemo_names = @import("../models/parakeet_nemo_names.zig");
+const HfTokenizer = @import("inference_hf_tokenizer").HfTokenizer;
+const parakeet_dictionary = @import("../architectures/parakeet_dictionary.zig");
 
-pub const abi_version: u32 = 1;
+pub const abi_version: u32 = 2;
 pub const max_models = 4;
 
 pub const Model = struct {
@@ -40,6 +43,10 @@ pub const Model = struct {
     compute: wasm_compute.WasmCompute,
     config: parakeet.Config,
     vocab: parakeet.Vocab,
+    /// Turns dictionary entries into token ids; null when the tokenizer file cannot encode.
+    tokenizer: ?*HfTokenizer,
+    positions: parakeet_arch.PositionCache,
+    convolutions: parakeet_arch.ConvolutionCache,
     tensors: usize = 0,
     weight_bytes: usize = 0,
     finalized: bool = false,
@@ -53,6 +60,8 @@ pub const Stats = struct {
     encoder_frames: f64 = 0,
     tokens: f64 = 0,
     audio_seconds: f64 = 0,
+    /// Dictionary entries the request's TDT decoder could use.
+    dictionary_entries_used: f64 = 0,
 };
 
 const Slot = struct { handle: u32 = 0, model: ?*Model = null };
@@ -77,9 +86,25 @@ pub fn create(allocator: std.mem.Allocator, config_json: []const u8, processor_j
     const config = try parakeet.parseConfig(allocator, config_json, if (processor_json.len == 0) null else processor_json);
     var vocab = try parakeet.Vocab.parse(allocator, tokenizer_json);
     errdefer vocab.deinit();
+    const tokenizer = HfTokenizer.loadFromBytes(allocator, tokenizer_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    errdefer if (tokenizer) |loaded| loaded.deinitSelf();
     const model = try allocator.create(Model);
-    model.* = .{ .backing = allocator, .pool = .{ .backing = allocator }, .compute = undefined, .config = config, .vocab = vocab };
+    model.* = .{
+        .backing = allocator,
+        .pool = .{ .backing = allocator },
+        .compute = undefined,
+        .config = config,
+        .vocab = vocab,
+        .tokenizer = tokenizer,
+        .positions = .{ .allocator = allocator, .max_bytes = 24 << 20, .warm_frames = 64 },
+        .convolutions = .{ .owner_allocator = allocator },
+    };
     model.compute = wasm_compute.WasmCompute.init(model.pool.allocator());
+    model.compute.cpu_weight_panels = true;
+    model.compute.resident_dense_gpu = model.compute.use_gpu;
     const handle = next_handle;
     next_handle +%= 1;
     slot.* = .{ .handle = handle, .model = model };
@@ -94,13 +119,24 @@ pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_
     const model = try get(handle);
     if (model.finalized) return error.ModelFinalized;
     if (std.mem.endsWith(u8, name, "num_batches_tracked")) return;
+    // NVIDIA's GGUF exports keep NeMo module names (and tensors the
+    // architecture recomputes); read them under their transformers names.
+    if (nemo_names.unused(name)) return;
+    var renamed: [256]u8 = undefined;
+    const model_name = nemo_names.toModel(&renamed, name) orelse name;
     const kind = switch (tensor_types.TensorType.fromRaw(tensor_type)) {
         .known => |known| known,
         else => return error.UnsupportedTensorType,
     };
     var dims = shape;
     if (dims.len == 3 and dims[2] == 1) dims = dims[0..2];
-    try model.compute.registerShapedWeight(name, dims, bytes, kind);
+    try model.compute.registerShapedWeight(model_name, dims, bytes, kind);
+    // The CPU TDT revisits these matrices for each token or duration.
+    if (model.compute.use_gpu and model.config.head == .tdt and dims.len == 2 and
+        (std.mem.startsWith(u8, model_name, "decoder.lstm.weight_") or
+            std.mem.eql(u8, model_name, "decoder.decoder_projector.weight") or
+            std.mem.eql(u8, model_name, "joint.head.weight")))
+        try model.compute.expandCpuWeight(model_name);
     model.tensors += 1;
     model.weight_bytes += bytes.len;
 }
@@ -121,38 +157,63 @@ pub fn unload(handle: u32) void {
     const slot = findSlot(handle) catch return;
     const model = slot.model.?;
     var cb = model.compute.computeBackend();
+    model.convolutions.deinit(&cb, model.backing);
+    model.positions.deinit(&cb);
     cb.deinit();
     model.vocab.deinit();
+    if (model.tokenizer) |tokenizer| tokenizer.deinitSelf();
     model.pool.deinit();
     const allocator = model.backing;
     allocator.destroy(model);
     slot.* = .{};
 }
 
+/// Compile one request's dictionary, a JSON array of strings. Empty input
+/// or an empty array means no dictionary. Only the TDT head uses one.
+fn compileDictionary(allocator: std.mem.Allocator, model: *const Model, serialized: []const u8) !parakeet_dictionary.Dictionary {
+    if (serialized.len == 0) return .{ .sequences = &.{}, .entries_used = 0 };
+    const parsed = try std.json.parseFromSlice([]const []const u8, allocator, serialized, .{});
+    defer parsed.deinit();
+    if (parsed.value.len == 0) return .{ .sequences = &.{}, .entries_used = 0 };
+    if (model.config.head != .tdt) return error.DictionaryRequiresTdt;
+    const tokenizer = model.tokenizer orelse return error.UnsupportedTokenizer;
+    return parakeet_dictionary.compile(allocator, tokenizer.tokenizer(), @intCast(model.config.blank_token_id), parsed.value);
+}
+
 /// Audio longer than this is transcribed in equal chunks, bounding encoder
 /// activation memory within the wasm32 address space.
 pub const max_chunk_seconds: u32 = 20;
 
-/// Transcribe mono PCM. Writes UTF-8 text to `out` and returns its length.
-pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, out: []u8) !u32 {
-    const text = try transcribeAlloc(allocator, handle, pcm, sample_rate);
+/// Transcribe mono PCM. `dictionary` is a JSON array of names to prefer for
+/// this request only, or empty. Writes UTF-8 text to `out` and returns its length.
+pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, dictionary: []const u8, out: []u8) !u32 {
+    const text = try transcribeAlloc(allocator, handle, pcm, sample_rate, dictionary);
     defer allocator.free(text);
     if (out.len < text.len) return error.OutputBufferTooSmall;
     @memcpy(out[0..text.len], text);
     return @intCast(text.len);
 }
 
-/// The caller owns the returned transcript.
-pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32) ![]u8 {
+/// The caller owns the returned transcript. `dictionary` applies to this
+/// request only; it is compiled once and shared by every chunk.
+pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, dictionary: []const u8) ![]u8 {
     const model = try get(handle);
     if (!model.finalized) return error.ModelNotFinalized;
     const config = model.config;
+    const bias = try compileDictionary(allocator, model, dictionary);
+    defer allocator.free(bias.sequences);
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, config.sampling_rate);
     defer allocator.free(samples);
     var cb = model.compute.computeBackend();
+    var decoder = if (model.compute.use_gpu and config.head == .tdt) model.compute.cpuView() else null;
+    const host_decoder = if (decoder) |*cpu| cpu.computeBackend() else null;
+    defer if (host_decoder) |host| host.deinit();
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(allocator);
-    var stats = Stats{ .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)) };
+    var stats = Stats{
+        .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)),
+        .dictionary_entries_used = @floatFromInt(bias.entries_used),
+    };
     const chunk_len = features_mod.chunkLength(config, samples.len, max_chunk_seconds);
     var start: usize = 0;
     while (start < samples.len) : (start += chunk_len) {
@@ -160,7 +221,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
         if (piece.len < features_mod.minChunkSamples(config)) continue;
         var features = try features_mod.compute(allocator, config, piece);
         defer features.deinit(allocator);
-        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames, null, null, false, null);
+        var transcript = try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, .{ .dictionary_sequences = bias.sequences });
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);
@@ -182,7 +243,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
 pub fn lastStats(handle: u32, out: []f64) !u32 {
     const model = try get(handle);
     const s = model.last;
-    const values = [_]f64{ s.encoder_frames, s.tokens, s.audio_seconds };
+    const values = [_]f64{ s.encoder_frames, s.tokens, s.audio_seconds, s.dictionary_entries_used };
     if (out.len < values.len) return error.OutputBufferTooSmall;
     @memcpy(out[0..values.len], &values);
     return values.len;

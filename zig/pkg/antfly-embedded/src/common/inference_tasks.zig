@@ -443,7 +443,7 @@ pub const Executor = struct {
             var options = request.audio_options orelse @import("inference_api").AudioReadOptions{};
             options.language = options.language orelse defaults.language;
             options.timestamps = options.timestamps orelse defaults.timestamps;
-            options.diarization = options.diarization orelse defaults.diarization;
+            options.diarization = options.diarization orelse transcribing.readDiarization(defaults.diarization);
             if ((asr.provider == .vertex or asr.provider == .apple) and options.language == null) options.language = "en-US";
             request.audio_options = options;
             try transcribing.validateReadOptions(asr, options);
@@ -1124,7 +1124,7 @@ test "provider registry gateway hosted ASR delegates document sources and defaul
     defer asr.deinit();
     try asr.registerConfig("speech", .{ .provider = .openai, .model = "whisper-1", .base_url = server.baseUrl(), .api_key = "fixture", .language_code = "fr", .timestamps = true });
     const executor = Executor{ .view = .{ .providers = &providers, .transcribers = &asr }, .http = &http, .context = .{ .io = io, .deadline_ns = null }, .inference_api_url = server.baseUrl() };
-    try std.testing.expectError(error.UnsupportedAudioReadCapability, executor.read(a, "transcribers/speech", .{ .audio = "ZmFrZQ==", .audio_options = .{ .diarization = true } }));
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, executor.read(a, "transcribers/speech", .{ .audio = "ZmFrZQ==", .audio_options = .{ .diarization = .{} } }));
     var failure: ?anyerror = null;
     var group = std.Io.Group.init;
     defer group.cancel(io);
@@ -1210,7 +1210,7 @@ test "provider registry gateway reading plans preserve namespaces defaults and d
         if (std.mem.startsWith(u8, case.id, "transcribers/")) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
     }
     const invalid = try std.json.parseFromSliceLeaky(Json, a,
-        \\{"audio":"AAAA","audio_options":{"diarization":true}}
+        \\{"audio":"AAAA","audio_options":{"diarization":{}}}
     , .{});
     try std.testing.expectError(error.UnsupportedAudioReadCapability, planReading(a, view, try view.resolve(.read, "transcribers/hosted", &.{}), invalid));
 }

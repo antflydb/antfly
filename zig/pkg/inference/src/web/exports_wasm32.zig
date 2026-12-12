@@ -25,4 +25,5 @@ comptime {
     _ = exports_generation;
     _ = @import("exports_extraction.zig");
     _ = @import("exports_parakeet.zig");
+    _ = @import("exports_diarization.zig");
 }

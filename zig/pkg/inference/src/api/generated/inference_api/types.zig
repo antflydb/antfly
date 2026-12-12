@@ -109,6 +109,8 @@ pub const AudioReadMetadata = struct {
     language_source: ?[]const u8 = null,
     segments: OpenApiOptionalNullable([]const AudioReadSegment) = .absent,
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
+    /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+    speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -117,6 +119,7 @@ pub const AudioReadMetadata = struct {
         .{ "language_source", "language_source", true },
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
+        .{ "speakers_saturated", "speakers_saturated", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -168,6 +171,17 @@ pub const AudioReadMetadata = struct {
                 try jw.write(value);
             },
         }
+        switch (self.speakers_saturated) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_saturated");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
         try jw.endObject();
     }
 };
@@ -186,8 +200,10 @@ pub const AudioReadSegment = struct {
     text_start: i64,
     /// Exclusive end UTF-8 byte offset in the containing read result text.
     text_end: i64,
-    /// Speaker label when diarization was requested and established.
+    /// Dominant speaker of the segment when diarization was requested and established.
     speaker: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
+    speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -220,6 +236,17 @@ pub const AudioReadSegment = struct {
             },
             .value => |value| {
                 try jw.objectField("speaker");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers");
                 try jw.write(value);
             },
         }
@@ -1267,6 +1294,8 @@ pub const DictateRequest = struct {
     style: ?DictationStyle = null,
     /// Preferred spellings for names and terms the recognizer tends to miss.
     dictionary: ?[]const []const u8 = null,
+    /// Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency diarizer profile and sends labels only on finished segments, never revising them; a speaker change closes the open segment. A single response uses the offline profile.
+    diarization: ?antfly_chunking_api_openapi.DiarizationConfig = null,
     /// Where the text will be inserted, for example "email to a customer". Steers tone and formatting.
     context: ?[]const u8 = null,
     /// Extra cleanup instructions appended to the built-in rules.
@@ -1290,6 +1319,7 @@ pub const DictateRequest = struct {
         .{ "cleanup_model", "cleanup_model", true },
         .{ "style", "style", true },
         .{ "dictionary", "dictionary", true },
+        .{ "diarization", "diarization", false },
         .{ "context", "context", true },
         .{ "instructions", "instructions", true },
         .{ "transcript_prompt", "transcript_prompt", true },
@@ -1336,6 +1366,13 @@ pub const DictateRequest = struct {
         if (self.dictionary) |value| {
             try jw.objectField("dictionary");
             try jw.write(value);
+        }
+        if (self.diarization) |value| {
+            try jw.objectField("diarization");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("diarization");
+            try jw.write(@as(?u8, null));
         }
         if (self.context) |value| {
             try jw.objectField("context");
@@ -1513,8 +1550,10 @@ pub const DictationSegment = struct {
     end_ms: i64,
     /// Word spans estimated inside the phrase by distributing its duration over word lengths.
     words: []const DictationWord,
-    /// Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+    /// Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the phrase; more than one for overlapping speech. Absent without diarization.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -1523,6 +1562,7 @@ pub const DictationSegment = struct {
         .{ "end_ms", "end_ms", false },
         .{ "words", "words", false },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1545,6 +1585,10 @@ pub const DictationSegment = struct {
         try jw.write(self.words);
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5516,6 +5560,10 @@ pub const TranscriptionEvent = struct {
     language: ?[]const u8 = null,
     /// Word spans on the session timeline. Empty for partial events.
     words: ?[]const DictationWord = null,
+    /// Dominant speaker of a final event when the session diarizes. Absent on partial events.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard during a final event; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -5528,6 +5576,8 @@ pub const TranscriptionEvent = struct {
         .{ "end_ms", "end_ms", false },
         .{ "language", "language", true },
         .{ "words", "words", true },
+        .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5560,6 +5610,14 @@ pub const TranscriptionEvent = struct {
         }
         if (self.words) |value| {
             try jw.objectField("words");
+            try jw.write(value);
+        }
+        if (self.speaker) |value| {
+            try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5658,6 +5716,8 @@ pub const TranscriptionSessionRequest = struct {
     partial_interval_ms: ?i64 = null,
     /// Continuous speech that forces a segment boundary. Default 25000.
     max_segment_ms: ?i64 = null,
+    /// Label final events with their speaker using the 1.04 s low-latency diarizer profile. Partial events carry no speaker; final events carry it once the diarizer has heard past the segment end, and labels are never revised. A speaker change closes the open segment like silence does.
+    diarization: ?antfly_chunking_api_openapi.DiarizationConfig = null,
     /// Emit partial hypotheses for the open segment.
     emit_partials: ?bool = null,
     /// Preferred spellings for names and terms; joined into the recognizer's preceding-context prompt.
@@ -5675,6 +5735,7 @@ pub const TranscriptionSessionRequest = struct {
         .{ "audio_context", "audio_context", true },
         .{ "partial_interval_ms", "partial_interval_ms", true },
         .{ "max_segment_ms", "max_segment_ms", true },
+        .{ "diarization", "diarization", false },
         .{ "emit_partials", "emit_partials", true },
         .{ "dictionary", "dictionary", true },
         .{ "transcript_prompt", "transcript_prompt", true },
@@ -5712,6 +5773,13 @@ pub const TranscriptionSessionRequest = struct {
         if (self.max_segment_ms) |value| {
             try jw.objectField("max_segment_ms");
             try jw.write(value);
+        }
+        if (self.diarization) |value| {
+            try jw.objectField("diarization");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("diarization");
+            try jw.write(@as(?u8, null));
         }
         if (self.emit_partials) |value| {
             try jw.objectField("emit_partials");

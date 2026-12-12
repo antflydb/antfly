@@ -17355,7 +17355,11 @@ pub const IndexManager = struct {
         return try enrichmentToPublic(alloc, cfg.*);
     }
 
-    pub fn listEnrichmentsPublic(self: *const IndexManager, alloc: Allocator) ![]types.EnrichmentConfig {
+    /// Enrichments change under `catalog_mutex` while maintenance workers
+    /// read them, so the copy is taken under the shared lock.
+    pub fn listEnrichmentsPublic(self: *IndexManager, alloc: Allocator) ![]types.EnrichmentConfig {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
         const out = try alloc.alloc(types.EnrichmentConfig, self.enrichments.items.len);
         var initialized: usize = 0;
         errdefer {

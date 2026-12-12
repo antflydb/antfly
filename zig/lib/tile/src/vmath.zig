@@ -83,6 +83,27 @@ pub fn geluF64(x: f64) f64 {
     return 0.5 * x * (1 + erfF64(x * std.math.sqrt1_2));
 }
 
+/// The same helpers in WGSL: `antfly_tile_erf`, `antfly_tile_gelu` and
+/// `antfly_tile_silu`.
+pub fn wgslHelpers() []const u8 {
+    return std.fmt.comptimePrint(
+        \\fn antfly_tile_erf(x: f32) -> f32 {{
+        \\    let ax = abs(x);
+        \\    let t = 1.0 / (1.0 + {[p]e} * ax);
+        \\    let poly = (((({[a4]e} * t + {[a3]e}) * t + {[a2]e}) * t + {[a1]e}) * t + {[a0]e}) * t;
+        \\    let y = 1.0 - poly * exp(-ax * ax);
+        \\    return select(y, -y, x < 0.0);
+        \\}}
+        \\fn antfly_tile_gelu(x: f32) -> f32 {{
+        \\    return 0.5 * x * (1.0 + antfly_tile_erf(x * 0.70710678118654752));
+        \\}}
+        \\fn antfly_tile_silu(x: f32) -> f32 {{
+        \\    return x / (1.0 + exp(-x));
+        \\}}
+        \\
+    , .{ .p = erf_p, .a0 = erf_a[0], .a1 = erf_a[1], .a2 = erf_a[2], .a3 = erf_a[3], .a4 = erf_a[4] });
+}
+
 /// C helpers for the GPU lowerings (`func` is the function qualifier,
 /// `exp_fn` and `abs_fn` the dialect's exp and fabs).
 pub fn cHelpers(comptime func: []const u8, comptime exp_fn: []const u8, comptime abs_fn: []const u8) []const u8 {

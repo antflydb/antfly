@@ -99,6 +99,8 @@ pub struct Run {
     pub authoritative: bool,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,

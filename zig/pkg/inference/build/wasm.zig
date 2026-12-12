@@ -78,6 +78,8 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
         wasm_lib.zig_lib_dir.?.addStepDependencies(&wasm_lib.step);
     }
     wasm_lib.root_module.addOptions("build_options", runtime_build.addBuildOptions(b, wasmBackend(ctx.backend)));
+    // -Dstrip=true drops debug information from the browser artifact.
+    wasm_lib.root_module.strip = ctx.strip;
     wasm_lib.entry = .disabled;
     wasm_lib.rdynamic = true;
     if (!is_wasm64) wasm_lib.max_memory = 2 * 1024 * 1024 * 1024;
@@ -172,6 +174,20 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
     wasm_lib.root_module.addImport("antfly_tile", wasm_tile_mod);
     wasm_lib.root_module.addImport("inference_linalg", wasm_linalg_mod);
     wasm_lib.root_module.addImport("antfly_image", wasm_image_mod);
+    // Speaker timelines (`inference_chunker.diarization`) for browser
+    // diarization. Only that namespace is referenced; the chunker's
+    // tokenizer-data dependency stays out of the browser artifact.
+    const wasm_chunker_mod = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/chunker/src/mod.zig" })),
+        .target = wasm_target,
+        .optimize = .safe,
+        .single_threaded = true,
+    });
+    wasm_chunker_mod.addImport("antfly_hash", wasm_hash_mod);
+    wasm_chunker_mod.addImport("antfly_image", wasm_image_mod);
+    wasm_chunker_mod.addImport("inference_audio", wasm_audio_mod);
+    wasm_chunker_mod.addImport("inference_hf_tokenizer", wasm_hf_tokenizer_mod);
+    wasm_lib.root_module.addImport("inference_chunker", wasm_chunker_mod);
     @import("antfly_video").support.attach(b, wasm_lib.root_module, b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/video" })), .{
         .media = wasm_audio_mod.import_table.get("antfly_media").?,
         .image = wasm_image_mod,
