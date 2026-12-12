@@ -2508,6 +2508,14 @@ descendant returned a highlight to a reader with unfiltered source
 access before and after restart. A reader with the same table grants and
 a source row filter could read the selected source row, but queries for
 the descendant hit or count were denied.
+The same stripped package verified a generated asset consumed by a chunk
+producer and then by a dense embedding index. Before and after restart,
+the unrestricted source reader received hits from explicit vectors and
+text-to-vector queries. A bounded count-only request returned the same
+total as its corresponding ranked query without returning the hits.
+Readers with an output-table grant could read the owner's public fields.
+The three index requests were denied when those readers lacked source
+access or had a source row filter that excluded the input.
 [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 A service-only owner read can capture the rows consumed to produce the

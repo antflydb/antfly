@@ -1196,6 +1196,134 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_artifact_vector_search_requires_source_access(
+    stateful_auth_api: AuthApi, echo_generator, openai_embedder
+):
+    api = stateful_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("vector_inputs", "vector_outputs"):
+        api.create_table(table, {"num_shards": 1})
+    api.batch_write(
+        "vector_inputs",
+        {"inserts": {"source": {"org": "private", "title": "Protected vector input"}}},
+    )
+    artifacts = "/tables/vector_outputs/artifacts"
+    api.put(
+        f"{artifacts}/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "vector_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.put(
+        f"{artifacts}/chunks/enrichment",
+        {
+            "kind": "chunk",
+            "field": "statement",
+            "source_artifact_name": "brief",
+            "chunk_size": 128,
+            "chunk_overlap": 16,
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed-bert-tokenizer",
+                "store_chunks": False,
+                "text": {"target_tokens": 64, "overlap_tokens": 8},
+            },
+        },
+    )
+    api.put(
+        f"{artifacts}/dense/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "expected_dims": 3,
+            "producer": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": openai_embedder,
+            },
+        },
+    )
+    api.post(
+        "/tables/vector_outputs/indexes/semantic",
+        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+    )
+    for reader in ("vector_reader", "vector_filtered"):
+        _create_user(
+            api, reader, [("vector_inputs", "read"), ("vector_outputs", "read")]
+        )
+    _create_user(api, "vector_output_only", [("vector_outputs", "read")])
+    api.put(
+        "/auth/v1/users/vector_filtered/row-filters/vector_inputs",
+        {"term": {"org": "public"}},
+    )
+    api.batch_write(
+        "vector_outputs",
+        {
+            "inserts": {"generated": {"body": "public owner", "source": "source"}},
+            "sync_level": "enrichments",
+        },
+    )
+    query_path = "/tables/vector_outputs/query"
+    search = {
+        "embeddings": {"semantic": [1.0, 0.0, 0.0]},
+        "indexes": ["semantic"],
+        "limit": 5,
+    }
+    semantic = {
+        "semantic_search": "protected vector input",
+        "indexes": ["semantic"],
+        "limit": 5,
+    }
+    count = {**search, "count": True}
+
+    def vector_ready(query):
+        response = api.request_raw("POST", query_path, json=query)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        hits = response.json()["responses"][0]["hits"]
+        if any(
+            (hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"])
+            == "generated"
+            for hit in hits["hits"]
+        ):
+            return hits
+        return None
+
+    for restarted in (False, True):
+        if restarted:
+            api._server.restart()
+        _as(api, "vector_reader", "vector_reader")
+        vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
+        assert vector_hits, (
+            api.get("/tables/vector_outputs/indexes/semantic"),
+            api.get("/tables/vector_outputs/documents/generated?fields=_artifacts"),
+            api.post(query_path, search),
+        )
+        assert "Protected vector input" in (
+            _statement(api, "vector_outputs", "generated", "brief") or ""
+        )
+        assert vector_ready(semantic), api.post(query_path, semantic)
+        counted = api.post(query_path, count)
+        count_hits = counted["responses"][0]["hits"]
+        assert count_hits["total"] == vector_hits["total"], counted
+        assert count_hits["hits"] == [], counted
+        for reader in ("vector_filtered", "vector_output_only"):
+            _as(api, reader, reader)
+            public = api.get("/tables/vector_outputs/documents/generated?fields=body")
+            assert public["body"] == "public owner", public
+            for query in (search, semantic, count):
+                response = api.request_raw("POST", query_path, json=query)
+                assert response.status_code == 403, (query, response.text)
+
+
 def test_context_sources_honor_auth_and_row_policies(
     stateful_auth_api: AuthApi, echo_generator
 ):
