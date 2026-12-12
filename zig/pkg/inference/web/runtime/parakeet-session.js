@@ -249,13 +249,21 @@ export async function loadParakeet({ abi, config, processor, tokenizer, weights,
 }
 
 // The module has no host clock; time calls on the JavaScript side.
-const STAT_NAMES = ['encoderFrames', 'tokens', 'audioSeconds'];
+const STAT_NAMES = ['encoderFrames', 'tokens', 'audioSeconds', 'dictionaryEntriesUsed'];
 
-/** Transcribe mono Float32 PCM. Returns `{ text, stats }`. */
-export function transcribeParakeet(abi, model, pcm, sampleRate) {
+/** Transcribe mono Float32 PCM. `dictionary` is an optional array of names to
+ * prefer in this request only (TDT checkpoints). Returns `{ text, stats }`;
+ * `stats.dictionaryEntriesUsed` counts the entries the decoder could use. */
+export function transcribeParakeet(abi, model, pcm, sampleRate, dictionary) {
   if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0xffffffff) {
     throw new RangeError('Invalid PCM sample rate');
   }
+  if (dictionary !== undefined && (!Array.isArray(dictionary) || dictionary.some(entry => typeof entry !== 'string'))) {
+    throw new TypeError('dictionary must be an array of strings');
+  }
+  // A zero length means no dictionary; the pointer stays a valid allocation.
+  const dictionaryBytes = dictionary?.length ? textEncoder.encode(JSON.stringify(dictionary)) : new Uint8Array(0);
+  const dictionaryCapacity = Math.max(1, dictionaryBytes.length);
   const pcmBytes = Math.max(4, pcm.length * 4);
   const Ptr = abi.memoryModel === 'wasm64' ? BigUint64Array : Uint32Array;
   const ptrBytes = Ptr.BYTES_PER_ELEMENT;
@@ -265,7 +273,7 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     if (!ptr) throw abi.error(`WASM alloc failed for ${size} bytes`);
     return ptr;
   };
-  let pcmPtr, resultPtr, textPtr, statsPtr;
+  let pcmPtr, resultPtr, textPtr, statsPtr, dictionaryPtr;
   let written = 0;
   const start = performance.now();
   try {
@@ -273,7 +281,12 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     resultPtr = alloc(ptrBytes);
     statsPtr = alloc(statsBytes);
     abi.writeArray(Float32Array, pcmPtr, pcm);
-    written = abi.offset(abi.invoke('parakeet_transcribe_alloc', [model.handle, pcmPtr, abi.size(pcm.length), sampleRate, resultPtr]));
+    dictionaryPtr = alloc(dictionaryCapacity);
+    abi.writeArray(Uint8Array, dictionaryPtr, dictionaryBytes);
+    written = abi.offset(abi.invoke('parakeet_transcribe_alloc', [
+      model.handle, pcmPtr, abi.size(pcm.length), sampleRate,
+      dictionaryPtr, abi.size(dictionaryBytes.length), resultPtr,
+    ]));
     [textPtr] = abi.readCopy(Ptr, resultPtr, 1);
     const text = textDecoder.decode(abi.readCopy(Uint8Array, textPtr, written));
     abi.invoke('parakeet_last_stats', [model.handle, statsPtr, abi.size(STAT_NAMES.length)]);
@@ -286,23 +299,7 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     abi.free(textPtr, written);
     abi.free(resultPtr, ptrBytes);
     abi.free(pcmPtr, pcmBytes);
-  }
-}
-
-/** Names to prefer in the transcriptions that follow (TDT checkpoints). Replaces
- * any earlier list; an empty list clears it. Returns how many entries are in use. */
-export function setParakeetDictionary(abi, model, entries) {
-  if (!Array.isArray(entries) || entries.some(entry => typeof entry !== 'string')) {
-    throw new TypeError('dictionary must be an array of strings');
-  }
-  const bytes = textEncoder.encode(JSON.stringify(entries));
-  const ptr = abi.alloc(bytes.length);
-  if (!ptr) throw abi.error(`WASM alloc failed for ${bytes.length} bytes`);
-  try {
-    abi.writeArray(Uint8Array, ptr, bytes);
-    return abi.invoke('parakeet_set_dictionary', [model.handle, ptr, abi.size(bytes.length)]);
-  } finally {
-    abi.free(ptr, bytes.length);
+    abi.free(dictionaryPtr, dictionaryCapacity);
   }
 }
 
@@ -324,16 +321,18 @@ export class ParakeetSession {
     this.abi = abi;
   }
 
+  /** Loading again replaces the current model; it is released first so both
+   * never share wasm32 memory. Concurrent loads are rejected. */
   async load(files, precision, progress) {
     if (this.loading) throw new Error('Parakeet bundle load in progress');
-    if (this.bundle) throw new Error('Unload the current Parakeet model first');
     this.loading = true;
     try {
       const abi = this.abi;
       if (abi.exports.parakeet_abi_version?.() !== PARAKEET_ABI_VERSION ||
-          !['parakeet_create', 'parakeet_register_tensor', 'parakeet_finalize', 'parakeet_set_dictionary',
+          !['parakeet_create', 'parakeet_register_tensor', 'parakeet_finalize',
             'parakeet_transcribe_alloc', 'parakeet_last_stats', 'parakeet_unload'].every(name => typeof abi.exports[name] === 'function'))
         throw Object.assign(new Error('Parakeet WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
+      this.#release();
       const info = await inspectBundle(files, precision);
       if (info.architecture !== 'parakeet') throw new Error('Expected a Parakeet bundle');
       await verifyBundlePins(abi, info, progress);
@@ -360,6 +359,10 @@ export class ParakeetSession {
 
   unload() {
     if (this.loading) throw new Error('Parakeet bundle load in progress');
+    this.#release();
+  }
+
+  #release() {
     if (!this.bundle) return;
     const { model } = this.bundle;
     this.bundle = undefined;
@@ -387,15 +390,11 @@ export class ParakeetSession {
         pcm[frame] = sum / channels;
       }
     }
-    let used = 0;
-    try {
-      if (dictionary?.length) used = setParakeetDictionary(abi, model, dictionary);
-      const { text, stats } = transcribeParakeet(abi, model, pcm, sampleRate);
-      return { value: { text, dictionary_entries_used: used }, stats, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength };
-    } finally {
-      // The low-level ABI stores a model-wide dictionary; public requests must
-      // never inherit it, including when transcription returns an error.
-      if (used && !abi.invalidated) setParakeetDictionary(abi, model, []);
-    }
+    const { text, stats } = transcribeParakeet(abi, model, pcm, sampleRate, dictionary);
+    const { dictionaryEntriesUsed, ...timing } = stats;
+    return {
+      value: { text, dictionary_entries_used: dictionaryEntriesUsed },
+      stats: timing, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength,
+    };
   }
 }

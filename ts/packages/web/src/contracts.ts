@@ -475,7 +475,8 @@ export type TranscribeRequest = {
   audio: Blob | ArrayBuffer | Uint8Array;
   max_tokens?: number;
   prompt?: string;
-  /** Names and terms for Parakeet TDT, up to 1,024 entries of at most 128 UTF-8 bytes each. */
+  /** Names and terms for Parakeet TDT, for this request only. Up to 1,024
+   * entries of at most 128 UTF-8 bytes each; single-token entries are skipped. */
   dictionary?: readonly string[];
 };
 /** Parakeet TDT accepts audio and a dictionary, not Whisper decoder controls. */
@@ -485,7 +486,7 @@ export type ParakeetTranscribeRequest = Omit<TranscribeRequest, "max_tokens" | "
 };
 export type TranscribeResponse = {
   text: string;
-  /** Number of entries in use after filtering; present for Parakeet. */
+  /** Entries the decoder could use after filtering; present for Parakeet. */
   dictionary_entries_used?: number;
 };
 export type ModelInspection = {

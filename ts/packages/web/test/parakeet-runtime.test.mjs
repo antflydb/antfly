@@ -119,24 +119,25 @@ test("Parakeet rejects missing assets, invalid preprocessors, precision receipts
 });
 
 // The real JS loader and ABI facade run over a deterministic miniature host.
-// Its transcript reflects the currently installed dictionary, exposing leakage
-// between requests without depending on large checkpoint files or inference time.
+// Its transcript reflects the dictionary passed with each call, so a request
+// that sent none shows ordinary text, without checkpoint files or inference time.
 function host() {
   const memory = new WebAssembly.Memory({ initial: 4 });
-  const state = { dictionary: [], pcm: null, fail: false, empty: false, unloaded: 0 };
+  const state = { dictionary: [], dictionaryBytes: 0, pcm: null, fail: false, empty: false, created: 0, unloaded: 0 };
   let next = 1024;
   const alloc = size => { if (!size) return 0; const p = next; next += Math.ceil(size / 8) * 8; return p; };
   const exports = {
     memory, wasm_alloc: alloc, wasm_dealloc() {},
     inference_error_ptr: () => 0, inference_error_len: () => 0, inference_error_kind: () => 0,
-    parakeet_abi_version: () => 2, parakeet_create: () => 1,
+    parakeet_abi_version: () => 2, parakeet_create: () => ++state.created,
     parakeet_register_tensor: () => 1, parakeet_finalize: () => 1,
     parakeet_unload: () => { state.unloaded++; },
-    parakeet_set_dictionary: (_model, ptr, size) => {
-      state.dictionary = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, ptr, size))).filter(entry => entry.trim());
-      return state.dictionary.length;
-    },
-    parakeet_transcribe_alloc: (_model, ptr, size, rate, result) => {
+    parakeet_transcribe_alloc: (_model, ptr, size, rate, dictionaryPtr, dictionarySize, result) => {
+      assert.notEqual(dictionaryPtr, 0, "the dictionary pointer must be a valid allocation");
+      state.dictionaryBytes = dictionarySize;
+      state.dictionary = dictionarySize
+        ? JSON.parse(decoder.decode(new Uint8Array(memory.buffer, dictionaryPtr, dictionarySize))).filter(entry => entry.trim())
+        : [];
       state.pcm = { samples: Array.from(new Float32Array(memory.buffer, ptr, size)), sampleRate: rate };
       if (state.fail) throw new Error("DecodeFailed");
       const text = encoder.encode(state.empty ? "" : state.dictionary[0] ?? "ordinary speech");
@@ -145,22 +146,25 @@ function host() {
       new DataView(memory.buffer).setUint32(result, out, true);
       return text.length;
     },
-    parakeet_last_stats: (_model, ptr) => { new Float64Array(memory.buffer, ptr, 3).set([1, 1, 0.01]); return 3; },
+    parakeet_last_stats: (_model, ptr) => { new Float64Array(memory.buffer, ptr, 4).set([1, 1, 0.01, state.dictionary.length]); return 4; },
   };
   return { abi: createWasmAbi(exports), state, exports };
 }
 const pcm = { samples: Float32Array.of(0.25, -0.25), sampleRate: 16000, channels: 1 };
 
-test("Parakeet responses keep dictionaries request-scoped after success and decode failure", async () => {
+test("Parakeet sends each dictionary with its own request, including after a decode failure", async () => {
   const { abi, state } = host(), session = new ParakeetSession(abi);
   await session.load(files(), "q4_0");
-  assert.deepEqual(session.transcribe(pcm, undefined, undefined, ["Antfly", ""]).value, { text: "Antfly", dictionary_entries_used: 1 });
-  assert.deepEqual(state.dictionary, []);
+  const result = session.transcribe(pcm, undefined, undefined, ["Antfly", ""]);
+  assert.deepEqual(result.value, { text: "Antfly", dictionary_entries_used: 1 });
+  assert.equal(result.stats.dictionaryEntriesUsed, undefined);
   assert.deepEqual(session.transcribe(pcm).value, { text: "ordinary speech", dictionary_entries_used: 0 });
+  assert.equal(state.dictionaryBytes, 0);
   state.fail = true;
   assert.throws(() => session.transcribe(pcm, undefined, undefined, ["Antfly"]), /DecodeFailed/);
-  assert.deepEqual(state.dictionary, []);
   state.fail = false;
+  assert.deepEqual(session.transcribe(pcm, undefined, undefined, []).value, { text: "ordinary speech", dictionary_entries_used: 0 });
+  assert.equal(state.dictionaryBytes, 0);
   state.empty = true;
   assert.deepEqual(session.transcribe(pcm).value, { text: "", dictionary_entries_used: 0 });
   session.unload();
@@ -181,6 +185,35 @@ test("Parakeet downmixes interleaved audio and rejects unsupported controls and 
   assert.throws(() => session.transcribe(pcm, undefined, undefined, ["Antfly"]), /requires a TDT model/);
   assert.equal(session.transcribe(pcm, undefined, undefined, []).value.dictionary_entries_used, 0);
   session.unload();
+});
+
+test("Parakeet loading again replaces the model but concurrent loads are rejected", async () => {
+  const { abi, state } = host(), session = new ParakeetSession(abi);
+  await session.load(files());
+  await session.load(files());
+  assert.equal(state.created, 2);
+  assert.equal(state.unloaded, 1);
+  const first = session.load(files());
+  await assert.rejects(session.load(files()), /load in progress/);
+  await first;
+  assert.equal(state.unloaded, 2);
+  assert.equal(session.transcribe(pcm).value.text, "ordinary speech");
+  session.unload();
+  assert.equal(state.unloaded, 3);
+});
+
+test("transcribe after unloading Parakeet rejects or falls back to a loaded Whisper bundle", async () => {
+  const { abi } = host(), runtime = new InferenceWeb();
+  runtime.abi = abi; runtime.wasm = abi.exports; runtime._parakeet = new ParakeetSession(abi);
+  await runtime.loadParakeetBundle(files(), undefined, "q4_0");
+  await runtime.unloadParakeetBundle();
+  const audio = new Blob([Uint8Array.of(1)]);
+  await assert.rejects(runtime.transcribe({ audio }), /Load a Whisper or Parakeet bundle before transcribing/);
+  // Whisper loaded first stays the transcription model once Parakeet unloads.
+  runtime._whisperLoaded = true;
+  await runtime.loadParakeetBundle(files(), undefined, "q4_0");
+  await runtime.unloadParakeetBundle();
+  await assert.rejects(runtime.transcribe({ audio, dictionary: ["Antfly"] }), /dictionary requires a Parakeet TDT model/);
 });
 
 test("Parakeet checks its unchanged ABI before loading", async () => {

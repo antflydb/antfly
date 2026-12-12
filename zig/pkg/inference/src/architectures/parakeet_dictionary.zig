@@ -25,13 +25,15 @@ const max_entries = 1024;
 const max_entry_bytes = 128;
 const max_entry_tokens = 32;
 
-const Dictionary = struct {
+pub const Dictionary = struct {
     sequences: []const i32,
     entries_used: usize,
 };
 
 /// Encode entries as `[length, token IDs...]` using the same word boundary as
-/// ordinary text. The caller owns `sequences`.
+/// ordinary text. The caller owns `sequences`. A phrase can only start on the
+/// decoder's own choice, so single-token entries could never change a
+/// transcript; they are skipped and not counted as used.
 pub fn compile(allocator: std.mem.Allocator, tokenizer: anytype, blank: i32, entries: []const []const u8) !Dictionary {
     var sequences: std.ArrayList(i32) = .empty;
     errdefer sequences.deinit(allocator);
@@ -45,7 +47,7 @@ pub fn compile(allocator: std.mem.Allocator, tokenizer: anytype, blank: i32, ent
         @memcpy(text[1..][0..entry.len], entry);
         const ids = try tokenizer.encode(allocator, text[0 .. entry.len + 1]);
         defer allocator.free(ids);
-        if (ids.len == 0 or ids.len > max_entry_tokens) continue;
+        if (ids.len < 2 or ids.len > max_entry_tokens) continue;
         for (ids) |id| {
             if (id < 0 or id >= blank) break;
         } else {
@@ -166,16 +168,17 @@ test "Parakeet dictionary can complete an active phrase against blank but not st
     try std.testing.expect(try state.advance(a, seq, continuation, logits[blank] - logits[continuation], false));
 }
 
-test "Parakeet dictionary packs word-boundary phrases without blank tokens" {
+test "Parakeet dictionary packs multi-token word-boundary phrases without blank tokens" {
     const a = std.testing.allocator;
     const FakeTokenizer = struct {
         fn encode(_: @This(), allocator: std.mem.Allocator, text: []const u8) ![]i32 {
             if (std.mem.eql(u8, text, " Antfly")) return allocator.dupe(i32, &.{ 2, 1 });
             if (std.mem.eql(u8, text, " invalid")) return allocator.dupe(i32, &.{ 2, 3 });
+            if (std.mem.eql(u8, text, " ant")) return allocator.dupe(i32, &.{2});
             return error.UnexpectedForm;
         }
     };
-    const result = try compile(a, FakeTokenizer{}, 3, &.{ " Antfly\t", "", "invalid" });
+    const result = try compile(a, FakeTokenizer{}, 3, &.{ " Antfly\t", "", "invalid", "ant" });
     defer a.free(result.sequences);
     try std.testing.expectEqual(@as(usize, 1), result.entries_used);
     try std.testing.expectEqualSlices(i32, &.{ 2, 2, 1 }, result.sequences);

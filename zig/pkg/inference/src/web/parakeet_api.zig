@@ -45,8 +45,6 @@ pub const Model = struct {
     vocab: parakeet.Vocab,
     /// Turns dictionary entries into token ids; null when the tokenizer file cannot encode.
     tokenizer: ?*HfTokenizer,
-    /// Packed dictionary phrases for the transcriptions that follow.
-    dictionary: []const i32 = &.{},
     positions: parakeet_arch.PositionCache,
     convolutions: parakeet_arch.ConvolutionCache,
     tensors: usize = 0,
@@ -62,6 +60,8 @@ pub const Stats = struct {
     encoder_frames: f64 = 0,
     tokens: f64 = 0,
     audio_seconds: f64 = 0,
+    /// Dictionary entries the request's TDT decoder could use.
+    dictionary_entries_used: f64 = 0,
 };
 
 const Slot = struct { handle: u32 = 0, model: ?*Model = null };
@@ -163,45 +163,46 @@ pub fn unload(handle: u32) void {
     cb.deinit();
     model.vocab.deinit();
     if (model.tokenizer) |tokenizer| tokenizer.deinitSelf();
-    model.backing.free(model.dictionary);
     model.pool.deinit();
     const allocator = model.backing;
     allocator.destroy(model);
     slot.* = .{};
 }
 
-/// Give the model the names to prefer (a JSON array of strings), replacing any
-/// earlier ones. Returns how many entries are in use. Only the TDT head uses them.
-pub fn setDictionary(handle: u32, serialized: []const u8) !u32 {
-    const model = try get(handle);
-    const tokenizer = model.tokenizer orelse return error.UnsupportedTokenizer;
-    const allocator = model.backing;
+/// Compile one request's dictionary, a JSON array of strings. Empty input
+/// or an empty array means no dictionary. Only the TDT head uses one.
+fn compileDictionary(allocator: std.mem.Allocator, model: *const Model, serialized: []const u8) !parakeet_dictionary.Dictionary {
+    if (serialized.len == 0) return .{ .sequences = &.{}, .entries_used = 0 };
     const parsed = try std.json.parseFromSlice([]const []const u8, allocator, serialized, .{});
     defer parsed.deinit();
-    const bias = try parakeet_dictionary.compile(allocator, tokenizer.tokenizer(), @intCast(model.config.blank_token_id), parsed.value);
-    allocator.free(model.dictionary);
-    model.dictionary = bias.sequences;
-    return @intCast(bias.entries_used);
+    if (parsed.value.len == 0) return .{ .sequences = &.{}, .entries_used = 0 };
+    if (model.config.head != .tdt) return error.DictionaryRequiresTdt;
+    const tokenizer = model.tokenizer orelse return error.UnsupportedTokenizer;
+    return parakeet_dictionary.compile(allocator, tokenizer.tokenizer(), @intCast(model.config.blank_token_id), parsed.value);
 }
 
 /// Audio longer than this is transcribed in equal chunks, bounding encoder
 /// activation memory within the wasm32 address space.
 pub const max_chunk_seconds: u32 = 20;
 
-/// Transcribe mono PCM. Writes UTF-8 text to `out` and returns its length.
-pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, out: []u8) !u32 {
-    const text = try transcribeAlloc(allocator, handle, pcm, sample_rate);
+/// Transcribe mono PCM. `dictionary` is a JSON array of names to prefer for
+/// this request only, or empty. Writes UTF-8 text to `out` and returns its length.
+pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, dictionary: []const u8, out: []u8) !u32 {
+    const text = try transcribeAlloc(allocator, handle, pcm, sample_rate, dictionary);
     defer allocator.free(text);
     if (out.len < text.len) return error.OutputBufferTooSmall;
     @memcpy(out[0..text.len], text);
     return @intCast(text.len);
 }
 
-/// The caller owns the returned transcript.
-pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32) ![]u8 {
+/// The caller owns the returned transcript. `dictionary` applies to this
+/// request only; it is compiled once and shared by every chunk.
+pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, dictionary: []const u8) ![]u8 {
     const model = try get(handle);
     if (!model.finalized) return error.ModelNotFinalized;
     const config = model.config;
+    const bias = try compileDictionary(allocator, model, dictionary);
+    defer allocator.free(bias.sequences);
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, config.sampling_rate);
     defer allocator.free(samples);
     var cb = model.compute.computeBackend();
@@ -210,7 +211,10 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
     defer if (host_decoder) |host| host.deinit();
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(allocator);
-    var stats = Stats{ .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)) };
+    var stats = Stats{
+        .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)),
+        .dictionary_entries_used = @floatFromInt(bias.entries_used),
+    };
     const chunk_len = features_mod.chunkLength(config, samples.len, max_chunk_seconds);
     var start: usize = 0;
     while (start < samples.len) : (start += chunk_len) {
@@ -218,7 +222,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
         if (piece.len < features_mod.minChunkSamples(config)) continue;
         var features = try features_mod.compute(allocator, config, piece);
         defer features.deinit(allocator);
-        var transcript = try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, .{ .dictionary_sequences = model.dictionary });
+        var transcript = try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, .{ .dictionary_sequences = bias.sequences });
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);
@@ -240,7 +244,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
 pub fn lastStats(handle: u32, out: []f64) !u32 {
     const model = try get(handle);
     const s = model.last;
-    const values = [_]f64{ s.encoder_frames, s.tokens, s.audio_seconds };
+    const values = [_]f64{ s.encoder_frames, s.tokens, s.audio_seconds, s.dictionary_entries_used };
     if (out.len < values.len) return error.OutputBufferTooSmall;
     @memcpy(out[0..values.len], &values);
     return values.len;

@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { instantiateAntflyInferenceWasm } from './test-wasm-runtime.mjs';
-import { loadParakeet, setParakeetDictionary, transcribeParakeet, unloadParakeet } from './runtime/parakeet-session.js';
+import { loadParakeet, transcribeParakeet, unloadParakeet } from './runtime/parakeet-session.js';
 
 const args = process.argv.slice(2);
 let weightsName = 'model.safetensors';
@@ -109,20 +109,17 @@ weights.close();
 const loadMs = performance.now() - loadStart;
 if (!json) console.log(`loaded ${model.tensorCount} tensors (${(model.weightBytes / 1e6).toFixed(0)} MB, ${model.format}) in ${loadMs.toFixed(0)} ms; ${memoryModel} memory ${(wasm.memory.buffer.byteLength / 1e6).toFixed(0)} MB`);
 
-if (dictionaryPath) {
-  const entries = JSON.parse(fs.readFileSync(dictionaryPath, 'utf8'));
-  const used = setParakeetDictionary(abi, model, entries);
-  if (!json) console.log(`dictionary: ${used} of ${entries.length} entries in use`);
-}
+const dictionary = dictionaryPath ? JSON.parse(fs.readFileSync(dictionaryPath, 'utf8')) : undefined;
 
 for (const path of audio) {
   const { pcm, rate } = readWav(path);
-  const { text, stats } = transcribeParakeet(abi, model, pcm, rate);
+  const { text, stats } = transcribeParakeet(abi, model, pcm, rate, dictionary);
   const totalMs = stats.elapsedMs;
   if (json) {
     console.log(JSON.stringify({ audio: path, weights: weightsName, text, audio_seconds: stats.audioSeconds, weight_bytes: model.weightBytes, load_ms: loadMs, memory_bytes: wasm.memory.buffer.byteLength, memory_model: memoryModel, total_ms: totalMs, rtf: totalMs / 1000 / stats.audioSeconds, ...stats }));
   } else {
-    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}: ${text}`);
+    const entries = dictionary ? ` dictionary=${stats.dictionaryEntriesUsed}/${dictionary.length}` : '';
+    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}${entries}: ${text}`);
   }
 }
 unloadParakeet(abi, model);

@@ -524,7 +524,7 @@ Client-side speech-to-text.
 ### Parakeet Transcription
 Client-side speech-to-text with NVIDIA Parakeet (FastConformer encoder with a CTC or TDT head), sharing `src/architectures/parakeet.zig` with the native CLI.
 
-**WASM exports:** `parakeet_abi_version` (2), `parakeet_create` (config, processor and tokenizer JSON), `parakeet_register_tensor` (one tensor: name, outer-first int64 shape, GGML type id, bytes), `parakeet_finalize`, `parakeet_transcribe` (mono f32 PCM at any sample rate into a UTF-8 buffer), `parakeet_last_stats` (encoder frames, tokens, audio seconds) and `parakeet_unload`. Registration accepts F32, F16, BF16, Q8_0, Q4_0 and Q4_K.
+**WASM exports:** `parakeet_abi_version` (2), `parakeet_create` (config, processor and tokenizer JSON), `parakeet_register_tensor` (one tensor: name, outer-first int64 shape, GGML type id, bytes), `parakeet_finalize`, `parakeet_transcribe` (mono f32 PCM at any sample rate, plus an optional JSON dictionary for that request, into a UTF-8 buffer), `parakeet_last_stats` (encoder frames, tokens, audio seconds, dictionary entries used) and `parakeet_unload`. Registration accepts F32, F16, BF16, Q8_0, Q4_0 and Q4_K.
 
 **Weights:** `model.safetensors` (F32) or a `model.<FORMAT>.gguf` variant written by `antfly-inference-dev quantize <dir> --target gguf --format f16|q8_0|q4_0|q4_k`. Variants keep the Hugging Face tensor names, so one loader serves every precision.
 
@@ -549,9 +549,9 @@ Use `backend: "wasm"` to run entirely on CPU; both use the same decoder.
 
 NVIDIA's own GGUF exports (for example `parakeet-tdt-0.6b-v3.q8_0.gguf`, 714 MB) keep NeMo module names; registration maps them to the `transformers` names (`models/parakeet_nemo_names.zig`) and skips the tensors the architecture recomputes, so they load in the browser and natively alike.
 
-**Worker API:** `InferenceWeb.loadParakeetBundle(files)` (config, tokenizer, optional processor config, and `model.safetensors` or a `.gguf`) and `transcribeParakeet({ audio })` run in worker mode on WebGPU or WASM SIMD.
+**Worker API:** `InferenceWeb.loadParakeetBundle(files)` (config, tokenizer, optional processor config, and `model.safetensors` or a `.gguf`) and `transcribeParakeet({ audio, dictionary })` run in worker mode on WebGPU or WASM SIMD. Loading again replaces the current model. `transcribeParakeet` has no length limit and rejects `prompt` and `max_tokens`, like `transcribe`.
 
-**Dictionary:** `parakeet_set_dictionary` (a JSON array of names; `setParakeetDictionary()` in JS) biases the TDT decoder toward those names. A close continuation can beat a blank (no-token) decision but cannot start a phrase. If the phrase does not complete, the decoder restores its original choice. CTC ignores the dictionary.
+**Dictionary:** Pass a JSON array of names with each `parakeet_transcribe` call (`transcribeParakeet(abi, model, pcm, rate, names)` in JS); it applies to that request only. The TDT decoder only switches to a name after the name's first token is the decoder's own choice. A close continuation can then beat a blank (no-token) decision. If the phrase does not complete, the decoder restores its original choice, so single-token entries are skipped and not counted as used. Requests that add up to 12 rejected decoder steps in one 20-second chunk stop biasing for the rest of that chunk. CTC models reject a non-empty dictionary.
 
 **Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--dictionary names.json] [--json] audio.wav...`; in Chromium on WebGPU and WASM SIMD, `PARAKEET_MODEL=<dir> PARAKEET_WEIGHTS=<file> WEBGPU_WASM=<webgpu build> CPU_WASM=<cpu build> PLAYWRIGHT_CHANNEL=chrome node web/test-parakeet-webgpu.mjs`. On an M4 Max the TDT 0.6B v3 Q8_0 export transcribes at about real time on WebGPU and 2.2x real time on WASM SIMD.
 

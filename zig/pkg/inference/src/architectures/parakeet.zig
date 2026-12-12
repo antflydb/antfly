@@ -1434,6 +1434,9 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
             joint_ns += now() -| mark;
         }
         if (id != blank) {
+            // Speculative tokens skip the cap because a rollback discards them.
+            // A confirming token clears `pending` first, so the cap still
+            // counts the whole committed phrase.
             if (dictionary.pending == null) try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
             mark = now();
