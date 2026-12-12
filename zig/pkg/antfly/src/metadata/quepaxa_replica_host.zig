@@ -84,6 +84,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer a.free(projection);
             var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
             if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
+            var projection_owner: [192]u8 = undefined;
+            if (try replica_wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+                store_cfg.directory_keyring = .{
+                    .owner = try replica_wal.directoryOwner(&projection_owner, "quepaxa-metadata", cfg),
+                    .keyring_path = keyring_path,
+                    .create_if_missing = self.genesis.pending,
+                };
+            }
             self.store = try storage.ApplyStore.init(a, store_cfg);
             errdefer self.store.deinit();
             self.http = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true });

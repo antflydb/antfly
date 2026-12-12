@@ -644,6 +644,14 @@ pub const MetadataApplyOpenRequest = extern struct {
     system_store: ?*anyopaque = null,
 };
 
+pub const ManagedMetadataApplyOpenRequest = extern struct {
+    base: MetadataApplyOpenRequest,
+    create_if_missing: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
+    owner: BorrowedBytes = .{},
+    keyring_path: BorrowedBytes = .{},
+};
+
 pub const MetadataApplyBatchRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -2561,6 +2569,10 @@ pub extern fn antfly_storage_context_maintenance_run(
 
 pub extern fn antfly_metadata_apply_store_open(
     request: *const MetadataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_open_managed(
+    request: *const ManagedMetadataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_close(store: ?*anyopaque) callconv(.c) void;

@@ -18692,9 +18692,18 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
     try std.testing.expectEqualSlices(u8, snapshot, installed_snapshot);
 }
 
+const DirectoryKeyMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+
+pub const DirectoryKeyringOptions = struct {
+    owner: []const u8,
+    keyring_path: []const u8,
+    create_if_missing: bool,
+};
+
 pub const RaftApplyStoreConfig = struct {
     /// Borrowed durable system keyspace; must outlive this authority.
     borrowed_store: ?*@import("antfly_local_sources").storage_backend_erased.Store = null,
+    directory_keyring: ?DirectoryKeyringOptions = null,
     root_dir: []const u8,
     map_size: usize = 16 * 1024 * 1024,
     no_sync: bool = false,
@@ -19660,6 +19669,7 @@ pub const RaftApplyStore = struct {
     root_dir: []u8,
     path: []u8,
     backend: ?lsm_backend.BackendHandle,
+    keyring_mount: ?*DirectoryKeyMount = null,
     block_cache: ?*lsm_backend.Cache = null,
     resolver_projection_mutex: std.Io.Mutex = .init,
     resolver_projection_payloads: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -19706,16 +19716,23 @@ pub const RaftApplyStore = struct {
     };
 
     pub fn init(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
+        const keyring_mount = if (cfg.directory_keyring) |keys| mount: {
+            if (cfg.borrowed_store != null or cfg.no_sync) return error.InvalidArgument;
+            break :mount try DirectoryKeyMount.init(alloc, .{ .owner = keys.owner, .keyring_path = keys.keyring_path });
+        } else null;
+        errdefer if (keyring_mount) |mount| mount.deinit();
+        const create = !cfg.read_only and cfg.borrowed_store == null and
+            (cfg.directory_keyring == null or cfg.directory_keyring.?.create_if_missing);
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
 
         const root_dir = try alloc.dupe(u8, cfg.root_dir);
         errdefer alloc.free(root_dir);
-        if (!cfg.read_only and cfg.borrowed_store == null) try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
+        if (create) try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
 
         const path = try std.fmt.allocPrint(alloc, "{s}/metadata-apply-store", .{root_dir});
         errdefer alloc.free(path);
-        if (!cfg.read_only and cfg.borrowed_store == null) try fs_paths.createDirPathPortable(io_impl.io(), path);
+        if (create) try fs_paths.createDirPathPortable(io_impl.io(), path);
 
         const block_cache = if (cfg.block_cache_bytes == 0 or cfg.borrowed_store != null) null else blk: {
             const cache = try alloc.create(lsm_backend.Cache);
@@ -19727,10 +19744,11 @@ pub const RaftApplyStore = struct {
             alloc.destroy(cache);
         };
         var backend: ?lsm_backend.BackendHandle = if (cfg.borrowed_store == null) try lsm_backend.BackendHandle.open(alloc, path, .{
+            .directory_key = if (keyring_mount) |mount| mount.root() else null,
             .backend = .{
                 .durability = if (cfg.no_sync) .none else .full,
                 .read_only = cfg.read_only,
-                .create_if_missing = !cfg.read_only,
+                .create_if_missing = create,
             },
             .flush_threshold = cfg.flush_threshold,
             .cache = block_cache,
@@ -19752,6 +19770,7 @@ pub const RaftApplyStore = struct {
             .read_only = cfg.read_only,
             .path = path,
             .backend = backend,
+            .keyring_mount = keyring_mount,
             .block_cache = block_cache,
             .store = store,
         };
@@ -19780,6 +19799,7 @@ pub const RaftApplyStore = struct {
         self.committed_key_listeners.deinit(self.alloc);
         self.store.close();
         if (self.backend) |*backend| backend.close();
+        if (self.keyring_mount) |mount| mount.deinit();
         if (self.block_cache) |cache| {
             cache.deinit();
             self.alloc.destroy(cache);

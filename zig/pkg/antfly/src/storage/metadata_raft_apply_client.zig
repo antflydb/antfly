@@ -41,6 +41,7 @@ const fk_initial_retirement_wire = @import("../metadata/fk_initial_retirement_wi
 
 pub const RaftApplyStoreConfig = struct {
     borrowed_store: ?*@import("antfly_local_sources").storage_backend_erased.Store = null,
+    directory_keyring: ?physical_metadata.DirectoryKeyringOptions = null,
     root_dir: []const u8,
     map_size: usize = 16 * 1024 * 1024,
     no_sync: bool = false,
@@ -102,13 +103,23 @@ pub const RaftApplyStore = struct {
         _ = cfg.map_size;
         _ = cfg.flush_threshold;
         var handle: ?*anyopaque = null;
-        try statusToError(abi.antfly_metadata_apply_store_open(&.{
+        const request: abi.MetadataApplyOpenRequest = .{
             .no_sync = @intFromBool(cfg.no_sync),
             .read_only = @intFromBool(cfg.read_only),
             .context = cfg.context,
             .root_dir = .fromSlice(cfg.root_dir),
             .system_store = if (cfg.borrowed_store) |store| try @import("kernel_system_store_client.zig").nativeHandle(store) else null,
-        }, &handle));
+        };
+        const status = if (cfg.directory_keyring) |keys|
+            abi.antfly_metadata_apply_store_open_managed(&.{
+                .base = request,
+                .create_if_missing = @intFromBool(keys.create_if_missing),
+                .owner = .fromSlice(keys.owner),
+                .keyring_path = .fromSlice(keys.keyring_path),
+            }, &handle)
+        else
+            abi.antfly_metadata_apply_store_open(&request, &handle);
+        try statusToError(status);
         return .{
             .alloc = alloc,
             .handle = handle orelse return error.StorageKernelFailure,

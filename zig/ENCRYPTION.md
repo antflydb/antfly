@@ -9,9 +9,10 @@ default and the scope of the managed table encryption qualification below.
 The merge preserves the upstream QuePaxa command and capability IDs
 and assigns new IDs to conflicting commands from the encryption draft.
 Replaying a pre-merge encryption draft metadata WAL requires separate
-upgrade evidence. The [QuePaxa journal setting](#quepaxa-consensus-journals)
-protects consensus records. QuePaxa application storage, peer transport,
-and cross-backend recovery require separate encryption qualification.
+upgrade evidence. The [QuePaxa storage settings](#quepaxa-replica-storage)
+protect consensus records and metadata projections. QuePaxa table storage,
+peer transport, and cross-backend recovery require separate encryption
+qualification.
 
 The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
 `-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
@@ -4031,7 +4032,7 @@ Authenticate the identity and position of encrypted records or archive chunks so
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
 
-### QuePaxa consensus journals
+### QuePaxa replica storage
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
 on each metadata and data server before provisioning fresh QuePaxa replica
@@ -4043,9 +4044,19 @@ root. A published replica requires its original envelope. Setting this
 variable on an existing plaintext replica is not an in-place migration.
 
 The setting covers the consensus journal's WAL, sorted runs, and manifests.
-Use encrypted volumes for QuePaxa application state, checkpoint staging, and
-other local files. A retained journal needs its envelope and wrapping key in
-addition to its ciphertext. [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig)
+Set `ANTFLY_QUEPAXA_METADATA_KEYRING` on metadata servers before provisioning
+fresh catalog or agent replicas to encrypt their local projections. This
+protects applied catalog state, checkpoints stored in the projection, WAL,
+sorted runs, and manifests. The projection uses an independent data key and
+envelope. It can use a different wrapping keyring from the consensus journal.
+Both settings reject a published store that is missing its original envelope
+while a keyring is configured. A store with an enrolled envelope also
+requires its configured keyring when reopened.
+
+Use encrypted volumes for QuePaxa table state, checkpoint staging, and other
+local files. A retained journal or projection needs its envelope and wrapping
+key in addition to its ciphertext. Existing plaintext stores require a
+migration before enrollment. [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig)
 
 ### Managed directory primaries
 

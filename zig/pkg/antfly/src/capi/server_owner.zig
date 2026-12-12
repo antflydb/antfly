@@ -1910,6 +1910,29 @@ pub fn metadataApplyStoreOpen(
     request: *const kernel_owner_abi.MetadataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
+    return openMetadataApplyStore(request, null, out_store);
+}
+
+pub fn metadataApplyStoreOpenManaged(
+    request: *const kernel_owner_abi.ManagedMetadataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    out_store.* = null;
+    if (request.base.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.create_if_missing > 1 or request.base.system_store != null or request.base.no_sync != 0 or
+        !borrowedBytesValid(request.owner) or !borrowedBytesValid(request.keyring_path)) return .invalid_argument;
+    return openMetadataApplyStore(&request.base, .{
+        .owner = request.owner.slice(),
+        .keyring_path = request.keyring_path.slice(),
+        .create_if_missing = request.create_if_missing == 1,
+    }, out_store);
+}
+
+fn openMetadataApplyStore(
+    request: *const kernel_owner_abi.MetadataApplyOpenRequest,
+    directory_keyring: ?metadata_raft_apply.DirectoryKeyringOptions,
+    out_store: *?*anyopaque,
+) kernel_owner_abi.Status {
     out_store.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const root_dir = request.root_dir.slice();
@@ -1919,15 +1942,18 @@ pub fn metadataApplyStoreOpen(
     if (context) |value| value.acquire();
     var context_borrowed = context != null;
     defer if (context_borrowed) context.?.release();
-    var store = metadata_raft_apply.RaftApplyStore.init(alloc, .{
+    const handle = alloc.create(MetadataApplyStoreHandle) catch return .out_of_memory;
+    const system_store = asSystemStore(request.system_store);
+    const store = metadata_raft_apply.RaftApplyStore.init(alloc, .{
         .root_dir = root_dir,
         .no_sync = request.no_sync != 0,
         .read_only = request.read_only != 0,
-        .borrowed_store = if (asSystemStore(request.system_store)) |system| system.store else null,
-    }) catch |err| return storageOwnerStatusFromError(err);
-    errdefer store.deinit();
-    const handle = alloc.create(MetadataApplyStoreHandle) catch return .out_of_memory;
-    const system_store = asSystemStore(request.system_store);
+        .borrowed_store = if (system_store) |system| system.store else null,
+        .directory_keyring = directory_keyring,
+    }) catch |err| {
+        alloc.destroy(handle);
+        return storageOwnerStatusFromError(err);
+    };
     if (system_store) |system| _ = system.refs.fetchAdd(1, .monotonic);
     handle.* = .{ .alloc = alloc, .store = store, .context = context, .system_store = system_store };
     context_borrowed = false;

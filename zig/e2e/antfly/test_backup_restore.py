@@ -3225,7 +3225,7 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-def test_quepaxa_encrypted_wal_survives_cold_restart(tmp_path, monkeypatch):
+def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
     def write_keyring(name):
         path = tmp_path / name
         path.touch(mode=0o600)
@@ -3240,8 +3240,12 @@ def test_quepaxa_encrypted_wal_survives_cold_restart(tmp_path, monkeypatch):
         return path
 
     ring = write_keyring("journal.json")
+    metadata_ring = write_keyring("metadata.json")
     wrong_ring = write_keyring("wrong.json")
-    monkeypatch.setenv("ANTFLY_QUEPAXA_WAL_KEYRING", str(ring))
+    journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
+    metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
+    monkeypatch.setenv(journal_keyring, str(ring))
+    monkeypatch.setenv(metadata_keyring, str(metadata_ring))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa")
     try:
@@ -3266,34 +3270,40 @@ def test_quepaxa_encrypted_wal_survives_cold_restart(tmp_path, monkeypatch):
             catalog_kind = int.from_bytes(b"AFMCATL1", "big")
             scope = cluster.catalog_incarnation.encode().hex()
             for node in range(1, 4):
-                journal = cluster.root / f"metadata-{node}-replicas" / "wal"
-                owner = f"quepaxa-wal/{scope}/{catalog_kind}/{catalog_id}/1/{node}"
-                command = [
-                    binary,
-                    "storage",
-                    "verify-directory-key",
-                    journal / "directory.key",
-                    owner,
-                ]
-                verified = subprocess.run(
-                    [*command, ring], capture_output=True, timeout=10
-                )
-                assert verified.returncode == 0, verified.stderr.decode(
-                    errors="replace"
-                )
-                assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
+                root = cluster.root / f"metadata-{node}-replicas"
+                for relative_path, purpose, keyring in (
+                    ("wal", "quepaxa-wal", ring),
+                    (
+                        "metadata/metadata-apply-store",
+                        "quepaxa-metadata",
+                        metadata_ring,
+                    ),
+                ):
+                    owner = f"{purpose}/{scope}/{catalog_kind}/{catalog_id}/1/{node}"
+                    verified = subprocess.run(
+                        [
+                            binary,
+                            "storage",
+                            "verify-directory-key",
+                            root / relative_path / "directory.key",
+                            owner,
+                            keyring,
+                        ],
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    assert verified.returncode == 0, verified.stderr.decode(
+                        errors="replace"
+                    )
+                    assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
 
             cluster.metadata_procs[0].kill()
             cluster.metadata_procs[0].wait(timeout=10)
             recovery_command = debuggable_command(
                 cluster._metadata_command(1, recover=True)
             )
-            for unavailable_ring in (None, wrong_ring):
-                env = dict(cluster.process_env)
-                if unavailable_ring is None:
-                    del env["ANTFLY_QUEPAXA_WAL_KEYRING"]
-                else:
-                    env["ANTFLY_QUEPAXA_WAL_KEYRING"] = str(unavailable_ring)
+
+            def assert_recovery_rejected(env):
                 rejected = subprocess.run(
                     recovery_command,
                     env=env,
@@ -3301,7 +3311,31 @@ def test_quepaxa_encrypted_wal_survives_cold_restart(tmp_path, monkeypatch):
                     capture_output=True,
                     timeout=10,
                 )
-                assert rejected.returncode != 0
+                assert rejected.returncode > 0, rejected.stderr.decode(errors="replace")
+
+            for variable in (journal_keyring, metadata_keyring):
+                env = dict(cluster.process_env)
+                del env[variable]
+                assert_recovery_rejected(env)
+                env[variable] = str(wrong_ring)
+                assert_recovery_rejected(env)
+
+            projection = (
+                cluster.root
+                / "metadata-1-replicas"
+                / "metadata"
+                / "metadata-apply-store"
+            )
+            segments = list((projection / "wal").glob("*.log"))
+            assert segments
+            assert all(table.encode() not in path.read_bytes() for path in segments)
+            retained_projection = projection.with_name("retained-projection")
+            projection.rename(retained_projection)
+            try:
+                assert_recovery_rejected(cluster.process_env)
+                assert not projection.exists()
+            finally:
+                retained_projection.rename(projection)
             cluster.restart_crashed_node(metadata=True, index=0)
 
             for process in cluster.data_procs:

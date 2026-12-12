@@ -18,21 +18,29 @@ const std = @import("std");
 const wal = @import("../storage/wal_runtime.zig");
 
 pub fn open(path: [*:0]const u8, config: anytype, pending: bool) !wal.WAL {
-    const keyring_path = @import("antfly_platform").env.getenvSlice("ANTFLY_QUEPAXA_WAL_KEYRING") orelse
+    const keyring_path = (try keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) orelse
         return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
-    if (keyring_path.len == 0) return error.InvalidConfiguration;
-    const incarnation = config.incarnation orelse return error.InvalidReplicaEnrollment;
-    const scope = std.fmt.bytesToHex(incarnation, .lower);
     var buffer: [192]u8 = undefined;
-    const owner = try std.fmt.bufPrint(&buffer, "quepaxa-wal/{s}/{d}/{d}/{d}/{d}", .{
-        &scope, config.application, config.group, config.epoch, config.node,
-    });
     return wal.WAL.open(path, wal.WalOptions{
         .backend = .lsm,
         .directory_keyring = .{
-            .owner = owner,
+            .owner = try directoryOwner(&buffer, "quepaxa-wal", config),
             .keyring_path = keyring_path,
             .create_if_missing = pending,
         },
+    });
+}
+
+pub fn keyringPath(variable: [:0]const u8) !?[]const u8 {
+    const path = @import("antfly_platform").env.getenvSlice(variable) orelse return null;
+    if (path.len == 0) return error.InvalidConfiguration;
+    return path;
+}
+
+pub fn directoryOwner(buffer: []u8, comptime purpose: []const u8, config: anytype) ![]const u8 {
+    const incarnation = config.incarnation orelse return error.InvalidReplicaEnrollment;
+    const scope = std.fmt.bytesToHex(incarnation, .lower);
+    return std.fmt.bufPrint(buffer, purpose ++ "/{s}/{d}/{d}/{d}/{d}", .{
+        &scope, config.application, config.group, config.epoch, config.node,
     });
 }
