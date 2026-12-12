@@ -522,6 +522,14 @@ scenario establishes the behavior described in that row.
 | Topology and voter recovery | Both backends automatically split an oversized shard and recovered both ranges on a cold data majority. QuePaxa automatically replaced an unavailable voter, recovered an original write receipt, split the successor shard, and recovered both ranges after cold restarts of the metadata and data majorities. [Split test](../../e2e/antfly/test_backup_restore.py) · [Voter replacement scenarios](../../bench/consensus/README.md) |
 | Online merge metadata | The shared driver's QuePaxa catalog adapter admits merges and advances phases using committed work tokens. The HTTP suite checks decoder enrollment, stale catalog cuts, stale tokens at apply, and progress with a surviving metadata quorum. Both engines passed the shared process scenarios for online admission and donor release after cutover. QuePaxa discovers the current worker on each shard through authenticated data-server probes scoped to the catalog incarnation, table and placement revision. The voter-replacement process test verifies this discovery on a cold data quorum and rejects anonymous and mismatched requests. The shared driver now submits merge effects with that assignment. The mounted data test rejects the former worker, a stale metadata revision and mismatched receiver bounds, then verifies durable receiver accept and rollback by the current owner. The signed owner read uses a fresh QuePaxa quorum and rejects missing or forged assignments on the normal data server. The mounted suite also checks receiver status after a worker handoff and refusal to read without quorum. The receiver can accept ordinary writes in its original range while it imports the donor range. The mounted test checks inserts, deletes, an identified update and cold replica catch-up across acceptance and rollback. The cold donor scenario restarts the data voters after the public donor route is removed, drops the successful release reply, and checks that the production scheduler completes retirement without losing the merged rows. [Cold donor recovery test](../../e2e/antfly/test_online_merge_recovery.py) · [Metadata HTTP tests](../../bench/consensus/metadata_replication_test.zig) · [Merge process tests](../../e2e/antfly/test_backup_restore.py) · [Replacement process test](../../bench/consensus/hosted_catalog_recovery.py) · [Mounted data tests](../../pkg/antfly/src/data_runtime_test_root.zig) |
 
+The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
+LSM WAL against a modeled device in synchronous and explicitly synced
+asynchronous modes. A full device or a torn write during a grouped predecessor
+decision, payload, and vote suppresses the reply and fences the local replica.
+Cold recovery preserves the acknowledged prefix. After the fault clears, the
+same request succeeds and a second crash preserves the new decision, vote,
+and payload. Host disk exhaustion and power loss remain release gates.
+
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also
 checks that a replacement shard's source can finalize only after the catalog,
@@ -541,7 +549,7 @@ this release qualification.
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe -Dstrip=true
 make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-raft-handoff
 ```
 

@@ -35,11 +35,11 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
 test "identified batch failures preserve meaning across API and data callbacks" {
     const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
     try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
-    try std.testing.expectEqual(@as(c_int, 1230), unsupported.detail);
+    try std.testing.expectEqual(@as(c_int, 1235), unsupported.detail);
     try std.testing.expectEqual(error.IdentifiedBatchUnsupported, errorFromStatus(unsupported));
     const conflict = statusFromError(error.RequestConflict);
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
-    try std.testing.expectEqual(@as(c_int, 1231), conflict.detail);
+    try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
 }
 
@@ -4635,7 +4635,7 @@ test "materialized view mutation rejection retains exact runtime boundary identi
 test "dependent catalog objects retain their conflict across runtime callbacks" {
     const result = statusFromError(error.SqlDependentObjectsExist);
     try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
-    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(@as(c_int, 1237), result.detail);
     try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
