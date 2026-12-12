@@ -3421,3 +3421,50 @@ took 2.04 s. Peak RSS including preparation reached 3,730,348 KiB.
 The retrofit starts with the original catalog open. It differs from
 building one incremental checkpoint at a time. The split results
 exclude foreground writes, partitioning, publication and HTTP.
+
+#### Incremental source checkpoint cost
+
+For new source checkpoints the optional writer collects byte matches
+from the float32 output page before flushing it, including during
+base rewrites, resharding and WAL delta merges. It retains up to 256
+initial distinct samples and allows eight more per match, capped at
+16,384 samples and 8 MiB of sample data. It records up to 131,072 hits.
+It releases sample bytes before validating staged files. The existing
+durability and validation passes remain in place. Only sparse hit
+coordinates survive for building the optional image after publication.
+The writer emits ordinary AFVMETA1 when fewer than one in 64 live
+rows matched, or when sampling fails. Existing files can still be
+retrofitted by the explicit offline experiment.
+
+The 192 MiB per-catalog limit is supplemented by a 384 MiB aggregate
+limit on admitted image mappings. Retained clones share the reservation
+until their last release. New opens fall back to native validation at
+the limit. This accounts for mapped image sizes, excluding checkpoint
+scratch and kernel page cache. Native payloads remain authoritative
+and unchanged on disk. Both flags remain opt-in.
+
+Build `install-source-vector-checkpoint-bench` on Linux and select
+`--suite-filter 'source checkpoint foreground write latency benchmark incremental payload sharing' --require-no-skips`.
+Set `ANTFLY_BENCH_INCREMENTAL_SHARING=1` and point
+`ANTFLY_BENCH_DENSE_IO_DEVICE` at the lower device. Leave sharing
+flags unset. The test controls image version internally. Each trial
+writes 8,192 distinct references in batches of 128 before starting
+the timer. It times one online append-only WAL checkpoint, then closes,
+reopens and verifies every artifact and the number of redirects.
+No concurrent workers or per-container device limits were configured.
+
+On the 4-vCPU, 8-GiB VM the standalone binary had SHA-256
+`76d3639e2d7574f5be1312c7d1e8550cd501edaa295993eecdd4f3b5ee6e4b21`.
+Each row below uses control, streaming, streaming, control order.
+
+| Distinct 768-D payloads | Control s | Streaming s | Control image bytes | Streaming image bytes | Redirects |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 1.774 / 1.359 | 1.675 / 1.281 | 1,033,768 | 1,033,768 | 0 |
+| 64 | 1.763 / 1.300 | 1.255 / 1.490 | 1,033,768 | 1,099,816 | 8,128 |
+
+All eight trials wrote 26,161,664 native block bytes and recorded
+zero physical device reads during the timed checkpoint. This includes
+the existing readback verification of recently written pages, which
+can be served by the guest cache. The timing ranges overlap. These
+two trials per arm cannot bound overhead under memory pressure or
+concurrent serving.
