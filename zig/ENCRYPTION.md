@@ -5917,7 +5917,11 @@ the immutable archive identity in the trusted recovery catalog. The
 operator supplies those bindings when verifying the retained native
 primary with its mounted recovery keyring. A retained native AFE audit
 authenticates the archive digest and checks both its outer wrapping key
-and its protected primary envelopes in one inspection.
+and its protected primary envelopes in one inspection. Cipher retirement
+uses the authenticated format of each captured primary manifest and run.
+A native bundle with unclassified projections can still prove a known
+dependency, and an absence of matches in its primary leaves the copy
+unverified while those projections remain unclassified.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective
 KMS policy. A StorageClass change for an existing cluster requires

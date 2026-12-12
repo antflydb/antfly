@@ -2651,7 +2651,10 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("missing_group", 2, "unverified", "incomplete_native_primary_inventory"),
         ("digest_mismatch", 2, "unverified", "digest_mismatch"),
         ("incomplete_scan", 2, "unverified", "incomplete_scan"),
-        ("cipher_audit", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_run", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_complete", 0, "verified_other_key", None),
+        ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_run", 2, "unverified", "archive_cipher_unverified"),
         ("changed_keyring", 2, "unverified", "source_changed"),
         ("unrelated_key", 0, "verified_other_key", None),
     ],
@@ -2703,6 +2706,16 @@ def test_native_primary_archive_checks_inner_keys(
         assert json.loads(owner_path.read_text()) == {"version": 1, "shards": bindings}
         if receipt_change == "changed_keyring":
             primary_ring.write_text('{"changed":true}')
+        protection = {
+            "envelope_cipher": "aes256-gcm",
+            "checkpoint_ciphers": {
+                "manifest_cipher": "aes256-gcm",
+                "aes256_gcm_runs": 1,
+                "chacha20_poly1305_runs": int(receipt_change == "cipher_run"),
+            }
+            if receipt_change != "cipher_missing_run"
+            else None,
+        }
         return {
             "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
             "source": {
@@ -2716,8 +2729,12 @@ def test_native_primary_archive_checks_inner_keys(
                     "wrapping_key_id": "outer",
                     "cipher": "aes256-gcm",
                 },
+                "native_cipher_unclassified_artifacts": (
+                    2 if receipt_change in ("cipher_unclassified", "cipher_run") else 0
+                ),
                 "native_primary_protection": [
                     {
+                        **protection,
                         "group_id": 7,
                         "wrapping_key_id": "inner-old",
                         "envelope_sha256": "33" * 32,
@@ -2727,6 +2744,7 @@ def test_native_primary_archive_checks_inner_keys(
                         if receipt_change == "missing_group"
                         else [
                             {
+                                **protection,
                                 "group_id": 8,
                                 "wrapping_key_id": "inner-new",
                                 "envelope_sha256": "44" * 32,
@@ -2738,6 +2756,7 @@ def test_native_primary_archive_checks_inner_keys(
         }
 
     monkeypatch.setattr(retention, "native_report", scan)
+    cipher_audit = bool(receipt_change and receipt_change.startswith("cipher_"))
     flags = [
         str(manifest),
         "--archive-keyring",
@@ -2747,15 +2766,22 @@ def test_native_primary_archive_checks_inner_keys(
         "--keyring-profiles",
         str(profiles),
         "--retiring-key",
-        "unrelated" if receipt_change == "unrelated_key" else "inner-old",
+        "unrelated"
+        if cipher_audit or receipt_change == "unrelated_key"
+        else "inner-old",
     ]
-    if receipt_change == "cipher_audit":
-        flags.extend(("--retiring-archive-cipher", "aes256-gcm"))
+    if cipher_audit:
+        flags.extend(("--retiring-archive-cipher", "chacha20-poly1305"))
     assert retention.main(flags) == exit_code
     (copy,) = json.loads(capsys.readouterr().out)["copies"]
     assert copy["status"] == status
     assert copy.get("reason") == reason
-    assert len(calls) == (0 if receipt_change == "cipher_audit" else 1)
+    assert len(calls) == 1
+    if cipher_audit:
+        assert copy["cipher_scope_complete"] is (receipt_change == "cipher_complete")
+        assert copy["matched_archive_ciphers"] == (
+            ["chacha20-poly1305"] if receipt_change == "cipher_run" else []
+        )
     if status == "requires_key":
         assert copy["wrapping_key_id"] == "outer"
         assert [primary["wrapping_key_id"] for primary in copy["native_primaries"]] == [

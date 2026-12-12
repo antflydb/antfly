@@ -1497,10 +1497,7 @@ def verify_physical_generation(
 
 
 def verify_native_primary_archive(copy, args, source, verified_sources):
-    # A cipher audit also needs the historical formats of physical runs,
-    # catalogs, and projections.
-    if getattr(args, "retiring_archive_ciphers", ()):
-        return {"status": "unverified", "reason": "archive_cipher_unverified"}
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
 
     def select_ring(profile_field, default):
         name = copy.get(profile_field)
@@ -1592,12 +1589,59 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
             }
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
+    ciphers = {cipher}
+    cipher_coverage = {}
+    if wants_cipher:
+        unclassified = inspected.get("native_cipher_unclassified_artifacts")
+        complete = type(unclassified) is int and unclassified == 0
+        for primary in primaries:
+            envelope = primary.get("envelope_cipher")
+            checkpoint = primary.get("checkpoint_ciphers")
+            if envelope in ARCHIVE_CIPHERS:
+                ciphers.add(envelope)
+            else:
+                complete = False
+            if not isinstance(checkpoint, dict):
+                complete = False
+                continue
+            manifest = checkpoint.get("manifest_cipher")
+            if manifest in ARCHIVE_CIPHERS:
+                ciphers.add(manifest)
+            else:
+                complete = False
+            for field, suite in RUN_CIPHERS.items():
+                count = checkpoint.get(field)
+                if type(count) is not int or count < 0:
+                    complete = False
+                elif count:
+                    ciphers.add(suite)
+        cipher_coverage = {
+            "cipher_scope_complete": complete,
+            "native_unclassified_artifacts": unclassified,
+        }
+
+    result = retirement_result(
+        args, [key, *(p["wrapping_key_id"] for p in primaries)], ciphers
+    )
+    if (
+        wants_cipher
+        and not complete
+        and result["status"]
+        not in (
+            "requires_key",
+            "uses_retiring_archive_cipher",
+        )
+    ):
+        result.update(status="unverified", reason="archive_cipher_unverified")
     verified_sources[copy["ref"]] = observed
     return {
-        **retirement_result(
-            args, [key, *(p["wrapping_key_id"] for p in primaries)], ()
+        **result,
+        **cipher_coverage,
+        "scope": (
+            "archive_and_native_primary_wrapping_keys_and_ciphers"
+            if wants_cipher
+            else "archive_and_native_primary_wrapping_keys"
         ),
-        "scope": "archive_and_native_primary_wrapping_keys",
         "wrapping_key_id": key,
         "object_id": stream,
         "archive_cipher": cipher,

@@ -106,6 +106,8 @@ pub const NativePrimaryProtection = struct {
     group_id: u64,
     wrapping_key_id: []const u8,
     envelope_sha256: Digest,
+    envelope_cipher: []const u8,
+    checkpoint_ciphers: @import("../db/managed_primary_transfer.zig").CipherInventory,
 };
 
 pub const ArchiveProtection = struct {
@@ -124,6 +126,7 @@ pub const Report = struct {
     file_protection: ?FileProtection = null,
     archive_protection: ?ArchiveProtection = null,
     native_primary_protection: std.ArrayList(NativePrimaryProtection) = .empty,
+    native_cipher_unclassified_artifacts: ?u64 = null,
     source_sha256: ?Digest = null,
     source_bytes: u64 = 0,
     catalog_source: ?[]const u8 = null,
@@ -216,6 +219,10 @@ pub const Report = struct {
                 .archive_protection = if (self.scan_complete) self.archive_protection else null,
                 .native_primary_protection = if (self.scan_complete and self.native_primary_protection.items.len != 0)
                     self.native_primary_protection.items
+                else
+                    null,
+                .native_cipher_unclassified_artifacts = if (self.scan_complete and self.native_primary_protection.items.len == self.shards)
+                    self.native_cipher_unclassified_artifacts
                 else
                     null,
                 .catalog_source = self.catalog_source,

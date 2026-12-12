@@ -3699,6 +3699,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         exported,
                         "--keyring",
                         transport_key,
+                        "--cipher",
+                        "aes256-gcm",
                     ],
                     cwd=cluster.root,
                     capture_output=True,
@@ -3774,11 +3776,22 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert wrapping["ciphertext_size_bytes"] == exported.stat().st_size
                 assert wrapping["wrapping_key_id"] == "inspection"
                 (primary,) = inspection["source"]["native_primary_protection"]
-                assert primary == {
-                    "group_id": shard["group_id"],
-                    "wrapping_key_id": "journal",
-                    "envelope_sha256": hashlib.sha256(archived_envelope).hexdigest(),
-                }, inspection
+                assert wrapping["cipher"] == "aes256-gcm"
+                assert primary["group_id"] == shard["group_id"]
+                assert primary["wrapping_key_id"] == "journal"
+                assert (
+                    primary["envelope_sha256"]
+                    == hashlib.sha256(archived_envelope).hexdigest()
+                )
+                assert primary["envelope_cipher"] == "xchacha20-poly1305"
+                ciphers = primary["checkpoint_ciphers"]
+                assert ciphers["manifest_cipher"] in {
+                    "aes256-gcm",
+                    "xchacha20-poly1305",
+                }
+                assert ciphers["aes256_gcm_runs"] + ciphers[
+                    "chacha20_poly1305_runs"
+                ] == len(list((archived / "runs").glob("*.tbl")))
 
                 inventory = cluster.root / "native-primary-retention.json"
                 inventory.write_text(
@@ -3802,31 +3815,44 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         }
                     )
                 )
-                audit = subprocess.run(
-                    [
-                        sys.executable,
-                        REPO_ROOT.parent / "scripts" / "verify_retained_backup_keys.py",
-                        inventory,
-                        "--antfly",
-                        binary,
-                        "--staging-dir",
-                        cluster.root,
-                        "--archive-keyring",
-                        transport_key,
-                        "--directory-keyring",
-                        primary_ring,
-                        "--retiring-key",
-                        "journal",
-                    ],
-                    cwd=cluster.root,
-                    capture_output=True,
-                    timeout=30,
-                )
-                assert audit.returncode == 1, audit.stdout.decode(errors="replace")
-                (retained,) = json.loads(audit.stdout)["copies"]
+                audit_command = [
+                    sys.executable,
+                    REPO_ROOT.parent / "scripts" / "verify_retained_backup_keys.py",
+                    inventory,
+                    "--antfly",
+                    binary,
+                    "--staging-dir",
+                    cluster.root,
+                    "--archive-keyring",
+                    transport_key,
+                    "--directory-keyring",
+                    primary_ring,
+                ]
+
+                def audit_retirement(flag, value):
+                    result = subprocess.run(
+                        [*audit_command, flag, value],
+                        cwd=cluster.root,
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    assert result.returncode == 1, result.stdout.decode(
+                        errors="replace"
+                    )
+                    (retained,) = json.loads(result.stdout)["copies"]
+                    assert retained["native_primaries"] == [primary], retained
+                    return retained
+
+                retained = audit_retirement("--retiring-key", "journal")
                 assert retained["status"] == "requires_key", retained
                 assert retained["scope"] == "archive_and_native_primary_wrapping_keys"
-                assert retained["native_primaries"] == [primary], retained
+                cipher_audit = audit_retirement(
+                    "--retiring-archive-cipher", "xchacha20-poly1305"
+                )
+                assert cipher_audit["status"] == "uses_retiring_archive_cipher", (
+                    cipher_audit
+                )
+                assert cipher_audit["matched_archive_ciphers"] == ["xchacha20-poly1305"]
 
             for index, stores in enumerate(primary_stores):
                 process = cluster.data_procs[index]

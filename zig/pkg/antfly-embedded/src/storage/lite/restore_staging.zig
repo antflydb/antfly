@@ -354,6 +354,10 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
             };
             defer manifest.deinit(allocator);
             try validateBundledTable(allocator, root.value, &manifest);
+            if (native_owners != null) {
+                // The table manifest just decoded accounts for one object.
+                report.native_cipher_unclassified_artifacts = root.value.objects.len - 1;
+            }
             if (hasActiveMigration(&manifest)) report.restore_blocker = "unsupported_schema_migration";
             // The table manifest is executable metadata as well as the
             // per-shard catalogs. Inspect it independently before all shards.
@@ -499,6 +503,7 @@ pub const StoreInspection = struct {
         const raw = native_backup.readFileAlloc(a, io, manifest_path, native_backup.max_manifest_bytes) catch |err| switch (err) {
             error.FileNotFound => {
                 // Released snapshots may have the legacy logical image or a root LSM.
+                self.report.native_cipher_unclassified_artifacts = null;
                 if (try self.inspectLogicalShard(root, catalogs)) return;
                 return self.inspectNativePrimary(root, null, catalogs);
             },
@@ -568,12 +573,30 @@ pub const StoreInspection = struct {
             // The read mount has authenticated these exact envelope bytes.
             const envelope = backend.backend.directory_key_envelope orelse return error.NativeCheckpointKeyInvalid;
             const view = try @import("../../common/secret_record.zig").decode(envelope);
+            const ciphers = try @import("../db/managed_primary_transfer.zig").inspectMountedCiphers(
+                a,
+                io,
+                path,
+                backend.backend.options.wal_protection orelse return error.NativeCheckpointKeyInvalid,
+                self.options.cancellation,
+            );
+            if (self.report.native_cipher_unclassified_artifacts) |*remaining| {
+                // The native shard manifest, envelope, and sealed LSM manifest
+                // accompany the run files just counted from the mounted cut.
+                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + 3;
+                remaining.* = std.math.sub(u64, remaining.*, classified) catch return error.InvalidNativeBackupManifest;
+            }
             const key_id = try a.dupe(u8, view.key_id);
             errdefer a.free(key_id);
             try self.report.native_primary_protection.append(a, .{
                 .group_id = group_id,
                 .wrapping_key_id = key_id,
                 .envelope_sha256 = preflight.hash(envelope),
+                .envelope_cipher = switch (view.cipher) {
+                    .aes256_gcm => "aes256-gcm",
+                    .xchacha20_poly1305 => "xchacha20-poly1305",
+                },
+                .checkpoint_ciphers = ciphers,
             });
         }
     }
@@ -1288,7 +1311,9 @@ fn validateBundledTable(alloc: std.mem.Allocator, root: backup_bundle.Manifest, 
             // Publishing one physical shard must never move another shard's files.
             var paths: std.StringHashMapUnmanaged(void) = .empty;
             defer paths.deinit(alloc);
-            for (table.shards) |shard| try paths.put(alloc, shard.snapshot_path, {});
+            for (table.shards) |shard| {
+                if ((try paths.getOrPut(alloc, shard.snapshot_path)).found_existing) return error.InvalidBackupManifest;
+            }
             for (table.shards) |shard| {
                 var ancestor = std.fs.path.dirnamePosix(shard.snapshot_path);
                 while (ancestor) |path| : (ancestor = std.fs.path.dirnamePosix(path)) {
@@ -2389,6 +2414,10 @@ test "backup preflight requires the trusted owner and key for a managed native p
     const receipt = report.native_primary_protection.items[0];
     try std.testing.expectEqual(@as(u64, 9), receipt.group_id);
     try std.testing.expectEqualStrings("primary", receipt.wrapping_key_id);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", receipt.envelope_cipher);
+    try std.testing.expectEqualStrings("aes256-gcm", receipt.checkpoint_ciphers.manifest_cipher);
+    try std.testing.expect(receipt.checkpoint_ciphers.aes256_gcm_runs > 0);
+    try std.testing.expectEqual(@as(usize, 0), receipt.checkpoint_ciphers.chacha20_poly1305_runs);
     try std.testing.expectEqual(@as(u64, 1), report.shards);
     try std.testing.expectEqual(@as(u64, 1), report.documents);
 }

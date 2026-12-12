@@ -129,6 +129,59 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
     }
 }
 
+pub const CipherInventory = struct {
+    manifest_cipher: []const u8,
+    aes256_gcm_runs: usize = 0,
+    chacha20_poly1305_runs: usize = 0,
+};
+
+/// Identify the cipher of every run in a sealed, already integrity-checked
+/// primary. Authenticate its manifest and each run's footer under the
+/// mounted directory key. The enclosing bundle verifies the exact run bytes.
+pub fn inspectMountedCiphers(a: Allocator, io: std.Io, path: []const u8, protection: *const wal.Protection, cancellation: Cancellation) !CipherInventory {
+    try cancellation.check();
+    const source = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer source.close(io);
+    try checkSourceLayout(io, source);
+    const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
+    defer a.free(encoded);
+    var parsed = try decodeManifest(a, protection, encoded);
+    defer {
+        std.crypto.secureZero(u8, parsed.raw);
+        parsed.deinit(a);
+    }
+    if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
+    var result: CipherInventory = .{
+        .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
+    };
+    const opened = (try openRunDirectory(io, source, parsed.runs.len, cancellation)) orelse return result;
+    defer opened.dir.close(io);
+    const run_protection = if (protection.runs) |*key| key else return error.InvalidNativeCheckpoint;
+    var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer ids.deinit(a);
+    for (parsed.runs) |run| {
+        try cancellation.check();
+        if (run.id == 0 or run.id >= parsed.next_run_id or (try ids.getOrPut(a, run.id)).found_existing)
+            return error.InvalidNativeCheckpoint;
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{d}.tbl", .{run.id});
+        const file = try opened.dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.InvalidNativeCheckpoint;
+        try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
+        var file_reader = file.reader(io, &.{});
+        const wire = @import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size);
+        var reader = try cipher.Reader.open(wire, run_protection, run.id);
+        defer reader.deinit();
+        switch (reader.suite) {
+            .aes_256_gcm => result.aes256_gcm_runs += 1,
+            .chacha20_poly1305 => result.chacha20_poly1305_runs += 1,
+        }
+    }
+    return result;
+}
+
 const Verification = struct {
     format: []const u8 = "directory_primary_checkpoint",
     sha256: [64]u8,

@@ -128,10 +128,14 @@ restore verification before the recovered table serves traffic.
 
 A complete scan with the native-primary arguments reports
 `source.native_primary_protection`, which lists each authenticated shard's
-`group_id`, `wrapping_key_id`, and `envelope_sha256`. For AFE input it also
+`group_id`, `wrapping_key_id`, and `envelope_sha256`, along with its
+envelope and manifest ciphers and the number of runs per cipher. Antfly
+authenticates each run footer under its mounted directory key after
+verifying the shard tree against the table bundle. For AFE input it also
 reports `source.archive_protection`, including the wrapping key, archive
 cipher, stream ID, and SHA-256 and size of the exact ciphertext. The existing
-`source.sha256` still identifies the inner source. Incomplete scans return null for both key evidence fields.
+`source.sha256` still identifies the inner source. Incomplete scans return
+null for both key evidence fields.
 
 ### Verify a retained encrypted archive
 
@@ -209,9 +213,17 @@ named keyrings with `recovery_profile` and `primary_recovery_profile`.
 Provide private encrypted scratch through `--staging-dir`. One authenticated
 inspection checks the archive and every recorded primary. A match on either
 layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
-This entry covers wrapping keys for the archive and native primaries. Account
-for other components in the retirement inventory. Cipher retirement requires
-separate evidence for the physical formats inside the archive.
+This entry covers wrapping keys for the archive and native primaries.
+For `--retiring-archive-cipher`, the audit also checks the archive payload,
+primary envelopes, each primary manifest, and each retained primary run.
+A listed cipher found in those components blocks retirement even when a
+projection or another artifact remains unclassified. If the checked
+components use none of the listed ciphers and some artifacts remain
+unclassified, the copy is unverified. The report includes
+`cipher_scope_complete` and `native_unclassified_artifacts`. Inventory
+separate indexes, artifacts, and copies with their corresponding verifiers.
+Use independent evidence for field and column policies and for the
+cryptography inside external key providers.
 
 For a signed `native_repository` copy, set `path` to the local repository
 directory and `sha256` to the retained manifest digest. Set `policy` and
