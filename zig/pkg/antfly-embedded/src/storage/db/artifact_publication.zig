@@ -1351,7 +1351,9 @@ pub const UploadRecovery = struct {
     recover: *const fn (*anyopaque, UploadRecoveryInvocation) anyerror!bool,
 };
 
-pub const DispatchReceipt = @import("kernel_owner_abi").ArtifactDispatchReceipt;
+const owner_abi = @import("kernel_owner_abi");
+pub const DispatchReceipt = owner_abi.ArtifactDispatchReceipt;
+pub const WorkToken = owner_abi.ArtifactWorkToken;
 
 pub const Dispatcher = struct {
     const named = @import("../named_callback.zig");
@@ -1382,6 +1384,19 @@ pub const Dispatcher = struct {
     enqueue_tracked_status: ?*const fn (*anyopaque, *const Namespace, [*]const u8, usize, *DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status = null,
     applied_fn: ?*const fn (*anyopaque, *DispatchReceipt.Applied) callconv(.c) void = null,
 
+    acquire_work_status: ?*const fn (*anyopaque, *WorkToken) callconv(.c) owner_abi.Status = null,
+    enqueue_owned_status: ?*const fn (*anyopaque, *const Namespace, [*]const u8, usize, *const WorkToken, *DispatchReceipt) callconv(.c) owner_abi.Status = null,
+    work_token: ?WorkToken = null,
+
+    /// Run before provider execution and outside storage/apply locks.
+    pub fn acquireWork(self: Dispatcher) !?WorkToken {
+        const acquire = self.acquire_work_status orelse return null;
+        var token: WorkToken = @splat(0);
+        @import("kernel_error_identity").statusToError(acquire(self.ptr, &token)) catch |err|
+            return submissionError(err);
+        return if (std.mem.allEqual(u8, &token, 0)) null else token;
+    }
+
     pub fn appliedPosition(self: Dispatcher) DispatchReceipt.Applied {
         var applied: DispatchReceipt.Applied = .{};
         if (self.applied_fn) |observe| observe(self.ptr, &applied);
@@ -1389,6 +1404,14 @@ pub const Dispatcher = struct {
     }
 
     pub fn submitTracked(self: Dispatcher, namespace: Namespace, command: []const u8) !DispatchReceipt {
+        if (self.work_token) |*token| {
+            const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
+            var receipt: DispatchReceipt = .{};
+            errdefer receipt.release();
+            @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt)) catch |err|
+                return submissionError(err);
+            return receipt;
+        }
         const enqueue = self.enqueue_tracked_status orelse {
             try self.submit(namespace, command);
             return .{};

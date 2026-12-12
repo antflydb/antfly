@@ -287,6 +287,13 @@ pub const Context = struct {
         return value;
     }
 
+    pub fn readCatalogBody(self: *const Context, alloc: std.mem.Allocator, input: @import("../../../system_catalog/server_call.zig").Call, remaining_ms: u32) ![]u8 {
+        var client = self.catalogClient();
+        client.alloc = alloc;
+        const response = try client.readSystemCatalog(self.metadata_uri, input, remaining_ms, null);
+        return response.body;
+    }
+
     pub fn checkDrivers(self: *const Context) !void {
         // A slow durable round is a readiness observation, not a failed owner.
         // Let the same owner finish within each request's bounded deadline;

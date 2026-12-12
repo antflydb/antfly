@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const raft_engine = @import("raft_engine");
-const applied_sink_mod = @import("applied_sink.zig");
+const applied_sink_mod = @import("../../replication/applied_sink.zig");
 const mod = @import("mod.zig");
 
 pub const MetadataStateMachine = struct {

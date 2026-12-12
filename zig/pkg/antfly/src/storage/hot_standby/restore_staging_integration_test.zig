@@ -27,7 +27,7 @@ const hot_standby_publisher_adapter = @import("db_commit.zig");
 
 test "relational integrity restore staging Raft controls retain HA append obligations and replay original import timestamps" {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
-    const primary_mod = @import("primary.zig");
+    const primary_mod = @import("../../replication/hot_standby/primary.zig");
     const effects = @import("antfly_local_sources").storage_db_replication_effects;
     const types = @import("antfly_local_sources").storage_db_types;
     const alloc = std.testing.allocator;

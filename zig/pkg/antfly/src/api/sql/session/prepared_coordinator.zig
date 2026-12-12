@@ -88,7 +88,9 @@ pub const Registry = struct {
         if (cut.standalone or self.server.cfg.native_history_owner == null or cohort.manifest.len == 0) return;
         var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
         var transport = try self.historyTransport(&fallback);
-        try cohort.bindHistory(a, transport.coordinator(), transaction_id, begin_timestamp, self.publicationContext());
+        var coordinator = transport.coordinator();
+        if (self.server.cfg.routed_history_owner) |owner| coordinator.owners = owner;
+        try cohort.bindHistory(a, coordinator, transaction_id, begin_timestamp, self.publicationContext());
     }
 
     fn dispatchHistory(raw: *anyopaque, a: A, member: @import("../../completion_plan.zig").completion.Participant, participant: registry.Participant, request: local.storage_db_types.BatchRequest, deadline: ?u64) anyerror!void {
@@ -1116,14 +1118,20 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
 }
 
-/// The same leader-fenced supervisor retires expired/closed command scopes.
+fn canRunMaintenance(server: *http.ApiHttpServer) bool {
+    if (server.cfg.prepared_transaction_leadership) |leadership| {
+        return leadership.isLocalLeader(server.cfg.prepared_transaction_group_id);
+    }
+    return server.cfg.deployment_mode == .standalone or
+        (server.cfg.sql_transaction_maintenance_concurrent and server.mutationBackgroundExecutionPermitted());
+}
+
+/// Retire expired or fenced command scopes on the metadata leader or an
+/// enabled QuePaxa data worker with access to the native participants.
 /// One indexed owner and one native quantum per call; unresolved decisions
 /// remain held while the cursor advances so they cannot starve other owners.
 pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../system_catalog/lock_authority.zig").scopes.Work) !bool {
-    const group = server.cfg.prepared_transaction_group_id;
-    if (server.cfg.prepared_transaction_leadership) |leadership| {
-        if (!leadership.isLocalLeader(group)) return false;
-    } else if (server.cfg.deployment_mode != .standalone) return false;
+    if (!canRunMaintenance(server)) return false;
     const types = @import("../../../system_catalog/lock_authority.zig");
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
@@ -1159,13 +1167,10 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
 
 /// One job per supervisor pass, with a keyset cursor so indefinitely prepared
 /// transactions cannot starve incomplete or decided jobs later in the index.
-/// Scheduling follows the existing metadata-group leadership capability; the
-/// durable CAS and native owner checks remain authoritative across elections.
+/// Each advancement compares the durable revision and checks the native
+/// participant owner, including when QuePaxa data workers race on the same work.
 pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
-    const group = server.cfg.prepared_transaction_group_id;
-    if (server.cfg.prepared_transaction_leadership) |leadership| {
-        if (!leadership.isLocalLeader(group)) return;
-    } else if (server.cfg.deployment_mode != .standalone) return;
+    if (!canRunMaintenance(server)) return;
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1179,24 +1184,30 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
     const record = cut.records[0];
     after.* = record.identity.operation_id;
     source.database_id = record.identity.database_id;
-    if ((record.phase == .preparing or record.phase == .prepared) and registry.recoveryDecision(record, time.realtimeNs()) == null) return;
+    const now_ns = time.realtimeNs();
+    if ((record.phase == .preparing or record.phase == .prepared) and registry.recoveryDecision(record, now_ns) == null) return;
+    if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {
+        // An exact live command lease still owns its private completion.
+        // Named prepared decisions can be resolved independently of that scope.
+        var query = Registry.scopeRecoveryQuery(cut, record.identity, ref);
+        query.retired_connection = null;
+        const observed = try source.recoveryScopeSnapshot(a, source.context, query);
+        if (observed.scope) |scope| {
+            if (scope.state == .active and scope.registration.lease.expires_at_ms > now_ns / std.time.ns_per_ms and
+                std.meta.eql(scope.command, @as(@TypeOf(scope.command), ref.command))) return;
+        }
+    };
     if (record.participants.len == 0) {
-        _ = try recoverEmptyCohort(&source, a, record, time.realtimeNs());
+        _ = try recoverEmptyCohort(&source, a, record, now_ns);
         return;
     }
-    const writes = server.table_writes orelse return;
+    if (server.table_writes == null) return;
     const deadline = time.monotonicNs() +| distributed.external_recovery_pass_timeout_ns;
-    var local_worker = distributed.LocalTableWriteParticipantWorker.init(writes);
-    local_worker.recovery_deadline_ns = deadline;
-    var fallback = @import("../../table_router.zig").CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-    var hosted_worker: distributed.HostedParticipantWorker = undefined;
-    const worker = if (server.cfg.deployment_mode == .standalone) local_worker.worker() else hosted: {
-        hosted_worker = distributed.HostedParticipantWorker.init(server.catalogSource(), server.cfg.session_router orelse fallback.router(), writes, server.cfg.session_executor orelse return error.UnsupportedSqlExecution);
-        hosted_worker.recovery_deadline_ns = deadline;
-        _ = hosted_worker.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-        break :hosted hosted_worker.worker();
-    };
-    _ = try distributed.recoverExternalTransaction(a, worker, source.authority(), record.identity.operation_id, time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline });
+    var transport: ParticipantTransport = undefined;
+    try transport.init(server);
+    transport.local_worker.recovery_deadline_ns = deadline;
+    if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
+    _ = try distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), record.identity.operation_id, now_ns, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline });
 }
 const sql_session = local.sql_session;
 const ast = local.sql_ast;

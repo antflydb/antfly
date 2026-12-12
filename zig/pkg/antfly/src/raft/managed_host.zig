@@ -35,6 +35,7 @@ const metadata_storage = @import("../metadata/storage/mod.zig");
 const metadata_view = @import("metadata_view.zig");
 const reconciler = @import("reconciler.zig");
 const state_machine = @import("state_machine/mod.zig");
+const return_admission = @import("return_admission.zig");
 const storage = @import("storage/mod.zig");
 const backup_restore = @import("storage/backup_restore.zig");
 const background_runtime = @import("antfly_local_sources").storage_background_runtime;
@@ -50,13 +51,15 @@ pub const ManagedHostConfig = struct {
 };
 
 pub const ManagedHostDeps = struct {
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate = null,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate = null,
     host: host_mod.HostDeps = .{},
     metadata_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     data_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    raft_returns: []const return_admission.Binding = &.{},
+    native_raft_returns: []const return_admission.NativeAuthorization = &.{},
 };
 
 pub const ManagedHttpHostConfig = struct {
@@ -68,13 +71,15 @@ pub const ManagedHttpHostConfig = struct {
 };
 
 pub const ManagedHttpHostDeps = struct {
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate = null,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate = null,
     http: host_mod.HttpHostDeps = .{},
     metadata_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     data_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    raft_returns: []const return_admission.Binding = &.{},
+    native_raft_returns: []const return_admission.NativeAuthorization = &.{},
 };
 
 pub const ManagedSyncResult = struct {
@@ -198,6 +203,8 @@ pub const ManagedHost = struct {
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
             controlled,
+            deps.raft_returns,
+            deps.native_raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -535,6 +542,8 @@ pub const ManagedHttpHost = struct {
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
             null,
+            deps.raft_returns,
+            deps.native_raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -862,71 +871,84 @@ pub const ManagedHttpHost = struct {
     }
 };
 
-const DataApplySnapshotBuilder = struct {
-    store: *data_apply_client.RaftApplyStore,
+pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBuilder {
+    return dataApplySnapshotBuilderWithHistory(store, .prune);
+}
 
-    fn builder(self: @This()) state_machine.SnapshotBuilder {
-        return .{
-            .ptr = self.store,
-            .vtable = &.{
-                .build_snapshot = buildSnapshot,
-                .prepare_snapshot = prepareSnapshot,
-                .install_snapshot = installSnapshot,
-                .apply_batch = applyBatch,
-                .requires_apply_delegate = requiresApplyDelegate,
-            },
-        };
-    }
+pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: DataApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
+    return if (comptime linked_storage)
+        (DataApplySnapshotBuilder(history){ .store = store }).builder()
+    else
+        store.snapshotBuilderWithHistory(history);
+}
 
-    fn requiresApplyDelegate(ptr: *anyopaque) bool {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        return store.native_source_delegate;
-    }
+fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) type {
+    return struct {
+        store: *data_apply_client.RaftApplyStore,
 
-    fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        return try store.buildSnapshot(alloc, group_id);
-    }
-
-    fn prepareSnapshot(
-        ptr: *anyopaque,
-        group_id: u64,
-        applied_index: u64,
-    ) !?raft_engine.runtime.storage_iface.SnapshotSource {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        var prepared = (try store.prepareSnapshot(group_id, applied_index)) orelse return null;
-        errdefer prepared.deinit();
-        if (prepared.requiresNative()) {
-            const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-            const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
-            errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
-            try prepared.attachNative(capture);
+        fn builder(self: @This()) state_machine.SnapshotBuilder {
+            return .{
+                .ptr = self.store,
+                .vtable = &.{
+                    .build_snapshot = buildSnapshot,
+                    .prepare_snapshot = prepareSnapshot,
+                    .install_snapshot = installSnapshot,
+                    .apply_batch = applyBatch,
+                    .requires_apply_delegate = requiresApplyDelegate,
+                },
+            };
         }
-        const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
-        source.* = .{ .prepared = prepared };
-        return source.source();
-    }
 
-    fn installSnapshot(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        commit_index: u64,
-        snapshot: []const u8,
-    ) !void {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        if (@import("native_snapshot_delegate.zig").isNative(snapshot)) {
-            const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-            return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+        fn requiresApplyDelegate(ptr: *anyopaque) bool {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return store.native_source_delegate;
         }
-        try store.installSnapshot(group_id, commit_index, snapshot);
-    }
 
-    fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
-    }
-};
+        fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return try store.buildSnapshot(alloc, group_id);
+        }
+
+        fn prepareSnapshot(
+            ptr: *anyopaque,
+            group_id: u64,
+            applied_index: u64,
+        ) !?raft_engine.runtime.storage_iface.SnapshotSource {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            var prepared = (try store.prepareSnapshotWithHistory(group_id, applied_index, history)) orelse return null;
+            errdefer prepared.deinit();
+            if (prepared.requiresNative()) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
+                errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
+                try prepared.attachNative(capture);
+            }
+            const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
+            source.* = .{ .prepared = prepared };
+            return source.source();
+        }
+
+        fn installSnapshot(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            group_id: u64,
+            commit_index: u64,
+            snapshot: []const u8,
+        ) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+            }
+            try store.installSnapshot(group_id, commit_index, snapshot);
+        }
+
+        fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
+        }
+    };
+}
 
 const DataApplyPreparedSnapshotSource = struct {
     prepared: data_apply_client.RaftApplyStore.PreparedSnapshot,
@@ -1098,9 +1120,41 @@ fn prepareHostDeps(
     data_snapshot_builder: ?state_machine.SnapshotBuilder,
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate,
     controlled: ?*@import("../data/managed_replica.zig").Replica,
+    raft_returns: []const return_admission.Binding,
+    native_raft_returns: []const return_admission.NativeAuthorization,
 ) !PreparedHostDeps {
+    if (native_raft_returns.len != 0) {
+        if (!linked_storage or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
+            wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or base.runtime_hooks.apply_queue != null or
+            base.runtime_hooks.state_machine == null or native_snapshot_delegate == null or
+            data_snapshot_builder != null or raft_returns.len != 0) return error.UnsupportedRaftReturnHost;
+        for (native_raft_returns) |entry| {
+            try entry.validate();
+            if (cfg.metadata_group_id == entry.plan.target_group or
+                std.mem.indexOfScalar(u64, entry.plan.target_voters, cfg.local_node_id) == null)
+                return error.ConflictingHandoff;
+        }
+    }
+    if (raft_returns.len != 0) {
+        try return_admission.validateBindings(raft_returns);
+        if (cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or replica_apply_store_no_sync or
+            base.runtime_hooks.apply_queue != null)
+            return error.UnsupportedRaftReturnHost;
+        const builder = data_snapshot_builder orelse return error.MissingRaftReturnApplication;
+        for (raft_returns) |binding| {
+            if (builder.ptr != binding.application.ptr or cfg.metadata_group_id == binding.plan.target_group)
+                return error.WrongHandoffApplication;
+            switch (binding.application.format) {
+                .raw => if (builder.requiresApplyDelegate() or base.runtime_hooks.state_machine != null)
+                    return error.UnsupportedRaftReturnHost,
+                .native => if (!linked_storage or !builder.requiresApplyDelegate() or
+                    base.runtime_hooks.state_machine == null or native_snapshot_delegate == null)
+                    return error.UnsupportedRaftReturnHost,
+            }
+        }
+    }
     var prepared = PreparedHostDeps{ .host = base };
     errdefer prepared.deinit(alloc);
     var effective_metadata_builder = metadata_snapshot_builder;
@@ -1168,10 +1222,7 @@ fn prepareHostDeps(
                 });
             prepared.owned_data_store = owned_store;
             if (comptime linked_storage) owned_store.native_snapshot_delegate = native_snapshot_delegate;
-            effective_data_builder = if (comptime linked_storage)
-                (DataApplySnapshotBuilder{ .store = owned_store }).builder()
-            else
-                owned_store.snapshotBuilder();
+            effective_data_builder = dataApplySnapshotBuilder(owned_store);
         }
 
         const base_factory = prepared.host.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
@@ -1202,6 +1253,13 @@ fn prepareHostDeps(
                     } else null,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
+                    .raft_returns = raft_returns,
+                    .native_raft_returns = native_raft_returns,
+                    .native_return_application = if (comptime linked_storage) (if (native_raft_returns.len != 0)
+                        @import("../data/raft_return_writer.zig").nativeApplication(prepared.owned_data_store.?)
+                    else
+                        null) else null,
+                    .data_proposal_admission = base.data_proposal_admission,
                 }, base_factory);
                 prepared.owned_wal_replica_provider = owned_provider;
                 prepared.host.descriptor_factory = owned_provider.descriptorFactory();
@@ -2121,7 +2179,7 @@ test "managed host default compiled projection preserves its delegate requiremen
     try std.testing.expect(builder.requiresApplyDelegate());
     var machine: state_machine.DataStateMachine = .{
         .alloc = std.testing.allocator,
-        .applied_sink = @import("state_machine/applied_sink.zig").noopAppliedIndexSink(),
+        .applied_sink = @import("../replication/applied_sink.zig").noopAppliedIndexSink(),
         .snapshot_builder = builder,
     };
     try std.testing.expectError(error.StorageKernelOwnerUnavailable, machine.stateMachine().applyReady(11, null, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = &.{} }}, &.{}));

@@ -555,7 +555,7 @@ const FrameInput = struct {
     }
 
     fn requireNativeProjection(self: *FrameInput, a: Allocator, group: u64, byte_range: shard_state.AppliedDataRange, witness: native_snapshot.MaterializationWitness) !void {
-        const format = @import("../../raft/native_snapshot_delegate.zig");
+        const format = @import("../../replication/native_snapshot_delegate.zig");
         if (!try self.matches(format.snapshot_magic.len, format.snapshot_magic) or try self.int(u8) != format.native_version or
             !try self.matches(try self.int(u32), byte_range.start) or !try self.matches(try self.int(u32), byte_range.end) or
             try self.int(u8) != 0) return error.InvalidGroupStateSnapshot;

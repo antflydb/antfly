@@ -553,6 +553,27 @@ pub const WAL = struct {
         return result.first_lsn;
     }
 
+    /// Append with an explicit sync boundary even when ordinary commits are
+    /// configured for asynchronous durability. A synchronous WAL commit has
+    /// already persisted its replay state and needs no LSM checkpoint here.
+    pub fn appendSynced(self: *WAL, data: []const u8) !u64 {
+        return self.appendSyncedEntries(&.{data});
+    }
+
+    pub fn appendSyncedPair(self: *WAL, first: []const u8, second: []const u8) !u64 {
+        return self.appendSyncedEntries(&.{ first, second });
+    }
+
+    pub fn appendSyncedTriple(self: *WAL, first: []const u8, second: []const u8, third: []const u8) !u64 {
+        return self.appendSyncedEntries(&.{ first, second, third });
+    }
+
+    fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
+        const result = try self.appendBatch(entries);
+        if (!self.store_owner.commitProvidesDurability()) try self.sync(true);
+        return result.first_lsn;
+    }
+
     /// Choose the first LSN of an empty timeline in the append coordinator.
     pub fn appendAt(self: *WAL, expected_lsn: u64, data: []const u8) !u64 {
         if (expected_lsn == 0) return error.WalLsnMismatch;

@@ -51,6 +51,8 @@ const RetryPolicy = enum {
     replay_safe,
     /// Retry only failures that prove the server did not admit the mutation.
     at_most_once,
+    /// Repeat the same expected/replacement pair after a definite loss.
+    pinned_table_definition,
 };
 
 /// One monotonic budget shared by every transport and not-leader retry in a
@@ -101,7 +103,7 @@ fn isUriUnreserved(ch: u8) bool {
         ch == '-' or ch == '.' or ch == '_' or ch == '~';
 }
 
-fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
+pub fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     for (value) |ch| {
@@ -689,9 +691,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -737,9 +737,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRoutingChangeResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -779,13 +777,24 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRouteResolveResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
         return parsed;
+    }
+
+    fn requireCatalogReadStatus(response: http_common.HttpResponse) !void {
+        return switch (response.status) {
+            200...299 => {},
+            404, 405 => error.UnsupportedOperation,
+            504 => error.CatalogRoutingSnapshotTimeout,
+            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogRoutingUnavailable
+            else
+                error.UnexpectedHttpStatus,
+            else => error.UnexpectedHttpStatus,
+        };
     }
 
     pub fn validateCatalogPublication(
@@ -909,17 +918,22 @@ pub const MetadataHttpClient = struct {
     ) !void {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_nodes);
         defer self.alloc.free(uri);
-        var response = try self.executeWithRetry(.{
+        var response = self.executeWithRetryPolicy(.{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+        }, null, .at_most_once) catch |err| return switch (err) {
+            error.ReallocationOutcomeUnknown => error.MetadataMutationOutcomeUnknown,
+            else => err,
+        };
         defer response.deinit(self.alloc);
         // The v17 decoder preflight rejects before proposing a UUID-bearing
         // store record. Keep this verdict distinct from an ambiguous transport
         // or mutation failure so only that response can use legacy fallback.
+        if (response.status == 503 and std.mem.eql(u8, response.body, "metadata registration outcome unknown"))
+            return error.MetadataMutationOutcomeUnknown;
         if (response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
         try mapResponseStatus(response, error.InvalidNodeRegistrationRequest, null, null);
     }
@@ -1534,7 +1548,12 @@ pub const MetadataHttpClient = struct {
             426 => error.TableTopologyProtocolUpgradeRequired,
             503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_restore_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
                 error.StorageOwnerAdmissionPending
-            else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) error.CatalogPublicationProofPending else error.NotLeader,
+            else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogPublicationProofPending
+            else if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))
+                error.UnsupportedOperation
+            else
+                error.NotLeader,
             else => error.RemoteUnavailable,
         };
         const group = responseHeader(response, "x-antfly-catalog-metadata-group") orelse return error.MetadataIncarnationUnavailable;
@@ -1766,6 +1785,10 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
+        if (mutationWasNotApplied(response)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;
@@ -1896,6 +1919,10 @@ pub const MetadataHttpClient = struct {
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
+        if (response.status == 503 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
         if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes or input == .confirm_native_restore_range or input == .publish_native_restore_table) {
@@ -1915,6 +1942,9 @@ pub const MetadataHttpClient = struct {
             if (std.mem.eql(u8, response.body, "CheckpointPolicyAlreadyActivated")) return error.CheckpointPolicyAlreadyActivated;
             if (std.mem.eql(u8, response.body, "IncompleteCheckpointActivation")) return error.IncompleteCheckpointActivation;
         }
+        // Older catalog handlers reported the same definite loss as a 500
+        // with this body and a not-proposed acknowledgement.
+        if (response.status == 500 and std.mem.eql(u8, response.body, "MetadataMutationNotApplied")) return error.MetadataMutationNotApplied;
         if (input == .policy_definition_mutate or input == .policy_publication_begin or input == .policy_publication_mutate) {
             // These diagnostics are definite only with the authenticated
             // not-proposed acknowledgement above. A matching error body on
@@ -2250,24 +2280,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.replaceTableDefinitionWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn replaceTableDefinitionWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !void {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_suffix, body, budget);
         defer resp.deinit(self.alloc);
         mapResponseStatus(
             resp,
@@ -2301,24 +2324,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !?metadata_api.CatalogMutationStamp {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_stamped_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.tryReplaceTableDefinitionStampedWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn tryReplaceTableDefinitionStampedWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !?metadata_api.CatalogMutationStamp {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_stamped_suffix, body, budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 404 or resp.status == 405) {
             // Capability handlers reject before mutation admission. The
@@ -2340,6 +2356,36 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         return parsed.value;
+    }
+
+    fn requestTableDefinitionReplacement(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, suffix: []const u8, body: []const u8, caller_budget: ?RequestBudget) !http_common.HttpResponse {
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
+            routes.Routes.internal_tables_prefix,
+            table_name,
+            suffix,
+        });
+        defer self.alloc.free(path);
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        const default_clock: RequestBudget = .{ .deadline_ns = 0 };
+        const budget = caller_budget orelse RequestBudget{
+            .deadline_ns = default_clock.nowNs() +| @as(u64, default_request_timeout_ms) * std.time.ns_per_ms,
+        };
+        var response = self.executeWithRetryPolicy(.{
+            .method = .PUT,
+            .uri = uri,
+            .body = body,
+            .content_type = "application/json",
+            .timeout_ms = default_request_timeout_ms,
+        }, budget, .pinned_table_definition) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        if (mutationWasNotApplied(response)) {
+            response.deinit(self.alloc);
+            return error.MetadataMutationNotApplied;
+        }
+        return response;
     }
 
     pub fn restoreTable(
@@ -2390,7 +2436,7 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .PUT, path, index_json, error.InvalidCreateIndexRequest, error.TableNotFound, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound);
     }
 
     pub fn dropIndex(
@@ -2406,7 +2452,28 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestNoBody(base_uri, .DELETE, path, error.IndexNotFound, null, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound);
+    }
+
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror) !void {
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var response = self.executeWithRetryPolicy(.{
+            .method = method,
+            .uri = uri,
+            .body = body orelse "",
+            .content_type = if (body != null) "application/json" else null,
+            .timeout_ms = default_request_timeout_ms,
+        }, null, .at_most_once) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        defer response.deinit(self.alloc);
+        if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
+        mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
+            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
     }
 
     pub fn putArtifactEnrichment(
@@ -2646,8 +2713,10 @@ pub const MetadataHttpClient = struct {
     ) !http_common.HttpResponse {
         var transport_attempt: usize = 0;
         var not_leader_attempt: usize = 0;
+        var previous_not_applied = false;
         while (true) {
-            const controlled_req = try applyRequestBudget(req, budget);
+            const controlled_req = applyRequestBudget(req, budget) catch |err|
+                return if (previous_not_applied) error.MetadataMutationNotApplied else err;
             var resp = internal_service_auth.executeRequest(
                 self.alloc,
                 self.executor,
@@ -2686,26 +2755,36 @@ pub const MetadataHttpClient = struct {
                     return err,
                 else => return err,
             };
+            const not_applied = retry_policy == .pinned_table_definition and mutationWasNotApplied(resp);
             const retryable_authority_response = switch (retry_policy) {
                 .replay_safe => isMetadataNotLeaderResponse(resp),
-                .at_most_once => isMetadataMutationNotAdmittedResponse(resp),
+                .at_most_once, .pinned_table_definition => isMetadataMutationNotAdmittedResponse(resp),
             };
-            if (!retryable_authority_response) return resp;
+            if (!retryable_authority_response and !not_applied) return resp;
             if (not_leader_attempt >= max_metadata_not_leader_retries) {
+                if (not_applied) return resp;
                 resp.deinit(self.alloc);
                 return error.NotLeader;
             }
-            not_leader_attempt += 1;
             const retry_delay_ns = if (retry_policy != .replay_safe)
                 metadataAuthorityRetryDelayNs(resp)
             else
                 0;
+            if (not_applied) {
+                if (budget) |value| {
+                    if (retry_delay_ns >= value.deadline_ns -| value.nowNs()) return resp;
+                }
+                if (controlled_req.cancellation) |signal| {
+                    if (signal.isCancelled()) return resp;
+                }
+            }
+            previous_not_applied = not_applied;
+            not_leader_attempt += 1;
             resp.deinit(self.alloc);
-            if (retry_delay_ns != 0) try waitBeforeMetadataMutationRetry(
-                retry_delay_ns,
-                budget,
-                controlled_req.cancellation,
-            );
+            if (retry_delay_ns != 0) {
+                waitBeforeMetadataMutationRetry(retry_delay_ns, budget, controlled_req.cancellation) catch |err|
+                    return if (not_applied) error.MetadataMutationNotApplied else err;
+            }
         }
     }
 
@@ -2723,6 +2802,17 @@ pub const MetadataHttpClient = struct {
             http_common.metadata_mutation_not_admitted_header,
             http_common.metadata_mutation_not_admitted_value,
         );
+    }
+
+    fn mutationWasNotApplied(resp: http_common.HttpResponse) bool {
+        if (resp.status != 503) return false;
+        var outcome: ?[]const u8 = null;
+        for (resp.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, routes.Routes.raft_mutation_outcome_header)) continue;
+            if (outcome != null) return false;
+            outcome = std.mem.trim(u8, header.value, " \t\r\n");
+        }
+        return std.mem.eql(u8, outcome orelse return false, routes.Routes.raft_mutation_outcome_not_applied);
     }
 
     fn responseHasHeaderValue(resp: http_common.HttpResponse, name: []const u8, value: []const u8) bool {
@@ -3205,11 +3295,13 @@ fn consumerTests() type {
 
         test "metadata route authority client forwards the query and decodes a route plan" {
             const Executor = struct {
+                publication_pending: bool = false,
+
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
                 }
 
-                fn execute(_: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_await_route));
                     _ = req.header(routes.routing_remaining_ms_header) orelse return error.TestExpectedDeadline;
@@ -3218,6 +3310,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("docs", parsed.value.query.table_name);
                     try std.testing.expectEqual(metadata_api.CatalogRouteSelector.key, parsed.value.query.selector);
                     try std.testing.expectEqualStrings("row-17", parsed.value.query.key);
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.publication_pending) return .{
+                        .status = 503,
+                        .body = try alloc.dupe(u8, "CatalogPublicationProofPending"),
+                    };
                     return .{
                         .status = 200,
                         .content_type = try alloc.dupe(u8, "application/json"),
@@ -3238,6 +3335,12 @@ fn consumerTests() type {
             defer result.deinit();
             try std.testing.expectEqual(metadata_api.CatalogRouteResolveResult.Disposition.found, result.value.disposition);
             try std.testing.expectEqual(@as(u64, 71), result.value.plan.?.groups[0].group_id);
+            executor.publication_pending = true;
+            try std.testing.expectError(error.CatalogRoutingUnavailable, client.awaitCatalogRoute(
+                "http://127.0.0.1:9000",
+                .{ .query = .{ .table_name = "docs", .selector = .key, .key = "row-17" } },
+                .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s },
+            ));
         }
 
         test "metadata http client uses the reallocation route and maps upgrade gating" {
@@ -3271,6 +3374,8 @@ fn consumerTests() type {
         test "metadata node registration distinguishes definite decoder preflight from unknown rejection" {
             const ResponseExecutor = struct {
                 status: u16,
+                body: []const u8 = "upgrade required",
+                fail_transport: bool = false,
                 calls: usize = 0,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
@@ -3282,10 +3387,11 @@ fn consumerTests() type {
                     self.calls += 1;
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_nodes));
+                    if (self.fail_transport) return error.EndOfStream;
                     return .{
                         .status = self.status,
                         .content_type = try alloc.dupe(u8, "text/plain"),
-                        .body = try alloc.dupe(u8, "upgrade required"),
+                        .body = try alloc.dupe(u8, self.body),
                     };
                 }
             };
@@ -3298,6 +3404,16 @@ fn consumerTests() type {
             client = MetadataHttpClient.init(std.testing.allocator, unknown.executor());
             try std.testing.expectError(error.InvalidNodeRegistrationRequest, client.upsertNode("http://127.0.0.1:9000", "{}"));
             try std.testing.expectEqual(@as(usize, 1), unknown.calls);
+
+            var partial = ResponseExecutor{ .status = 503, .body = "metadata registration outcome unknown" };
+            client = MetadataHttpClient.init(std.testing.allocator, partial.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), partial.calls);
+
+            var interrupted = ResponseExecutor{ .status = 503, .fail_transport = true };
+            client = MetadataHttpClient.init(std.testing.allocator, interrupted.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), interrupted.calls);
         }
 
         test "store root readiness accepts only authenticated complete decoder proof" {
@@ -4272,6 +4388,11 @@ fn consumerTests() type {
                 broad_hint_client.dropTableForwarded("http://127.0.0.1:9000", "docs"),
             );
             try std.testing.expectEqual(@as(usize, 1), broad_hint.attempts);
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                broad_hint_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"),
+            );
+            try std.testing.expectEqual(@as(usize, 2), broad_hint.attempts);
 
             var upgrade_gate = RejectingExecutor{
                 .header_name = "Retry-After",
@@ -4331,6 +4452,17 @@ fn consumerTests() type {
                     superseded_client.createTableForwarded("http://127.0.0.1:9000", "docs", "{}"),
                 );
                 try std.testing.expectEqual(@as(usize, 1), superseded.attempts);
+
+                if (status != 200) {
+                    const expected = switch (status) {
+                        409 => error.TableTransitionActive,
+                        503 => error.MetadataMutationNotApplied,
+                        else => error.MetadataMutationOutcomeUnknown,
+                    };
+                    try std.testing.expectError(expected, superseded_client.createIndex("http://127.0.0.1:9000", "docs", "dense", "{}"));
+                    try std.testing.expectError(expected, superseded_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"));
+                    try std.testing.expectEqual(@as(usize, 3), superseded.attempts);
+                }
             }
         }
 
@@ -5763,7 +5895,7 @@ test "system catalog schema validation client binds exact identity projection fr
     try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, @splat(0), 25, null));
     try std.testing.expectError(error.Timeout, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 0, null));
     try std.testing.expectEqual(before_invalid, executor.calls);
-    inline for (.{ error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.InvalidSchemaValidationJob, error.MetadataReplicationPending, error.MetadataIncarnationMismatch, error.TableTopologyProtocolUpgradeRequired }) |err| {
+    inline for (.{ error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.InvalidSchemaValidationJob, error.MetadataReplicationPending, error.MetadataIncarnationMismatch, error.TableTopologyProtocolUpgradeRequired, error.UnsupportedOperation }) |err| {
         executor.body = @errorName(err);
         executor.status = system_catalog.httpStatus(err);
         const calls = executor.calls;
@@ -5906,6 +6038,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
     const publication = @import("relational_index/publication.zig");
     return switch (input) {
         .restore_coordinator_read, .restore_coordinator_apply => @import("restore_staging.zig").max_encoded_bytes,
+        .restore_worker_apply => |write| if (write.progress_only) 4096 else @import("restore_staging.zig").max_encoded_bytes,
         .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_ack => 4096,
         .backup_cohort_read => @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes,
         .backup_cohort_first => 2 * @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes + 1024,
@@ -5949,6 +6082,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
         .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
         .managed_table_point_route => @import("managed_table_birth.zig").PointRoute.max_encoded_bytes,
+        .quepaxa_replica_admission => @import("initial_placement.zig").Admission.max_wire_bytes,
         .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
         .sql_relation_boot_submit => 64 * 1024,
         .sql_publication_capture_work => @import("../system_catalog/replication/installation.zig").max_work_bytes,
@@ -6559,7 +6693,15 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     try std.testing.expectError(error.ConstraintRetirementRequired, client.forwardSystemCatalogObserved("http://owner", drop, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
     fixture.status = 503;
-    fixture.body = "{}";
+    fixture.body = "metadata mutation was superseded before application";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.status = 500;
+    fixture.body = "MetadataMutationNotApplied";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
     fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(submitted);
@@ -6978,5 +7120,57 @@ test "index alias definition conflicts remain definite across metadata forwardin
         try std.testing.expectError(expected, client.replaceTableDefinition("http://metadata.invalid", "docs", "{}"));
         try std.testing.expectError(expected, client.replaceTableDefinitionStamped("http://metadata.invalid", "docs", "{}"));
         try std.testing.expectEqual(before + 2, executor.calls);
+    }
+}
+
+test "index alias and table definition replacements retry only proved non-application" {
+    const Reply = struct {
+        const Helpers = @import("../api/http_route_helpers.zig");
+        const Mode = enum { replay, always_loses, no_proof, conflicting_proof, wrong_status };
+        mode: Mode = .replay,
+        calls: usize = 0,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.PUT, request.method);
+            try std.testing.expectEqualStrings("pinned-definition", request.body);
+            const name = routes.Routes.raft_mutation_outcome_header;
+            const not_applied = routes.Routes.raft_mutation_outcome_not_applied;
+            if (self.mode == .replay and self.calls == 2) return Helpers.textResponse(alloc, 202,
+                \\{"metadata_group_id":1,"metadata_incarnation":"11111111111111111111111111111111","term":1,"index":42}
+            );
+            return switch (self.mode) {
+                .replay, .always_loses => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = "Retry-After", .value = "0" },
+                }),
+                .no_proof => Helpers.textResponse(alloc, 503, ""),
+                .conflicting_proof => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = name, .value = routes.Routes.raft_mutation_outcome_unknown },
+                }),
+                .wrong_status => Helpers.textResponseWithHeaders(alloc, 500, "", &.{.{ .name = name, .value = not_applied }}),
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var executor: Reply = .{};
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Reply.execute } });
+    const uri = "http://metadata.invalid";
+
+    const stamp = (try client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition")).?;
+    try std.testing.expectEqual(@as(u64, 42), stamp.index);
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.calls = 0;
+    try client.replaceTableDefinition(uri, "docs", "pinned-definition");
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor = .{ .mode = .always_loses };
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+    try std.testing.expectEqual(max_metadata_not_leader_retries + 1, executor.calls);
+    for ([_]Reply.Mode{ .no_proof, .conflicting_proof, .wrong_status }) |mode| {
+        executor = .{ .mode = mode };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+        try std.testing.expectEqual(@as(usize, 1), executor.calls);
     }
 }

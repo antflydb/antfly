@@ -25,15 +25,20 @@ const generation_lifecycle = @import("antfly_local_sources").storage_db_generati
 const range_state = @import("antfly_local_sources").storage_db_range_state;
 const db_types = @import("antfly_local_sources").storage_db_types;
 const merge_state = @import("antfly_local_sources").storage_db_merge_state;
+const merge_rows = @import("merge_row_admission.zig");
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const resource_manager_mod = @import("antfly_local_sources").storage_resource_manager;
 const raft_storage_mod = @import("../../raft/storage/mod.zig");
 const wal_replica_state_mod = @import("../../raft/storage/wal_replica_state.zig");
 const shard_mod = @import("antfly_local_sources").storage_shard;
-const raft_state_machine = @import("../../raft/state_machine/mod.zig");
+const replication_apply = @import("../../replication/application.zig");
+const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const apply_snapshot = @import("managed_apply_snapshot.zig");
+const shard_work = @import("../quepaxa_work.zig");
+const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
+const return_outcome = @import("../../replication/return_outcome.zig");
 const batch_shard_count: usize = 64;
 const default_cached_group_stores_per_shard: usize = 4;
 const group_store_owner_accounting_bytes: u64 = 64 * 1024;
@@ -61,6 +66,35 @@ pub const AppliedSplitState = shard_state_store.AppliedSplitState;
 pub const SplitHandoff = shard_state_store.SplitHandoff;
 pub const SplitHandoffMetadata = shard_state_store.SplitHandoffMetadata;
 pub const GroupStatePage = shard_state_store.GroupStatePage;
+
+pub const RowProjectionOutcome = struct {
+    bytes: [132]u8 = @splat(0),
+
+    pub const applied: RowProjectionOutcome = .{ .bytes = .{1} ++ @as([131]u8, @splat(0)) };
+
+    pub fn rejected(tag: []const u8) !RowProjectionOutcome {
+        if (tag.len == 0 or tag.len >= applied.bytes.len) return error.InvalidResolvedRowProjection;
+        var result: RowProjectionOutcome = .{};
+        result.bytes[0] = @intCast(tag.len + 1);
+        @memcpy(result.bytes[1..][0..tag.len], tag);
+        return result;
+    }
+
+    pub fn rejection(self: *const RowProjectionOutcome) ?[]const u8 {
+        return if (self.bytes[0] > 1) self.encoded()[1..] else null;
+    }
+
+    fn encoded(self: *const RowProjectionOutcome) []const u8 {
+        return self.bytes[0..self.bytes[0]];
+    }
+
+    fn decode(bytes: []const u8) !RowProjectionOutcome {
+        if (bytes.len == 0 or bytes.len > applied.bytes.len or bytes[0] != bytes.len) return error.ConflictingDataApplyBatch;
+        var result: RowProjectionOutcome = .{};
+        @memcpy(result.bytes[0..bytes.len], bytes);
+        return result;
+    }
+};
 
 pub const SplitControlObservation = struct {
     state: ?AppliedSplitState = null,
@@ -389,10 +423,13 @@ pub const RaftApplyStore = struct {
         next_exact: [batch_shard_count]std.AutoHashMapUnmanaged(u64, void),
         retire_candidates: [batch_shard_count]std.AutoHashMapUnmanaged(u64, void),
         active: bool = true,
+        temporary: bool = false,
+        inserted_group: ?u64 = null,
 
         /// Commits exact placement only after the Raft host has reconciled.
         pub fn commit(self: *@This()) void {
             std.debug.assert(self.active);
+            std.debug.assert(!self.temporary);
             const io = self.store.runtimeIo();
             for (&self.store.batch_shards, 0..) |*shard, shard_index| {
                 shard.mutex.lockUncancelable(io);
@@ -413,6 +450,15 @@ pub const RaftApplyStore = struct {
         /// the next successful metadata sync narrows admission exactly.
         pub fn abort(self: *@This()) void {
             if (!self.active) return;
+            if (self.inserted_group) |group| {
+                const io = self.store.runtimeIo();
+                const shard = self.store.batchShard(group);
+                shard.mutex.lockUncancelable(io);
+                const removed = shard.active_groups.remove(group);
+                std.debug.assert(removed);
+                self.store.closeRetiredGroupIfDrainedLocked(shard, group);
+                shard.mutex.unlock(io);
+            }
             self.finish();
         }
 
@@ -428,6 +474,27 @@ pub const RaftApplyStore = struct {
             self.store.placement_transition_mutex.unlock();
         }
     };
+
+    /// Admit an authorized private staging operation without widening the
+    /// committed serving assignment. Deinit restores the prior admission.
+    pub fn beginStagedGroup(self: *RaftApplyStore, group_id: u64) !ActiveGroupTransition {
+        platform.sync.lockYielding(&self.placement_transition_mutex);
+        errdefer self.placement_transition_mutex.unlock();
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        const insert = shard.placement_filter_enabled and !shard.active_groups.contains(group_id);
+        if (insert) try shard.active_groups.put(self.alloc, group_id, {});
+        return .{
+            .store = self,
+            .previous = @splat(.empty),
+            .next_exact = @splat(.empty),
+            .retire_candidates = @splat(.empty),
+            .temporary = true,
+            .inserted_group = if (insert) group_id else null,
+        };
+    }
 
     /// Prepares exact placement and publishes conservative old-or-new
     /// admission before fallible host reconciliation starts. No existing
@@ -727,6 +794,9 @@ pub const RaftApplyStore = struct {
         self: *RaftApplyStore,
         group_id: u64,
         snapshot_index: u64,
+        handoff_hash: ?[32]u8,
+        incoming_return: ?[]const u8,
+        snapshot: shard_state_store.GroupStateSnapshotStream,
     ) !bool {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -734,8 +804,34 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         if (try self.ensureLoaded(shard, group_id)) |current| {
+            if (handoff_hash) |expected| {
+                const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+                const marker = group_store.store.get(self.alloc, handoff_origin_key) catch |err| switch (err) {
+                    error.NotFound => return error.MissingHandoffOrigin,
+                    else => return err,
+                };
+                defer self.alloc.free(marker);
+                if (!std.mem.eql(u8, marker, &expected) or current.commit_index < snapshot_index) return error.ConflictingHandoff;
+                // Publication may have renamed the generation and lost the
+                // directory-sync acknowledgement on a previous install.
+                const path = try self.groupPathAlloc(group_id);
+                defer self.alloc.free(path);
+                try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+                return false;
+            }
+            const previous = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+            const retained: ?[]u8 = previous.store.get(self.alloc, return_receipts.manifest_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (retained) |manifest| {
+                defer self.alloc.free(manifest);
+                if (!std.mem.eql(u8, manifest, incoming_return orelse return error.ConflictingHandoff))
+                    return error.ConflictingHandoff;
+            }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
+            if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
         if (shard.batches.getPtr(group_id) == null) try shard.batches.ensureUnusedCapacity(self.alloc, 1);
@@ -757,12 +853,18 @@ pub const RaftApplyStore = struct {
         self.finishGenerationPreparationLocked(shard, group_id);
     }
 
-    pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
+    pub const SnapshotSourceHistory = enum { prune, retain };
+
+    pub fn snapshotBuilder(self: *RaftApplyStore) replication_apply.SnapshotBuilder {
+        return self.snapshotBuilderWithHistory(.prune);
+    }
+
+    pub fn snapshotBuilderWithHistory(self: *RaftApplyStore, comptime history: SnapshotSourceHistory) replication_apply.SnapshotBuilder {
         return .{
             .ptr = self,
             .vtable = &.{
                 .build_snapshot = buildSnapshot,
-                .prepare_snapshot = prepareSnapshot,
+                .prepare_snapshot = if (history == .retain) prepareSnapshotRetainingHistory else prepareSnapshot,
                 .install_snapshot = installSnapshotFromRaft,
                 .apply_batch = applyBatch,
                 .requires_apply_delegate = requiresApplyDelegate,
@@ -783,6 +885,17 @@ pub const RaftApplyStore = struct {
         try self.waitForGenerationPreparationLocked(shard, group_id);
         const batch = (try self.ensureLoaded(shard, group_id)) orelse return null;
         return batch.*;
+    }
+
+    pub fn workAssignment(self: *RaftApplyStore, group_id: u64) !?shard_work.Assignment {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        var key_buf: [128]u8 = undefined;
+        return loadWorkAssignment(&group_store.store, self.alloc, try workAssignmentKey(&key_buf, group_id));
     }
 
     /// Returns a transition watermark without waiting behind snapshot
@@ -878,6 +991,66 @@ pub const RaftApplyStore = struct {
         return try shard_state_store.groupState(&group_store.store, alloc, group_id);
     }
 
+    pub const handoff_application = std.mem.readInt(u64, "AFRAWS01", .big);
+    // Each GroupStore is a distinct physical generation. This marker is not
+    // part of client rows or source snapshot controls.
+    const handoff_origin_key = "\x00\x00__metadata__:quepaxa_raft_origin_v1";
+
+    pub fn verifySourceSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, plan: consensus_handoff.Plan) !void {
+        if (plan.native != null or plan.application != handoff_application or self.native_source_delegate) return error.WrongHandoffApplication;
+        const batch = try self.latestBatch(plan.group) orelse return error.MissingSourceProjection;
+        if (batch.commit_index != plan.index) return error.SourcePrefixChanged;
+        const bytes = try self.snapshotBuilder().buildSnapshot(alloc, plan.group);
+        defer alloc.free(bytes);
+        try verifySnapshotDigest(bytes, plan.snapshot_sha256);
+    }
+
+    fn verifySnapshotDigest(bytes: []const u8, expected: [32]u8) !void {
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+        if (!std.mem.eql(u8, &actual, &expected)) return error.HandoffSnapshotMismatch;
+    }
+
+    /// Exclusive startup for a migrated raw shard. The controller supplies
+    /// authenticated receipts and retains the package through cold recovery.
+    /// Publish the manifest before installing the identified projection.
+    pub fn openQuePaxaFromRaft(
+        self: *RaftApplyStore,
+        comptime Log: type,
+        alloc: std.mem.Allocator,
+        wal: anytype,
+        node: u64,
+        plan: consensus_handoff.Plan,
+        seals: []const consensus_handoff.Receipt,
+        authorization: consensus_handoff.Authorization,
+        snapshot: []const u8,
+        mode: enum { install, recover },
+    ) !Log {
+        if (plan.native != null or plan.application != handoff_application or self.native_source_delegate) return error.WrongHandoffApplication;
+        try plan.verifySeals(seals, authorization.verification_root);
+        if (plan.target_voters.len != Log.voter_count) return error.WrongSuccessor;
+        try verifySnapshotDigest(snapshot, plan.snapshot_sha256);
+        const origin = try plan.digest();
+        if (!std.mem.eql(u8, &origin, &authorization.plan_digest)) return error.UnauthorizedHandoff;
+        const config: Log.Config = .{
+            .node = node,
+            .group = plan.group,
+            .epoch = 1,
+            .members = plan.target_voters[0..Log.voter_count].*,
+            .application = plan.application,
+            .snapshot_base = .{ .index = plan.index, .hash = origin },
+        };
+        var log = if (wal.lastLsn() == 0) blk: {
+            if (mode == .recover or try self.latestBatch(plan.group) != null) return error.MissingReplicaLog;
+            break :blk try Log.create(alloc, wal, config);
+        } else try Log.recover(alloc, wal, config);
+        errdefer log.deinit();
+        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin, null);
+        const mounted = try self.latestBatch(plan.group) orelse return error.MissingHandoffOrigin;
+        if (mounted.commit_index > log.committed) return error.AppliedIndexAheadOfLog;
+        return log;
+    }
+
     pub fn installSnapshot(
         self: *RaftApplyStore,
         alloc: std.mem.Allocator,
@@ -919,7 +1092,13 @@ pub const RaftApplyStore = struct {
 
         pub fn install(self: *const @This(), alloc: std.mem.Allocator, native_source: ?*docstore.DocStore) !void {
             if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
-            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source);
+            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, null, null);
+        }
+
+        pub fn installNativeImport(self: *const @This(), alloc: std.mem.Allocator, native_source: *docstore.DocStore, origin: [32]u8) !void {
+            if (!self.owner.native_source_delegate or self.owner.no_sync or self.index == 0) return error.WrongHandoffApplication;
+            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
+            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, origin, null);
         }
     };
 
@@ -953,7 +1132,7 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         if (try self.ensureLoaded(shard, group) != null) return error.InvalidManagedApplyIdentity;
         const candidate = (try self.groupStoreLocked(shard, group, false)) orelse return error.InvalidManagedApplyIdentity;
-        const empty = try raft_state_machine.encodeCommittedEntries(alloc, &.{});
+        const empty = try replication_apply.encodeCommittedEntries(alloc, &.{});
         defer alloc.free(empty);
         const batch = try alloc.alloc(u8, 8 + empty.len);
         defer alloc.free(batch);
@@ -985,6 +1164,137 @@ pub const RaftApplyStore = struct {
         return input;
     }
 
+    pub fn installNativeRaftImport(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group: u64,
+        cut: u64,
+        encoded: []const u8,
+        native_source: *docstore.DocStore,
+        origin: [32]u8,
+    ) !void {
+        var input = try self.openSnapshotForInstall(alloc, group, cut, encoded);
+        defer input.deinit(alloc);
+        try input.installNativeImport(alloc, native_source, origin);
+    }
+
+    pub fn verifyNativeRaftImportOrigin(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
+        if (!self.native_source_delegate or self.no_sync or cut == 0) return error.WrongHandoffApplication;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.waitForGenerationPreparationLocked(shard, group);
+        const current = (try self.ensureLoaded(shard, group)) orelse return error.MissingHandoffOrigin;
+        const group_store = (try self.readableGroupStoreLocked(shard, group)) orelse return error.MissingHandoffOrigin;
+        const marker = group_store.store.get(self.alloc, handoff_origin_key) catch |err| switch (err) {
+            error.NotFound => return error.MissingHandoffOrigin,
+            else => return err,
+        };
+        defer self.alloc.free(marker);
+        if (current.commit_index < cut or !std.mem.eql(u8, marker, &origin)) return error.ConflictingHandoff;
+        // A retry may observe a generation rename whose sync was interrupted.
+        const path = try self.groupPathAlloc(group);
+        defer self.alloc.free(path);
+        try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+    }
+
+    const return_receipts = @import("raft_return_receipts.zig");
+
+    /// Install the authenticated raw image and original receipts as one
+    /// unpublished generation. Raft startup separately guards this import.
+    pub fn stageRaftReturn(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        plan: consensus_handoff.ReturnPlan,
+        authorization: consensus_handoff.Authorization,
+        seals: []const consensus_handoff.Receipt,
+        snapshot: []const u8,
+        receipts: []const consensus_handoff.ReplayReceipt,
+    ) ![]u8 {
+        if (self.native_source_delegate or self.no_sync or plan.source_application != handoff_application)
+            return error.WrongHandoffApplication;
+        try plan.verify(authorization, seals, snapshot, receipts);
+        try self.installSnapshotInternal(alloc, plan.target_group, plan.cut, snapshot, null, authorization.plan_digest, receipts);
+        const staged = try self.latestBatch(plan.target_group) orelse return error.MissingHandoffOrigin;
+        if (staged.commit_index != plan.cut) return error.ConflictingHandoff;
+        return self.snapshotBuilder().buildSnapshot(alloc, plan.target_group);
+    }
+
+    pub fn verifyRaftReturn(self: *RaftApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        if (self.native_source_delegate) return error.WrongHandoffApplication;
+        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied);
+    }
+
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !return_receipts.Manifest {
+        if (self.no_sync) return error.WrongHandoffApplication;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.waitForGenerationPreparationLocked(shard, group_id);
+        const current = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        if (current.commit_index < applied or applied < cut) return error.IncompleteHandoff;
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        const manifest = try shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
+        try shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, current.commit_index);
+        return manifest;
+    }
+
+    /// Return an owned replay result for the original command. The returned
+    /// record must be released with the same allocator.
+    pub fn raftReturnReceipt(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, plan: [32]u8, request: u128, value: u256) !?ReturnReceipt {
+        return self.raftReturnReceiptMatching(alloc, group_id, plan, request, .{ .encoded = value });
+    }
+
+    pub fn raftReturnReceiptMatching(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, plan: [32]u8, request: u128, match: return_receipts.Match) !?ReturnReceipt {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.waitForGenerationPreparationLocked(shard, group_id);
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        var txn = try owner.store.beginReadTxn();
+        defer txn.abort();
+        const raw_manifest = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+            error.NotFound => return error.MissingHandoffOrigin,
+            else => return err,
+        };
+        const manifest = try return_receipts.Manifest.decode(raw_manifest);
+        if (!std.mem.eql(u8, &manifest.plan, &plan)) return error.ConflictingHandoff;
+        const original = if (txn.get(&return_receipts.keyFor(request))) |record| blk: {
+            const imported = try return_receipts.Record.decode(record);
+            if (imported.index == 0 or imported.index >= manifest.cut or (!manifest.identified and imported.request_digest != null))
+                return error.ConflictingHandoff;
+            break :blk imported;
+        } else |err| blk: {
+            if (err != error.NotFound) return err;
+            if (manifest.native_floor == null) return null;
+            const key = return_receipts.raftKeyFor(request);
+            const record = txn.get(&key) catch |read_err| switch (read_err) {
+                error.NotFound => return null,
+                else => return read_err,
+            };
+            const through = (try self.ensureLoaded(shard, group_id) orelse return error.IncompleteHandoff).commit_index;
+            break :blk try return_receipts.decodeRaftRecord(&key, record, manifest.cut, through);
+        };
+        if (!original.matches(match)) return error.RequestConflict;
+        return .{ .index = original.index, .outcome_bytes = try alloc.dupe(u8, &original.outcome) };
+    }
+
+    pub const ReturnReceipt = struct {
+        index: u64,
+        outcome_bytes: []u8,
+
+        pub fn outcome(self: ReturnReceipt) []const u8 {
+            return self.outcome_bytes;
+        }
+
+        pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
+            alloc.free(self.outcome_bytes);
+        }
+    };
+
     fn installSnapshotInternal(
         self: *RaftApplyStore,
         alloc: std.mem.Allocator,
@@ -992,10 +1302,25 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
         native_source: ?*docstore.DocStore,
+        handoff_hash: ?[32]u8,
+        receipts: ?[]const consensus_handoff.ReplayReceipt,
     ) !void {
         const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
         if ((snapshot.native_primary != null) != (native_source != null)) return error.NativeSnapshotRequired;
-        const empty_batch = try raft_state_machine.encodeCommittedEntries(alloc, &.{});
+        var controls = snapshot.controls();
+        var manifest_bytes: ?[]const u8 = null;
+        var manifest: ?return_receipts.Manifest = null;
+        while (try controls.next()) |control| {
+            if (std.mem.eql(u8, control.key, return_receipts.manifest_key)) {
+                const incoming = try return_receipts.Manifest.decode(control.value);
+                if (receipts != null or incoming.cut > commit_index or
+                    (incoming.native_floor != null and native_source == null)) return error.ConflictingHandoff;
+                manifest_bytes = control.value;
+                manifest = incoming;
+                break;
+            }
+        }
+        const empty_batch = try replication_apply.encodeCommittedEntries(alloc, &.{});
         defer alloc.free(empty_batch);
         var key_buf: [128]u8 = undefined;
         const key = try keyForGroup(&key_buf, group_id);
@@ -1009,7 +1334,7 @@ pub const RaftApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index)) return;
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes, snapshot)) return;
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -1026,14 +1351,52 @@ pub const RaftApplyStore = struct {
         {
             const candidate = try GroupStore.open(self, group_id, staged.path(), false);
             defer candidate.close();
-            const metadata_writes = [_]docstore.KVPair{
-                .{ .key = key, .value = value },
-                .{ .key = coverage_key, .value = &coverage_value },
-            };
+            var writes: [3]docstore.KVPair = undefined;
+            writes[0] = .{ .key = key, .value = value };
+            writes[1] = .{ .key = coverage_key, .value = &coverage_value };
+            const metadata_writes: []const docstore.KVPair = if (handoff_hash) |*hash| blk: {
+                writes[2] = .{ .key = handoff_origin_key, .value = hash };
+                break :blk &writes;
+            } else writes[0..2];
             if (native_source) |source| {
-                try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, source, &metadata_writes);
+                try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, source, metadata_writes);
             } else {
-                try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, &metadata_writes);
+                try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, metadata_writes);
+            }
+            if (manifest) |incoming| try shard_state_store.verifyRaftReceiptJournal(&candidate.store, incoming, commit_index);
+            if (receipts) |rows| {
+                const ordered = try alloc.dupe(consensus_handoff.ReplayReceipt, rows);
+                defer alloc.free(ordered);
+                std.mem.sortUnstable(consensus_handoff.ReplayReceipt, ordered, {}, struct {
+                    fn lessThan(_: void, left: consensus_handoff.ReplayReceipt, right: consensus_handoff.ReplayReceipt) bool {
+                        return left.request < right.request;
+                    }
+                }.lessThan);
+                var stream = return_receipts.Stream.init();
+                for (ordered) |receipt| {
+                    if (receipt.outcome.len != 4) return error.UnsupportedReturnOutcome;
+                    const original: return_receipts.Record = .{
+                        .index = receipt.index,
+                        .value = receipt.value,
+                        .outcome = receipt.outcome[0..4].*,
+                        .request_digest = receipt.request_digest,
+                    };
+                    var buffer: [return_receipts.max_record_len]u8 = undefined;
+                    const record = original.encode(&buffer);
+                    const receipt_key = return_receipts.keyFor(receipt.request);
+                    try stream.add(commit_index, &receipt_key, record);
+                    try candidate.store.put(&receipt_key, record);
+                }
+                const imported: return_receipts.Manifest = .{
+                    .plan = handoff_hash orelse return error.MissingHandoffOrigin,
+                    .cut = commit_index,
+                    .count = stream.count,
+                    .digest = stream.finish(),
+                    .identified = stream.identified,
+                };
+                var encoded_manifest: [return_receipts.Manifest.max_encoded_len]u8 = undefined;
+                try candidate.store.put(return_receipts.manifest_key, imported.encode(&encoded_manifest));
+                try candidate.store.sync(true);
             }
         }
         try staged.seal();
@@ -1084,7 +1447,7 @@ pub const RaftApplyStore = struct {
         byte_range: AppliedDataRange,
         entries: []const AppliedDataKV,
     ) !bool {
-        const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{
+        const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{
             .term = 0,
             .index = 0,
             .entry_type = .normal,
@@ -1141,7 +1504,7 @@ pub const RaftApplyStore = struct {
         max_page_bytes: usize,
     ) !bool {
         if (root_incarnation == 0) return error.DurableRootIncarnationUnavailable;
-        const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{
+        const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{
             .term = 0,
             .index = 0,
             .entry_type = .normal,
@@ -1734,7 +2097,7 @@ pub const RaftApplyStore = struct {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         if (self.managed_keys) |managed| {
             if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
-            const prepared = (try self.prepareSnapshotAt(group_id, null, .prune_applied)) orelse return error.AppliedDataRangeNotFound;
+            const prepared = (try self.prepareSnapshotAt(group_id, null, .prune)) orelse return error.AppliedDataRangeNotFound;
             defer prepared.destroy();
             if (prepared.requires_native) return error.NativeSnapshotRequired;
             var output: std.Io.Writer.Allocating = .init(alloc);
@@ -1927,25 +2290,29 @@ pub const RaftApplyStore = struct {
         return prepared.source();
     }
 
+    fn prepareSnapshotRetainingHistory(ptr: *anyopaque, group_id: u64, applied_index: u64) !?raft_engine.runtime.storage_iface.SnapshotSource {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        const prepared = (try self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain)) orelse return null;
+        return prepared.source();
+    }
+
     pub fn prepareSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        return self.prepareSnapshotWithRetention(group_id, applied_index, .prune_applied);
+        return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .prune);
     }
 
     /// Pin a projection for pairing with a separate primary image. The
     /// primary or publication can fail after this point, so leave entry
     /// identities available to recovery and in-flight committed-row reads.
     pub fn pinSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        return self.prepareSnapshotWithRetention(group_id, applied_index, .preserve);
+        return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain);
     }
 
-    const SnapshotRetention = enum { prune_applied, preserve };
-
-    fn prepareSnapshotWithRetention(self: *RaftApplyStore, group_id: u64, applied_index: u64, retention: SnapshotRetention) !?*PreparedSnapshot {
+    pub fn prepareSnapshotHandleWithHistory(self: *RaftApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
         if (self.managed_keys) |managed| if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
-        return self.prepareSnapshotAt(group_id, applied_index, retention);
+        return self.prepareSnapshotAt(group_id, applied_index, history);
     }
 
-    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64, retention: SnapshotRetention) !?*PreparedSnapshot {
+    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1962,7 +2329,7 @@ pub const RaftApplyStore = struct {
         if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
         const applied_index = std.mem.readInt(u64, value[0..8], .little);
         if (expected) |index| if (index != applied_index) return error.AppliedSnapshotIndexMismatch;
-        if (retention == .prune_applied)
+        if (history == .prune)
             try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
 
         var txn = try group_store.store.beginReadTxn();
@@ -2000,12 +2367,212 @@ pub const RaftApplyStore = struct {
         try self.installSnapshot(alloc, group_id, commit_index, encoded);
     }
 
-    fn applyBatch(ptr: *anyopaque, batch: raft_state_machine.ApplyBatch) !void {
+    fn applyBatch(ptr: *anyopaque, batch: replication_apply.ApplyBatch) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         try self.writeBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
     }
 
+    /// Publish one ordinary native row command after its owner resolved it.
+    /// A rejection advances the projection and preserves the original entry
+    /// identity in the same transaction, without applying the row operations.
+    pub fn projectResolvedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome) !void {
+        if (RaftRequest.isEnvelope(entry.data)) return error.InvalidRequestIdentity;
+        try self.projectRows(group_id, entry, outcome, null);
+    }
+
+    /// Examine the journal before the native delegate opens a row mutation.
+    /// The group apply lane serializes this decision through publication.
+    pub fn inspectIdentifiedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry) !return_outcome.RowDecision {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        const request = (try RaftRequest.decode(entry.data)) orelse return error.InvalidRequestIdentity;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const progress = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        if (progress.commit_index >= entry.index) {
+            const resolved = try self.readResolvedRowOutcome(&owner.store, group_id, .{
+                .term = entry.term,
+                .index = entry.index,
+                .entry_type = entry.entry_type,
+                .data = entry.data,
+            });
+            const result = if (resolved.rejection()) |encoded| blk: {
+                if (encoded.len != @sizeOf(@FieldType(return_outcome.RowResult, "bytes"))) return error.ConflictingDataApplyBatch;
+                break :blk return_outcome.RowResult{ .bytes = encoded[0..5].* };
+            } else return_outcome.RowResult.success;
+            _ = try result.rejection();
+            return .{ .durable = result };
+        }
+        if (progress.commit_index != entry.index - 1) return error.ConflictingDataApplyBatch;
+
+        {
+            var txn = try owner.store.beginReadTxn();
+            defer txn.abort();
+            const manifest = try return_receipts.Manifest.decode(try txn.get(return_receipts.manifest_key));
+            if (manifest.native_floor == null or manifest.cut > progress.commit_index) return error.WrongHandoffApplication;
+            const imported_key = return_receipts.keyFor(request.id);
+            if (txn.get(&imported_key)) |bytes| {
+                const record = try return_receipts.Record.decode(bytes);
+                if (record.index == 0 or record.index >= manifest.cut or (!manifest.identified and record.request_digest != null))
+                    return error.ConflictingHandoff;
+                return .{ .replay = try checkIdentifiedReplay(request, record) };
+            } else |err| if (err != error.NotFound) return err;
+            const key = return_receipts.raftKeyFor(request.id);
+            if (txn.get(&key)) |bytes| {
+                return .{ .replay = try checkIdentifiedReplay(request, try return_receipts.decodeRaftRecord(&key, bytes, manifest.cut, progress.commit_index)) };
+            } else |err| if (err != error.NotFound) return err;
+        }
+
+        var applying = try data_raft_batch.decodeForApply(self.alloc, request.admitted);
+        defer applying.deinit(self.alloc);
+        if (applying != .batch or applying.batch.protocol_barrier_version != null or
+            !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+            return error.InvalidResolvedRowProjection;
+        self.validateRowsBeforeNative(&owner.store, group_id, applying.batch.batch.req) catch |err| switch (err) {
+            error.TopologyChanged, error.KeyOutOfRange, error.SplitInProgress => return .{ .reject = try return_outcome.RowResult.fromRejection(error.IntegrityTopologyChanged) },
+            else => return err,
+        };
+        return .execute;
+    }
+
+    fn checkIdentifiedReplay(request: RaftRequest, record: return_receipts.Record) !return_outcome.RowResult {
+        if (!record.matches(.{ .logical = request.fingerprint })) return return_outcome.RowResult.conflict;
+        _ = try return_outcome.decode(&record.outcome);
+        return .{ .bytes = .{0} ++ record.outcome };
+    }
+
+    /// Store the result with the projection and its position. Replays consume
+    /// their own log slot without repeating effects or replacing the receipt.
+    pub fn completeIdentifiedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, result: return_outcome.RowResult) !void {
+        const failure = try result.rejection();
+        const decision = try self.inspectIdentifiedRows(group_id, entry);
+        switch (decision) {
+            .execute, .reject => {
+                if (decision == .reject and !std.mem.eql(u8, &decision.reject.bytes, &result.bytes))
+                    return error.ConflictingDataApplyBatch;
+                if (failure == @as(?anyerror, error.RequestConflict)) return error.InvalidResolvedRowProjection;
+                const request = (try RaftRequest.decode(entry.data)).?;
+                try self.projectRows(group_id, entry, if (failure == null) .applied else try .rejected(&result.bytes), .{
+                    .id = request.id,
+                    .record = .{
+                        .index = entry.index,
+                        .value = RaftRequest.commandDigest(entry.data),
+                        .request_digest = request.fingerprint,
+                        .outcome = result.bytes[1..].*,
+                    },
+                });
+            },
+            .replay => |known| {
+                if (!std.mem.eql(u8, &known.bytes, &result.bytes)) return error.ConflictingDataApplyBatch;
+                try self.projectRows(group_id, entry, try .rejected(&known.bytes), null);
+            },
+            .durable => |known| {
+                if (!std.mem.eql(u8, &known.bytes, &result.bytes)) return error.ConflictingDataApplyBatch;
+            },
+        }
+    }
+
+    const FreshRaftReceipt = struct { id: u128, record: return_receipts.Record };
+
+    fn projectRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome, receipt: ?FreshRaftReceipt) !void {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        if (outcome.bytes[0] == 0 or outcome.bytes[0] > outcome.bytes.len) return error.InvalidResolvedRowProjection;
+        const bytes = try replication_apply.encodeCommittedEntries(self.alloc, &.{entry});
+        defer self.alloc.free(bytes);
+        try self.writeBatchWithRowOutcome(group_id, entry.index, bytes, outcome, receipt);
+    }
+
+    /// Look up the outcome for one exact command. A watermark that covers
+    /// the command without an outcome cannot authorize a replay decision.
+    pub fn resolvedRowOutcome(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry) !?RowProjectionOutcome {
+        return self.readRowProjection(group_id, entry, null);
+    }
+
+    /// Verify the exact predecessor and exclude structural transitions before
+    /// allowing the native owner to run ahead of this projection.
+    pub fn rowProjectionBeforeNative(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, rows: db_types.BatchRequest) !?RowProjectionOutcome {
+        return self.readRowProjection(group_id, entry, rows);
+    }
+
+    fn readRowProjection(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, before_native: ?db_types.BatchRequest) !?RowProjectionOutcome {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const progress = try self.ensureLoaded(shard, group_id);
+        const prior = if (progress) |batch| batch.commit_index else 0;
+        if (prior < entry.index) {
+            if (before_native) |rows| {
+                if (prior != entry.index - 1) return error.ConflictingDataApplyBatch;
+                if (try self.readableGroupStoreLocked(shard, group_id)) |group_store| {
+                    try self.validateRowsBeforeNative(&group_store.store, group_id, rows);
+                }
+            }
+            return null;
+        }
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.ConflictingDataApplyBatch;
+        return try self.readResolvedRowOutcome(&group_store.store, group_id, .{
+            .term = entry.term,
+            .index = entry.index,
+            .entry_type = entry.entry_type,
+            .data = entry.data,
+        });
+    }
+
+    fn validateRowsBeforeNative(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, rows: db_types.BatchRequest) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const temp = arena.allocator();
+        if ((try shard_state_store.currentSplitState(store, temp, group_id)) != null) return error.TopologyChanged;
+        if (try shard_state_store.currentMergeSourceState(store, temp, group_id)) |donor|
+            if (donor.phase != .rolled_back) return error.TopologyChanged;
+        if (try shard_state_store.currentMergeReceiverState(store, temp, group_id)) |receiver|
+            try merge_rows.requireRows(receiver, rows);
+        if (rows.writes.len != 0 or rows.transforms.len != 0 or rows.deletes.len != 0) {
+            const range = try shard_state_store.currentRange(store, temp, group_id);
+            for (rows.writes) |row| try shard_mod.validateSplitAwareOwnership(range, null, row.key);
+            for (rows.transforms) |row| try shard_mod.validateSplitAwareOwnership(range, null, row.key);
+            for (rows.deletes) |key| try shard_mod.validateSplitAwareOwnership(range, null, key);
+        }
+    }
+
+    fn readResolvedRowOutcome(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, entry: replication_apply.DecodedCommittedEntry) !RowProjectionOutcome {
+        var buf: [176]u8 = undefined;
+        const key = try resolvedRowOutcomeKey(&buf, group_id, entry.index);
+        const value = store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return error.ConflictingDataApplyBatch,
+            else => return err,
+        };
+        defer self.alloc.free(value);
+        if (!try persistedEntryIdentityMatches(store, self.alloc, group_id, 0, entry))
+            return error.ConflictingDataApplyBatch;
+        return RowProjectionOutcome.decode(value);
+    }
+
+    fn resolvedRowOutcomeKey(buf: []u8, group_id: u64, index: u64) ![]u8 {
+        const prefix = try resolvedRowOutcomePrefix(buf[0 .. buf.len - 8], group_id);
+        const suffix: *[8]u8 = @ptrCast(buf[prefix.len .. prefix.len + 8]);
+        std.mem.writeInt(u64, suffix, index, .big);
+        return buf[0 .. prefix.len + 8];
+    }
+
+    fn resolvedRowOutcomePrefix(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_row_projection:{d}:", .{group_id});
+    }
+
     fn writeBatch(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8) !void {
+        try self.writeBatchWithRowOutcome(group_id, commit_index, entries_bytes, null, null);
+    }
+
+    fn writeBatchWithRowOutcome(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8, row_outcome: ?RowProjectionOutcome, receipt: ?FreshRaftReceipt) !void {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -2016,7 +2583,7 @@ pub const RaftApplyStore = struct {
             error.SplitSourceProjectionNotReady => return error.RaftApplyWriterUnavailable,
             else => return err,
         };
-        self.writeBatchLocked(shard, group_id, commit_index, entries_bytes) catch |err| {
+        self.writeBatchLocked(shard, group_id, commit_index, entries_bytes, row_outcome, receipt) catch |err| {
             if (!builtin.is_test and err == error.ConflictingDataApplyBatch) {
                 self.logConflictingBatch(shard, group_id, commit_index, entries_bytes);
             }
@@ -2038,7 +2605,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn logBatchIdentities(self: *RaftApplyStore, group_id: u64, source: []const u8, bytes: []const u8) void {
-        const entries = raft_state_machine.decodeCommittedEntries(self.alloc, bytes) catch return;
+        const entries = replication_apply.decodeCommittedEntries(self.alloc, bytes) catch return;
         defer self.alloc.free(entries);
         for (entries, 0..) |entry, i| {
             // Bound fatal diagnostics without logging document payloads.
@@ -2055,8 +2622,10 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         commit_index: u64,
         entries_bytes: []const u8,
+        row_outcome: ?RowProjectionOutcome,
+        receipt: ?FreshRaftReceipt,
     ) !void {
-        const decoded_entries = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
+        const decoded_entries = replication_apply.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
             error.InvalidCommittedEntriesEncoding => return error.ConflictingDataApplyBatch,
             else => return err,
         };
@@ -2073,12 +2642,29 @@ pub const RaftApplyStore = struct {
             // The durable state can be ahead when another state machine's applied watermark lags.
             if (commit_index <= existing.commit_index) {
                 try self.verifyPersistedBatch(group_id, commit_index, entries_bytes, decoded_entries);
+                if (row_outcome) |expected| {
+                    const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.ConflictingDataApplyBatch;
+                    const recorded = try self.readResolvedRowOutcome(&group_store.store, group_id, decoded_entries[0]);
+                    if (!std.mem.eql(u8, expected.encoded(), recorded.encoded()))
+                        return error.ConflictingDataApplyBatch;
+                    if (receipt) |fresh| {
+                        const key = return_receipts.raftKeyFor(fresh.id);
+                        var buffer: [return_receipts.max_record_len]u8 = undefined;
+                        const persisted = try group_store.store.get(self.alloc, &key);
+                        defer self.alloc.free(persisted);
+                        if (!std.mem.eql(u8, persisted, fresh.record.encode(&buffer))) return error.ConflictingDataApplyBatch;
+                    }
+                }
                 return;
             }
         } else {
             // Reserve before the durable write so cache publication cannot fail
             // after storage has advanced.
             try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        }
+        if (row_outcome != null) {
+            const predecessor = if (existing_batch) |batch| batch.last_entry_index else 0;
+            if (decoded_entries.len != 1 or commit_index - 1 != predecessor) return error.InvalidResolvedRowProjection;
         }
         const group_store = try self.writableGroupStoreLocked(shard, group_id);
         const identity_coverage_start = try ensureEntryIdentityCoverageStart(
@@ -2112,6 +2698,7 @@ pub const RaftApplyStore = struct {
             decoded_entries,
             if (existing_batch) |existing| existing.last_entry_index else 0,
             self.native_source_delegate,
+            row_outcome,
         );
         defer freeEntryMetadata(self.alloc, metadata);
         var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
@@ -2154,6 +2741,16 @@ pub const RaftApplyStore = struct {
             @memcpy(owned_value[9..], entry.data);
             try writes.append(self.alloc, .{ .key = owned_key, .value = owned_value });
         }
+        if (row_outcome) |outcome| {
+            var outcome_buf: [176]u8 = undefined;
+            const outcome_key = try self.alloc.dupe(u8, try resolvedRowOutcomeKey(&outcome_buf, group_id, commit_index));
+            errdefer self.alloc.free(outcome_key);
+            const outcome_value = try self.alloc.dupe(u8, outcome.encoded());
+            errdefer self.alloc.free(outcome_value);
+            try writes.append(self.alloc, .{ .key = outcome_key, .value = outcome_value });
+        }
+        if (receipt) |fresh| try self.appendFreshRaftReceipt(&group_store.store, fresh, &writes);
+        try appendWorkAssignment(&group_store.store, self.alloc, group_id, if (existing_batch) |batch| batch.last_entry_index else 0, decoded_entries, &writes);
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
         try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
 
@@ -2172,12 +2769,37 @@ pub const RaftApplyStore = struct {
         shard.batches.putAssumeCapacity(group_id, summary);
     }
 
+    fn appendFreshRaftReceipt(self: *RaftApplyStore, store: *docstore.DocStore, fresh: FreshRaftReceipt, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+        const key = return_receipts.raftKeyFor(fresh.id);
+        var buffer: [return_receipts.max_record_len]u8 = undefined;
+        const value = fresh.record.encode(&buffer);
+        {
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            const manifest = try return_receipts.Manifest.decode(try txn.get(return_receipts.manifest_key));
+            if (manifest.native_floor == null) return error.WrongHandoffApplication;
+            _ = try return_receipts.decodeRaftRecord(&key, value, manifest.cut, fresh.record.index);
+            for ([_][]const u8{ &return_receipts.keyFor(fresh.id), &key }) |existing| {
+                if (txn.get(existing)) |_| {
+                    return error.ReturnRequestAlreadyApplied;
+                } else |err| {
+                    if (err != error.NotFound) return err;
+                }
+            }
+        }
+        const owned_key = try self.alloc.dupe(u8, &key);
+        errdefer self.alloc.free(owned_key);
+        const owned_value = try self.alloc.dupe(u8, value);
+        errdefer self.alloc.free(owned_value);
+        try writes.append(self.alloc, .{ .key = owned_key, .value = owned_value });
+    }
+
     fn verifyPersistedBatch(
         self: *RaftApplyStore,
         group_id: u64,
         commit_index: u64,
         entries_bytes: []const u8,
-        replay_entries: []const raft_state_machine.DecodedCommittedEntry,
+        replay_entries: []const replication_apply.DecodedCommittedEntry,
     ) !void {
         const shard = self.batchShard(group_id);
         const group_store = (try self.groupStoreLocked(shard, group_id, false)) orelse return error.InvalidDataApplyBatch;
@@ -2202,7 +2824,7 @@ pub const RaftApplyStore = struct {
         const persisted_bytes = encoded[8..];
         if (persisted_commit_index == commit_index and std.mem.eql(u8, persisted_bytes, entries_bytes)) return;
 
-        const persisted_entries = raft_state_machine.decodeCommittedEntries(self.alloc, persisted_bytes) catch |err| switch (err) {
+        const persisted_entries = replication_apply.decodeCommittedEntries(self.alloc, persisted_bytes) catch |err| switch (err) {
             error.InvalidCommittedEntriesEncoding => return error.ConflictingDataApplyBatch,
             else => return err,
         };
@@ -2234,7 +2856,7 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
         coverage_start: u64,
-        replay: raft_state_machine.DecodedCommittedEntry,
+        replay: replication_apply.DecodedCommittedEntry,
     ) !bool {
         var identity_key_buf: [176]u8 = undefined;
         const identity_key = try entryIdentityKeyForGroup(&identity_key_buf, group_id, replay.index);
@@ -2270,7 +2892,7 @@ pub const RaftApplyStore = struct {
         store: *docstore.DocStore,
         alloc: std.mem.Allocator,
         group_id: u64,
-        replay: raft_state_machine.DecodedCommittedEntry,
+        replay: replication_apply.DecodedCommittedEntry,
     ) !PersistedNormalEntryDataMatch {
         if (replay.entry_type != .normal) return .mismatch;
         var normal_key_buf: [160]u8 = undefined;
@@ -2283,7 +2905,7 @@ pub const RaftApplyStore = struct {
         return if (std.mem.eql(u8, normal_data, replay.data)) .match else .mismatch;
     }
 
-    fn entriesAreContiguous(entries: []const raft_state_machine.DecodedCommittedEntry) bool {
+    fn entriesAreContiguous(entries: []const replication_apply.DecodedCommittedEntry) bool {
         if (entries.len == 0) return true;
         for (entries[1..], 1..) |entry, i| {
             const previous_index = entries[i - 1].index;
@@ -2293,8 +2915,8 @@ pub const RaftApplyStore = struct {
     }
 
     fn committedEntriesEqual(
-        left: raft_state_machine.DecodedCommittedEntry,
-        right: raft_state_machine.DecodedCommittedEntry,
+        left: replication_apply.DecodedCommittedEntry,
+        right: replication_apply.DecodedCommittedEntry,
     ) bool {
         return left.term == right.term and
             left.index == right.index and
@@ -2344,7 +2966,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn summarizeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8) !AppliedDataBatch {
-        const decoded = try raft_state_machine.decodeCommittedEntries(alloc, entries_bytes);
+        const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
         var normal_entry_count: usize = 0;
         var admin_entry_count: usize = 0;
@@ -2417,16 +3039,17 @@ pub const RaftApplyStore = struct {
     }
 
     fn describeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8, after_index: u64) !EntryMetadata {
-        const decoded = try raft_state_machine.decodeCommittedEntries(alloc, entries_bytes);
+        const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
-        return try describeDecodedEntries(alloc, decoded, after_index, false);
+        return try describeDecodedEntries(alloc, decoded, after_index, false, null);
     }
 
     fn describeDecodedEntries(
         alloc: std.mem.Allocator,
-        decoded: []const raft_state_machine.DecodedCommittedEntry,
+        decoded: []const replication_apply.DecodedCommittedEntry,
         after_index: u64,
         native_source_delegate: bool,
+        row_outcome: ?RowProjectionOutcome,
     ) !EntryMetadata {
         var normal_entry_count: usize = 0;
         var admin_entry_count: usize = 0;
@@ -2476,7 +3099,9 @@ pub const RaftApplyStore = struct {
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
-                    try appendDataOperations(alloc, entry.index, entry.data, &operations, native_source_delegate);
+                    const request = if (row_outcome != null) try RaftRequest.decode(entry.data) else null;
+                    const data = if (request) |identified| identified.admitted else entry.data;
+                    try appendDataOperations(alloc, entry.index, data, &operations, native_source_delegate, row_outcome, request != null);
                 },
                 .conf_change, .conf_change_v2 => admin_entry_count += 1,
             }
@@ -2501,6 +3126,51 @@ pub const RaftApplyStore = struct {
             .entry_identities = owned_entry_identities,
             .operations = owned_operations,
         };
+    }
+
+    fn workAssignmentKey(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:quepaxa_shard_work:{d}", .{group_id});
+    }
+
+    fn loadWorkAssignment(store: *docstore.DocStore, alloc: std.mem.Allocator, key: []const u8) !?shard_work.Assignment {
+        const value = store.get(alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        defer alloc.free(value);
+        return try shard_work.Assignment.decode(value);
+    }
+
+    fn appendWorkAssignment(
+        store: *docstore.DocStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        applied: u64,
+        entries: []const replication_apply.DecodedCommittedEntry,
+        writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
+    ) !void {
+        var key_buf: [128]u8 = undefined;
+        var key: ?[]const u8 = null;
+        var next: ?shard_work.Assignment = null;
+        for (entries) |entry| {
+            if (entry.index <= applied or entry.entry_type != .normal) continue;
+            const claim = (try shard_work.Claim.decode(entry.data)) orelse continue;
+            if (key == null) {
+                key = try workAssignmentKey(&key_buf, group_id);
+                next = try loadWorkAssignment(store, alloc, key.?);
+            }
+            const previous = if (next) |old| old.generation else 0;
+            if (previous != claim.previous) continue;
+            if (entry.index <= previous or entry.term == 0) return error.InvalidShardWorkClaim;
+            next = .{ .claim = claim, .generation = entry.index, .configuration = entry.term };
+        }
+        const assignment = next orelse return;
+        if (assignment.generation <= applied) return;
+        const owned_key = try alloc.dupe(u8, key.?);
+        errdefer alloc.free(owned_key);
+        const owned_value = try alloc.dupe(u8, &assignment.encode());
+        errdefer alloc.free(owned_value);
+        try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
     }
 
     fn keyForGroup(buf: []u8, group_id: u64) ![]const u8 {
@@ -2611,6 +3281,16 @@ pub const RaftApplyStore = struct {
             }
             alloc.free(rejection_entries);
         }
+        var row_prefix_buf: [176]u8 = undefined;
+        const row_prefix = try resolvedRowOutcomePrefix(&row_prefix_buf, group_id);
+        const row_outcomes = try store.scanPrefix(alloc, row_prefix);
+        defer {
+            for (row_outcomes) |entry| {
+                alloc.free(entry.key);
+                alloc.free(entry.value);
+            }
+            alloc.free(row_outcomes);
+        }
         for (entries) |entry| {
             if (try parseEntryIdentityIndex(entry.key, prefix.len) <= applied_index) {
                 try deletes.append(alloc, entry.key);
@@ -2618,6 +3298,9 @@ pub const RaftApplyStore = struct {
         }
         for (rejection_entries) |entry| {
             if (try parseEntryIdentityIndex(entry.key, rejection_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
+        }
+        for (row_outcomes) |entry| {
+            if (try parseEntryIdentityIndex(entry.key, row_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
         }
         if (deletes.items.len == 0 and current_coverage_start != null and current_coverage_start.? == coverage_start) return;
         var coverage_key_buf: [176]u8 = undefined;
@@ -2730,10 +3413,13 @@ pub const RaftApplyStore = struct {
         data: []const u8,
         operations: *std.ArrayListUnmanaged(DataOperation),
         native_source_delegate: bool,
+        row_outcome: ?RowProjectionOutcome,
+        identified: bool,
     ) !void {
         const operation_start = operations.items.len;
         var topology_guarded = false;
         if (@import("../schema_control_log.zig").looksLikeEnvelope(data)) {
+            if (row_outcome != null) return error.InvalidResolvedRowProjection;
             // Reserved binary controls cannot fall through the legacy parser
             // as an empty successful entry, including projection-only owners.
             var schema = try @import("../schema_control_log.zig").decode(alloc, data);
@@ -2748,6 +3434,7 @@ pub const RaftApplyStore = struct {
             return;
         }
         if (!data_raft_batch.looksLikeEnvelope(data)) {
+            if (row_outcome != null) return error.InvalidResolvedRowProjection;
             if (try parseDataOperation(alloc, data)) |operation| {
                 switch (operation) {
                     .prepare_split, .start_split, .finalize_split, .rollback_split, .merge_source_transition => {
@@ -2771,6 +3458,11 @@ pub const RaftApplyStore = struct {
 
         var applying = try data_raft_batch.decodeForApply(alloc, data);
         defer applying.deinit(alloc);
+        if (row_outcome) |outcome| {
+            if (applying != .batch or (!identified and applying.batch.history_commit_time_ns != null) or
+                !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects()) return error.InvalidResolvedRowProjection;
+            if (outcome.rejection() != null) return;
+        }
         if (applying == .source_legacy_terminal) {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_batch_protocol = @import("../source_legacy_terminal_entry.zig").required_protocol_version });
@@ -2878,6 +3570,9 @@ pub const RaftApplyStore = struct {
             // must succeed before DataStateMachine publishes applied_index.
             return;
         }
+        if (decoded.batch.req.split_transition) |transition| if (transition.kind == .cancel) {
+            try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").batch_split_cancel_protocol_version });
+        };
         if (decoded.batch.req.split_transition != null or decoded.batch.req.split_checkpoint != null or decoded.batch.req.merge_source_transition != null or
             decoded.batch.req.merge_checkpoint != null or decoded.batch.req.merge_replication != null or decoded.batch.req.merge_page != null)
         {
@@ -2894,17 +3589,22 @@ pub const RaftApplyStore = struct {
             errdefer alloc.free(payload);
             try operations.append(alloc, .{ .merge_page_fence = payload });
         } else if (fenced_copy) try operations.append(alloc, .{ .merge_copy_fence = decoded.batch.req.merge_replication });
-        for (decoded.batch.req.writes) |write| {
-            const key = try alloc.dupe(u8, write.key);
-            errdefer alloc.free(key);
-            const value = try alloc.dupe(u8, write.value);
-            errdefer alloc.free(value);
-            try operations.append(alloc, .{ .put = .{ .key = key, .value = value } });
-        }
-        for (decoded.batch.req.deletes) |key| {
-            const owned_key = try alloc.dupe(u8, key);
-            errdefer alloc.free(owned_key);
-            try operations.append(alloc, .{ .delete = owned_key });
+        // The native split marker decides whether a page or delta can
+        // change rows. Its rejection or idempotent success must not change
+        // the raw rows. Source handoffs reconcile from the native owner.
+        if (!native_source_delegate or decoded.batch.req.split_replication == null) {
+            for (decoded.batch.req.writes) |write| {
+                const key = try alloc.dupe(u8, write.key);
+                errdefer alloc.free(key);
+                const value = try alloc.dupe(u8, write.value);
+                errdefer alloc.free(value);
+                try operations.append(alloc, .{ .put = .{ .key = key, .value = value } });
+            }
+            for (decoded.batch.req.deletes) |key| {
+                const owned_key = try alloc.dupe(u8, key);
+                errdefer alloc.free(owned_key);
+                try operations.append(alloc, .{ .delete = owned_key });
+            }
         }
         if (fenced_copy) try operations.append(alloc, .{ .merge_copy_fence = null });
         if (decoded.batch.req.split_transition) |transition| switch (transition.kind) {
@@ -2928,7 +3628,7 @@ pub const RaftApplyStore = struct {
                     .split_key = split_key,
                 } });
             },
-            .finalize, .rollback => {
+            .finalize, .rollback, .cancel => {
                 const split_key = try alloc.dupe(u8, transition.split_key);
                 errdefer alloc.free(split_key);
                 const operation: shard_state_store.DataOperation = switch (transition.kind) {
@@ -2938,11 +3638,12 @@ pub const RaftApplyStore = struct {
                         .new_shard_id = transition.destination_group_id,
                         .split_key = split_key,
                     } },
-                    .rollback => .{ .rollback_split = .{
+                    .rollback, .cancel => .{ .rollback_split = .{
                         .transition_id = transition.transition_id,
                         .attempt_epoch = transition.attempt_epoch,
                         .new_shard_id = transition.destination_group_id,
                         .split_key = split_key,
+                        .allow_unprepared = transition.kind == .cancel,
                     } },
                     else => unreachable,
                 };
@@ -3015,7 +3716,7 @@ test "data raft schema controls cannot advance projection state before native de
     defer a.free(command);
     const frame = try schema.encode(a, "rows", 11, command);
     defer a.free(frame);
-    const entries = try raft_state_machine.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }});
+    const entries = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }});
     defer a.free(entries);
     for ([_]bool{ false, true }) |native| {
         var tmp = std.testing.tmpDir(.{});
@@ -3024,7 +3725,7 @@ test "data raft schema controls cannot advance projection state before native de
         defer a.free(path);
         var store = try RaftApplyStore.init(a, .{ .root_dir = path, .native_source_delegate = native });
         defer store.deinit();
-        const request: raft_state_machine.ApplyBatch = .{ .group_id = 72, .commit_index = 1, .entries_bytes = entries };
+        const request: replication_apply.ApplyBatch = .{ .group_id = 72, .commit_index = 1, .entries_bytes = entries };
         try std.testing.expectError(if (native) error.UnsupportedBatchProtocolVersion else error.StorageKernelOwnerUnavailable, store.snapshotBuilder().applyBatch(request));
         try std.testing.expect(try store.latestBatch(72) == null);
         const retained = try store.appliedNormalEntries(a, 72);
@@ -3062,9 +3763,9 @@ test "data raft integrity transfer refuses projection only owners and retains na
             for (operations.items) |operation| RaftApplyStore.freeDataOperation(alloc, operation);
             operations.deinit(alloc);
         }
-        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false));
+        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null, false));
         try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true);
+        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null, false);
         try std.testing.expect(operations.items[0] == .require_source_pin_protocol);
     }
 }
@@ -3080,9 +3781,9 @@ test "data raft history control projection requires a native delegate and the du
     defer a.free(payload);
     var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
     defer operations.deinit(a);
-    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false));
+    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false, null, false));
     try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true);
+    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true, null, false);
     try std.testing.expectEqual(@as(usize, 1), operations.items.len);
     try std.testing.expectEqual(history.required_protocol_version, operations.items[0].require_batch_protocol);
 
@@ -3095,7 +3796,7 @@ test "data raft history control projection requires a native delegate and the du
     try std.testing.expect(try store.seedGroupSnapshotIfAbsent(a, 601, 1, .{ .start = "", .end = "z" }, &.{}));
     const Apply = struct {
         fn run(owner: *RaftApplyStore, index: u64, bytes: []const u8) !void {
-            const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(bytes) }});
+            const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(bytes) }});
             defer std.testing.allocator.free(entries);
             try owner.snapshotBuilder().applyBatch(.{ .group_id = 601, .commit_index = index, .entries_bytes = entries });
         }
@@ -3130,7 +3831,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const group: u64 = 601;
     const Apply = struct {
         fn bytes(owner: *RaftApplyStore, index: u64, payload: []const u8) !void {
-            const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(payload) }});
+            const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(payload) }});
             defer std.testing.allocator.free(encoded);
             try owner.snapshotBuilder().applyBatch(.{ .group_id = 601, .commit_index = index, .entries_bytes = encoded });
         }
@@ -3228,7 +3929,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     defer alloc.free(rejected_command);
     const later_write = try data_raft_batch.encode(alloc, "docs", .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} });
     defer alloc.free(later_write);
-    const mixed = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+    const mixed = try replication_apply.encodeCommittedEntries(alloc, &.{
         .{ .term = 1, .index = 13, .entry_type = .normal, .data = rejected_command },
         .{ .term = 1, .index = 14, .entry_type = .normal, .data = later_write },
     });
@@ -3339,7 +4040,7 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     // Join a real authenticated native checkpoint receipt to its exact
     // projection. This binary still rejects activation of the future barrier.
     const cut: u64 = 5;
-    const batch = try raft_state_machine.encodeCommittedEntries(a, &.{.{ .term = 2, .index = cut, .entry_type = .normal, .data = @constCast("put:after=latest") }});
+    const batch = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 2, .index = cut, .entry_type = .normal, .data = @constCast("put:after=latest") }});
     defer a.free(batch);
     try sender.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = cut, .entries_bytes = batch });
     const with_native = (try sender.prepareSnapshotHandle(31, cut)).?;
@@ -3533,7 +4234,7 @@ test "data raft apply store managed keys protect groups replay and staged instal
         .max_cached_group_stores_per_shard = 1,
     };
     const marker = "apply-private-value-8162";
-    const encoded = try raft_state_machine.encodeCommittedEntries(a, &.{.{
+    const encoded = try replication_apply.encodeCommittedEntries(a, &.{.{
         .term = 2,
         .index = 14,
         .entry_type = .normal,
@@ -3577,7 +4278,7 @@ test "data raft apply store managed keys protect groups replay and staged instal
         // A mounted group keeps its data key across writes, including when a
         // fresh KMS/keyring request would fail.
         try tmp.dir.rename("keys.json", tmp.dir, "offline.json", io);
-        const suffix = try raft_state_machine.encodeCommittedEntries(a, &.{.{
+        const suffix = try replication_apply.encodeCommittedEntries(a, &.{.{
             .term = 2,
             .index = 15,
             .entry_type = .normal,
@@ -3633,6 +4334,156 @@ test "data raft apply store managed keys protect groups replay and staged instal
     try std.testing.expectError(error.CorruptInput, store.latestBatch(31));
 }
 
+test "data raft fresh return receipt survives reopen and cannot disappear from snapshots" {
+    const return_receipts = RaftApplyStore.return_receipts;
+    const a = std.testing.allocator;
+    const identity = @import("../../replication/request_identity.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const group = 162;
+    const id = 91;
+    const cfg: RaftApplyStoreConfig = .{ .root_dir = root, .native_source_delegate = true };
+    const plan: [32]u8 = @splat(55);
+    const fingerprint = identity.digest("canonical request");
+    const admitted = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "rejected", .value = "{}" }} });
+    defer a.free(admitted);
+    const encoded = try identity.RaftRequest.encode(a, id, fingerprint, admitted);
+    defer a.free(encoded);
+    const entry: raft_engine.core.Entry = .{ .term = 1, .index = 2, .data = encoded };
+    const rejection = try return_outcome.RowResult.fromRejection(error.IntentConflict);
+    const old_snapshot = blk: {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        const no_op = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1 }});
+        defer a.free(no_op);
+        try store.writeBatch(group, 1, no_op);
+        const manifest: return_receipts.Manifest = .{
+            .plan = plan,
+            .cut = 1,
+            .count = 0,
+            .digest = return_receipts.Stream.init().finish(),
+            .native_floor = .{ .namespace = @splat(29), .index = 0, .term = 0 },
+        };
+        const shard = store.batchShard(group);
+        const owner = (try store.readableGroupStoreLocked(shard, group)).?;
+        var buffer: [return_receipts.Manifest.max_encoded_len]u8 = undefined;
+        try owner.store.put(return_receipts.manifest_key, manifest.encode(&buffer));
+        const previous = try store.snapshotBuilder().buildSnapshot(a, group);
+        errdefer a.free(previous);
+
+        const plain = try replication_apply.encodeCommittedEntries(a, &.{entry});
+        defer a.free(plain);
+        try std.testing.expectError(error.InvalidReplicatedBatch, store.writeBatch(group, entry.index, plain));
+        try std.testing.expectEqual(@as(u64, 1), (try store.latestBatch(group)).?.commit_index);
+        try store.completeIdentifiedRows(group, entry, rejection);
+        try std.testing.expectEqual(@as(u64, entry.index), (try store.latestBatch(group)).?.commit_index);
+        break :blk previous;
+    };
+    defer a.free(old_snapshot);
+
+    var store = try RaftApplyStore.init(a, cfg);
+    defer store.deinit();
+    try store.completeIdentifiedRows(group, entry, rejection);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.completeIdentifiedRows(group, entry, .success));
+    var later = entry;
+    later.index += 1;
+    try std.testing.expectEqualDeep(return_outcome.RowDecision{ .replay = rejection }, try store.inspectIdentifiedRows(group, later));
+    try store.completeIdentifiedRows(group, later, rejection);
+    try std.testing.expectEqual(@as(u64, later.index), (try store.latestBatch(group)).?.commit_index);
+    try std.testing.expectEqualDeep(return_outcome.RowDecision{ .durable = rejection }, try store.inspectIdentifiedRows(group, later));
+    const receipt = (try store.raftReturnReceiptMatching(a, group, plan, id, .{ .logical = fingerprint })).?;
+    defer receipt.deinit(a);
+    try std.testing.expectEqual(entry.index, receipt.index);
+    try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), try @import("../../replication/return_outcome.zig").decode(receipt.outcome()));
+    try std.testing.expectError(error.RequestConflict, store.raftReturnReceiptMatching(a, group, plan, id, .{ .logical = @splat(44) }));
+
+    const shard = store.batchShard(group);
+    const owner = (try store.readableGroupStoreLocked(shard, group)).?;
+    const rows = try shard_state_store.groupState(&owner.store, a, group);
+    defer shard_state_store.freeGroupStateEntries(a, rows);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+    const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(snapshot);
+    const stream = try shard_state_store.GroupStateSnapshotStream.init(snapshot);
+    try shard_state_store.validateGroupStateSnapshotStream(a, group, stream);
+    try shard_state_store.verifyRetainedRaftReceipts(&owner.store, stream);
+    try std.testing.expectError(error.ConflictingHandoff, shard_state_store.verifyRetainedRaftReceipts(&owner.store, try shard_state_store.GroupStateSnapshotStream.init(old_snapshot)));
+    const manifest = try store.verifyRaftReturnReceipts(group, 1, plan, entry.index);
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, 1));
+}
+
+test "data raft resolved row projection records rejects with the original position across reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const cfg: RaftApplyStoreConfig = .{ .root_dir = root, .native_source_delegate = true };
+    const group = 162;
+    const conflict = try RowProjectionOutcome.rejected("intent_conflict");
+    const put = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "retained", .value = "{}" }} });
+    defer a.free(put);
+    const rejected_rows: db_types.BatchRequest = .{ .writes = &.{.{ .key = "rejected", .value = "{}" }}, .deletes = &.{"retained"} };
+    const rejected = try data_raft_batch.encode(a, "docs", rejected_rows);
+    defer a.free(rejected);
+    const first: raft_engine.core.Entry = .{ .term = 1, .index = 1, .entry_type = .normal, .data = put };
+    const second: raft_engine.core.Entry = .{ .term = 1, .index = 2, .entry_type = .normal, .data = rejected };
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        try std.testing.expectError(error.ConflictingDataApplyBatch, store.rowProjectionBeforeNative(group, second, rejected_rows));
+        try std.testing.expectError(error.InvalidResolvedRowProjection, store.projectResolvedRows(group, second, conflict));
+        try store.projectResolvedRows(group, first, RowProjectionOutcome.applied);
+        try std.testing.expectEqual(null, try store.resolvedRowOutcome(group, second));
+        try std.testing.expectEqual(null, try store.rowProjectionBeforeNative(group, second, rejected_rows));
+        const control: raft_engine.core.Entry = .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:legacy={}") };
+        try std.testing.expectError(error.InvalidResolvedRowProjection, store.projectResolvedRows(group, control, conflict));
+        try std.testing.expectEqual(null, try store.resolvedRowOutcome(group, second));
+        try store.projectResolvedRows(group, second, conflict);
+    }
+    var store = try RaftApplyStore.init(a, cfg);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, RowProjectionOutcome.applied), try store.resolvedRowOutcome(group, first));
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, conflict), try store.resolvedRowOutcome(group, second));
+    try store.projectResolvedRows(group, second, conflict);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.projectResolvedRows(group, second, RowProjectionOutcome.applied));
+    var foreign = second;
+    foreign.data = put;
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(group, foreign));
+    foreign = second;
+    foreign.term += 1;
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(group, foreign));
+    try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(group)).?.commit_index);
+    const original = try store.committedNormalEntry(a, group, second.term, second.index, rejected.len);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, rejected, original);
+    const rows = try store.groupState(a, group);
+    defer shard_state_store.freeGroupStateEntries(a, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("retained", rows[0].key);
+
+    const legacy_group = group + 1;
+    const ordinary = try replication_apply.encodeCommittedEntries(a, &.{first});
+    defer a.free(ordinary);
+    try store.writeBatch(legacy_group, first.index, ordinary);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(legacy_group, first));
+
+    {
+        const shard = store.batchShard(group);
+        shard.mutex.lockUncancelable(std.testing.io);
+        defer shard.mutex.unlock(std.testing.io);
+        const group_store = (try store.writableGroupStoreLocked(shard, group));
+        try RaftApplyStore.pruneEntryIdentitiesThroughApplied(&group_store.store, a, group, first.index);
+        var key_buf: [176]u8 = undefined;
+        const first_outcome = try RaftApplyStore.resolvedRowOutcomeKey(&key_buf, group, first.index);
+        try std.testing.expectError(error.NotFound, group_store.store.get(a, first_outcome));
+    }
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, conflict), try store.resolvedRowOutcome(group, second));
+}
+
 test "data raft apply store persists batches across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3643,7 +4494,7 @@ test "data raft apply store persists batches across reopen" {
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 3, .index = 14, .entry_type = .normal, .data = @constCast("put:a=") },
             .{ .term = 3, .index = 15, .entry_type = .normal, .data = @constCast("put:b=") },
         });
@@ -3703,7 +4554,7 @@ test "data raft protocol barrier persists and transfers in snapshots" {
         data_raft_batch.merge_transition_protocol_version,
     );
     defer std.testing.allocator.free(barrier);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -3773,7 +4624,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
         });
         defer std.testing.allocator.free(first);
@@ -3783,7 +4634,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = first,
         });
 
-        const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -3798,7 +4649,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const replay = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const replay = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
@@ -3810,7 +4661,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = replay,
         });
 
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(suffix);
@@ -3820,7 +4671,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = suffix,
         });
 
-        const conflicting_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=wrong") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -3831,7 +4682,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting_overlap,
         }));
 
-        const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=wrong") },
         });
         defer std.testing.allocator.free(conflicting);
@@ -3841,7 +4692,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting,
         }));
 
-        const conflicting_term = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_term = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(conflicting_term);
@@ -3851,7 +4702,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting_term,
         }));
 
-        const conflicting_type = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_type = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .conf_change, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(conflicting_type);
@@ -3897,7 +4748,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
     });
@@ -3908,7 +4759,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = initial,
     });
 
-    const conflicting_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const conflicting_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 2, .entry_type = .normal, .data = @constCast("put:b=wrong") },
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
     });
@@ -3919,7 +4770,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = conflicting_overlap,
     }));
 
-    const discontinuous_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const discontinuous_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         .{ .term = 2, .index = 4, .entry_type = .normal, .data = @constCast("put:d=4") },
     });
@@ -3930,7 +4781,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = discontinuous_overlap,
     }));
 
-    const wrong_commit = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const wrong_commit = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 2,
         .index = 3,
         .entry_type = .normal,
@@ -3943,7 +4794,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = wrong_commit,
     }));
 
-    const valid_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const valid_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
     });
@@ -3980,7 +4831,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         });
@@ -3990,7 +4841,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .commit_index = 2,
             .entries_bytes = entries,
         });
-        const later = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const later = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 3,
             .entry_type = .normal,
@@ -4032,7 +4883,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .normal,
@@ -4045,7 +4896,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = first,
         });
 
-        const conflicting_data = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_data = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .normal,
@@ -4058,7 +4909,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_data,
         }));
 
-        const conflicting_term = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_term = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .normal,
@@ -4071,7 +4922,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_term,
         }));
 
-        const conflicting_type = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_type = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .conf_change,
@@ -4084,7 +4935,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_type,
         }));
 
-        const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 2,
             .entry_type = .normal,
@@ -4116,7 +4967,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const legacy = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const legacy = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .conf_change,
@@ -4124,7 +4975,7 @@ test "data raft apply store accepts restart replay split below the durable water
         }});
         defer std.testing.allocator.free(legacy);
         try store.snapshotBuilder().applyBatch(.{ .group_id = 34, .commit_index = 1, .entries_bytes = legacy });
-        const later = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const later = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 2,
             .entry_type = .normal,
@@ -4148,7 +4999,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const legacy = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const legacy = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .conf_change,
@@ -4170,7 +5021,7 @@ test "data raft apply store accepts restart replay split below the durable water
             try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, coverage[0..8], .little));
         }
 
-        const covered = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const covered = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 3,
             .entry_type = .conf_change_v2,
@@ -4178,7 +5029,7 @@ test "data raft apply store accepts restart replay split below the durable water
         }});
         defer std.testing.allocator.free(covered);
         try store.snapshotBuilder().applyBatch(.{ .group_id = 34, .commit_index = 3, .entries_bytes = covered });
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 4,
             .entry_type = .normal,
@@ -4191,7 +5042,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 3,
             .entry_type = .conf_change_v2,
@@ -4215,13 +5066,13 @@ test "data raft apply store accepts restart replay split below the durable water
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const prefix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const prefix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 4, .index = 1, .entry_type = .conf_change, .data = @constCast("admin-1") },
         .{ .term = 4, .index = 2, .entry_type = .conf_change_v2, .data = @constCast("admin-2") },
     });
     defer std.testing.allocator.free(prefix);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 2, .entries_bytes = prefix });
-    const third = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const third = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 4,
         .index = 3,
         .entry_type = .normal,
@@ -4247,6 +5098,11 @@ test "data raft apply store accepts restart replay split below the durable water
     const retained = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 64);
     defer std.testing.allocator.free(retained);
     try std.testing.expectEqualStrings("put:pruned=1", retained);
+    const preserved = (try store.snapshotBuilderWithHistory(.retain).prepareSnapshot(35, 3)) orelse return error.MissingDataSnapshotSource;
+    preserved.deinit();
+    const retained_entry = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 1024);
+    defer std.testing.allocator.free(retained_entry);
+    try std.testing.expectEqualStrings("put:pruned=1", retained_entry);
 
     const snapshot = (try store.snapshotBuilder().prepareSnapshot(35, 3)) orelse return error.MissingDataSnapshotSource;
     snapshot.deinit();
@@ -4267,7 +5123,7 @@ test "data raft apply store accepts restart replay split below the durable water
         try std.testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, coverage[0..8], .little));
     }
 
-    const missing_below_coverage = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const missing_below_coverage = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 99,
         .index = 1,
         .entry_type = .conf_change,
@@ -4280,7 +5136,7 @@ test "data raft apply store accepts restart replay split below the durable water
         .entries_bytes = missing_below_coverage,
     });
 
-    const covered = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const covered = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 4,
         .entry_type = .conf_change,
@@ -4288,7 +5144,7 @@ test "data raft apply store accepts restart replay split below the durable water
     }});
     defer std.testing.allocator.free(covered);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 4, .entries_bytes = covered });
-    const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 5,
         .entry_type = .normal,
@@ -4297,7 +5153,7 @@ test "data raft apply store accepts restart replay split below the durable water
     defer std.testing.allocator.free(suffix);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 5, .entries_bytes = suffix });
 
-    const covered_mismatch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const covered_mismatch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 4,
         .entry_type = .conf_change,
@@ -4329,7 +5185,7 @@ test "data raft apply store accepts restart replay split below the durable water
 test "data raft apply store accepts equivalent restart replay with different batch boundaries under allocation failure" {
     const Runner = struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+            const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{
                 .{ .term = 6, .index = 1, .entry_type = .normal, .data = @constCast("put:a=one") },
                 .{ .term = 6, .index = 2, .entry_type = .conf_change, .data = @constCast("admin") },
                 .{ .term = 6, .index = 3, .entry_type = .normal, .data = @constCast("put:b=two") },
@@ -4375,7 +5231,7 @@ test "data raft apply store separates normal and admin entries" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 8, .index = 40, .entry_type = .normal, .data = @constCast("put:x=1") },
         .{ .term = 8, .index = 41, .entry_type = .conf_change, .data = @constCast("admin-1") },
         .{ .term = 8, .index = 42, .entry_type = .conf_change_v2, .data = @constCast("admin-2") },
@@ -4432,7 +5288,7 @@ test "data raft apply store applies delete operations into group state" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:k=1") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:z=9") },
     });
@@ -4444,7 +5300,7 @@ test "data raft apply store applies delete operations into group state" {
     });
     const first_snapshot = (try store.latestBatch(77)) orelse return error.MissingDataBatch;
 
-    const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("del:k") },
     });
     defer std.testing.allocator.free(second);
@@ -4461,7 +5317,7 @@ test "data raft apply store applies delete operations into group state" {
         .commit_index = 3,
         .entries_bytes = second,
     });
-    const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:z=10") },
     });
     defer std.testing.allocator.free(conflicting);
@@ -4497,7 +5353,7 @@ test "data raft apply store prepared snapshot retains its MVCC view across later
 
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
-    const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -4507,7 +5363,7 @@ test "data raft apply store prepared snapshot retains its MVCC view across later
     try store.snapshotBuilder().applyBatch(.{ .group_id = 78, .commit_index = 1, .entries_bytes = first });
     const source = (try store.snapshotBuilder().prepareSnapshot(78, 1)) orelse return error.MissingDataSnapshotSource;
 
-    const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:k=new") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:z=later") },
     });
@@ -4567,7 +5423,7 @@ test "data raft apply store orders independent groups through separate shards" {
         result: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            const entry = raft_state_machine.encodeCommittedEntries(std.heap.page_allocator, &.{.{
+            const entry = replication_apply.encodeCommittedEntries(std.heap.page_allocator, &.{.{
                 .term = 1,
                 .index = 1,
                 .entry_type = .normal,
@@ -4611,7 +5467,7 @@ test "data raft apply store persists and enforces group range" {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        const set_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const set_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:b:d") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -4630,7 +5486,7 @@ test "data raft apply store persists and enforces group range" {
         try std.testing.expectEqualStrings("b", byte_range.start);
         try std.testing.expectEqualStrings("d", byte_range.end);
 
-        const out_of_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const out_of_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:a=1") },
         });
         defer std.testing.allocator.free(out_of_range);
@@ -4677,7 +5533,7 @@ test "data raft apply store parses empty-start colon range" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const set_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const set_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::doc:024") },
     });
     defer std.testing.allocator.free(set_range);
@@ -4711,7 +5567,7 @@ test "data raft apply store captures split handoff and replays destination delta
     var dst = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = dst_root });
     defer dst.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:b=left-0") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:doc:t=right-0") },
@@ -4746,7 +5602,7 @@ test "data raft apply store captures split handoff and replays destination delta
     defer alloc.free(barrier);
     const finalize = try data_raft_batch.encode(alloc, "docs", .{ .split_transition = .{ .kind = .finalize, .transition_id = 90, .attempt_epoch = 1, .destination_group_id = 92, .split_key = "doc:m" } });
     defer alloc.free(finalize);
-    const catchup_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const catchup_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 7, .entry_type = .normal, .data = barrier },
         .{ .term = 1, .index = 8, .entry_type = .normal, .data = base_ack },
         .{ .term = 1, .index = 9, .entry_type = .normal, .data = @constCast("put:doc:c=left-1") },
@@ -4779,7 +5635,7 @@ test "data raft apply store captures split handoff and replays destination delta
     latest_ack.delta_sequence = 13;
     const caught_up = try data_raft_batch.encode(alloc, "docs", .{ .split_checkpoint = latest_ack });
     defer alloc.free(caught_up);
-    const retry = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+    const retry = try replication_apply.encodeCommittedEntries(alloc, &.{
         .{ .term = 1, .index = 13, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
         .{ .term = 1, .index = 14, .entry_type = .normal, .data = caught_up },
         .{ .term = 1, .index = 15, .entry_type = .normal, .data = finalize },
@@ -4823,7 +5679,7 @@ test "data raft apply store parses colon-delimited range keys correctly" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:m={\"v\":1}") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_prepare:192:1:192:doc:n") },
@@ -4858,7 +5714,7 @@ test "data raft apply store persists split destination acknowledgements" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("split_prepare:201:1:202:doc:m") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_start:201:1:202:doc:m") },
@@ -4894,7 +5750,7 @@ test "data raft apply store persists split destination acknowledgements" {
         },
     });
     defer std.testing.allocator.free(stale_batch);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 6, .entry_type = .normal, .data = batch },
         .{ .term = 1, .index = 7, .entry_type = .normal, .data = stale_batch },
     });
@@ -4971,7 +5827,7 @@ test "data raft apply store projects split destination checkpoint range" {
         },
     });
     defer std.testing.allocator.free(complete);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = begin },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = complete },
     });
@@ -5011,7 +5867,7 @@ test "data raft merge source fence persists and transfers in snapshots" {
                 data_raft_batch.merge_transition_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5034,7 +5890,7 @@ test "data raft merge source fence persists and transfers in snapshots" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5178,7 +6034,7 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
                 data_raft_batch.merge_copy_attempt_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5201,7 +6057,7 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5241,9 +6097,20 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
     var current_range = try source.currentRange(alloc, group_id);
     try std.testing.expectEqualStrings("doc:a", current_range.start);
     range_state.freeRange(alloc, current_range);
-    try Apply.command(alloc, &source, group_id, 3, .{
+    const old_copy: db_types.MergeReplicationContext = .{
+        .transition_id = 500,
+        .donor_group_id = 501,
+        .receiver_group_id = group_id,
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+    };
+    const donor_row: db_types.BatchRequest = .{
         .writes = &.{.{ .key = "doc:b", .value = "{\"side\":\"donor\"}" }},
-    });
+    };
+    try std.testing.expectError(error.KeyOutOfRange, Apply.command(alloc, &source, group_id, 3, donor_row));
+    var copied = donor_row;
+    copied.merge_replication = old_copy;
+    try Apply.command(alloc, &source, group_id, 3, copied);
+    try std.testing.expectError(error.KeyOutOfRange, Apply.command(alloc, &source, group_id, 4, .{ .deletes = &.{"doc:b"} }));
     var complete = checkpoint;
     complete.kind = .bootstrap_complete;
     complete.bootstrap_applied_index = 3;
@@ -5259,12 +6126,6 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
     try std.testing.expectEqual(merge_state.Phase.finalized, receiver_state.phase);
     try std.testing.expectEqual(@as(u64, 3), receiver_state.bootstrap_applied_index);
 
-    const old_copy: db_types.MergeReplicationContext = .{
-        .transition_id = 500,
-        .donor_group_id = 501,
-        .receiver_group_id = group_id,
-        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-    };
     // An old coordinator can deliver a delete or snapshot page after cutover.
     try Apply.command(alloc, &source, group_id, 7, .{
         .merge_replication = old_copy,
@@ -5434,7 +6295,7 @@ test "data raft merge accept initializes a pristine replica projection" {
         .merged_end = "",
     } });
     defer alloc.free(checkpoint);
-    const entries = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+    const entries = try replication_apply.encodeCommittedEntries(alloc, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = barrier },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = checkpoint },
     });
@@ -5503,7 +6364,7 @@ test "data raft merge controls converge across three replicas" {
                 data_raft_batch.merge_transition_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 2,
                 .index = index,
                 .entry_type = .normal,
@@ -5526,7 +6387,7 @@ test "data raft merge controls converge across three replicas" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 2,
                 .index = index,
                 .entry_type = .normal,
@@ -5564,6 +6425,12 @@ test "data raft merge controls converge across three replicas" {
         .writes = &.{.{ .key = "doc:c", .value = "{\"generation\":2}" }},
     });
     try Apply.all(alloc, &stores, receiver_group_id, 3, .{
+        .merge_replication = .{
+            .transition_id = accept.transition_id,
+            .donor_group_id = donor_group_id,
+            .receiver_group_id = receiver_group_id,
+            .identity_namespace = .{ .table_id = 1, .shard_id = receiver_group_id, .range_id = receiver_group_id },
+        },
         .writes = &.{
             .{ .key = "doc:b", .value = "{\"owner\":\"donor\"}" },
             .{ .key = "doc:c", .value = "{\"generation\":2}" },
@@ -5637,7 +6504,7 @@ test "data raft apply store skips persisted split commands in overlapping replay
     });
     defer std.testing.allocator.free(start);
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
     });
@@ -5648,7 +6515,7 @@ test "data raft apply store skips persisted split commands in overlapping replay
         .entries_bytes = initial,
     });
 
-    const overlapping = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const overlapping = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = start },
     });
@@ -5676,7 +6543,7 @@ test "data raft apply store recovers committed split start after projection gene
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:t={}") },
     });
@@ -5697,7 +6564,7 @@ test "data raft apply store recovers committed split start after projection gene
         },
     });
     defer std.testing.allocator.free(start);
-    const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 4,
         .entry_type = .normal,
@@ -5778,19 +6645,19 @@ test "data raft split cursors are stable across apply batching and acknowledge s
 
     var combined = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = combined_root });
     defer combined.deinit();
-    const combined_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &entries);
+    const combined_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &entries);
     defer std.testing.allocator.free(combined_batch);
     try combined.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 5, .entries_bytes = combined_batch });
 
     var partitioned = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = partitioned_root });
     defer partitioned.deinit();
-    const prefix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[0..3]);
+    const prefix = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[0..3]);
     defer std.testing.allocator.free(prefix);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 3, .entries_bytes = prefix });
-    const write_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[3..4]);
+    const write_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[3..4]);
     defer std.testing.allocator.free(write_batch);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 4, .entries_bytes = write_batch });
-    const acknowledgement_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[4..5]);
+    const acknowledgement_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[4..5]);
     defer std.testing.allocator.free(acknowledgement_batch);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 5, .entries_bytes = acknowledgement_batch });
 
@@ -5840,7 +6707,7 @@ test "data raft apply store recovers exact split replay after injected projectio
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        const applied = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{ range_entry, prepare_entry });
+        const applied = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{ range_entry, prepare_entry });
         defer std.testing.allocator.free(applied);
         try store.snapshotBuilder().applyBatch(.{
             .group_id = 221,
@@ -5851,7 +6718,7 @@ test "data raft apply store recovers exact split replay after injected projectio
         // Fault-inject a marker regression that the atomic putBatch path cannot
         // produce. Split operations remain exactly idempotent as a final line
         // of defense if storage is externally corrupted or restored unevenly.
-        const lagging = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{range_entry});
+        const lagging = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{range_entry});
         defer std.testing.allocator.free(lagging);
         var key_buf: [128]u8 = undefined;
         const key = try RaftApplyStore.keyForGroup(&key_buf, 221);
@@ -5869,7 +6736,7 @@ test "data raft apply store recovers exact split replay after injected projectio
 
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
-    const replay = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{prepare_entry});
+    const replay = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{prepare_entry});
     defer std.testing.allocator.free(replay);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 221,
@@ -5905,7 +6772,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         .split_transition = .{ .kind = .start, .transition_id = 221, .attempt_epoch = 1, .destination_group_id = 222, .split_key = "doc:m" },
     });
     defer std.testing.allocator.free(start);
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = start },
@@ -5921,7 +6788,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         .split_transition = .{ .kind = .rollback, .transition_id = 221, .attempt_epoch = 1, .destination_group_id = 223, .split_key = "doc:m" },
     });
     defer std.testing.allocator.free(wrong_rollback);
-    const wrong_rollback_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const wrong_rollback_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 4, .entry_type = .normal, .data = wrong_rollback },
     });
     defer std.testing.allocator.free(wrong_rollback_entry);
@@ -5942,7 +6809,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         },
     });
     defer std.testing.allocator.free(wrong_ack);
-    const wrong_ack_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const wrong_ack_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 4, .entry_type = .normal, .data = wrong_ack },
     });
     defer std.testing.allocator.free(wrong_ack_entry);
@@ -5994,7 +6861,7 @@ test "data raft apply store seeds pre-raft snapshots once at reserved index zero
     try std.testing.expectEqual(@as(u64, 0), restored_baseline.commit_index);
     try std.testing.expectEqual(@as(u64, 0), restored_baseline.last_entry_index);
 
-    const real = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const real = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -6023,7 +6890,7 @@ test "data raft apply store reconciles an inherited document root at an exact wa
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const bootstrap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const bootstrap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -6062,7 +6929,7 @@ test "data raft apply store reconciles an inherited document root at an exact wa
     try std.testing.expectEqualStrings("doc:t", reconciled[1].key);
     try std.testing.expectEqual(bootstrap_watermark, (try store.latestBatch(312)).?);
 
-    const advanced = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const advanced = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 2,
         .entry_type = .normal,
@@ -6097,7 +6964,7 @@ test "data raft apply store reconciles inherited documents while preserving acti
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("split_prepare:314:1:315:doc:024") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_start:314:1:315:doc:024") },
@@ -6164,7 +7031,7 @@ test "data raft apply store rejects a regressing source generation during active
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:000=left") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:doc:024=boundary") },
@@ -6204,7 +7071,7 @@ test "data raft apply store transition reads fail fast during generation staging
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const bootstrap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const bootstrap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -6218,14 +7085,14 @@ test "data raft apply store transition reads fail fast during generation staging
     });
     const watermark = (try store.latestBatch(313)) orelse return error.MissingDataBatch;
 
-    const committed = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const committed = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 2,
         .entry_type = .normal,
         .data = @constCast(""),
     }});
     defer std.testing.allocator.free(committed);
-    const next: raft_state_machine.ApplyBatch = .{ .group_id = 313, .commit_index = 2, .entries_bytes = committed };
+    const next: replication_apply.ApplyBatch = .{ .group_id = 313, .commit_index = 2, .entries_bytes = committed };
 
     try store.beginGenerationPreparation(313);
     var preparation_active = true;
@@ -6314,7 +7181,7 @@ test "data raft apply store installs snapshot watermark atomically" {
         try std.testing.expectEqual(@as(u64, 50), restored.commit_index);
         try std.testing.expectEqual(@as(u64, 50), restored.last_entry_index);
 
-        const replay_at_snapshot = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const replay_at_snapshot = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 7,
             .index = 50,
             .entry_type = .normal,
@@ -6330,7 +7197,7 @@ test "data raft apply store installs snapshot watermark atomically" {
         defer shard_state_store.freeGroupStateEntries(std.testing.allocator, unchanged);
         try std.testing.expectEqual(@as(usize, entry_count), unchanged.len);
 
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 7,
             .index = 51,
             .entry_type = .normal,
@@ -6358,7 +7225,7 @@ test "data raft apply store refuses stale snapshot projection regression" {
     const target_root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/stale-snapshot-target", .{target_tmp.sub_path});
     defer std.testing.allocator.free(target_root);
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:t={}") },
     });
@@ -6382,7 +7249,7 @@ test "data raft apply store refuses stale snapshot projection regression" {
         },
     });
     defer std.testing.allocator.free(prepare);
-    const prepare_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const prepare_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 3,
         .entry_type = .normal,
@@ -6554,6 +7421,17 @@ test "data raft apply store bounds and retires resource-managed group owners" {
     const reassigned = (try store.latestBatch(1)) orelse return error.MissingDataBatch;
     try std.testing.expectEqual(@as(u64, 0), reassigned.commit_index);
     try std.testing.expectEqual(@as(usize, 1), store.cachedGroupStoreCount());
+
+    const staged_id = 1 + batch_shard_count;
+    try std.testing.expectError(error.ApplyStoreGroupRetired, store.latestBatch(staged_id));
+    {
+        var admission = try store.beginStagedGroup(staged_id);
+        defer admission.deinit();
+        try std.testing.expect((try store.latestBatch(staged_id)) != null);
+        try std.testing.expect((try store.latestBatch(1)) != null);
+    }
+    try std.testing.expectError(error.ApplyStoreGroupRetired, store.latestBatch(staged_id));
+    try std.testing.expect((try store.latestBatch(1)) != null);
 }
 
 test "data raft apply placement transition retains union on abort and retires without allocation" {
@@ -6664,6 +7542,7 @@ test "data raft apply placement transition retires high cardinality summaries in
 }
 
 test "data apply store replay is idempotent when applied watermark lags WAL state" {
+    const state_machine = @import("../../raft/state_machine/mod.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -6698,9 +7577,9 @@ test "data apply store replay is idempotent when applied watermark lags WAL stat
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        var sm = raft_state_machine.DataStateMachine{
+        var sm = state_machine.DataStateMachine{
             .alloc = std.testing.allocator,
-            .applied_sink = raft_state_machine.noopAppliedIndexSink(),
+            .applied_sink = state_machine.noopAppliedIndexSink(),
             .snapshot_builder = store.snapshotBuilder(),
         };
 
@@ -6742,9 +7621,9 @@ test "data apply store replay is idempotent when applied watermark lags WAL stat
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        var sm = raft_state_machine.DataStateMachine{
+        var sm = state_machine.DataStateMachine{
             .alloc = std.testing.allocator,
-            .applied_sink = raft_state_machine.noopAppliedIndexSink(),
+            .applied_sink = state_machine.noopAppliedIndexSink(),
             .snapshot_builder = store.snapshotBuilder(),
         };
         try sm.stateMachine().applyReady(201, rd.snapshot, rd.committed_entries, &.{});
@@ -6789,7 +7668,7 @@ test "privacy data raft apply batches WAL-durable commands without one SST per e
         var store = try RaftApplyStore.init(alloc, .{ .root_dir = root, .backend_runtime = runtime.ptr() });
         defer store.deinit();
         for (1..41) |index| {
-            const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = payload }});
+            const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = payload }});
             defer alloc.free(encoded);
             try store.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = index, .entries_bytes = encoded });
         }
@@ -6819,11 +7698,11 @@ test "privacy data raft apply batches WAL-durable commands without one SST per e
     }
     var reopened = try RaftApplyStore.init(alloc, .{ .root_dir = root, .backend_runtime = runtime.ptr() });
     defer reopened.deinit();
-    const replay = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
+    const replay = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
     defer alloc.free(replay);
     try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 1, .entries_bytes = replay });
     payload[payload.len - 1] = 'y';
-    const conflict = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
+    const conflict = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
     defer alloc.free(conflict);
     try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 1, .entries_bytes = conflict }));
 }

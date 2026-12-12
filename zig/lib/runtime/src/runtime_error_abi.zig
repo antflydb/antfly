@@ -32,6 +32,17 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
     try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, errorFromStatus(value));
 }
 
+test "identified batch failures preserve meaning across API and data callbacks" {
+    const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
+    try std.testing.expectEqual(@as(c_int, 1230), unsupported.detail);
+    try std.testing.expectEqual(error.IdentifiedBatchUnsupported, errorFromStatus(unsupported));
+    const conflict = statusFromError(error.RequestConflict);
+    try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
+    try std.testing.expectEqual(@as(c_int, 1231), conflict.detail);
+    try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
+}
+
 test "artifact seed rejections keep their identity across runtime callbacks" {
     for ([_]anyerror{ error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedNotAccepted, error.ArtifactSeedDocumentNotFound, error.ArtifactSeedSourceBindingRequired, error.ArtifactSeedConflict, error.ArtifactSeedMissing, error.ArtifactSeedSourceMismatch }) |err| {
         const transported = statusFromError(err);
@@ -1324,33 +1335,36 @@ pub const Detail = enum(c_int) {
     semantic_index_required = 1232,
     ambiguous_semantic_index = 1233,
     ambiguous_text_index = 1234,
-    invalid_protected_document_key = 1235,
-    protected_field_required = 1236,
-    unsupported_protected_document = 1237,
-    protected_field_too_large = 1238,
-    managed_primary_key_policy_unavailable = 1239,
-    managed_operation_id_conflict = 1240,
-    managed_operation_id_expired = 1241,
-    checkpoint_leader_unavailable = 1242,
-    invalid_checkpoint_activation = 1243,
-    invalid_checkpoint_verifier = 1244,
-    checkpoint_activation_changed = 1245,
-    checkpoint_policy_already_activated = 1246,
-    incomplete_checkpoint_activation = 1247,
-    invalid_checkpoint_proof_policy = 1248,
-    checkpoint_proof_downgrade = 1249,
-    managed_write_outcome_unknown = 1250,
-    invalid_managed_apply_identity = 1251,
-    managed_row_outside_range = 1252,
-    invalid_managed_row_command = 1253,
-    invalid_protected_row = 1254,
-    native_restore_manifest_required = 1255,
-    invalid_lite_write_cipher_policy = 1256,
-    lite_write_cipher_policy_mismatch = 1257,
-    backup_write_cipher_policy_mismatch = 1258,
-    remote_unavailable = 1259,
-    invalid_lsm_wal_cipher = 1260,
-    lsm_directory_write_cipher_mismatch = 1261,
+    identified_batch_unsupported = 1235,
+    request_conflict = 1236,
+    sql_dependent_objects_exist = 1237,
+    invalid_protected_document_key = 1238,
+    protected_field_required = 1239,
+    unsupported_protected_document = 1240,
+    protected_field_too_large = 1241,
+    managed_primary_key_policy_unavailable = 1242,
+    managed_operation_id_conflict = 1243,
+    managed_operation_id_expired = 1244,
+    checkpoint_leader_unavailable = 1245,
+    invalid_checkpoint_activation = 1246,
+    invalid_checkpoint_verifier = 1247,
+    checkpoint_activation_changed = 1248,
+    checkpoint_policy_already_activated = 1249,
+    incomplete_checkpoint_activation = 1250,
+    invalid_checkpoint_proof_policy = 1251,
+    checkpoint_proof_downgrade = 1252,
+    managed_write_outcome_unknown = 1253,
+    invalid_managed_apply_identity = 1254,
+    managed_row_outside_range = 1255,
+    invalid_managed_row_command = 1256,
+    invalid_protected_row = 1257,
+    native_restore_manifest_required = 1258,
+    invalid_lite_write_cipher_policy = 1259,
+    lite_write_cipher_policy_mismatch = 1260,
+    backup_write_cipher_policy_mismatch = 1261,
+    remote_unavailable = 1262,
+    invalid_lsm_wal_cipher = 1263,
+    lsm_directory_write_cipher_mismatch = 1264,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2453,6 +2467,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
         error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
         error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
+        error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
+        error.RequestConflict => status(.conflict, .request_conflict),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -2700,6 +2716,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
             // Private error identities cannot cross this stable ABI. Retain
@@ -3181,6 +3198,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
         .sql_feature_not_supported => "SqlFeatureNotSupported",
@@ -3830,6 +3848,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .semantic_index_required => "SemanticIndexRequired",
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
+        .identified_batch_unsupported => "IdentifiedBatchUnsupported",
+        .request_conflict => "RequestConflict",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4726,6 +4746,13 @@ test "materialized view mutation rejection retains exact runtime boundary identi
     try std.testing.expectEqual(@backingInt(Code.forbidden), result.code);
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStatus(result));
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStableName("MaterializedViewReadOnly").?);
+}
+
+test "dependent catalog objects retain their conflict across runtime callbacks" {
+    const result = statusFromError(error.SqlDependentObjectsExist);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
 test "reader failures preserve retry semantics and GCS failures preserve scope semantics" {

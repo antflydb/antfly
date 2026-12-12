@@ -99,8 +99,8 @@ INFERENCE_ABI_FORBIDDEN_TOKENS = (
 # direct import of the physical WAL bypasses the compiled ownership boundary.
 CONTROL_WAL_CONSUMERS = (
     "storage/hot_standby/replication_log.zig",
-    "storage/hot_standby/standby.zig",
-    "storage/hot_standby/fencing.zig",
+    "replication/hot_standby/standby.zig",
+    "replication/hot_standby/fencing.zig",
     "storage/hot_standby/slot_store.zig",
     "raft/storage/wal_replica_state.zig",
 )

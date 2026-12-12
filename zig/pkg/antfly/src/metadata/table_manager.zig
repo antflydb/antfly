@@ -3994,3 +3994,30 @@ test "index alias object table mutation permits prospective policy while retaini
     after.indexes_json = changed;
     try std.testing.expectError(error.ObjectTableDefinitionConflict, validateObjectTableMutation(a, before, after));
 }
+
+pub fn storeRegistrationVisible(
+    stores: []const StoreRecord,
+    record: StoreRecord,
+) bool {
+    for (stores) |store| {
+        if (store.store_id != record.store_id) continue;
+        if (store.node_id != record.node_id) continue;
+        if (!std.mem.eql(u8, store.role, record.role)) continue;
+        if (!std.mem.eql(u8, store.api_url, record.api_url)) continue;
+        if (!std.mem.eql(u8, store.raft_url, record.raft_url)) continue;
+        // A zero committed incarnation is a legacy rolling-upgrade record.
+        // Once the v15 safety profile is active, registration visibility requires the exact
+        // process incarnation and stale processes lose report authority.
+        if (store.reporter_incarnation != 0 and
+            store.reporter_incarnation != record.reporter_incarnation) continue;
+        if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
+        if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
+        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
+        if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
+        if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
+        if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
+        if (!std.meta.eql(store.schema_reader, record.schema_reader)) continue;
+        return true;
+    }
+    return false;
+}

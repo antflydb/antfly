@@ -60,11 +60,11 @@ pub fn publish(a: Allocator, storage: Storage, path: []const u8, protection: *co
     source.close();
 }
 
-pub fn readOwned(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64) ![]u8 {
+pub fn readOwned(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64) ![]align(8) u8 {
     var source = try pages.open(a, storage, path, protection, id);
     defer source.close();
     if (source.len() > max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
-    const bytes = try a.alloc(u8, @intCast(source.len()));
+    const bytes = try a.alignedAlloc(u8, .@"8", @intCast(source.len()));
     errdefer {
         std.crypto.secureZero(u8, bytes);
         a.free(bytes);

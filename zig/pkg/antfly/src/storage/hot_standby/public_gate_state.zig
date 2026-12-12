@@ -22,10 +22,10 @@
 const std = @import("std");
 const storage_contract = @import("antfly_local_sources").storage_db_replication_contract;
 const platform_time = @import("antfly_platform").time;
-const primary_mod = @import("primary.zig");
-const read_gate = @import("read_gate.zig");
-const standby_mod = @import("standby.zig");
-const write_gate = @import("write_gate.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const read_gate = @import("../../replication/hot_standby/read_gate.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
+const write_gate = @import("../../replication/hot_standby/write_gate.zig");
 
 var test_authority_now_ns: u64 = 0;
 fn testAuthorityNow() u64 {

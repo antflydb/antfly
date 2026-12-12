@@ -338,8 +338,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     def _metadata_listener_ports(self, index):
         return (*super()._metadata_listener_ports(index), self.pgwire_ports[index])
 
-    def _metadata_command(self, node_id):
-        command = super()._metadata_command(node_id)
+    def _metadata_command(self, node_id, *, recover=False):
+        command = super()._metadata_command(node_id, recover=recover)
         if (
             self.previous_metadata_package
             and node_id == self.previous_metadata_index + 1
@@ -2652,8 +2652,8 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
                 )
             )
 
-        def _metadata_command(self, node_id):
-            return [*strict_env, *super()._metadata_command(node_id)]
+        def _metadata_command(self, node_id, *, recover=False):
+            return [*strict_env, *super()._metadata_command(node_id, recover=recover)]
 
         def _data_command(self, index):
             command = super()._data_command(index)

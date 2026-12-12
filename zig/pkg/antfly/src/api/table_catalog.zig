@@ -2300,7 +2300,7 @@ pub fn resolveGroupForKeyPinnedUntil(
     };
 }
 
-fn findTableByName(
+pub fn findTableByName(
     tables: []const metadata_table_manager.TableRecord,
     table_name: []const u8,
 ) ?*const metadata_table_manager.TableRecord {
@@ -2546,7 +2546,7 @@ pub fn tableGroupDescriptorProjectionControlled(
     return null;
 }
 
-fn descriptorProjectionFromRoutingSnapshot(
+pub fn descriptorProjectionFromRoutingSnapshot(
     alloc: std.mem.Allocator,
     snapshot: metadata_api.CatalogRoutingSnapshot,
     table_name: []const u8,

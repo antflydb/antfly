@@ -1,0 +1,322 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Drive admitted QuePaxa splits through authenticated data-shard controls.
+const std = @import("std");
+const planning = @import("reconciler.zig");
+const api = @import("api.zig");
+const catalog_http = @import("quepaxa_catalog_http.zig");
+const ReadCut = @import("quepaxa_catalog.zig").ReadCut;
+const ApiHttpClient = @import("../api/http_client.zig").ApiHttpClient;
+const cutover = @import("quepaxa_split_cutover.zig");
+const placement = @import("initial_placement.zig");
+const topology = @import("topology_protocol.zig");
+const transitions = @import("transition_state.zig");
+const controller = @import("transition_controller.zig").TransitionController;
+const stores = @import("table_manager.zig");
+const jobs = @import("job_state.zig");
+const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
+
+const Assignment = struct {
+    genesis: placement.Genesis,
+    source_epoch: ?u64 = null,
+
+    fn readiness(self: Assignment, cut: ReadCut) cutover.Readiness {
+        return .{
+            .metadata_group = cut.group,
+            .metadata_incarnation = cut.incarnation,
+            .table_id = self.genesis.table_id,
+            .epoch = self.source_epoch orelse 1,
+            .node_id = 0,
+        };
+    }
+};
+
+const Voter = struct {
+    member: placement.Genesis.Member,
+    endpoint: []const u8,
+};
+
+pub const Reconciler = struct {
+    after: u64 = 0,
+
+    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: anytype) !void {
+        var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cut = try group.readWorkCut(work);
+        const record = (try group.store.nextActiveSplitTransition(a, cut.group, self.after)) orelse return;
+        self.after = record.transition_id;
+
+        const reservation = placement.SplitReservation.fromRecord(record);
+        const intents = try group.store.listShardPlacementIntents(a, cut.group, record.source_group_id);
+        const source = (try admittedAssignment(a, group.store, cut.group, record.source_group_id, null, intents)) orelse return;
+        const table = record.table_contract.table_id;
+        if (source.genesis.table_id != table or source.genesis.members.len != 3) return;
+
+        const source_voters = try activeVoters(a, group.store, cut.group, source.genesis);
+        if (countVoters(source_voters) < 2) return;
+        const observation = (try observeSource(client, source_voters, record)) orelse return;
+        const status = observation.value.status;
+        const decision = controller.planSplit(record, observation.value);
+        const cfg_random: std.Random.IoSource = .{ .io = group.peer.io };
+        const random = cfg_random.interface();
+
+        const needs_destination = decision.action == .bootstrap_split_destination or
+            decision.action == .catch_up_split_destination or decision.next_phase == .finalizing or
+            status.phase == .finalized;
+        const destination_voters = if (needs_destination) voters: {
+            const destination_intents = try group.store.listShardPlacementIntents(a, cut.group, record.destination_group_id);
+            const destination = (try admittedAssignment(a, group.store, cut.group, record.destination_group_id, reservation, destination_intents)) orelse return;
+            if (destination.genesis.table_id != table or destination.genesis.members.len != 3 or
+                !std.meta.eql(destination.genesis.split_reservation, @as(?placement.SplitReservation, reservation))) return;
+            const voters = try activeVoters(a, group.store, cut.group, destination.genesis);
+            if (countVoters(voters) < 2) return;
+            break :voters voters;
+        } else @as([3]?Voter, @splat(null));
+
+        if (decision.next_phase == .finalizing or status.phase == .finalized) {
+            if (source.source_epoch != null) {
+                var destination = source.readiness(cut);
+                destination.epoch = 1;
+                if (!try readinessQuorum(client, source.genesis.group_id, source_voters, source.readiness(cut)) or
+                    !try readinessQuorum(client, record.destination_group_id, destination_voters, destination)) return;
+            }
+            // Enroll before the source can finalize so a surviving metadata
+            // quorum can publish even if one voter later becomes unavailable.
+            try group.ensureSplitCutoverReady(source.source_epoch);
+            const floor = topology.lake_index_catalog_version;
+            const activation = try group.store.topologyActivation(cut.group);
+            if (activation == null or activation.?.version < floor) {
+                const bytes = try std.json.Stringify.valueAlloc(a, group.topologyActivation(floor), .{});
+                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .activate_topology_protocol = bytes });
+                _ = try group.waitForApplied(receipt);
+                return;
+            }
+        }
+
+        if (status.phase != .finalized) {
+            if (record.phase != decision.next_phase and
+                (decision.next_phase == .rolling_back or decision.next_phase == .rolled_back or
+                    @backingInt(decision.next_phase) > @backingInt(record.phase)))
+            {
+                var next = record;
+                next.phase = decision.next_phase;
+                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .upsert_split_transition = next });
+                _ = try group.waitForApplied(receipt);
+                // Data owners admit each action against the committed phase.
+                return;
+            }
+            if (decision.action == .none) return;
+            _ = try group.readWorkCut(work);
+            _ = client.fetchGroupShardExecute(observation.endpoint, record.source_group_id, decision.action) catch |err| switch (@as(anyerror, err)) {
+                error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                else => return,
+            };
+            return;
+        }
+        if (record.phase != .finalizing or status.source_delta_sequence != status.dest_delta_sequence)
+            return error.InvalidQuePaxaSplitCutover;
+
+        const scope: cutover.Scope = .{
+            .metadata_group = cut.group,
+            .metadata_incarnation = cut.incarnation,
+            .table_id = table,
+            .reservation = reservation,
+            .destination_group = record.destination_group_id,
+            .sequence = status.dest_delta_sequence,
+            .source_epoch = source.source_epoch,
+        };
+        const source_quorum = (try collect(client, source_voters, .{ .scope = scope, .role = .source })) orelse return;
+        const destination_quorum = (try collect(client, destination_voters, .{ .scope = scope, .role = .destination })) orelse return;
+        const bytes = try std.json.Stringify.valueAlloc(a, cutover.Command{
+            .scope = scope,
+            .source = source_quorum,
+            .destination = destination_quorum,
+        }, .{});
+        const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .publish_quepaxa_split = bytes });
+        _ = try group.waitForApplied(receipt);
+    }
+};
+
+pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
+    if (planner.config.disable_shard_alloc or planner.config.max_shard_size_bytes == 0) return;
+    var cut: ?ReadCut = null;
+    var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
+    defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
+
+    var manager = stores.TableManager.init(planner.alloc);
+    defer manager.deinit();
+    for (snapshot.tables) |table| try manager.upsertTable(table);
+    for (snapshot.ranges) |range| try manager.upsertRange(range);
+    var lookup = MedianLookup(@TypeOf(group.*)){ .group = group, .snapshot = &snapshot, .cut = cut.?, .client = client };
+    planner.setMedianKeyLookup(.{ .ptr = &lookup, .vtable = &.{ .fetch_median_key = @TypeOf(lookup).fetch } });
+    defer planner.setMedianKeyLookup(null);
+    var plan = try planner.computePlan(&manager, &.{}, &.{}, .{
+        .tables = snapshot.tables,
+        .ranges = snapshot.ranges,
+        .placement_intents = snapshot.placement_intents,
+        .stores = snapshot.stores,
+        .merged_group_statuses = snapshot.merged_group_statuses,
+        .restore_progresses = snapshot.restore_progresses,
+        .split_transitions = snapshot.split_transitions,
+        .merge_transitions = snapshot.merge_transitions,
+    });
+    defer plan.deinit(planner.alloc);
+    if (plan.split_admissions.len == 0) return;
+    const admission = plan.split_admissions[0];
+    var arena = std.heap.ArenaAllocator.init(planner.alloc);
+    defer arena.deinit();
+    const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse return;
+    try group.ensureSplitCutoverReady(source.source_epoch);
+    const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+    const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
+        .expected_source_epoch = admission.expected_source_epoch,
+        .record = admission.record,
+    } });
+    _ = try group.waitForApplied(receipt);
+}
+
+fn MedianLookup(comptime Group: type) type {
+    return struct {
+        group: *Group,
+        snapshot: *const api.AdminSnapshot,
+        cut: ReadCut,
+        client: *ApiHttpClient,
+
+        fn fetch(raw: *anyopaque, a: std.mem.Allocator, group_id: u64) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const snapshot = self.snapshot;
+            const metadata_group = snapshot.status.metadata_group_id;
+            var arena = std.heap.ArenaAllocator.init(self.client.alloc);
+            defer arena.deinit();
+            const source = (try admittedAssignment(arena.allocator(), self.group.store, metadata_group, group_id, null, snapshot.placement_intents)) orelse return null;
+            // A reserved successor can seal this configuration before its placement
+            // changes. Admission must stay at this catalog cut so a concurrent
+            // reservation cannot race this check and strand either operation.
+            if (try self.group.store.getQuePaxaSuccessorPlan(self.client.alloc, metadata_group, group_id, source.source_epoch orelse 1)) |reserved| {
+                reserved.deinit();
+                return null;
+            }
+            if (source.genesis.members.len != 3) return null;
+            const voters = try activeVoters(arena.allocator(), self.group.store, metadata_group, source.genesis);
+            if (source.source_epoch != null and !try readinessQuorum(self.client, group_id, voters, source.readiness(self.cut))) return null;
+            for (voters) |candidate| {
+                const voter = candidate orelse continue;
+                const key = self.client.fetchGroupDbMedianKey(voter.endpoint, group_id) catch |err| switch (@as(anyerror, err)) {
+                    error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                    else => continue,
+                };
+                if (key) |bytes| {
+                    defer self.client.alloc.free(bytes);
+                    return try a.dupe(u8, bytes);
+                }
+                return null;
+            }
+            return error.ReadUnavailable;
+        }
+    };
+}
+
+fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {
+    for (intents) |intent| {
+        const record = intent.record;
+        if (record.group_id != shard or record.metadata_version == 0 or record.bootstrap_mode != .quepaxa_genesis) continue;
+        const raw = try store.quepaxaReplicaAdmissionJson(a, group, .{
+            .group_id = shard,
+            .node_id = record.local_node_id,
+            .store_id = intent.store_id,
+            .split = reservation,
+        });
+        if (try std.json.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
+            if (admission.successor) |successor| {
+                if (reservation != null or !admission.genesis.matchesSuccessorPlacement(intent)) continue;
+                return .{ .genesis = admission.genesis, .source_epoch = successor.ready.predecessor_epoch + 1 };
+            }
+            if (admission.genesis.matchesPlacement(intent)) return .{ .genesis = admission.genesis };
+        }
+    }
+    return null;
+}
+
+fn activeVoters(arena: std.mem.Allocator, store: anytype, group: u64, genesis: placement.Genesis) ![3]?Voter {
+    var result: [3]?Voter = @splat(null);
+    for (genesis.members, &result) |member, *voter| {
+        const header = (try store.readStore(arena, group, member.store_id, false)) orelse continue;
+        if (header.store_id == member.store_id and header.node_id == member.node_id and
+            header.replica_root_incarnation == member.root_incarnation and
+            std.mem.eql(u8, &header.replica_root_public_key, &member.root_public_key) and header.api_url.len != 0)
+            voter.* = .{ .member = member, .endpoint = header.api_url };
+    }
+    return result;
+}
+
+fn countVoters(voters: [3]?Voter) usize {
+    var count: usize = 0;
+    for (voters) |voter| count += @intFromBool(voter != null);
+    return count;
+}
+
+fn readinessQuorum(client: anytype, group: u64, voters: [3]?Voter, request: cutover.Readiness) !bool {
+    var ready: usize = 0;
+    for (voters) |candidate| {
+        const voter = candidate orelse continue;
+        var probe = request;
+        probe.node_id = voter.member.node_id;
+        if (client.fetchSplitCutoverReadiness(voter.endpoint, group, probe) catch |err| switch (@as(anyerror, err)) {
+            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+            else => false,
+        }) ready += 1;
+        if (ready == 2) return true;
+    }
+    return false;
+}
+
+const SourceObservation = struct {
+    endpoint: []const u8,
+    value: transitions.SplitObservation,
+};
+
+fn observeSource(client: anytype, voters: [3]?Voter, record: transitions.SplitTransitionRecord) !?SourceObservation {
+    for (voters) |candidate| {
+        const voter = candidate orelse continue;
+        const reply = client.fetchGroupShardObserveSplit(voter.endpoint, record.source_group_id, record) catch |err| switch (@as(anyerror, err)) {
+            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (reply.source_local_leader) return .{ .endpoint = voter.endpoint, .value = reply };
+    }
+    return null;
+}
+
+fn collect(client: anytype, voters: [3]?Voter, request: cutover.Request) !?cutover.Quorum {
+    var seen: [3]cutover.Observation = undefined;
+    var count: usize = 0;
+    for (voters) |candidate| {
+        const voter = candidate orelse continue;
+        const reply = client.fetchSplitCutoverReceipt(voter.endpoint, request, .{}) catch |err| switch (@as(anyerror, err)) {
+            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+            else => continue,
+        };
+        reply.receipt.verify(request.scope, request.role, reply.cut, voter.member) catch continue;
+        for (seen[0..count]) |previous| {
+            if (reply.receipt.node_id != previous.receipt.node_id and std.meta.eql(reply.cut, previous.cut))
+                return .{ .cut = reply.cut, .receipts = .{ previous.receipt, reply.receipt } };
+        }
+        seen[count] = reply;
+        count += 1;
+    }
+    return null;
+}

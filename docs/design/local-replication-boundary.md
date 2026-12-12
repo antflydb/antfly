@@ -30,8 +30,18 @@ A publication binding exposes three local requirements: synchronous completion,
 durable outbox retention, and preflight admission. The hot-standby adapter maps
 its policy to these requirements. Local storage never selects standbys or
 interprets acknowledgement policy. Publication and failure telemetry are
-callbacks into the adapter. `storage/hot_standby/durability_policy.zig` owns the
+callbacks into the adapter. `replication/hot_standby/durability_policy.zig` owns the
 server policy types.
+
+The server's `replication/hot_standby` package owns streaming, replay progress,
+read eligibility, and promotion. Catch-up requires both the end of the upstream
+stream and application of the durably received prefix. The admin readiness
+check and the standby's locked timeline switch use the same promotion
+assessment. The commit hook,
+durable replication log, and physical snapshot capture and installation use
+the storage adapters. Fenced promotion relies on deployment-level authority
+over the former primary. Raft terms and QuePaxa work generations govern
+authority within a consensus group.
 
 ## Binding lifetime
 

@@ -719,8 +719,8 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                     self.data_proxy("data-first", group, reserved=True)
                 )
 
-            def _metadata_command(self, node_id):
-                command = super()._metadata_command(node_id)
+            def _metadata_command(self, node_id, *, recover=False):
+                command = super()._metadata_command(node_id, recover=recover)
                 if not strict_metadata:
                     return command
                 command[command.index("--config") + 1] = str(self.data_config_path)

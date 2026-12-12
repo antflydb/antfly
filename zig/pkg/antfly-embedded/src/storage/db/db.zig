@@ -7956,7 +7956,8 @@ pub const DB = struct {
     ) ![]index_manager_mod.IndexManager.ObservedDynamicFieldCapabilitySet {
         if (comptime storage_engine.enabled) return storage_engine.call("observedDynamicFieldCapabilitySetsAlloc", .{ self, alloc, observation });
         try observation.checkActive();
-        if (observation.execution_deadline_ns != null or observation.cancellation != null) {
+        // Status reads may omit optional field evidence while a writer owns the database.
+        if (observation.coverage_read_mode == .cached_only or observation.execution_deadline_ns != null or observation.cancellation != null) {
             if (!self.core.tryLockApplyShared()) return error.StorageReadTemporarilyUnavailable;
         } else {
             lockApplyShared(self);
@@ -22093,6 +22094,23 @@ pub const DB = struct {
             return result;
         }
 
+        if (effective_options.replica_local_only) {
+            const config = self.core.index_manager.get(entry.intent.index_name);
+            if (entry.intent.source_replay_state != .not_required or config == null or
+                !try index_manager_mod.isReplicaLocalIndex(alloc, config.?.*) or effective_options.activation_check == null)
+            {
+                result.deferred = true;
+                return result;
+            }
+            checkArtifactRepairActivationOwner(effective_options) catch |err| switch (err) {
+                error.RepairOwnershipLost => {
+                    result.deferred = true;
+                    return result;
+                },
+                else => return err,
+            };
+        }
+
         if (entry.intent.root_generation != self.core.root_generation or
             entry.intent.group_id != self.localRepairGroupId())
         {
@@ -22923,7 +22941,10 @@ pub const DB = struct {
     ) !StartupIndexRepairResult {
         if (comptime storage_engine.enabled) return storage_engine.call("repairRecoverableStartupIndexFailures", .{ self, alloc, limit, options });
         var result: StartupIndexRepairResult = .{};
-        const discovery = if (options.source_replay_only) StartupIndexRepairDiscovery{} else try self.discoverRecoverableStartupIndexFailures(alloc, limit);
+        const discovery = if (options.source_replay_only or options.replica_local_only)
+            StartupIndexRepairDiscovery{}
+        else
+            try self.discoverRecoverableStartupIndexFailures(alloc, limit);
         result.discovered = discovery.discovered;
         result.automatic_discovery_pending = discovery.automaticDiscoveryPending();
         // Existing terminal intents are counted from the durable state below.
@@ -38110,7 +38131,7 @@ pub const DB = struct {
     }
     pub fn reconcileArtifactDeleteIndex(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("reconcileArtifactDeleteIndex", .{ self, name, context });
-        return self.deleteIndexForReconciliation(name, context);
+        return self.deleteIndexForReconciliation(name, context, false);
     }
     pub fn reconcileArtifactDeleteResolver(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         const removed = try self.removeResolverForReconciliation(name, context);
@@ -44920,10 +44941,14 @@ pub const DB = struct {
     pub fn deleteIndex(self: *DB, name: []const u8) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("deleteIndex", .{ self, name });
         if (self.core.index_manager.get(name) == null) return self.cancelReplacement(name);
-        return self.deleteIndexForReconciliation(name, null);
+        return self.deleteIndexForReconciliation(name, null, false);
     }
 
-    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context) !bool {
+    pub fn deleteReplicaLocalIndex(self: *DB, name: []const u8) !bool {
+        return self.deleteIndexForReconciliation(name, null, true);
+    }
+
+    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool) !bool {
         // Match maintenance/cancellation ordering: replacement -> replication
         // -> resolver/structural -> apply. The marker and serving catalog are
         // removed by the same storage transaction below.
@@ -44940,6 +44965,10 @@ pub const DB = struct {
         defer resolver_activity.deinit();
         var structural_guard = self.beginIndexStructuralMutation("index deletion", name);
         defer structural_guard.deinit();
+        if (replica_local_only) {
+            const cfg = self.core.index_manager.get(name) orelse return false;
+            if (!try index_manager_mod.isReplicaLocalIndex(self.alloc, cfg.*)) return false;
+        }
         {
             lockApplyShared(self);
             defer self.core.unlockApplyShared();
@@ -44955,7 +44984,7 @@ pub const DB = struct {
             };
             return delete_err;
         };
-        if (removed) {
+        if (removed and !replica_local_only) {
             self.clearGraphReplacementManager();
             self.scheduleGeneratedArtifactCleanup();
             if (self.resolution_runtime) |runtime| runtime.notifyBackfill();
@@ -78277,7 +78306,14 @@ fn finishDerivedCatchUpSessionAsync(
             ctx.index_manager.abortDenseStreamingReplaySessionByName(index_ref.name);
         }
         catch_up_tracked = false;
-        const lifecycle_completed = try finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name);
+        const lifecycle_completed = finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name) catch |err| {
+            if (!@import("derived/catch_up_policy.zig").isRecoverableCoverageReadError(err)) return err;
+            // The failed replay session has already been rolled back. A
+            // transient read in projection finalization cannot make that
+            // cleanup fail or stop the next replay attempt.
+            scheduleNativeProjectionMaintenance(ctx);
+            return .{};
+        };
         if (lifecycle_completed) DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
         return .{};
     }
@@ -140055,6 +140091,49 @@ test "db empty inline dense generation finalizes without scanning primary docume
     try std.testing.expectEqual(@as(u64, 4), checkpoint.generation);
 }
 
+test "db pending producer replay releases the dense session after a transient abort finalization read failure" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const config: types.IndexConfig = .{
+        .name = "dense_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3}",
+    };
+    try db.addIndex(config);
+    try db.core.saveProjectionCheckpoint(config.name, .{
+        .applied_sequence = 0,
+        .status = .rebuilding,
+        .generation = 7,
+        .config_hash = types.indexConfigHash(config),
+    });
+
+    const Fault = struct {
+        fn fail(_: *AsyncContext) !void {
+            test_dense_target_after_coverage_capture = null;
+            return error.InputOutput;
+        }
+    };
+    const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = config.name, .kind = .dense_vector };
+    const token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    test_dense_target_after_coverage_capture = Fault.fail;
+    defer test_dense_target_after_coverage_capture = null;
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, token, 0, false);
+    try std.testing.expect(test_dense_target_after_coverage_capture == null);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+
+    const next_token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    try std.testing.expect(next_token.value > token.value);
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, next_token, 0, false);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+}
+
 test "db dense target coverage reads one immutable primary commit epoch" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -164353,6 +164432,9 @@ test "source vector migration converts legacy ANN generations in both modes" {
                     defer result.deinit();
                     try std.testing.expectEqualStrings("a", result.hits[0].id);
                     if (state.value.phase == .complete) break;
+                    // Reclamation runs primary GC, which backs off in real
+                    // time after a deferred attempt; let that pacing elapse.
+                    if (state.value.phase == .reclaiming) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
                     if (state.value.phase == .ready) try source.publishVectorMigration(request.job_id) else try source.advanceVectorMigration(request.job_id);
                 } else return error.VectorMigrationDidNotFinish;
             }
@@ -182241,7 +182323,10 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
     const packet = try scratch.alloc(u8, try decoder.calcSizeForSlice(encoded));
     try decoder.decode(packet, encoded);
     const recovered = try Source.decode(scratch, packet);
-    try std.testing.expectEqualDeep(source, recovered);
+    // Unbound changes carry no field-effect mode; the packet round-trips exactly.
+    try std.testing.expectEqualDeep(source.changes, recovered.changes);
+    try std.testing.expectEqual(source.digest, recovered.digest);
+    try std.testing.expectEqualSlices(u8, packet, try recovered.encode(scratch));
     const source_vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, 1, source_id, producer_versions, replacements);
     try std.testing.expectError(error.InvalidBatchRequest, db.resolveExternalTransaction(.{
         .txn_id = source_id,
@@ -184667,4 +184752,36 @@ test "db durable replay notification advances paused producer and resolver targe
     try std.testing.expectEqual(sequence, db.promotion_runtime.?.stats().target_sequence);
     try std.testing.expect(!db.resolution_runtime.?.worker_started.load(.acquire));
     try std.testing.expect(!db.promotion_runtime.?.worker_started.load(.acquire));
+}
+
+test "cached field observation yields to an active storage writer" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("cached-observation-writer");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const Guard = struct {
+        db: *DB,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn run(g: *@This()) void {
+            g.db.core.lockApplyExclusive();
+            defer g.db.core.unlockApplyExclusive();
+            g.held.set(std.testing.io);
+            // Bound the regression on implementations that block instead of yielding.
+            g.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {};
+        }
+    };
+    var guard = Guard{ .db = &db };
+    const worker = try std.Thread.spawn(.{}, Guard.run, .{&guard});
+    defer {
+        guard.release.set(std.testing.io);
+        worker.join();
+    }
+    guard.held.waitUncancelable(std.testing.io);
+    if (db.observedDynamicFieldCapabilitySetsAlloc(a, .{ .coverage_read_mode = .cached_only })) |sets| {
+        defer a.free(sets);
+        for (sets) |*set| set.deinit(a);
+        return error.ExpectedStorageReadTemporarilyUnavailable;
+    } else |err| try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, err);
 }

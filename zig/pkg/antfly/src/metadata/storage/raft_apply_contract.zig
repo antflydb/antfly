@@ -32,6 +32,7 @@ pub const AppliedMetadataCheckpoint = struct {
     commit_index: u64,
     input_kind: enum(u8) { committed_entries = 0, snapshot = 1 },
     input_bytes: u64,
+    quepaxa_prefix: ?[32]u8 = null,
 
     pub fn fromInput(commit_index: u64, kind: @FieldType(@This(), "input_kind"), bytes: []const u8) @This() {
         return .{ .commit_index = commit_index, .input_kind = kind, .input_bytes = bytes.len };
@@ -543,6 +544,14 @@ pub const CatalogProjectionRequest = union(enum) {
     table_retirement_receipt: @import("../retirement/table/receipt.zig").Request,
     scope_retirement_work: u64,
     store_report_basis: u64,
+    quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
+    native_return_cutover_digest: u64,
+    quepaxa_replacement_candidate: u64,
+    quepaxa_pending_successor: ?[]const u8,
+    quepaxa_repair_candidate_page: @import("../quepaxa_successor_plan.zig").RepairQuery,
+    quepaxa_store_probe_page: ?[]const u8,
+    quepaxa_successor_plan: struct { group: u64, predecessor_epoch: u64 },
+    quepaxa_successor_ready_cut: struct { group: u64, predecessor_epoch: u64, active: bool = false },
     sql_relation_boot: @import("../sql/relation_lifecycle/boots.zig").Query,
     sql_relation_boot_preflight: []const u8,
     sql_relation_lifetimes: @import("../sql/relation_lifecycle/lifetimes.zig").PageRequest,

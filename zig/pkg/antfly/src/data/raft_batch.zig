@@ -115,6 +115,13 @@ pub fn encodeProtocolBarrier(
     );
 }
 
+/// Canonical client payload used for stable identities across engines.
+pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_mod.types.BatchRequest) ![]u8 {
+    var request = incoming;
+    request.seed_report = null;
+    return encode(alloc, table, request);
+}
+
 pub fn encode(alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.BatchRequest) ![]u8 {
     return try encodeWithStorageOwnerDescriptor(alloc, table_name, req, null);
 }
@@ -212,6 +219,16 @@ fn cloneStorageOwnerDescriptor(
         .restore_cancel_recovery = descriptor.restore_cancel_recovery,
         .restore_ha_replay = descriptor.restore_ha_replay,
     } };
+}
+
+/// Only descriptor-pinned ordinary writes may carry a returned Raft key.
+pub fn decodeReturnedRows(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBatch {
+    var entry = try decodeForApply(alloc, payload);
+    errdefer entry.deinit(alloc);
+    if (entry != .batch or entry.batch.storage_owner_descriptor == null or entry.batch.protocol_barrier_version != null or
+        entry.batch.batch.req.sync_level != .write or !entry.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+        return error.InvalidReplicatedBatch;
+    return entry.batch;
 }
 
 pub fn decode(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBatch {

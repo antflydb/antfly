@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
-const hot_standby_write_gate_adapter = @import("../storage/hot_standby/write_gate.zig");
+const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const std = @import("std");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
@@ -173,10 +173,10 @@ const CliConfig = struct {
     hot_standby_retention_max_lag_lsn: ?u64 = null,
     hot_standby_retention_max_retained_bytes: ?u64 = null,
     hot_standby_retention_max_retained_age_ns: ?u64 = null,
-    hot_standby_sync_mode: ?antfly.hot_standby.primary.DurabilityMode = null,
-    hot_standby_sync_selection: ?antfly.hot_standby.primary.StandbySelection = null,
+    hot_standby_sync_mode: ?hot_standby_protocol.primary.DurabilityMode = null,
+    hot_standby_sync_selection: ?hot_standby_protocol.primary.StandbySelection = null,
     hot_standby_sync_required: ?usize = null,
-    hot_standby_sync_failure_policy: ?antfly.hot_standby.primary.FailurePolicy = null,
+    hot_standby_sync_failure_policy: ?hot_standby_protocol.primary.FailurePolicy = null,
     hot_standby_sync_standby_names: std.ArrayListUnmanaged([]const u8) = .empty,
     hot_standby_standby_log: ?[]const u8 = null,
     hot_standby_standby_progress: ?[]const u8 = null,
@@ -379,7 +379,7 @@ const RuntimeLeaseWatchdog = struct {
         return .{ .ptr = self, .record_fn = recordRepairReceipt };
     }
 
-    fn recordRepairReceipt(ptr: *anyopaque, result: antfly.hot_standby.rejoin.RewindResult) !void {
+    fn recordRepairReceipt(ptr: *anyopaque, result: hot_standby_protocol.rejoin.RewindResult) !void {
         const self: *RuntimeLeaseWatchdog = @ptrCast(@alignCast(ptr));
         _ = try antfly.hot_standby.kubernetes_lease_watchdog.persistRepairReceipt(
             self.executor.alloc,
@@ -740,7 +740,7 @@ fn standaloneReadyFromState(api_server_initialized: bool, unified_api_ready: boo
     return api_server_initialized and unified_api_ready;
 }
 
-fn startupCheckpointSatisfied(progress: antfly.hot_standby.standby.Progress, checkpoint_lsn: u64) bool {
+fn startupCheckpointSatisfied(progress: hot_standby_protocol.standby.Progress, checkpoint_lsn: u64) bool {
     return progress.applied_lsn >= checkpoint_lsn and progress.safe_read_lsn >= checkpoint_lsn;
 }
 
@@ -3439,7 +3439,8 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
-            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => return error.UnsupportedOperation,
+            .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => return error.UnsupportedOperation,
+            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission, .native_raft_return_cutover => return error.UnsupportedOperation,
             .store_report_basis => |store_id| {
                 if (!context.setting_admin) return error.Forbidden;
                 if (store_id == 0) return error.InvalidStoreReporterFence;
@@ -5342,7 +5343,7 @@ const LocalStandaloneMetadata = struct {
         try mutation.commit(self);
     }
 
-    fn replayHotStandbyCatalog(self: *LocalStandaloneMetadata, primary: *antfly.hot_standby.primary.Primary) !void {
+    fn replayHotStandbyCatalog(self: *LocalStandaloneMetadata, primary: *hot_standby_protocol.primary.Primary) !void {
         // Scan one record at a time; document WAL can be much larger than the
         // catalog and must not be materialized in memory during startup.
         try primary.log.wal.iterateFromStreamingWithContext(1, self, replayHotStandbyCatalogEntry);
@@ -10627,7 +10628,7 @@ fn hotStandbyContinuousMutationGuardEnabled(cli: CliConfig) bool {
         cli.hot_standby_table_id != null;
 }
 
-fn hotStandbyRemoteApplyMutationsEnabled(policy: antfly.hot_standby.primary.SyncPolicy) bool {
+fn hotStandbyRemoteApplyMutationsEnabled(policy: hot_standby_protocol.primary.SyncPolicy) bool {
     return policy.mode == .remote_apply and
         policy.failure_policy == .block and
         policy.standby_names.len > 0;
@@ -10896,7 +10897,7 @@ fn isHotStandbyReplicationUpstreamScheme(parsed: std.Uri) bool {
 }
 
 const OwnedHotStandbySyncPolicy = struct {
-    policy: antfly.hot_standby.primary.SyncPolicy = .{},
+    policy: hot_standby_protocol.primary.SyncPolicy = .{},
     standby_names: []const []const u8 = &.{},
 
     pub fn deinit(self: *OwnedHotStandbySyncPolicy, alloc: std.mem.Allocator) void {
@@ -10915,7 +10916,7 @@ fn hotStandbySyncPolicyFromCli(alloc: std.mem.Allocator, cli: CliConfig) !OwnedH
     const selection = cli.hot_standby_sync_selection orelse .any;
     if (selection == .all and cli.hot_standby_sync_required != null) return error.InvalidHASyncPolicy;
 
-    const policy = antfly.hot_standby.primary.SyncPolicy{
+    const policy = hot_standby_protocol.primary.SyncPolicy{
         .mode = cli.hot_standby_sync_mode orelse .remote_write,
         .selection = selection,
         .required = if (selection == .all) names.len else cli.hot_standby_sync_required orelse 1,
@@ -10940,7 +10941,7 @@ fn hotStandbyRetentionPolicyFromCli(cli: CliConfig) !antfly.hot_standby.slot_sto
     };
 }
 
-fn validateHotStandbySyncPolicy(policy: antfly.hot_standby.primary.SyncPolicy) !void {
+fn validateHotStandbySyncPolicy(policy: hot_standby_protocol.primary.SyncPolicy) !void {
     if (policy.required == 0) return error.InvalidHASyncPolicy;
     if (policy.mode == .async) return;
     if (policy.standby_names.len == 0) return error.InvalidHASyncPolicy;
@@ -10949,7 +10950,7 @@ fn validateHotStandbySyncPolicy(policy: antfly.hot_standby.primary.SyncPolicy) !
     }
 }
 
-fn hotStandbyPrimaryIdentity(cli: CliConfig) !antfly.hot_standby.primary.Identity {
+fn hotStandbyPrimaryIdentity(cli: CliConfig) !hot_standby_protocol.primary.Identity {
     return .{
         .cluster_id = cli.hot_standby_cluster_id orelse return error.HAClusterIdMissing,
         .shard_id = cli.hot_standby_shard_id orelse 0,
@@ -10999,7 +11000,7 @@ fn migrateHotStandbyLegacyLayoutFromCli(alloc: std.mem.Allocator, io: std.Io, cl
     }
 }
 
-fn openHotStandbyPrimaryFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?antfly.hot_standby.primary.Primary {
+fn openHotStandbyPrimaryFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?hot_standby_protocol.primary.Primary {
     if (!hotStandbyPrimaryRequested(cli)) return null;
     const log_path = cli.hot_standby_primary_log orelse return error.HAPrimaryLogMissing;
     const slots_path = cli.hot_standby_primary_slots orelse return error.HAPrimarySlotsMissing;
@@ -11013,10 +11014,10 @@ fn openHotStandbyPrimaryFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliCo
     const slots_z = try alloc.dupeSentinel(u8, slots_path, 0);
     defer alloc.free(slots_z);
 
-    return try antfly.hot_standby.primary.Primary.open(alloc, log_z.ptr, slots_z.ptr, try hotStandbyPrimaryIdentity(cli), .{});
+    return try hot_standby_protocol.primary.Primary.open(alloc, log_z.ptr, slots_z.ptr, try hotStandbyPrimaryIdentity(cli), .{});
 }
 
-fn hotStandbyStandbyIdentity(cli: CliConfig) !antfly.hot_standby.standby.Identity {
+fn hotStandbyStandbyIdentity(cli: CliConfig) !hot_standby_protocol.standby.Identity {
     return .{
         .cluster_id = cli.hot_standby_cluster_id orelse return error.HAClusterIdMissing,
         .shard_id = cli.hot_standby_shard_id orelse 0,
@@ -11026,7 +11027,7 @@ fn hotStandbyStandbyIdentity(cli: CliConfig) !antfly.hot_standby.standby.Identit
     };
 }
 
-fn openHotStandbyStandbyFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?antfly.hot_standby.standby.Standby {
+fn openHotStandbyStandbyFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?hot_standby_protocol.standby.Standby {
     if (!hotStandbyStandbyRequested(cli)) return null;
     const log_path = cli.hot_standby_standby_log orelse return error.HAStandbyLogMissing;
     const progress_path = cli.hot_standby_standby_progress orelse return error.HAStandbyProgressMissing;
@@ -11040,7 +11041,7 @@ fn openHotStandbyStandbyFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliCo
     const progress_z = try alloc.dupeSentinel(u8, progress_path, 0);
     defer alloc.free(progress_z);
 
-    return try antfly.hot_standby.standby.Standby.open(alloc, log_z.ptr, progress_z.ptr, try hotStandbyStandbyIdentity(cli), .{});
+    return try hot_standby_protocol.standby.Standby.open(alloc, log_z.ptr, progress_z.ptr, try hotStandbyStandbyIdentity(cli), .{});
 }
 
 /// The activated storage snapshot already contains every mutation through the
@@ -11051,7 +11052,7 @@ fn openHotStandbyStandbyFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliCo
 /// materialized data would make both safe-read and promotion LSNs untrustworthy.
 fn bootstrapHotStandbyStandbyAtActivatedCheckpoint(
     alloc: std.mem.Allocator,
-    standby: *antfly.hot_standby.standby.Standby,
+    standby: *hot_standby_protocol.standby.Standby,
     generation: []const u8,
     slot_name: []const u8,
     checkpoint_lsn: u64,
@@ -11078,7 +11079,7 @@ fn bootstrapHotStandbyStandbyAtActivatedCheckpoint(
     }
 }
 
-fn openHotStandbyFenceStoreFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?antfly.hot_standby.fencing.Store {
+fn openHotStandbyFenceStoreFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?hot_standby_protocol.fencing.Store {
     const fence_wal_path = cli.hot_standby_fence_wal orelse return null;
     if (!hotStandbyPrimaryRequested(cli) and !hotStandbyStandbyRequested(cli)) return error.HARoleMissing;
 
@@ -11087,7 +11088,7 @@ fn openHotStandbyFenceStoreFromCli(alloc: std.mem.Allocator, io: std.Io, cli: Cl
     const fence_wal_z = try alloc.dupeSentinel(u8, fence_wal_path, 0);
     defer alloc.free(fence_wal_z);
 
-    return try antfly.hot_standby.fencing.Store.open(alloc, fence_wal_z.ptr, .{});
+    return try hot_standby_protocol.fencing.Store.open(alloc, fence_wal_z.ptr, .{});
 }
 
 fn openHotStandbyFormerPrimaryLogFromCli(alloc: std.mem.Allocator, io: std.Io, cli: CliConfig) !?antfly.hot_standby.replication_log.ReplicationLog {
@@ -11893,21 +11894,21 @@ fn parseBoolFlag(raw: []const u8) ?bool {
     return null;
 }
 
-fn parseHotStandbySyncDurabilityMode(raw: []const u8) !antfly.hot_standby.primary.DurabilityMode {
+fn parseHotStandbySyncDurabilityMode(raw: []const u8) !hot_standby_protocol.primary.DurabilityMode {
     if (std.mem.eql(u8, raw, "async")) return .async;
     if (std.mem.eql(u8, raw, "remote_write") or std.mem.eql(u8, raw, "remote-write")) return .remote_write;
     if (std.mem.eql(u8, raw, "remote_apply") or std.mem.eql(u8, raw, "remote-apply")) return .remote_apply;
     return error.InvalidHASyncMode;
 }
 
-fn parseHotStandbySyncStandbySelection(raw: []const u8) !antfly.hot_standby.primary.StandbySelection {
+fn parseHotStandbySyncStandbySelection(raw: []const u8) !hot_standby_protocol.primary.StandbySelection {
     if (std.mem.eql(u8, raw, "any")) return .any;
     if (std.mem.eql(u8, raw, "first")) return .first;
     if (std.mem.eql(u8, raw, "all")) return .all;
     return error.InvalidHASyncSelection;
 }
 
-fn parseHotStandbySyncFailurePolicy(raw: []const u8) !antfly.hot_standby.primary.FailurePolicy {
+fn parseHotStandbySyncFailurePolicy(raw: []const u8) !hot_standby_protocol.primary.FailurePolicy {
     if (std.mem.eql(u8, raw, "block")) return .block;
     if (std.mem.eql(u8, raw, "fail_closed") or std.mem.eql(u8, raw, "fail-closed")) return .fail_closed;
     if (std.mem.eql(u8, raw, "degrade_to_async") or std.mem.eql(u8, raw, "degrade-to-async")) return .degrade_to_async;
@@ -13350,10 +13351,10 @@ test "parse cli accepts HA primary sync policy flags" {
     var sync_policy = try hotStandbySyncPolicyFromCli(std.testing.allocator, cfg);
     defer sync_policy.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(antfly.hot_standby.primary.DurabilityMode.remote_apply, sync_policy.policy.mode);
-    try std.testing.expectEqual(antfly.hot_standby.primary.StandbySelection.first, sync_policy.policy.selection);
+    try std.testing.expectEqual(hot_standby_protocol.primary.DurabilityMode.remote_apply, sync_policy.policy.mode);
+    try std.testing.expectEqual(hot_standby_protocol.primary.StandbySelection.first, sync_policy.policy.selection);
     try std.testing.expectEqual(@as(usize, 2), sync_policy.policy.required);
-    try std.testing.expectEqual(antfly.hot_standby.primary.FailurePolicy.fail_closed, sync_policy.policy.failure_policy);
+    try std.testing.expectEqual(hot_standby_protocol.primary.FailurePolicy.fail_closed, sync_policy.policy.failure_policy);
     try std.testing.expectEqual(@as(usize, 2), sync_policy.policy.standby_names.len);
     try std.testing.expectEqualStrings("standby-a", sync_policy.policy.standby_names[0]);
     try std.testing.expectEqualStrings("standby-b", sync_policy.policy.standby_names[1]);
@@ -13392,8 +13393,8 @@ test "parse cli treats ALL HA sync policy as all named standbys" {
     var sync_policy = try hotStandbySyncPolicyFromCli(std.testing.allocator, cfg);
     defer sync_policy.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(antfly.hot_standby.primary.DurabilityMode.remote_apply, sync_policy.policy.mode);
-    try std.testing.expectEqual(antfly.hot_standby.primary.StandbySelection.all, sync_policy.policy.selection);
+    try std.testing.expectEqual(hot_standby_protocol.primary.DurabilityMode.remote_apply, sync_policy.policy.mode);
+    try std.testing.expectEqual(hot_standby_protocol.primary.StandbySelection.all, sync_policy.policy.selection);
     try std.testing.expectEqual(@as(usize, 2), sync_policy.policy.required);
     try std.testing.expectEqual(@as(usize, 2), sync_policy.policy.standby_names.len);
 
@@ -14003,10 +14004,10 @@ test "standalone HA runtime rejects ambiguous role flags" {
     try validateHotStandbyRole(promoted_policy_cli);
     var promoted_policy = try hotStandbySyncPolicyFromCli(std.testing.allocator, promoted_policy_cli);
     defer promoted_policy.deinit(std.testing.allocator);
-    try std.testing.expectEqual(antfly.hot_standby.primary.DurabilityMode.remote_apply, promoted_policy.policy.mode);
+    try std.testing.expectEqual(hot_standby_protocol.primary.DurabilityMode.remote_apply, promoted_policy.policy.mode);
     try std.testing.expectEqual(@as(usize, 1), promoted_policy.policy.required);
     try std.testing.expectEqualStrings("primary-a", promoted_policy.policy.standby_names[0]);
-    try std.testing.expectEqual(antfly.hot_standby.primary.FailurePolicy.block, promoted_policy.policy.failure_policy);
+    try std.testing.expectEqual(hot_standby_protocol.primary.FailurePolicy.block, promoted_policy.policy.failure_policy);
     try std.testing.expectError(error.InvalidHASyncPolicy, hotStandbySyncPolicyFromCli(std.testing.allocator, .{
         .hot_standby_primary_log = "/tmp/primary.log",
         .hot_standby_fence_wal = "/tmp/fence.wal",
@@ -14201,7 +14202,7 @@ test "standalone activated seed bootstraps exact standby checkpoint and rejects 
     defer alloc.free(receive_path);
     const progress_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/standby-progress.wal", .{tmp.sub_path}, 0);
     defer alloc.free(progress_path);
-    const identity = antfly.hot_standby.standby.Identity{
+    const identity = hot_standby_protocol.standby.Identity{
         .cluster_id = 101,
         .shard_id = 202,
         .table_id = 303,
@@ -14210,7 +14211,7 @@ test "standalone activated seed bootstraps exact standby checkpoint and rejects 
     };
 
     {
-        var standby = try antfly.hot_standby.standby.Standby.open(alloc, receive_path.ptr, progress_path.ptr, identity, .{});
+        var standby = try hot_standby_protocol.standby.Standby.open(alloc, receive_path.ptr, progress_path.ptr, identity, .{});
         defer standby.close();
         try bootstrapHotStandbyStandbyAtActivatedCheckpoint(alloc, &standby, "seed-generation-7", "standby-a", 41);
         const progress = standby.currentProgress();
@@ -14229,7 +14230,7 @@ test "standalone activated seed bootstraps exact standby checkpoint and rejects 
         );
     }
 
-    var reopened = try antfly.hot_standby.standby.Standby.open(alloc, receive_path.ptr, progress_path.ptr, identity, .{});
+    var reopened = try hot_standby_protocol.standby.Standby.open(alloc, receive_path.ptr, progress_path.ptr, identity, .{});
     defer reopened.close();
     try std.testing.expectEqual(@as(u64, 42), reopened.nextReceiveLsn());
 }
@@ -17005,12 +17006,12 @@ test "standalone catalog remote apply outage preserves committed creation and re
     defer alloc.free(log);
     const slots = try std.fmt.allocPrintSentinel(alloc, "{s}/primary-slots", .{root}, 0);
     defer alloc.free(slots);
-    var primary = try antfly.hot_standby.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
     defer runtime.deinit();
     const Failure = struct {
-        fn wait(_: *anyopaque, _: *anyopaque, _: u64, _: antfly.hot_standby.primary.SyncPolicy) !void {
+        fn wait(_: *anyopaque, _: *anyopaque, _: u64, _: hot_standby_protocol.primary.SyncPolicy) !void {
             return error.HASyncCommitWouldBlock;
         }
     };
@@ -17020,7 +17021,7 @@ test "standalone catalog remote apply outage preserves committed creation and re
     var metadata_open = true;
     defer if (metadata_open) metadata.deinit();
     metadata.vector_source_storage_allowed = false;
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, mirror);
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, mirror);
     const before_revision = metadata.durable_revision;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, LocalStandaloneMetadata.createTable(&metadata, alloc, "pending", .{}));
     try std.testing.expect(metadata.findTableByNameLocked("pending") != null);
@@ -17045,12 +17046,12 @@ test "standalone catalog remote apply outage preserves committed creation and re
     metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, runtime.ptr(), null, .local);
     metadata_open = true;
     metadata.vector_source_storage_allowed = false;
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, mirror);
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, mirror);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, LocalStandaloneMetadata.createTable(&metadata, alloc, "pending", .{}));
     // Restart can expose the listener while remote acknowledgement is down,
     // but checkpoint preflight must still fail with the durable outbox intact.
     try std.testing.expectError(error.HASyncCommitWouldBlock, LocalStandaloneMetadata.prepareHotStandbyMetadataCheckpoint(&metadata));
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
     try std.testing.expectError(error.TableAlreadyExists, LocalStandaloneMetadata.createTable(&metadata, alloc, "pending", .{}));
     try std.testing.expectEqual(committed_lsn, primary.lastLsn());
     // The reopened catalog can resume writes after its pending publication
@@ -17197,7 +17198,7 @@ test "standalone metadata replay refreshes colliding revisions and only publishe
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", scratch);
     const log = try std.fmt.allocPrintSentinel(scratch, "{s}/primary-log", .{root}, 0);
     const slots = try std.fmt.allocPrintSentinel(scratch, "{s}/primary-slots", .{root}, 0);
-    var primary = try antfly.hot_standby.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
     defer runtime.deinit();
@@ -17209,7 +17210,7 @@ test "standalone metadata replay refreshes colliding revisions and only publishe
     // A known-empty private catalog may already have a cached cut when HA
     // changes its authority binding, without changing its durable revision.
     source.empty_provisioning_cut = .{ .store = source.lifecycle_store.?, .revision = source.durable_revision };
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&source, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&source, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
     try std.testing.expect(source.empty_provisioning_cut == null);
     try LocalStandaloneMetadata.createTable(&source, alloc, "replicated", .{});
     const first_revision = source.durable_revision;
@@ -17564,7 +17565,7 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
     defer alloc.free(log);
     const slots = try std.fmt.allocPrintSentinel(alloc, "{s}/primary-slots", .{root}, 0);
     defer alloc.free(slots);
-    var primary = try antfly.hot_standby.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
     defer runtime.deinit();
@@ -17575,11 +17576,11 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
     // Metadata and all restored DB owners publish into this one WAL.
     var transition_mutex: std.atomic.Mutex = .unlocked;
     const mirror: antfly.db.ReplicationAsyncEffectMirror = hot_standby_publisher_adapter.bindMirror(&primary, .{ .mutation_barrier = &barrier, .transition_mutex = &transition_mutex });
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, mirror);
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, mirror);
     try @import("../api/restore_worker_fixture.zig").runWithPolicy(antfly.public_api.http_server.RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), .{
         .failover_safe = true,
         .guard = .{ .ptr = &metadata, .is_current = LocalStandaloneMetadata.restoreTermCurrent },
-        .gate = .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) },
+        .gate = .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) },
         .mirror = mirror,
     });
     const standby_root = try std.fmt.allocPrint(alloc, "{s}/standby-metadata", .{root});
@@ -17621,7 +17622,7 @@ test "standalone shared public HA table backup and restore use one coordinated e
     const path = try std.fmt.allocPrint(a, "{s}/catalog.json", .{root});
     const log = try std.fmt.allocPrintSentinel(a, "{s}/primary-log", .{root}, 0);
     const slots = try std.fmt.allocPrintSentinel(a, "{s}/primary-slots", .{root}, 0);
-    var primary = try antfly.hot_standby.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
     defer runtime.deinit();
@@ -19229,8 +19230,8 @@ fn exerciseStandalonePolicyPublication(use_hot_standby: bool) !void {
     defer alloc.free(log);
     const slots = try std.fmt.allocPrintSentinel(alloc, "{s}/policy-primary-slots", .{root}, 0);
     defer alloc.free(slots);
-    var primary: ?antfly.hot_standby.primary.Primary = if (use_hot_standby)
-        try antfly.hot_standby.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{})
+    var primary: ?hot_standby_protocol.primary.Primary = if (use_hot_standby)
+        try hot_standby_protocol.primary.Primary.open(alloc, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{})
     else
         null;
     defer if (primary) |*value| value.close();
@@ -19953,9 +19954,9 @@ test "standalone fills ha flags from the config ha section without overriding fl
     try std.testing.expectEqualStrings("flag-primary", cli.hot_standby_primary_node_id.?);
     try std.testing.expect(hotStandbyPrimaryRequested(cli));
     try std.testing.expect(!hotStandbyStandbyRequested(cli));
-    try std.testing.expectEqual(antfly.hot_standby.primary.DurabilityMode.remote_apply, cli.hot_standby_sync_mode.?);
-    try std.testing.expectEqual(antfly.hot_standby.primary.StandbySelection.all, cli.hot_standby_sync_selection.?);
-    try std.testing.expectEqual(antfly.hot_standby.primary.FailurePolicy.degrade_to_async, cli.hot_standby_sync_failure_policy.?);
+    try std.testing.expectEqual(hot_standby_protocol.primary.DurabilityMode.remote_apply, cli.hot_standby_sync_mode.?);
+    try std.testing.expectEqual(hot_standby_protocol.primary.StandbySelection.all, cli.hot_standby_sync_selection.?);
+    try std.testing.expectEqual(hot_standby_protocol.primary.FailurePolicy.degrade_to_async, cli.hot_standby_sync_failure_policy.?);
     try std.testing.expectEqual(@as(usize, 1), cli.hot_standby_sync_standby_names.items.len);
     try std.testing.expectEqual(@as(u64, 4096), cli.hot_standby_retention_max_lag_lsn.?);
     try std.testing.expectEqualStrings("/data/ha/fence.wal", cli.hot_standby_fence_wal.?);
@@ -20377,7 +20378,7 @@ test "standalone shared document state follows metadata HA replay and fenced own
     defer a.free(log);
     const slots = try std.fmt.allocPrintSentinel(a, "{s}/primary-slots", .{root}, 0);
     defer a.free(slots);
-    var primary = try antfly.hot_standby.primary.Primary.open(a, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(a, log, slots, .{ .cluster_id = 77, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(a, .{});
     defer runtime.deinit();
@@ -20386,7 +20387,7 @@ test "standalone shared document state follows metadata HA replay and fenced own
     const baseline = try metadata.lifecycle_store.?.exportHotStandbyCheckpoint(std.testing.io, checkpoint);
     var barrier: antfly.db.MutationBarrier = .{};
     var transition_mutex: std.atomic.Mutex = .unlocked;
-    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .mutation_barrier = &barrier, .transition_mutex = &transition_mutex }));
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .mutation_barrier = &barrier, .transition_mutex = &transition_mutex }));
     const capability = metadata.restorePersistence().job_state;
     const queued = "{\"owner\":\"alice\",\"state\":\"queued\",\"checkpoint\":\"immutable-source\"}";
     const running = "{\"owner\":\"alice\",\"state\":\"running\",\"checkpoint\":\"accepted-page\"}";

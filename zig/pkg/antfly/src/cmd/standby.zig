@@ -23,6 +23,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const admin_api = antfly.admin;
 const ha = antfly.hot_standby;
+const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const hot_standby_validation = ha.validation;
 const http_common = antfly.common.http.http_common;
 const control_only_storage_sources = storage_source_options.control_only;
@@ -75,13 +76,13 @@ const LocalOptions = struct {
         return self.standby_log != null or self.standby_progress != null;
     }
 
-    fn primaryIdentity(self: LocalOptions) !ha.standby.Identity {
+    fn primaryIdentity(self: LocalOptions) !hot_standby_protocol.standby.Identity {
         if (self.primary_log == null) return error.PrimaryLogMissing;
         if (self.primary_slots == null) return error.PrimarySlotsMissing;
         return try self.identity.finish();
     }
 
-    fn standbyIdentity(self: LocalOptions) !ha.standby.Identity {
+    fn standbyIdentity(self: LocalOptions) !hot_standby_protocol.standby.Identity {
         if (self.standby_log == null) return error.StandbyLogMissing;
         if (self.standby_progress == null) return error.StandbyProgressMissing;
         return try self.identity.finish();
@@ -95,7 +96,7 @@ const IdentityOptions = struct {
     timeline_id: ?u64 = null,
     epoch: ?u64 = null,
 
-    fn finish(self: IdentityOptions) !ha.standby.Identity {
+    fn finish(self: IdentityOptions) !hot_standby_protocol.standby.Identity {
         return .{
             .cluster_id = self.cluster_id orelse return error.ClusterIdMissing,
             .shard_id = self.shard_id orelse 0,
@@ -209,13 +210,13 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
     var plan = try ha.admin_cli.parse(alloc, parsed.command_args);
     defer plan.deinit(alloc);
 
-    var primary: ?ha.primary.Primary = null;
+    var primary: ?hot_standby_protocol.primary.Primary = null;
     defer if (primary) |*handle| handle.close();
 
-    var standby: ?ha.standby.Standby = null;
+    var standby: ?hot_standby_protocol.standby.Standby = null;
     defer if (standby) |*handle| handle.close();
 
-    var fence_store: ?ha.fencing.Store = null;
+    var fence_store: ?hot_standby_protocol.fencing.Store = null;
     defer if (fence_store) |*handle| handle.close();
 
     var former_primary_log: ?ha.replication_log.ReplicationLog = null;
@@ -227,7 +228,7 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
         defer alloc.free(primary_log);
         const primary_slots = try zPath(alloc, parsed.options.primary_slots.?);
         defer alloc.free(primary_slots);
-        primary = try ha.primary.Primary.open(
+        primary = try hot_standby_protocol.primary.Primary.open(
             alloc,
             primary_log.ptr,
             primary_slots.ptr,
@@ -241,7 +242,7 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
         defer alloc.free(standby_log);
         const standby_progress = try zPath(alloc, parsed.options.standby_progress.?);
         defer alloc.free(standby_progress);
-        standby = try ha.standby.Standby.open(
+        standby = try hot_standby_protocol.standby.Standby.open(
             alloc,
             standby_log.ptr,
             standby_progress.ptr,
@@ -252,7 +253,7 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
     if (parsed.options.fence_wal) |path| {
         const fence_wal = try zPath(alloc, path);
         defer alloc.free(fence_wal);
-        fence_store = try ha.fencing.Store.open(alloc, fence_wal.ptr, .{});
+        fence_store = try hot_standby_protocol.fencing.Store.open(alloc, fence_wal.ptr, .{});
     }
     if (parsed.options.former_primary_log) |path| {
         const former_log_path = try zPath(alloc, path);
@@ -1679,7 +1680,7 @@ fn appendJsonTableLineFmt(
     try out.append(alloc, '\n');
 }
 
-fn syncPolicyOpenApi(policy: ha.primary.SyncPolicy) !admin_api.openapi.StandbySyncPolicy {
+fn syncPolicyOpenApi(policy: hot_standby_protocol.primary.SyncPolicy) !admin_api.openapi.StandbySyncPolicy {
     return .{
         .mode = @tagName(policy.mode),
         .selection = @tagName(policy.selection),
@@ -1689,7 +1690,7 @@ fn syncPolicyOpenApi(policy: ha.primary.SyncPolicy) !admin_api.openapi.StandbySy
     };
 }
 
-fn adminIdentity(identity: ha.standby.Identity) !admin_api.openapi.StandbyIdentity {
+fn adminIdentity(identity: hot_standby_protocol.standby.Identity) !admin_api.openapi.StandbyIdentity {
     return .{
         .cluster_id = identity.cluster_id,
         .shard_id = identity.shard_id,
@@ -1699,7 +1700,7 @@ fn adminIdentity(identity: ha.standby.Identity) !admin_api.openapi.StandbyIdenti
     };
 }
 
-fn fenceRequestOpenApi(request: ha.fencing.FenceRequest) !admin_api.openapi.FenceAcquireRequest {
+fn fenceRequestOpenApi(request: hot_standby_protocol.fencing.FenceRequest) !admin_api.openapi.FenceAcquireRequest {
     return .{
         .identity = try adminIdentity(request.identity),
         .old_primary_id = request.old_primary_id,
@@ -1714,7 +1715,7 @@ fn fenceRequestOpenApi(request: ha.fencing.FenceRequest) !admin_api.openapi.Fenc
     };
 }
 
-fn fenceReceiptOpenApi(receipt: ha.fencing.Receipt) !admin_api.openapi.StandbyFenceReceipt {
+fn fenceReceiptOpenApi(receipt: hot_standby_protocol.fencing.Receipt) !admin_api.openapi.StandbyFenceReceipt {
     return .{
         .identity = try adminIdentity(receipt.identity),
         .old_primary_id = receipt.old_primary_id,
@@ -1967,14 +1968,14 @@ fn applyDataDir(alloc: std.mem.Allocator, io: std.Io, options: *LocalOptions) !v
     if (!needs_identity) return;
     if (!options.wantsPrimary() and !options.wantsStandby()) return;
 
-    var derived: ?ha.standby.Identity = null;
+    var derived: ?hot_standby_protocol.standby.Identity = null;
     if (options.wantsStandby()) {
         const progress_path = try zPath(alloc, options.standby_progress orelse return error.StandbyProgressMissing);
-        derived = try ha.standby.readPersistedIdentity(alloc, progress_path.ptr, .{});
+        derived = try hot_standby_protocol.standby.readPersistedIdentity(alloc, progress_path.ptr, .{});
     }
     if (derived == null and options.wantsPrimary()) {
         const log_path = try zPath(alloc, options.primary_log orelse return error.PrimaryLogMissing);
-        derived = try ha.primary.readPersistedIdentity(alloc, log_path.ptr, .{});
+        derived = try hot_standby_protocol.primary.readPersistedIdentity(alloc, log_path.ptr, .{});
     }
     const identity = derived orelse return error.HADataDirIdentityUnavailable;
     if (options.identity.cluster_id == null) options.identity.cluster_id = identity.cluster_id;
@@ -2252,7 +2253,7 @@ fn printUsage(argv0: []const u8) void {
 
 test "standby cmd fence request preserves unsigned counters and omitted generation" {
     const high: u64 = @as(u64, 1) << 63;
-    var request: ha.fencing.FenceRequest = .{
+    var request: hot_standby_protocol.fencing.FenceRequest = .{
         .identity = testIdentity(),
         .old_primary_id = "primary",
         .promoted_node_id = "standby",
@@ -2697,11 +2698,11 @@ test "standby cmd remote commands prefer typed admin routes" {
     const paths = try testPaths(alloc, "remote-typed");
     defer paths.deinit(alloc);
 
-    var primary = try ha.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
     defer primary.close();
-    var standby = try ha.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
+    var standby = try hot_standby_protocol.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
     defer standby.close();
-    var fence_store = try ha.fencing.Store.open(alloc, paths.fence_wal.ptr, .{});
+    var fence_store = try hot_standby_protocol.fencing.Store.open(alloc, paths.fence_wal.ptr, .{});
     defer fence_store.close();
 
     var server = ha.http_admin.Server.init(alloc, .{
@@ -3065,7 +3066,7 @@ test "standby cmd remote sends bearer token to authenticated admin route" {
     const paths = try testPaths(alloc, "remote-auth");
     defer paths.deinit(alloc);
 
-    var primary = try ha.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
     defer primary.close();
 
     var server = ha.http_admin.Server.initWithOptions(alloc, .{
@@ -3101,9 +3102,9 @@ test "standby cmd remote direct promotion uses typed admin route" {
     const paths = try testPaths(alloc, "remote-direct-promote");
     defer paths.deinit(alloc);
 
-    var standby = try ha.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
+    var standby = try hot_standby_protocol.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
     defer standby.close();
-    var fence_store = try ha.fencing.Store.open(alloc, paths.fence_wal.ptr, .{});
+    var fence_store = try hot_standby_protocol.fencing.Store.open(alloc, paths.fence_wal.ptr, .{});
     defer fence_store.close();
 
     var server = ha.http_admin.Server.init(alloc, .{
@@ -3175,7 +3176,7 @@ test "standby cmd remote keeps command endpoint for replication compatibility op
     const paths = try testPaths(alloc, "remote-compat-command");
     defer paths.deinit(alloc);
 
-    var primary = try ha.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
     defer primary.close();
 
     var server = ha.http_admin.Server.init(alloc, .{
@@ -3272,7 +3273,7 @@ test "standby cmd streams local primary WAL into durable standby state" {
     });
 
     {
-        var primary = try ha.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
+        var primary = try hot_standby_protocol.primary.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
         defer primary.close();
         const slot = primary.slot("standby-cli") orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(u64, 1), slot.timeline_id);
@@ -3283,7 +3284,7 @@ test "standby cmd streams local primary WAL into durable standby state" {
     }
 
     {
-        var standby = try ha.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
+        var standby = try hot_standby_protocol.standby.Standby.open(alloc, paths.standby_log.ptr, paths.standby_progress.ptr, testIdentity(), .{});
         defer standby.close();
         try std.testing.expectEqual(@as(u64, 1), standby.currentProgress().received_lsn);
         try std.testing.expectEqual(@as(u64, 1), standby.currentProgress().applied_lsn);
@@ -3738,7 +3739,7 @@ const FakeFollowerHook = struct {
         if (self.slot_name) |slot| self.alloc.free(slot);
     }
 
-    fn run(ptr: *anyopaque, _: std.mem.Allocator, upstream_url: []const u8, slot_name: []const u8, expected: ha.standby.Identity) anyerror!ha.http_admin.Server.StandbyUpstreamResult {
+    fn run(ptr: *anyopaque, _: std.mem.Allocator, upstream_url: []const u8, slot_name: []const u8, expected: hot_standby_protocol.standby.Identity) anyerror!ha.http_admin.Server.StandbyUpstreamResult {
         const self: *FakeFollowerHook = @ptrCast(@alignCast(ptr));
         self.upstream_url = try self.alloc.dupe(u8, upstream_url);
         self.slot_name = try self.alloc.dupe(u8, slot_name);
@@ -3798,9 +3799,9 @@ test "standby cmd switchover fences promotes rejoins and repoints followers" {
         "standby-a",
     });
 
-    var primary = try ha.primary.Primary.open(alloc, primary_paths.primary_log.ptr, primary_paths.primary_slots.ptr, testIdentity(), .{});
+    var primary = try hot_standby_protocol.primary.Primary.open(alloc, primary_paths.primary_log.ptr, primary_paths.primary_slots.ptr, testIdentity(), .{});
     defer primary.close();
-    var primary_fence = try ha.fencing.Store.open(alloc, primary_paths.fence_wal.ptr, .{});
+    var primary_fence = try hot_standby_protocol.fencing.Store.open(alloc, primary_paths.fence_wal.ptr, .{});
     defer primary_fence.close();
     var primary_server = ha.http_admin.Server.init(alloc, .{
         .primary = &primary,
@@ -3809,9 +3810,9 @@ test "standby cmd switchover fences promotes rejoins and repoints followers" {
     });
     defer primary_server.deinit();
 
-    var standby = try ha.standby.Standby.open(alloc, standby_paths.standby_log.ptr, standby_paths.standby_progress.ptr, testIdentity(), .{});
+    var standby = try hot_standby_protocol.standby.Standby.open(alloc, standby_paths.standby_log.ptr, standby_paths.standby_progress.ptr, testIdentity(), .{});
     defer standby.close();
-    var standby_fence = try ha.fencing.Store.open(alloc, standby_paths.fence_wal.ptr, .{});
+    var standby_fence = try hot_standby_protocol.fencing.Store.open(alloc, standby_paths.fence_wal.ptr, .{});
     defer standby_fence.close();
     var standby_server = ha.http_admin.Server.init(alloc, .{
         .standby = &standby,
@@ -3820,7 +3821,7 @@ test "standby cmd switchover fences promotes rejoins and repoints followers" {
     });
     defer standby_server.deinit();
 
-    var follower = try ha.standby.Standby.open(alloc, follower_paths.standby_log.ptr, follower_paths.standby_progress.ptr, testIdentity(), .{});
+    var follower = try hot_standby_protocol.standby.Standby.open(alloc, follower_paths.standby_log.ptr, follower_paths.standby_progress.ptr, testIdentity(), .{});
     defer follower.close();
     var follower_hook = FakeFollowerHook{ .alloc = alloc };
     defer follower_hook.deinit();
@@ -3945,7 +3946,7 @@ fn allocPrintPath(alloc: std.mem.Allocator, comptime name: []const u8, comptime 
     );
 }
 
-fn testIdentity() ha.standby.Identity {
+fn testIdentity() hot_standby_protocol.standby.Identity {
     return .{
         .cluster_id = 10,
         .shard_id = 20,
@@ -3965,7 +3966,7 @@ fn seedFiles() [2]ha.backup_manifest.FileEntry {
 fn writeSeedManifestFiles(
     alloc: std.mem.Allocator,
     backup_root: []const u8,
-    identity: ha.standby.Identity,
+    identity: hot_standby_protocol.standby.Identity,
     manifest_id: []const u8,
     backup_lsn: u64,
     checkpoint_lsn: u64,

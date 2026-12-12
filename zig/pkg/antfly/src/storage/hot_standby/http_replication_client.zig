@@ -20,15 +20,16 @@
 //! records, and acknowledge receive/apply progress back to the primary slot.
 
 const std = @import("std");
-const replication_api = @import("replication_api.zig");
+const replication_api = @import("../../replication/hot_standby/replication_api.zig");
 const Allocator = std.mem.Allocator;
 const http_common = @import("antfly_local_sources").common_http_http_common;
 const internal_api = @import("../../internal/mod.zig");
 const routes = @import("../../raft/transport/routes.zig");
 const http_internal = @import("http_internal.zig");
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const standby_mod = @import("standby.zig");
+const session = @import("../../replication/hot_standby/session.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const validation = @import("validation.zig");
 
 var test_path_counter: u64 = 0;
@@ -39,15 +40,7 @@ pub const ReplicateOptions = struct {
     verify_upstream: bool = true,
 };
 
-pub const Result = struct {
-    received_count: usize,
-    applied_count: usize,
-    progress: standby_mod.Progress,
-    current_lsn: u64,
-    last_sent_lsn: u64,
-    next_lsn: u64,
-    end_of_wal: bool,
-};
+pub const Result = session.CatchUpResult;
 
 pub const LoopResult = struct {
     iterations: usize,
@@ -59,18 +52,7 @@ pub const LoopResult = struct {
     next_lsn: u64,
 };
 
-/// Transport EOF is insufficient while a durable receive prefix still awaits
-/// apply. A deferred local proof must yield to the caller's scheduler, not
-/// spin at EOF or be reported as completed replication.
-pub fn catchUpComplete(result: Result) !bool {
-    if (result.end_of_wal and result.progress.applied_lsn == result.progress.received_lsn) return true;
-    if (result.received_count == 0 and result.applied_count == 0) {
-        if (result.progress.applied_lsn < result.progress.received_lsn)
-            return error.CatalogPublicationProofPending;
-        return error.InternalReplicationDidNotAdvance;
-    }
-    return false;
-}
+pub const catchUpComplete = session.catchUpComplete;
 
 pub const FetchedBatch = struct {
     alloc: Allocator,

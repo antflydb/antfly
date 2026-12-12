@@ -78,7 +78,12 @@ pub const batch_dag_constraint_protocol_version: u16 = 78;
 pub const batch_document_reader_provenance_protocol_version: u16 = 79;
 /// Source finalization rejects an unacknowledged delta in log order.
 pub const batch_split_finalize_ack_protocol_version: u16 = 80;
-// Keep 81 through 97 reserved for the earlier draft's advertisements.
+/// Version 81 can fence a canceled split attempt even before prepare has
+/// reached the source. Older peers cannot interpret the cancel command.
+pub const batch_split_cancel_protocol_version: u16 = 81;
+/// Version 82 qualifies the private split destination's typed apply results.
+pub const batch_split_destination_protocol_version: u16 = 82;
+// Keep 83 through 97 reserved for the earlier draft's advertisements.
 /// Version 98 binds an ordered context artifact's exact bytes to its
 /// lineage in the same write transaction.
 pub const batch_context_artifact_output_binding_protocol_version: u16 = 98;

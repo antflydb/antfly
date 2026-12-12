@@ -20,6 +20,7 @@ const host = @import("../host.zig");
 const state_machine = @import("../state_machine/mod.zig");
 const storage_mod = @import("mod.zig");
 const wal_replica_state = @import("wal_replica_state.zig");
+const returned = @import("../return_admission.zig");
 
 /// The enclosing host owns this already authenticated WAL for the entire
 /// provider lifetime. Placement ordinals are checked for this admission;
@@ -44,6 +45,11 @@ pub const WalReplicaProviderConfig = struct {
     root_dir: []const u8,
     state: wal_replica_state.WalReplicaStateConfig = .{},
     flush_on_deinit: bool = true,
+    /// Explicit authorization and application evidence outlive the provider.
+    raft_returns: []const returned.Binding = &.{},
+    native_raft_returns: []const returned.NativeAuthorization = &.{},
+    native_return_application: ?returned.Application = null,
+    data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
 };
 
 pub const WalReplicaProvider = struct {
@@ -65,6 +71,7 @@ pub const WalReplicaProvider = struct {
     root_dir: []u8,
     base_factory: host.ReplicaDescriptorFactory,
     controlled_retired: bool = false,
+    native_return_arena: ?std.heap.ArenaAllocator = null,
     states: std.AutoHashMapUnmanaged(u64, *wal_replica_state.WalReplicaState) = .empty,
 
     pub fn init(
@@ -72,11 +79,32 @@ pub const WalReplicaProvider = struct {
         cfg: WalReplicaProviderConfig,
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
+        var effective = cfg;
+        var owned: ?std.heap.ArenaAllocator = null;
+        errdefer if (owned) |*arena| arena.deinit();
+        if (cfg.native_raft_returns.len != 0) {
+            const application = cfg.native_return_application orelse return error.MissingRaftReturnApplication;
+            if (application.format != .native) return error.WrongHandoffApplication;
+            owned = std.heap.ArenaAllocator.init(alloc);
+            const scratch = owned.?.allocator();
+            const bindings = try scratch.alloc(returned.Binding, cfg.raft_returns.len + cfg.native_raft_returns.len);
+            @memcpy(bindings[0..cfg.raft_returns.len], cfg.raft_returns);
+            for (cfg.native_raft_returns, bindings[cfg.raft_returns.len..]) |entry, *binding| {
+                var plan = entry.plan;
+                plan.source_voters = try scratch.dupe(u64, plan.source_voters);
+                plan.target_voters = try scratch.dupe(u64, plan.target_voters);
+                binding.* = .{ .plan = plan, .authorized = entry.authorized, .application = application };
+            }
+            effective.raft_returns = bindings;
+            effective.native_raft_returns = &.{};
+        }
+        try returned.validateBindings(effective.raft_returns);
         return .{
             .alloc = alloc,
-            .cfg = cfg,
+            .cfg = effective,
             .root_dir = try alloc.dupe(u8, cfg.root_dir),
             .base_factory = base_factory,
+            .native_return_arena = owned,
         };
     }
 
@@ -90,6 +118,7 @@ pub const WalReplicaProvider = struct {
             }
         }
         self.states.deinit(self.alloc);
+        if (self.native_return_arena) |*arena| arena.deinit();
         self.alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -118,6 +147,7 @@ pub const WalReplicaProvider = struct {
                 .build_descriptor = buildDescriptor,
                 .free_descriptor = freeDescriptor,
                 .accepts_record = acceptsRecord,
+                .accepts_native_return = acceptsRecord,
             },
         };
     }
@@ -189,6 +219,7 @@ pub const WalReplicaProvider = struct {
         if (restart) {
             effective_record.bootstrap_mode = .persisted;
             effective_record.snapshot_bootstrap = null;
+            effective_record.native_return_plan = null;
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
@@ -227,13 +258,56 @@ pub const WalReplicaProvider = struct {
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
         desc.recover_persisted_snapshot = state.completedAppliedIndex() < state.store.snapshot_state.metadata.index;
+        if (self.returnBinding(record.group_id)) |binding| {
+            const downstream = self.cfg.data_proposal_admission orelse desc.group.raft_config.proposal_admission;
+            if (state.return_admission) |guard| {
+                if (!std.meta.eql(guard.downstream, downstream) or guard.identified_rows != binding.plan.identified_rows)
+                    return error.ReturnAdmissionChanged;
+            } else {
+                state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream, .identified_rows = binding.plan.identified_rows };
+            }
+            desc.group.raft_config.proposal_admission = state.return_admission.?.admission();
+            desc.group.raft_config.disable_proposal_forwarding = true;
+        }
         return desc;
     }
 
     fn acceptsRecord(ptr: *anyopaque, record: catalog.ReplicaRecord) bool {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
         if (self.cfg.controlled) |controlled| if (self.controlled_retired or !controlled.admits(record)) return false;
-        return self.base_factory.acceptsRecord(record);
+        record.validateNativeReturn() catch return false;
+        const binding = self.returnBinding(record.group_id);
+        var downstream = record;
+        if (record.bootstrap_mode == .native_raft_return) {
+            const approved = binding orelse return false;
+            if (approved.application.format != .native or
+                !std.mem.eql(u8, &record.native_return_plan.?, &approved.authorized) or
+                std.mem.indexOfScalar(u64, approved.plan.target_voters, record.local_node_id) == null)
+                return false;
+            downstream.bootstrap_mode = .persisted;
+            downstream.native_return_plan = null;
+        }
+        if (binding != null and
+            (downstream.bootstrap_mode != .persisted or downstream.snapshot_bootstrap != null or downstream.backup_restore_bootstrap != null))
+            return false;
+        return self.base_factory.acceptsRecord(downstream);
+    }
+
+    pub fn hasNativeReturn(self: *const WalReplicaProvider, group: u64) bool {
+        const entry = self.returnBinding(group) orelse return false;
+        return entry.application.format == .native;
+    }
+
+    pub fn supportsNativeReturnIdentifiedRows(self: *const WalReplicaProvider, group: u64) bool {
+        const binding = self.returnBinding(group) orelse return false;
+        return binding.application.format == .native and binding.plan.identified_rows;
+    }
+
+    fn returnBinding(self: *const WalReplicaProvider, group: u64) ?returned.Binding {
+        for (self.cfg.raft_returns) |binding| {
+            if (binding.plan.target_group == group) return binding;
+        }
+        return null;
     }
 
     fn freeDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, desc: *raft_engine.runtime.ReplicaDescriptor) void {
@@ -322,6 +396,8 @@ pub const WalReplicaProvider = struct {
     }
 
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
+        if ((record.bootstrap_mode == .native_raft_return or self.returnBinding(record.group_id) != null) and
+            !acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
         if (self.cfg.controlled) |controlled| {
             if (self.controlled_retired or !controlled.admits(record)) return error.InvalidPrimaryKeyPolicyBinding;
             if (!self.states.contains(record.group_id)) try self.states.put(self.alloc, record.group_id, controlled.state);
@@ -329,17 +405,23 @@ pub const WalReplicaProvider = struct {
         }
         if (self.states.get(record.group_id)) |state| return state;
 
-        var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
-        defer layout.deinit(self.alloc);
-
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
-        const peer = @import("../transport/managed_snapshot_peer.zig");
-        const bootstrap: ?wal_replica_state.WalReplicaState.BootstrapPin = if (record.snapshot_bootstrap) |pin|
-            if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
-        else
-            null;
-        state.* = try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, self.cfg.state, bootstrap);
+        state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
+            break :blk switch (binding.application.format) {
+                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+            };
+        } else blk: {
+            var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
+            defer layout.deinit(self.alloc);
+            const peer = @import("../transport/managed_snapshot_peer.zig");
+            const bootstrap: ?wal_replica_state.WalReplicaState.BootstrapPin = if (record.snapshot_bootstrap) |pin|
+                if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
+            else
+                null;
+            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, self.cfg.state, bootstrap);
+        };
         errdefer state.deinit();
 
         try self.states.put(self.alloc, record.group_id, state);

@@ -1287,6 +1287,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         repair_target: ?[]u8 = null,
         repair_configuration: ?abi.ReconcileResult = null,
         repair_catalog: ?metadata_api.CatalogRoutingChangeToken = null,
+        repair_configuration_replica_local_only: bool = false,
         active_users: usize = 0,
         /// A source/dual FK fence permits exact topology control to reopen the
         /// durable owner, but forbids public reads until a whole-table catalog
@@ -2266,6 +2267,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             return try apply_store.reconcileAuthoritativeOwner(alloc, self.lease.owner().handle, self.lease.entry.group_id, expected, false, 256, 2 * 1024 * 1024);
         }
 
+        pub fn splitImportProgress(self: *TransitionLease, range: db_types.ByteRange) !abi.SplitImportProgress {
+            var progress: abi.SplitImportProgress = .{};
+            try kernel_error_identity.statusToError(abi.antfly_storage_owner_split_import_progress(self.lease.owner().handle, .fromSlice(range.start), .fromSlice(range.end), &progress));
+            return progress;
+        }
+
         pub fn splitHistoryPolicy(self: *TransitionLease) !?@import("antfly_local_sources").storage_committed_history.Policy {
             return self.lease.owner().splitHistoryPolicy();
         }
@@ -2735,7 +2742,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         request: storage_snapshot_source.PrepareRequest,
     ) !*anyopaque {
         _ = ptr;
-        const snapshot = try client.Snapshot.prepare(.{
+        const encoded: abi.SnapshotPrepareRequest = .{
             .path = .fromSlice(request.path),
             .table_name = .fromSlice(request.table_name),
             .group_id = request.group_id,
@@ -2748,7 +2755,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             .encoded_snapshot = .fromSlice(request.encoded_snapshot),
             .projection_store = request.projection_store,
             .expected_applied_index = request.expected_applied_index,
-        });
+        };
+        const snapshot = if (request.import_origin) |origin|
+            try client.Snapshot.prepareImport(encoded, origin)
+        else
+            try client.Snapshot.prepare(encoded);
         return snapshot.handle orelse error.StorageKernelFailure;
     }
 
@@ -4086,6 +4097,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             .execution_io = context.deadline_io,
             .cancellation = context.cancellation,
         }, .read_index);
+        return self.onlineMergeIoAfterBarrier(alloc, group_id, table_name, request, context);
+    }
+
+    /// The caller has already established a read barrier for this mounted owner.
+    pub fn onlineMergeIoAfterBarrier(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, request: @import("antfly_local_sources").storage_db_online_merge_io_contract.Request, context: @import("antfly_local_sources").api_operation.RequestContext) ![]u8 {
+        try context.ensureActive();
+        try request.validate();
+        if (request.ownerGroup() != group_id) return error.OnlineSourceScopeChanged;
         const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
@@ -4144,6 +4163,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
         defer descriptor.deinit(self.alloc);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, descriptor.view(), false, .resident, descriptor.readControls(.{}));
+        defer lease.deinit();
+    }
+
+    /// Reopen the physical donor described by private catalog admission.
+    pub fn prepareRetainedOnlineMergeOwner(
+        self: *ProvisionedKernelOwnerSource,
+        io: std.Io,
+        table: @import("../metadata/table_manager.zig").TableRecord,
+        range: @import("../metadata/table_manager.zig").RangeRecord,
+    ) !void {
+        const projection = try table_catalog.descriptorProjectionFromTableRange(self.alloc, table, range);
+        var descriptor = try self.loadDescriptorFromProjection(self.alloc, range.group_id, projection);
+        defer descriptor.deinit(self.alloc);
+        std.Io.Dir.cwd().access(io, descriptor.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+            else => return err,
+        };
+        var lease = try self.leaseTransitionOwner(range.group_id, table.name, descriptor.view());
         defer lease.deinit();
     }
 
@@ -4392,6 +4429,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .yield_requested = yieldRequested,
                 .activation_allowed = activationAllowed,
                 .owner_epoch = self.options.owner_epoch,
+                .replica_local_only = @intFromBool(self.options.replica_local_only),
                 .capacity_domain_lo = @truncate(self.options.capacity_domain_id),
                 .capacity_domain_hi = @truncate(self.options.capacity_domain_id >> 64),
                 .estimated_candidate_bytes = self.options.estimated_candidate_bytes,
@@ -4514,7 +4552,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         var descriptor = try self.loadDescriptorWithDeadline(self.alloc, group_id, table_name, repair_options.admission_deadline_ns);
         defer descriptor.deinit(self.alloc);
-        const can_stage = repair_options.startup_publication != null and descriptor.catalog_observation != null and
+        const can_stage = !repair_options.replica_local_only and repair_options.startup_publication != null and descriptor.catalog_observation != null and
             !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view());
         var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
         var opened_transient = false;
@@ -4576,7 +4614,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         report(trace_id, group_id, "acquire");
         const configured = if (advance_index_repair)
-            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name, descriptor.catalog_observation)
+            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name, descriptor.catalog_observation, repair_options.replica_local_only)
         else
             null;
         var lease = if (shared) |pin| take: {
@@ -4600,17 +4638,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         errdefer lease.requestTransientRetirement();
 
         report(trace_id, group_id, "configure");
-        var result = if (staged_result) |value| value else if (configured) |ready| ready.result else lease.owner().reconcile(
+        var controls = RepairControlsBridge{ .options = repair_options };
+        var result = if (staged_result) |value| value else if (configured) |ready| ready.result else lease.owner().reconcileControlled(
             table_name,
             descriptor.schema_json,
             descriptor.indexes_json,
             target_index_name,
             false,
+            if (repair_options.replica_local_only) controls.wire() else .{},
         ) catch |err| {
             lease.retireAfterConfigurationFailure();
             return err;
         };
-        if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
+        if (configured == null and !repair_options.replica_local_only) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
         const advance_repair = advance_index_repair and result.state != .busy and result.restore_repair_pending == 0;
         // A successful whole-table inspection already provisioned every named
         // index. The first bounded repair may share that owner with queries.
@@ -4623,6 +4663,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             lease.entry.repair_target = owned_target;
             lease.entry.repair_configuration = result;
             lease.entry.repair_catalog = descriptor.catalog_observation;
+            lease.entry.repair_configuration_replica_local_only = repair_options.replica_local_only;
             self.mutex.unlock();
         }
         // Configuration and its admission flags are published. Keep the pin
@@ -4630,7 +4671,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (lease.exclusive) lease.downgrade();
         if (advance_repair) {
             report(trace_id, group_id, "advance_repair");
-            var controls = RepairControlsBridge{ .options = repair_options };
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
             const added = result.indexes_added;
             const removed = result.indexes_removed;
@@ -4707,7 +4747,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ConfiguredRepair = struct { lease: Lease, result: abi.ReconcileResult };
 
-    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8, catalog: ?metadata_api.CatalogRoutingChangeToken) ?ConfiguredRepair {
+    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8, catalog: ?metadata_api.CatalogRoutingChangeToken, replica_local_only: bool) ?ConfiguredRepair {
         if (!self.mutex.tryLock()) return null;
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
@@ -4716,6 +4756,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor) or
                 !std.meta.eql(entry.repair_catalog, catalog)) return null;
             const result = entry.repair_configuration orelse return null;
+            if (entry.repair_configuration_replica_local_only != replica_local_only) return null;
             if (target) |name| {
                 if (name.len == 0 or @import("antfly_local_sources").api_local_indexes.isReservedIndexMetadataEntry(name)) return null;
             }
@@ -4766,11 +4807,44 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         var lease = try self.acquire(group_id, table_name);
         defer lease.deinit();
-        if (!try lease.owner().preflightWriteAdmissionJson(table_name, "")) return {};
+        try preflightGroupedSourceBatch(&lease, alloc, table_name, req);
+        return {};
+    }
+
+    fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
+        if (!try lease.owner().preflightWriteAdmissionJson(table_name, "")) return;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
-        return {};
+    }
+
+    /// Check the local storage owner for a replicated write admitted against
+    /// this descriptor. Release the lease before proposing or applying it.
+    pub fn preflightReplicatedWrite(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        descriptor: *const LoadedDescriptor,
+        req: db_types.BatchRequest,
+        context: request_operation.RequestContext,
+    ) !void {
+        if (descriptor.sql_persistence != null) return error.SqlRelationOwnerChanged;
+        const normalized = try platformDeadlineContext(context);
+        const controls = descriptor.readControls(.{
+            .execution_deadline_ns = normalized.deadline_ns,
+            .cancellation = normalized.cancellation,
+        });
+        var lease = self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, descriptor.view(), false, .resident, controls) catch |err| switch (err) {
+            error.StorageKernelOwnerStaleDescriptor => return error.TopologyChanged,
+            else => return err,
+        };
+        defer lease.deinit();
+        if (req.writes.len != 0 or req.transforms.len != 0) {
+            try preflightGroupedSourceBatch(&lease, alloc, table_name, req);
+        } else {
+            try lease.owner().preflightWriteAdmission(table_name);
+        }
     }
 
     fn preflightWriteAdmissionGroupLocal(
@@ -5375,7 +5449,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         budget: table_catalog.RoutingBudget,
         applied_only: bool,
     ) !LoadedDescriptor {
-        var projection = (if (applied_only)
+        const projection = (if (applied_only)
             try table_catalog.appliedTableGroupDescriptor(alloc, self.catalog, table_name, group_id, budget)
         else
             try table_catalog.tableGroupDescriptorProjectionControlled(alloc, self.catalog, table_name, group_id, budget)) orelse {
@@ -5383,6 +5457,30 @@ pub const ProvisionedKernelOwnerSource = struct {
             // routing caller so it can retry outside structural admission.
             return if (applied_only) error.StorageReadTemporarilyUnavailable else error.TableNotFound;
         };
+        return self.loadDescriptorFromProjection(alloc, group_id, projection);
+    }
+
+    /// Reuse the full point projection that admitted a write under the
+    /// caller's structural gate. The descriptor owns its copied values.
+    pub fn loadDescriptorFromRoutingSnapshot(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        snapshot: metadata_api.CatalogRoutingSnapshot,
+    ) !LoadedDescriptor {
+        const projection = (try table_catalog.descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) orelse
+            return error.TopologyChanged;
+        return self.loadDescriptorFromProjection(alloc, group_id, projection);
+    }
+
+    fn loadDescriptorFromProjection(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        owned_projection: table_catalog.TableGroupDescriptorProjection,
+    ) !LoadedDescriptor {
+        var projection = owned_projection;
         errdefer projection.deinit(alloc);
         if (projection.table_storage) |settings| try settings.requireServerPrimaryAvailable();
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
@@ -5955,6 +6053,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .artifact_publication_enqueue_fn = if (self.artifact_publications != null) enqueueArtifactPublication else null,
             .artifact_publication_enqueue_tracked_fn = if (self.artifact_publications) |port| if (port.enqueue_tracked_fn != null) enqueueTrackedArtifactPublication else null else null,
             .artifact_publication_applied_fn = if (self.artifact_publications) |port| if (port.applied_fn != null) artifactPublicationApplied else null else null,
+            .artifact_work = if (self.artifact_publications) |port| .{
+                .acquire = if (port.acquire_work_fn != null) acquireArtifactWork else null,
+                .enqueue = if (port.enqueue_owned_fn != null) enqueueOwnedArtifactPublication else null,
+            } else .{},
             .coordinated_ttl_ctx = if (self.coordinated_ttl != null) self else null,
             .coordinated_ttl_enqueue_fn = if (self.coordinated_ttl != null) enqueueCoordinatedTtl else null,
             .native_authority_ctx = if (self.native_migration_policy != null) self else null,
@@ -6022,6 +6124,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .ok;
     }
 
+    fn acquireArtifactWork(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactWorkToken) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.artifact_publications orelse return .invalid_argument;
+        const capture = port.acquire_work_fn orelse return .invalid_argument;
+        const token = capture(port.ptr, group_id) catch |err| return kernel_error_identity.statusFromError(err);
+        out.* = token orelse @splat(0);
+        return .ok;
+    }
+
+    fn enqueueOwnedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.artifact_publications orelse return .invalid_argument;
+        const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
+        if (command.len == 0 or command.ptr == null) return .invalid_argument;
+        enqueue(port.ptr, group_id, namespace.*, command.slice(), token.*, receipt) catch |err|
+            return kernel_error_identity.statusFromError(err);
+        return .ok;
+    }
+
     fn artifactPublicationApplied(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactDispatchReceipt.Applied) callconv(.c) void {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
         const port = self.artifact_publications orelse return;
@@ -6052,8 +6173,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         status: abi.TxnStatus,
         commit_version: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.resolve(
             txn_id.bytes,
             participant.slice(),
@@ -6068,8 +6188,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn transactionRecoveryResolveExternal(ptr: ?*anyopaque, txn_id: *const abi.TxnId, participant: abi.BorrowedBytes, status: abi.TxnStatus, version: u64, owner_bytes: abi.BorrowedBytes) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         const Owner = @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner;
         if (owner_bytes.len != Owner.encoded_len or owner_bytes.ptr == null) return .invalid_external_decision_owner;
         if (participant.len != 0 and participant.ptr == null) return .invalid_argument;
@@ -6086,8 +6205,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         ptr: ?*anyopaque,
         owner_participant: abi.BorrowedBytes,
     ) callconv(.c) u8 {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return 0));
-        const source = self.transaction_recovery_source orelse return 0;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return 0));
         return @intFromBool(source.owns(owner_participant.slice()));
     }
 
@@ -6097,8 +6215,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         owner_participant: abi.BorrowedBytes,
         participant: abi.BorrowedBytes,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.acknowledge(
             txn_id.bytes,
             owner_participant.slice(),
@@ -6108,8 +6225,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn transactionRecoveryAcknowledgeMany(ptr: ?*anyopaque, txn_id: *const abi.TxnId, owner_participant: abi.BorrowedBytes, participants_ptr: ?[*]const abi.BorrowedBytes, participants_len: usize) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         if (participants_len == 0 or participants_len > 64) return .invalid_argument;
         const bytes = (participants_ptr orelse return .invalid_argument)[0..participants_len];
         var members: [64][]const u8 = undefined;
@@ -6125,8 +6241,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         cutoff_timestamp: u64,
         retained_cutoff_timestamp: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.cleanup(
             txn_id.bytes,
             owner_participant.slice(),
@@ -6147,8 +6262,23 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .ok;
     }
 
+    fn openTransactionRecoveryScope(ptr: ?*anyopaque, group_id: u64, owner: abi.BorrowedBytes, result: *?*anyopaque) callconv(.c) abi.Status {
+        result.* = null;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = source.scope_port orelse return .invalid_argument;
+        const scope = (port.open(port.ptr, group_id, owner.slice()) catch |err| return transactionRecoveryStatus(err)) orelse return .ok;
+        result.* = &scope.source;
+        return .ok;
+    }
+
+    fn closeTransactionRecoveryScope(ptr: *anyopaque) callconv(.c) void {
+        const source: *transaction_recovery_source.Source = @ptrCast(@alignCast(ptr));
+        const scope: *transaction_recovery_source.Source.Scope = @fieldParentPtr("source", source);
+        scope.close(scope);
+    }
+
     fn transactionRecoveryConfig(self: *ProvisionedKernelOwnerSource) abi.TransactionRecoveryConfig {
-        const source = self.transaction_recovery_source orelse return .{};
+        const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
         if (!options.enabled) return .{};
         return .{
@@ -6157,7 +6287,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .replicated_metadata = @intFromBool(options.replicated_metadata),
             .interval_ms = options.interval_ms,
             .cutoff_ns = options.cutoff_ns,
-            .callback_ctx = self,
+            .callback_ctx = source,
+            .completion_ctx = self,
+            .open_scope_fn = if (source.scope_port != null and options.replicated_metadata) openTransactionRecoveryScope else null,
+            .close_scope_fn = if (source.scope_port != null and options.replicated_metadata) closeTransactionRecoveryScope else null,
             .owner_id = .fromSlice(options.owner_id),
             .resolve_participant_fn = transactionRecoveryResolve,
             .resolve_external_participant_fn = transactionRecoveryResolveExternal,
@@ -10811,7 +10944,6 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
             }
-            const certify = self.source.read_safety_barrier.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
             var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
             while (true) {
                 if (request.cancellation) |token| try token.check();
@@ -10820,20 +10952,18 @@ pub const ProvisionedKernelOwnerSource = struct {
                     return error.ReadUnavailable;
                 };
                 // A historical root holds no mutation fence. Retry only pure
-                // authority checks which could not obtain the Raft mutex or
-                // a completed quorum prefix. Never replace the retained root,
-                // replay a page, or retry a changed term/incarnation/topology.
+                // authority checks which could not establish a quorum prefix.
+                // The retained root stays fixed across retries.
                 self.source.validateRoutedRead(self.alloc, route, self.group, self.table) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                const completed = certify(self.source.read_safety_barrier.ptr, self.group, proof.term, proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
+                self.source.read_safety_barrier.validateRetainedProof(self.group, proof, deadline, request.cancellation orelse .none) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                try proof.validateRetained(completed);
                 return;
             }
         }
@@ -15504,28 +15634,28 @@ test "scheduled repair admission yields to readers and reuses exact configured g
     entry.active_users -= 1;
     entry.repair_target = @constCast("text");
     entry.repair_configuration = .{ .state = .busy, .repair_remaining = 1 };
-    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null).?;
+    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null, false).?;
     try std.testing.expect(!repair.lease.exclusive);
     try std.testing.expectEqual(@as(usize, 2), entry.active_users);
     repair.lease.deinit();
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other", null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other", null, false) == null);
     var changed = descriptor;
     changed.schema_json = "new schema";
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text", null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text", null, false) == null);
     entry.repair_target = null;
-    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null, null).?;
+    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null, null, false).?;
     try std.testing.expect(!ordinary.lease.exclusive);
     ordinary.lease.deinit();
     changed = descriptor;
     changed.lsm_root_generation += 1;
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null, false) == null);
     changed = descriptor;
     changed.restore_cancel_recovery = true;
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null, false) == null);
     entry.repair_configuration = .{ .state = .complete };
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", .{ .revision = 14 }) == null);
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "", null) == null);
-    var named = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null).?;
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", .{ .revision = 14 }, false) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "", null, false) == null);
+    var named = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null, false).?;
     try std.testing.expectEqual(@as(usize, 2), entry.active_users);
     named.lease.deinit();
 }
@@ -15971,8 +16101,8 @@ test "raft batch round trips external transaction recovery authority through nat
     try std.testing.expectError(error.ExternalTransactionDecisionRequired, callback(config, @splat(4), "peer", .committed, 20, expected));
     const txn: abi.TxnId = .{ .bytes = @splat(4) };
     const encoded = try expected.encode();
-    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control, &txn, .fromSlice("peer"), .committed, 20, .fromSlice(encoded[0..79])));
-    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control, &txn, .fromSlice("peer"), .committed, 20, .{ .len = Owner.encoded_len }));
+    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control.transaction_recovery_source.?, &txn, .fromSlice("peer"), .committed, 20, .fromSlice(encoded[0..79])));
+    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control.transaction_recovery_source.?, &txn, .fromSlice("peer"), .committed, 20, .{ .len = Owner.encoded_len }));
     config.resolve_external_participant_fn = null;
     try std.testing.expectError(error.ExternalTransactionDecisionRequired, callback(config, @splat(4), "peer", .committed, 20, expected));
     try std.testing.expectEqual(@as(usize, 3), probe.calls);

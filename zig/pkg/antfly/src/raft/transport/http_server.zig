@@ -240,6 +240,7 @@ pub const HttpServer = struct {
     cfg: HttpServerConfig,
     codec: raft_engine.runtime.MessageCodec,
     batch_handler: BatchHandler,
+    quepaxa_peer: ?common.RequestExecutor = null,
     snapshot_store: ?SnapshotStore = null,
     snapshot_upload_handler: ?SnapshotUploadHandler = null,
     managed_checkpoint_mutex: std.atomic.Mutex = .unlocked,
@@ -355,6 +356,11 @@ pub const HttpServer = struct {
                 else => return error.ManagedSnapshotPeerRejected,
             };
             return .{ .status = 200, .content_type = try self.alloc.dupe(u8, "application/octet-stream"), .body = answer.body };
+        }
+        if (std.mem.eql(u8, req.uri, routes.Routes.quepaxa_peer)) {
+            const endpoint = self.quepaxa_peer orelse return .{ .status = 404 };
+            if (req.body.len > self.cfg.max_request_bytes) return .{ .status = 413 };
+            return endpoint.execute(self.alloc, req);
         }
         if (routes.Routes.matchSnapshotUploadV2(req.uri) != null or
             routes.Routes.matchSnapshotFetchV2(req.uri) != null)

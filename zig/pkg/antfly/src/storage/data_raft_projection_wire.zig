@@ -36,6 +36,113 @@ const Kind = enum(u8) {
     byte_range = 5,
 };
 
+pub const ReturnReceiptMatch = union(enum) {
+    encoded: u256,
+    logical: [32]u8,
+};
+
+/// One immutable imported receipt. Keep request conflicts distinct from a
+/// missing receipt: only the latter allows ordinary proposal admission.
+pub const ReturnLookup = struct {
+    plan: [32]u8,
+    request: u128,
+    match: ReturnReceiptMatch,
+
+    pub const encoded_len = 81;
+
+    pub fn encode(self: ReturnLookup) [encoded_len]u8 {
+        var result: [encoded_len]u8 = undefined;
+        result[0..32].* = self.plan;
+        std.mem.writeInt(u128, result[32..48], self.request, .little);
+        switch (self.match) {
+            .encoded => |value| {
+                result[48] = 0;
+                std.mem.writeInt(u256, result[49..81], value, .big);
+            },
+            .logical => |digest| {
+                result[48] = 1;
+                result[49..81].* = digest;
+            },
+        }
+        return result;
+    }
+
+    pub fn decode(bytes: []const u8) !ReturnLookup {
+        if (bytes.len != encoded_len) return error.InvalidProjectionWire;
+        return .{
+            .plan = bytes[0..32].*,
+            .request = std.mem.readInt(u128, bytes[32..48], .little),
+            .match = switch (bytes[48]) {
+                0 => .{ .encoded = std.mem.readInt(u256, bytes[49..81], .big) },
+                1 => .{ .logical = bytes[49..81].* },
+                else => return error.InvalidProjectionWire,
+            },
+        };
+    }
+};
+
+pub const ReturnStatus = enum(u8) {
+    ok,
+    missing_origin,
+    conflicting_handoff,
+    incomplete,
+    wrong_application,
+    request_conflict,
+    invalid_snapshot,
+
+    pub fn fromError(err: anyerror) ?ReturnStatus {
+        return switch (err) {
+            error.MissingHandoffOrigin => .missing_origin,
+            error.ConflictingHandoff => .conflicting_handoff,
+            error.IncompleteHandoff => .incomplete,
+            error.WrongHandoffApplication => .wrong_application,
+            error.RequestConflict => .request_conflict,
+            error.InvalidGroupStateSnapshot => .invalid_snapshot,
+            else => null,
+        };
+    }
+
+    pub fn check(raw: u8) !void {
+        const status = std.enums.fromInt(ReturnStatus, raw) orelse return error.InvalidProjectionWire;
+        return switch (status) {
+            .ok => {},
+            .missing_origin => error.MissingHandoffOrigin,
+            .conflicting_handoff => error.ConflictingHandoff,
+            .incomplete => error.IncompleteHandoff,
+            .wrong_application => error.WrongHandoffApplication,
+            .request_conflict => error.RequestConflict,
+            .invalid_snapshot => error.InvalidGroupStateSnapshot,
+        };
+    }
+};
+
+pub const ReturnReceipt = struct {
+    index: u64,
+    outcome: [4]u8,
+
+    pub const encoded_len = 13;
+
+    pub fn encode(self: ReturnReceipt) [encoded_len]u8 {
+        var result: [encoded_len]u8 = undefined;
+        result[0] = @backingInt(ReturnStatus.ok);
+        std.mem.writeInt(u64, result[1..9], self.index, .little);
+        result[9..13].* = self.outcome;
+        return result;
+    }
+
+    pub fn decode(bytes: []const u8) !?ReturnReceipt {
+        if (bytes.len == 0) return null;
+        if (bytes.len == 1 and bytes[0] != @backingInt(ReturnStatus.ok)) {
+            try ReturnStatus.check(bytes[0]);
+        }
+        if (bytes.len != encoded_len) return error.InvalidProjectionWire;
+        try ReturnStatus.check(bytes[0]);
+        const index = std.mem.readInt(u64, bytes[1..9], .little);
+        if (index == 0) return error.InvalidProjectionWire;
+        return .{ .index = index, .outcome = bytes[9..13].* };
+    }
+};
+
 pub const SplitPhase = enum(u8) {
     none = 0,
     prepare = 1,

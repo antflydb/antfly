@@ -932,7 +932,7 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
     };
     try target.reserveRestoreStagingScoped(alloc, scope);
     try standby.reserveRestoreStagingScoped(alloc, scope);
-    const primary_mod = @import("hot_standby/primary.zig");
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
     var journal = try primary_mod.Primary.open(alloc, log_path, slots_path, .{
         .cluster_id = 1,
         .timeline_id = 1,

@@ -4,6 +4,14 @@
 
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
+The upstream QuePaxa backend is opt-in. Raft remains the production
+default and the scope of the managed encryption qualification below.
+The merge preserves the upstream QuePaxa command and capability IDs
+and assigns new IDs to conflicting commands from the encryption draft.
+Replaying a pre-merge encryption draft metadata WAL and qualifying
+encrypted QuePaxa storage, peer transport, and cross-backend recovery
+require separate upgrade and recovery evidence.
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |

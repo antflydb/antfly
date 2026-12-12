@@ -289,8 +289,8 @@ pub fn attachReplicatedRestoreStore(
         return failure;
     }
     const persistence: *const restore_jobs.ReplicatedPersistence = @ptrCast(@alignCast(persistence_opaque));
-    if (persistence.version != restore_jobs.ReplicatedPersistence.abi_version) {
-        std.log.warn("restore job persistence ABI mismatch: provider={d} consumer={d}", .{ persistence.version, restore_jobs.ReplicatedPersistence.abi_version });
+    if (!restore_jobs.ReplicatedPersistence.supportedVersion(persistence.version)) {
+        std.log.warn("restore job persistence ABI mismatch: provider={d} supported={d}..{d}", .{ persistence.version, restore_jobs.ReplicatedPersistence.abi_version, restore_jobs.ReplicatedPersistence.work_authority_version });
         return fail(error.UnsupportedVersion);
     }
     const state: *ServerState = @ptrCast(@alignCast(server_handle));
@@ -340,6 +340,13 @@ pub fn pollRestoreJobs(context: *const CallContext) callconv(.c) abi.Status {
 pub fn prepareRestoreLeadership(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(u64, void, context)) |failure| return failure;
     serverState(context).server.prepareRestoreLeadership(input(u64, context).*) catch |err| return fail(err);
+    return .ok;
+}
+
+fn attachAgentJobGroup(context: *const CallContext) callconv(.c) abi.Status {
+    const Group = @import("../metadata/job_state.zig").FencedAgentGroup;
+    if (validateCall(Group, void, context)) |failure| return failure;
+    serverState(context).server.attachAgentJobGroup(input(Group, context).*) catch |err| return fail(err);
     return .ok;
 }
 
@@ -611,11 +618,12 @@ const function_table: abi.FunctionTable = .{
         abi.Capability.route_manifest |
         abi.Capability.inference_admission_stats |
         abi.Capability.internal_service_ingress | abi.Capability.lake_stream_owner |
-        abi.Capability.context_statement | abi.Capability.generated_dag_publication | abi.Capability.pgwire_stats,
+        abi.Capability.context_statement | abi.Capability.generated_dag_publication | abi.Capability.pgwire_stats | abi.Capability.agent_job_group,
     .create = &create,
     .destroy = &destroy,
     .request_stats = &requestStats,
     .pgwire_stats = &pgwireStats,
+    .attach_agent_job_group = &attachAgentJobGroup,
     .query_admission_stats = &queryAdmissionStats,
     .write_admission_stats = &writeAdmissionStats,
     .set_provider = &setProvider,
@@ -1390,4 +1398,57 @@ test "API kernel SQL shutdown validates deadline authority before handle access 
     try std.testing.expect(function_table.drain_sql_connections(&valid).isOk());
     try std.testing.expect(state.server.sql_command_upkeep_closing.load(.acquire));
     try std.testing.expect(function_table.drain_sql_connections(&valid).isOk());
+}
+
+test "API kernel binds both agent stores through the advertised function table" {
+    const jobs = @import("../metadata/job_state.zig");
+    const Backend = struct {
+        owns: bool = false,
+
+        fn status(_: *anyopaque) !@import("../metadata/api.zig").MetadataStatus {
+            return error.ReadUnavailable;
+        }
+        fn acquire(raw: *anyopaque) !jobs.WorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.owns) return error.NotLeader;
+            return .{ .group = 901, .node = 11, .generation = 4, .incarnation = "0123456789abcdef0123456789abcdef".*, .engine = .quepaxa };
+        }
+        fn publish(_: *anyopaque, _: jobs.WorkToken, _: []const u8, _: ?[]const u8, _: []const u8) !bool {
+            return error.UnexpectedMutation;
+        }
+        fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !?[]u8 {
+            return null;
+        }
+        fn scan(_: *anyopaque, _: std.mem.Allocator, _: ?[]const u8) ![]u8 {
+            return error.UnexpectedScan;
+        }
+        fn cas(_: *anyopaque, _: []const u8, _: ?[]const u8, _: []const u8, _: u64) !bool {
+            return error.UnexpectedMutation;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = Backend{};
+    var state = ServerState{ .owner_alloc = a, .request_alloc_abi = undefined, .server = server_mod.ApiHttpServer.init(a, .{ .deployment_mode = .distributed }, .{ .ptr = &backend, .vtable = &.{ .status = Backend.status } }, null, null) };
+    defer state.server.deinit();
+    var group: jobs.FencedAgentGroup = .{ .persistence = jobs.Persistence.fromLocal(&backend, .{ .get = Backend.get, .scan = Backend.scan, .cas = Backend.cas }), .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = Backend.acquire, .publish = Backend.publish }) };
+    const table = getFunctionTable();
+    try std.testing.expect(abi.validFunctionTable(table, abi.Capability.agent_job_group));
+    var call = CallContext{ .abi_version = abi.abi_version, .handle = &state, .input = &group, .input_contract = .of(jobs.Persistence), .output = null, .output_contract = .of(void) };
+    try std.testing.expect(!table.attach_agent_job_group(&call).isOk());
+    call.input_contract = .of(jobs.FencedAgentGroup);
+    group.persistence.version = 0;
+    try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(table.attach_agent_job_group(&call)));
+    group.persistence.version = 1;
+    try std.testing.expect(table.attach_agent_job_group(&call).isOk());
+    try std.testing.expect(!state.server.agentJobDriverPermitted());
+    backend.owns = true;
+    try std.testing.expect(state.server.agentJobDriverPermitted());
+    const token = try Backend.acquire(&backend);
+    try std.testing.expectEqual(token, try state.server.retrieval_job_store.work_authority.?.acquire());
+    var record: @import("research_jobs.zig").Record = .{ .job_id = "running", .owner = "alice", .request = "{}", .state = .running, .created_at_ms = 1, .updated_at_ms = 1, .expires_at_ms = 100, .lease_until_ms = 50, .lease_term = token.generation, .lease_token = token };
+    try std.testing.expect(try state.server.research_job_store.hasActiveLease(record, 1));
+    record.lease_token.?.incarnation = "11111111111111111111111111111111".*;
+    try std.testing.expect(!try state.server.research_job_store.hasActiveLease(record, 1));
+    try std.testing.expectEqual(error.Conflict, abi.errorFromStatus(table.attach_agent_job_group(&call)));
+    try std.testing.expect(!state.server.document_job_store.independent_work_group);
 }

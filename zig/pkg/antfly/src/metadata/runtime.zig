@@ -143,7 +143,14 @@ fn metadataWalReplicaStateConfig() antfly.raft.storage.WalReplicaStateConfig {
     return .{};
 }
 
+const agent_voter = @import("agent_voter_host.zig");
+const AgentHost = agent_voter.Host(3);
+const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
+const catalog_voter = @import("quepaxa_catalog_host.zig");
+
 const CliConfig = struct {
+    agent_profile_path: ?[]const u8 = null,
+    catalog_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
     experimental: bool = false,
@@ -513,6 +520,11 @@ pub const ServerConfig = struct {
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     secret_store: ?*antfly.common.secrets.FileStore = null,
     api_server_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{},
+    /// Open a local voter on this server's peer listener. The I/O owner
+    /// remains live through shutdown. The peer secret is supplied at startup.
+    agent_voter: ?struct { io: std.Io, profile: @import("agent_voter_host.zig").Profile, key: [32]u8 } = null,
+    /// Borrowed, already provisioned group for this host's agent namespace.
+    agent_job_group: ?@import("agent_placement.zig").Mount = null,
     storage_context: ?*anyopaque = null,
 };
 
@@ -620,6 +632,8 @@ pub const Server = struct {
     reallocation_protocol_peers: []antfly.metadata_service.ReallocationProtocolPeer,
     raft_storage_diagnostics: MetadataRaftStorageDiagnosticsCache = .{},
 
+    agent_host: ?*AgentHost,
+
     pub fn init(alloc: std.mem.Allocator, cfg: ServerConfig) !Server {
         var result: Server = undefined;
         result.alloc = alloc;
@@ -668,6 +682,13 @@ pub const Server = struct {
             .secret_store = cfg.secret_store,
             .reallocation_protocol_peers = result.reallocation_protocol_peers,
         };
+        result.agent_host = if (cfg.agent_voter) |v| blk: {
+            if (cfg.agent_job_group != null or cfg.api_server_cfg.deployment_mode != .distributed) return error.InvalidAgentPlacement;
+            const path = try std.fmt.allocPrint(alloc, "{s}.quepaxa-agents", .{result.replica_root_dir});
+            defer alloc.free(path);
+            break :blk try AgentHost.open(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context);
+        } else null;
+        errdefer if (result.agent_host) |v| v.deinit();
         result.server = try antfly.metadata_server.MetadataServer.init(alloc, .{
             .online_merge_enabled = cfg.online_merge_enabled,
             .http = .{
@@ -701,10 +722,12 @@ pub const Server = struct {
             .api_server_cfg = cfg.api_server_cfg,
             .reconciler_config = cfg.reconciler_config,
         }, .{
+            .agent_job_group = if (result.agent_host) |v| v.voter.metadataHostMount(v.profile.mode) else cfg.agent_job_group,
             .http = .{
                 .http = .{
                     .data_apply_storage_context = cfg.storage_context,
                     .http = .{
+                        .quepaxa_peer = if (result.agent_host) |v| v.router.executor() else null,
                         .host = .{
                             .descriptor_factory = result.factory.iface(),
                         },
@@ -728,6 +751,7 @@ pub const Server = struct {
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) void {
         self.server.deinitWithDeadline(deadline);
+        if (self.agent_host) |v| v.deinit();
         freeReallocationProtocolPeers(self.alloc, self.reallocation_protocol_peers);
         if (comptime linked_storage) if (self.kernel_replica_root_reconciler) |reconciler|
             self.alloc.destroy(reconciler);
@@ -1031,6 +1055,7 @@ pub fn runFromIterator(
         printUsage(argv0);
         return;
     }
+    if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
     var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
@@ -1095,6 +1120,8 @@ pub fn runFromIterator(
 
     const resolved = try resolvePaths(alloc, cli, if (loaded_config) |*cfg| cfg else null);
     defer resolved.deinit(alloc);
+    const metadata_root_lock = try catalog_runtime.lockMetadataRoot(alloc, setup_io.io(), resolved.replica_root_dir, if (cli.catalog_profile_path == null) .raft else .quepaxa);
+    defer metadata_root_lock.close(setup_io.io());
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
     const trusted_principal_secret = try resolveTrustedPrincipalSecret(
         alloc,
@@ -1166,6 +1193,10 @@ pub fn runFromIterator(
         return err;
     };
     if (internal_service_rollout_mode == .migration) {
+        if (cli.catalog_profile_path != null) {
+            std.log.err("the QuePaxa metadata catalog requires {s}=enforce", .{internal_service_rollout_mode_key});
+            return error.InvalidConfiguration;
+        }
         std.log.warn(
             "SECURITY: internal RPC legacy migration mode is active; unsigned old-peer requests are temporarily accepted. Upgrade every peer, verify X-Antfly-Internal-Auth=legacy-migration disappears, then set {s}=enforce",
             .{internal_service_rollout_mode_key},
@@ -1173,9 +1204,21 @@ pub fn runFromIterator(
     }
     const effective_auth_enabled = auth_enabled or trusted_principal_secret != null;
 
-    try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
-    try ensureParent(setup_io.io(), resolved.replica_catalog_path);
-    try ensureDirPath(setup_io.io(), resolved.snapshot_root_dir);
+    const agent_cfg: @FieldType(ServerConfig, "agent_voter") = if (cli.agent_profile_path) |path| blk: {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
+        defer alloc.free(raw);
+        const profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{});
+        defer profile.deinit();
+        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
+        break :blk .{ .io = setup_io.io(), .profile = profile.value, .key = key };
+    } else null;
+    // A new external namespace needs to publish its sealed source root
+    // before a catalog or snapshot directory creates that root implicitly.
+    if (agent_cfg == null and cli.catalog_profile_path == null) {
+        try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
+        try ensureParent(setup_io.io(), resolved.replica_catalog_path);
+        try ensureDirPath(setup_io.io(), resolved.snapshot_root_dir);
+    }
     try fs_paths.createDirPathPortable(setup_io.io(), resolved.auth_store_root_dir);
 
     var active_audio_runtime = try antfly.common.audio_runtime.ActiveRuntime.initWithOptions(
@@ -1287,11 +1330,100 @@ pub fn runFromIterator(
     defer if (native_backup_signers) |*signers| signers.deinit();
     var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_restore_verifier) |*verifier| verifier.deinit();
+    const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .sql_deployment = sql_config,
+        .backup_staging_root = resolved.snapshot_root_dir,
+        .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
+        .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
+        .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
+        .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
+        .native_restore_keyring_file = cli.native_restore_keyring_file,
+        .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
+        .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
+        .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
+            if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+        else
+            false,
+        .require_initial_child_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_INITIAL_CHILD")) |value|
+            if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+        else
+            false,
+        .auth_enabled = effective_auth_enabled,
+        .experimental = cli.experimental,
+        .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
+        .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+        .managed_grant_secret = managed_grant_secret,
+        .trusted_principal_secret = trusted_principal_secret,
+        .trusted_principal_issuer = trusted_principal_issuer,
+        .setting_authority_secret = setting_authority_secret,
+        .setting_authority_issuer = setting_authority_issuer,
+        .internal_service_secret = internal_service_secret,
+        .internal_service_verification_secret = internal_service_verification_secret,
+        .internal_service_issuer = internal_service_issuer,
+        .internal_service_auth_capability = internal_service_auth.capability(
+            internal_service_rollout_mode,
+            internal_service_verification_secret != null,
+        ),
+        .internal_service_accept_legacy_unauthenticated = internal_service_rollout_mode == .migration,
+        .user_manager = if (user_manager) |*manager| manager else null,
+        .secret_store = if (secret_store_initialized) &secret_store else null,
+        .remote_content = remote_content,
+        .inference_api_key = if (loaded_config) |*cfg| if (cfg.inference.api_key) |value| value else null else null,
+        .extension_package_store_dir = resolved.extension_package_store_dir,
+        .mcp_max_tool_result_bytes = if (loaded_config) |*cfg| cfg.mcp.max_tool_result_bytes else antfly.common.config.default_mcp_max_tool_result_bytes,
+        .pgwire = if (loaded_config) |*cfg| cfg.pgwire else null,
+        .query_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.query.admission.max_concurrent_requests else antfly.common.config.default_query_max_concurrent_requests,
+        .graph_execution_limits = if (loaded_config) |*cfg| cfg.resources.query.request_limits.graph else .{},
+        .write_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.write.admission.max_concurrent_requests else antfly.common.config.default_write_max_concurrent_requests,
+        .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
+        .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
+        .node_config = if (loaded_config) |*cfg| cfg else null,
+    };
+    if (cli.catalog_profile_path) |path| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
+        defer alloc.free(raw);
+        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
+        defer profile.deinit();
+        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
+        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
+        const cfg = if (loaded_config) |*loaded| loaded else null;
+        const node = cli.local_node_id orelse 1;
+        const peers = try resolveMetadataClusterPeers(alloc, cli.cluster_json, cfg);
+        defer freeMetadataClusterPeers(alloc, peers);
+        const peer = resolveRaftListener(cli, cfg);
+        const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
+        // HTTP operations can apply arbitrary retained catalog commands on
+        // this pool while waiting for a receipt or catching up a read.
+        var catalog_io = std.Io.Threaded.init(alloc, .{
+            .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
+        });
+        defer catalog_io.deinit();
+        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        defer host.deinit();
+        host.voter.catalog.allow_online_merge_admissions = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa;
+        const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
+        const restore = try Restore.open(alloc, &host.voter.catalog, resolved.replica_root_dir, api_cfg);
+        defer restore.close();
+        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
+            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
+            .verification_secret = internal_service_verification_secret,
+            .setting_authority_secret = setting_authority_secret,
+            .setting_authority_issuer = setting_authority_issuer,
+            .restore = restore.port(),
+        });
+        defer server.deinit(supervisor.deadline());
+        const admin_uri = try server.baseUri(alloc);
+        defer alloc.free(admin_uri);
+        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
+        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals, shardAllocationReconcilerConfig(cfg));
+    }
+
     var server = try Server.init(alloc, .{
         .online_merge_enabled = cli.online_merge_enabled,
         .local_node_id = local_node_id,
         .metadata_group_id = metadata_group_id,
         .metadata_cluster_peers = cluster_peers,
+        .agent_voter = agent_cfg,
         .replica_root_dir = resolved.replica_root_dir,
         .replica_catalog_path = resolved.replica_catalog_path,
         .snapshot_root_dir = resolved.snapshot_root_dir,
@@ -1301,55 +1433,7 @@ pub fn runFromIterator(
         .admin_bind_port = admin_listener.bind_port,
         .reconciler_config = shardAllocationReconcilerConfig(if (loaded_config) |*cfg| cfg else null),
         .secret_store = if (secret_store_initialized) &secret_store else null,
-        .api_server_cfg = .{
-            .sql_deployment = sql_config,
-            .backup_staging_root = resolved.snapshot_root_dir,
-            .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
-            .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
-            .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
-            .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
-            .native_restore_keyring_file = cli.native_restore_keyring_file,
-            .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
-            .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
-            .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
-                if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
-            else
-                false,
-            .require_initial_child_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_INITIAL_CHILD")) |value|
-                if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
-            else
-                false,
-            .auth_enabled = effective_auth_enabled,
-            .experimental = cli.experimental,
-            .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
-            .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
-            .managed_grant_secret = managed_grant_secret,
-            .trusted_principal_secret = trusted_principal_secret,
-            .trusted_principal_issuer = trusted_principal_issuer,
-            .setting_authority_secret = setting_authority_secret,
-            .setting_authority_issuer = setting_authority_issuer,
-            .internal_service_secret = internal_service_secret,
-            .internal_service_verification_secret = internal_service_verification_secret,
-            .internal_service_issuer = internal_service_issuer,
-            .internal_service_auth_capability = internal_service_auth.capability(
-                internal_service_rollout_mode,
-                internal_service_verification_secret != null,
-            ),
-            .internal_service_accept_legacy_unauthenticated = internal_service_rollout_mode == .migration,
-            .user_manager = if (user_manager) |*manager| manager else null,
-            .secret_store = if (secret_store_initialized) &secret_store else null,
-            .remote_content = remote_content,
-            .inference_api_key = if (loaded_config) |*cfg| if (cfg.inference.api_key) |value| value else null else null,
-            .extension_package_store_dir = resolved.extension_package_store_dir,
-            .mcp_max_tool_result_bytes = if (loaded_config) |*cfg| cfg.mcp.max_tool_result_bytes else antfly.common.config.default_mcp_max_tool_result_bytes,
-            .pgwire = if (loaded_config) |*cfg| cfg.pgwire else null,
-            .query_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.query.admission.max_concurrent_requests else antfly.common.config.default_query_max_concurrent_requests,
-            .graph_execution_limits = if (loaded_config) |*cfg| cfg.resources.query.request_limits.graph else .{},
-            .write_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.write.admission.max_concurrent_requests else antfly.common.config.default_write_max_concurrent_requests,
-            .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
-            .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
-            .node_config = if (loaded_config) |*cfg| cfg else null,
-        },
+        .api_server_cfg = api_cfg,
         .storage_context = storageKernelContextHandle(storage_kernel_context),
     });
     defer server.deinitWithDeadline(supervisor.deadline());
@@ -1387,6 +1471,11 @@ pub fn runFromIterator(
     defer raft_progress.deinit();
     try raft_progress.start();
 
+    var activation: AgentActivation = .{ .source = server.server.svc };
+    var activation_tasks: std.Io.Group = .init;
+    defer activation_tasks.cancel(setup_io.io());
+    if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
+
     var metadata_health = HealthSource{
         .server = &server,
         .raft_progress = &raft_progress,
@@ -1417,6 +1506,8 @@ pub fn runFromIterator(
     var last_bootstrap_campaign_retry_ns = platform_time.monotonicNs();
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
+        const agent_failure = activation.failure.load(.acquire);
+        if (agent_failure != 0) return supervisor.fail("metadata", "agent-voter", @errorFromInt(agent_failure));
         if (server.adminListenerFailure()) |err| return supervisor.fail("metadata", "admin-http", err);
         if (health_server) |hs| if (hs.runtimeFailure()) |err| return supervisor.fail("health", "http", err);
         raft_progress.checkFailure() catch |err| return supervisor.fail("metadata", "raft-progress", err);
@@ -1464,12 +1555,158 @@ pub fn runFromIterator(
     server.server.drainSqlConnections(supervisor.deadline());
 }
 
+fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.secrets.FileStore) ![32]u8 {
+    const encoded = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.quepaxa.peer_key") orelse return error.MissingQuePaxaPeerKey;
+    defer {
+        @memset(encoded, 0);
+        alloc.free(encoded);
+    }
+    if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+    var key: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
+    return key;
+}
+
+fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+    var active = false;
+    var relation_at_ns: u64 = 0;
+    var prefer_relation_gc = false;
+    var placement_cursor: ?u64 = null;
+    var placement_at_ms: u64 = 0;
+    var last_schema_error: ?anyerror = null;
+    var scope_retirement_at_ns: u64 = 0;
+    var last_scope_retirement_error: ?anyerror = null;
+    var workers: std.Io.Group = .init;
+    defer workers.cancel(io);
+    while (!supervisor.shouldStop(signals.cancellationRequested())) {
+        if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
+        if (!active) {
+            server.activate() catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending => {
+                    try std.Io.sleep(io, .fromSeconds(1), .awake);
+                    continue;
+                },
+                else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
+            };
+            try workers.concurrent(io, catalog_runtime.Server.runWorkOwnership, .{ server, io });
+            if (server.host.profile.runsSuccessorWorker())
+                try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
+            if (server.host.profile.initial_placement_backend == .quepaxa) {
+                try workers.concurrent(io, catalog_runtime.Server.runSplitReconciliation, .{ server, io, allocation });
+                try workers.concurrent(io, catalog_runtime.Server.runOnlineMergeReconciliation, .{ server, io });
+            }
+            try supervisor.publishReady();
+            active = true;
+        }
+        const now_ns = platform_time.monotonicNs();
+        server.reconcileSchema(now_ns) catch |err| {
+            if (!@import("schema_validation/coordinator.zig").isDeferred(err) and
+                (last_schema_error == null or last_schema_error.? != err))
+            {
+                std.log.err("QuePaxa catalog schema reconciliation failed err={s}", .{@errorName(err)});
+                last_schema_error = err;
+            }
+        };
+        if (now_ns >= scope_retirement_at_ns) {
+            scope_retirement_at_ns = now_ns +| std.time.ns_per_s;
+            if (server.reconcileScopeRetirement()) {
+                last_scope_retirement_error = null;
+            } else |err| {
+                if (err != error.MetadataSnapshotUnavailable and
+                    !@import("schema_validation/coordinator.zig").isDeferred(err) and
+                    (last_scope_retirement_error == null or last_scope_retirement_error.? != err))
+                {
+                    std.log.warn("QuePaxa catalog scope retirement deferred err={s}", .{@errorName(err)});
+                    last_scope_retirement_error = err;
+                }
+            }
+        }
+        if (now_ns >= relation_at_ns) {
+            relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
+            const result = server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns) catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => .working,
+                else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
+            };
+            if (result == .idle) relation_at_ns = now_ns +| std.time.ns_per_s;
+        }
+        const now_ms = now_ns / std.time.ns_per_ms;
+        if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
+            placement_at_ms = now_ms +| 1000;
+            placement_cursor = server.host.voter.catalog.reconcileInitialPlacements(placement_cursor, server.host.profile.initial_placement_backend) catch |err| switch (err) {
+                // A hidden placement requires every metadata voter to advertise
+                // the decoder. A missing voter delays placement without taking
+                // the serving quorum down.
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable => null,
+                else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
+            };
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+}
+
+const AgentActivation = struct {
+    source: *antfly.metadata_service.MetadataHttpService,
+    failure: std.atomic.Value(u16) = .init(0),
+
+    fn run(self: *@This(), host: *AgentHost) void {
+        var last: ?anyerror = null;
+        while (true) {
+            host.activate(self.source) catch |err| {
+                if (err == error.Canceled) return;
+                if (err == error.AgentPlacementRejected) {
+                    std.log.err("metadata declined external agent placement group={d}. Inspect the source job namespace before retrying provisioning", .{host.profile.group});
+                    return;
+                }
+                if (err == error.JobOwnerChanged) {
+                    std.log.info("agent voter retained the newer committed worker assignment group={d}", .{host.profile.group});
+                    return;
+                }
+                if (!isExpectedControlRoundError(err)) switch (err) {
+                    // Both decisions and the worker's expected generation are
+                    // retry-safe, including after a lost source apply receipt.
+                    error.MissingAgentPlacement,
+                    error.MissingMetadataStore,
+                    error.MissingMetadataIncarnation,
+                    error.MetadataProposalApplyTimeout,
+                    error.QuorumUnavailable,
+                    error.ProposalBudgetExhausted,
+                    error.ReadSlotUnavailable,
+                    error.PayloadUnavailable,
+                    error.ApplyBudgetExhausted,
+                    error.ReadApplyBudgetExhausted,
+                    => {},
+                    else => {
+                        self.failure.store(@intFromError(err), .release);
+                        return;
+                    },
+                };
+                if (last == null or last.? != err) std.log.info("agent placement pending group={d} err={s}", .{ host.profile.group, @errorName(err) });
+                last = err;
+                std.Io.sleep(host.genesis.io, .fromSeconds(1), .awake) catch return;
+                continue;
+            };
+            std.log.info("agent placement verified group={d} local_node={d}", .{ host.profile.group, host.log.config.node });
+            return;
+        }
+    }
+};
+
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {
     var cfg = CliConfig{};
     errdefer cfg.deinit(alloc);
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             cfg.help = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-agents")) {
+            if (cfg.agent_profile_path != null) return error.InvalidArguments;
+            cfg.agent_profile_path = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-catalog")) {
+            if (cfg.catalog_profile_path != null) return error.InvalidArguments;
+            cfg.catalog_profile_path = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--experimental")) {
@@ -1988,6 +2225,8 @@ fn printUsage(argv0: []const u8) void {
         \\  --control-tick-ms <ms>         Control scheduling interval, 1-60000 (default: 100)
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
+        \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
+        \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --native-backup-keyring <path> Absolute path to the encrypted backup catalog keyring
         \\  --native-restore-keyring <path> Absolute path to the encrypted backup recovery keyring

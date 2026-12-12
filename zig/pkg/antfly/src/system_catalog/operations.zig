@@ -421,6 +421,61 @@ pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation
     return outcome;
 }
 
+pub fn callSqlLockAuthority(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    return switch (input) {
+        .sql_lock_mutate => |request| mutateSqlLocks(svc, alloc, context, request),
+        .sql_lock_read => |request| blk: {
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.requiredDecoderVersion());
+            try svc.ensureLinearizableReadWithContext(context);
+            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlLockRead(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_lock_outcome => |request| blk: {
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlLockOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => unreachable,
+    };
+}
+
+pub fn sqlSnapshotCohort(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").SqlSnapshotCohortRequest) ![]u8 {
+    if (request.owner != null and !context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.sqlSnapshotCohort(alloc, svc.metadata_group_id, request);
+    errdefer alloc.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
+
+pub fn callSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_prepared_mutate => |request| mutateSqlPrepared(svc, alloc, context, request),
+        .sql_prepared_read => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlPreparedRead(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_prepared_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlPreparedOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => error.UnsupportedOperation,
+    };
+}
+
 pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("prepared_transactions.zig").Mutation) ![]u8 {
     const types = @import("prepared_transactions.zig");
     if (!context.setting_admin) return error.Forbidden;
@@ -960,6 +1015,33 @@ fn storeRootPqPins(svc: anytype, alloc: std.mem.Allocator, context: operation.Re
     return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .pq_pins = identities });
 }
 
+pub fn commitNativeRaftReturn(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/native_return_cutover.zig").Command, catalog_floor: u16) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try request.validate();
+    if (request.scope.metadata_group != svc.metadata_group_id) return error.InvalidArgument;
+    try context.ensureActive();
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, catalog_floor);
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const group = request.scope.target_group;
+    const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
+    defer alloc.free(bytes);
+
+    svc.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) svc.unlockCatalogMutation();
+    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+    if (try store.nativeReturnCutoverDigest(svc.metadata_group_id, group)) |digest|
+        return std.json.Stringify.valueAlloc(alloc, .{ .applied = std.mem.eql(u8, &digest, &request.scope.plan_digest) }, .{});
+    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_native_return_cutover = bytes });
+    svc.unlockCatalogMutation();
+    locked = false;
+    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    const observed = store.nativeReturnCutoverDigest(svc.metadata_group_id, group) catch return error.MetadataMutationOutcomeUnknown;
+    const applied = if (observed) |digest| std.mem.eql(u8, &digest, &request.scope.plan_digest) else false;
+    return std.json.Stringify.valueAlloc(alloc, .{ .applied = applied }, .{});
+}
+
 // Own the validated ingress representation across the catalog barrier. JSON
 // request parsing and storage validation stay outside the serialized lane;
 // name allocation, schema-derived index expansion and placement still use its
@@ -1191,14 +1273,6 @@ pub fn policyInstallSnapshotJson(svc: anytype, alloc: std.mem.Allocator, context
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.sqlPolicyInstallSnapshotJson(alloc, svc.metadata_group_id, request);
-}
-
-pub fn policyPublicationStatusJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, table_id: u64) ![]u8 {
-    try context.ensureActive();
-    if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return store.sqlPolicyPublicationStatusJson(alloc, svc.metadata_group_id, table_id);
 }
 
 pub fn policyPublicationWorkJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, after_table_id: u64) ![]u8 {
@@ -1608,15 +1682,47 @@ pub fn acknowledgeRelationalIndexOwner(svc: anytype, alloc: std.mem.Allocator, c
     return observed;
 }
 
+pub fn callScopeRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .scope_retirement_work, .scope_retirement_manifest => blk: {
+            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk if (input == .scope_retirement_work) store.scopeRetirementWorkJson(alloc, svc.metadata_group_id, input.scope_retirement_work) else store.scopeRetirementManifestJson(alloc, svc.metadata_group_id, input.scope_retirement_manifest);
+        },
+        .scope_retirement_submit => |request| submitScopeRetirement(svc, alloc, context, request),
+        .scope_retirement_observation => |query| blk: {
+            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.scopeRetirementObservationJson(alloc, svc.metadata_group_id, query);
+        },
+        .scope_retirement_prepare => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.prepareScopeRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, request, context);
+        },
+        else => unreachable,
+    };
+}
+
 /// Submit once, observe exactly, never turn a lost wait/read into nonadmission.
 /// Callers retain the immutable command/receipt identity for status recovery.
 pub fn submitScopeRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/retirement/scope/wire.zig").Request) ![]u8 {
+    if (!context.schema_validation_authority or !context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    const command = try request.encodeAlloc(alloc);
+    defer alloc.free(command);
+    return submitScopeRetirementEncoded(svc, alloc, context, command);
+}
+
+pub fn submitScopeRetirementEncoded(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: []const u8) ![]u8 {
     const wire = @import("../metadata/retirement/scope/wire.zig");
     if (!context.schema_validation_authority or !context.setting_admin) return error.Forbidden;
     try context.ensureActive();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_scope_retirement_version);
-    const command = try request.encodeAlloc(alloc);
-    defer alloc.free(command);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var locked = true;
@@ -1698,6 +1804,21 @@ fn readTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operatio
         .table_retirement_queue => |after| store.tableRetirementQueueJson(alloc, svc.metadata_group_id, after),
         .table_retirement_effects => |lookup| store.tableRetirementEffectsJson(alloc, svc.metadata_group_id, lookup),
         .table_retirement_owner_work => |lookup| store.tableRetirementWorkJson(alloc, svc.metadata_group_id, lookup),
+        else => error.InvalidCatalogMutation,
+    };
+}
+
+pub fn callTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .table_retirement_submit => |command| submitTableRetirement(svc, alloc, context, command),
+        .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => readTableRetirement(svc, alloc, context, input),
+        .table_retirement_prepare => |guard| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.prepareTableRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, guard, context);
+        },
         else => error.InvalidCatalogMutation,
     };
 }
@@ -1998,6 +2119,26 @@ pub fn schemaValidationOwnerRead(svc: anytype, alloc: std.mem.Allocator, context
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.schemaValidationOwnerRead(alloc, svc.metadata_group_id, request);
+}
+
+pub fn callSchemaValidation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .schema_validation_owner_read => |request| schemaValidationOwnerRead(svc, alloc, context, request),
+        .schema_validation_discover => |request| schemaValidationDiscover(svc, alloc, context, request),
+        .schema_validation_work => |request| schemaValidationWork(svc, alloc, context, request),
+        .schema_validation_status => |request| blk: {
+            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+            try request.validate();
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.schemaValidationStatusJson(alloc, svc.metadata_group_id, request);
+        },
+        .schema_validation_prepare => |request| schemaValidationPrepare(svc, alloc, context, request),
+        .schema_validation_receipt_read => |request| schemaValidationReceiptRead(svc, alloc, context, request),
+        .schema_validation_submit => |command| submitSchemaValidation(svc, alloc, context, command),
+        else => error.InvalidCatalogMutation,
+    };
 }
 
 test "system catalog schema validation owner reads require narrow authority and preserve binary projection" {
@@ -2487,6 +2628,20 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     return observed;
 }
 
+pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: operation.RequestContext, request: fk_publication.InitialCreatePrepareRequest) ![]u8 {
+    const reads = @import("replicated_reads.zig");
+    const input: @import("server_call.zig").Call = .{ .fk_initial_create_prepare = request };
+    try reads.authorize(context, input);
+    var minimum: u16 = 0;
+    if (request.creation_copy != null) minimum = protocol.initial_fk_creation_copy_version;
+    if (request.column_sequences.len != 0) minimum = @max(minimum, protocol.initial_fk_column_sequences_version);
+    if (request.generated_constraint_names.len != 0) minimum = @max(minimum, protocol.constraint_occupancy_version);
+    if (minimum != 0) _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return reads.project(store, a, svc.metadata_group_id, null, context, input);
+}
+
 pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
@@ -2716,18 +2871,109 @@ pub fn resolve(svc: anytype, alloc: std.mem.Allocator, context: operation.Reques
     return store.resolveSystemCatalogTable(alloc, svc.metadata_group_id, target);
 }
 
-fn listTablesJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: domain.TableList) ![]u8 {
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const result = try store.listSystemCatalogTables(alloc, svc.metadata_group_id, request);
-    errdefer alloc.free(result);
-    try context.ensureActive();
-    return result;
+/// Execute a sequence request whose command fence was bound at admission.
+pub fn callSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_sequence_prepare => blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureSqlSequenceDecoderReadyWithContext(context);
+            try context.ensureActive();
+            break :blk alloc.dupe(u8, "null");
+        },
+        .sql_sequence_mutate => |request| mutateSqlSequence(svc, alloc, context, request),
+        .sql_column_sequence_handoffs => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_column_sequences_version);
+            try svc.ensureLinearizableReadWithContext(context);
+            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const bytes = try store.prepareColumnSequenceHandoffs(alloc, svc.metadata_group_id, request);
+            errdefer alloc.free(bytes);
+            try context.ensureActive();
+            break :blk bytes;
+        },
+        .sql_sequence_snapshot => |request| readSqlSequenceSnapshot(svc, alloc, context, request),
+        .sql_sequence_admission_head => blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const head = try store.sqlSequenceAdmissionHead(svc.metadata_group_id);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, head, .{});
+        },
+        .sql_sequence_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const outcome = try store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, outcome, .{});
+        },
+        .sql_sequence_counter_mutate => |request| mutateSqlSequenceCounter(svc, alloc, context, request),
+        .sql_sequence_counter_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const result = try store.sqlSequenceCounterOutcome(alloc, svc.metadata_group_id, request);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
+        },
+        else => error.UnsupportedOperation,
+    };
+}
+
+pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    return switch (input) {
+        .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => blk: {
+            const control = @import("../metadata/restore_coordinator_control.zig");
+            if (input == .restore_coordinator_apply)
+                break :blk control.apply(svc, alloc, input.restore_coordinator_apply, context, false);
+            if (input == .restore_coordinator_ack)
+                break :blk control.apply(svc, alloc, input.restore_coordinator_ack, context, true);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk switch (input) {
+                .restore_coordinator_read => |id| (try control.read(store, alloc, svc.metadata_group_id, id)) orelse try alloc.dupe(u8, "null"),
+                .restore_coordinator_progress => |id| try std.json.Stringify.valueAlloc(alloc, try store.loadRestoreStagingProgress(alloc, svc.metadata_group_id, id), .{}),
+                .restore_coordinator_receipt => |query| receipt: {
+                    const bytes = (try store.loadRestoreStagingReceipt(alloc, svc.metadata_group_id, query.id, query.state, query.owner_group)) orelse break :receipt try alloc.dupe(u8, "null");
+                    defer alloc.free(bytes);
+                    break :receipt try std.json.Stringify.valueAlloc(alloc, bytes, .{});
+                },
+                else => unreachable,
+            };
+        },
+        .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => blk: {
+            if (input == .backup_cohort_write) {
+                const response = try alloc.dupe(u8, "true");
+                errdefer alloc.free(response);
+                try @import("../metadata/backup_cohort_control.zig").compareAndSet(svc, alloc, input.backup_cohort_write, context);
+                break :blk response;
+            }
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            if (input == .backup_cohort_read) {
+                if (input.backup_cohort_read == 0) return error.InvalidBackupCohort;
+                break :blk (try store.getBackupCohort(alloc, svc.metadata_group_id, input.backup_cohort_read)) orelse try alloc.dupe(u8, "null");
+            }
+            const rows = try store.listBackupCohorts(alloc, svc.metadata_group_id, input.backup_cohort_first.after, 1);
+            defer @import("antfly_local_sources").storage_docstore.DocStore.freeResults(alloc, rows);
+            if (rows.len == 0) break :blk try alloc.dupe(u8, "null");
+            break :blk try std.json.Stringify.valueAlloc(alloc, rows[0], .{});
+        },
+        else => unreachable,
+    };
 }
 
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
+        .restore_worker_apply => error.UnsupportedOperation,
         .sql_population_lineage => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -2738,16 +2984,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try context.ensureActive();
             break :blk bytes;
         },
-        .sql_snapshot_cohort => |request| blk: {
-            if (request.owner != null and !context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.sqlSnapshotCohort(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
+        .sql_snapshot_cohort => |request| sqlSnapshotCohort(svc, alloc, context, request),
         .resolver_authority_mutate => |write| @import("../metadata/resolver_authority.zig").mutateOnService(svc, alloc, write, context),
         .resolver_catalog_read => |read| blk: {
             try svc.ensureLinearizableReadWithContext(context);
@@ -2774,73 +3011,35 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),
         .policy_install_snapshot => |request| policyInstallSnapshotJson(svc, alloc, context, request),
-        .policy_publication_status => |table_id| policyPublicationStatusJson(svc, alloc, context, table_id),
         .policy_publication_work => |after_table_id| policyPublicationWorkJson(svc, alloc, context, after_table_id),
         .policy_publication_begin => |request| beginPolicyPublication(svc, alloc, context, request),
         .policy_definition_mutate => |command| mutatePolicyDefinition(svc, alloc, context, command),
         .policy_publication_mutate => |command| mutatePolicyPublication(svc, alloc, context, command),
-        .table_retirement_submit => |command| submitTableRetirement(svc, alloc, context, command),
-        .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => readTableRetirement(svc, alloc, context, input),
-        .scope_retirement_work, .scope_retirement_manifest => blk: {
-            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk if (input == .scope_retirement_work) store.scopeRetirementWorkJson(alloc, svc.metadata_group_id, input.scope_retirement_work) else store.scopeRetirementManifestJson(alloc, svc.metadata_group_id, input.scope_retirement_manifest);
-        },
-        .scope_retirement_submit => |request| submitScopeRetirement(svc, alloc, context, request),
-        .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            if (comptime @TypeOf(svc) != *@import("../metadata/service.zig").MetadataHttpService)
-                return error.UnsupportedOperation;
-            const control = @import("../metadata/restore_coordinator_control.zig");
-            if (input == .restore_coordinator_apply)
-                break :blk control.apply(svc, alloc, input.restore_coordinator_apply, context, false);
-            if (input == .restore_coordinator_ack)
-                break :blk control.apply(svc, alloc, input.restore_coordinator_ack, context, true);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk switch (input) {
-                .restore_coordinator_read => |id| (try control.read(store, alloc, svc.metadata_group_id, id)) orelse try alloc.dupe(u8, "null"),
-                .restore_coordinator_progress => |id| try std.json.Stringify.valueAlloc(alloc, try store.loadRestoreStagingProgress(alloc, svc.metadata_group_id, id), .{}),
-                .restore_coordinator_receipt => |query| receipt: {
-                    const bytes = (try store.loadRestoreStagingReceipt(alloc, svc.metadata_group_id, query.id, query.state, query.owner_group)) orelse break :receipt try alloc.dupe(u8, "null");
-                    defer alloc.free(bytes);
-                    break :receipt try std.json.Stringify.valueAlloc(alloc, bytes, .{});
-                },
-                else => unreachable,
-            };
-        },
-        .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            if (comptime @TypeOf(svc) != *@import("../metadata/service.zig").MetadataHttpService)
-                return error.UnsupportedOperation;
-            if (input == .backup_cohort_write) {
-                const response = try alloc.dupe(u8, "true");
-                errdefer alloc.free(response);
-                try @import("../metadata/backup_cohort_control.zig").compareAndSet(svc, alloc, input.backup_cohort_write, context);
-                break :blk response;
-            }
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            if (input == .backup_cohort_read) {
-                if (input.backup_cohort_read == 0) return error.InvalidBackupCohort;
-                break :blk (try store.getBackupCohort(alloc, svc.metadata_group_id, input.backup_cohort_read)) orelse try alloc.dupe(u8, "null");
-            }
-            const rows = try store.listBackupCohorts(alloc, svc.metadata_group_id, input.backup_cohort_first.after, 1);
-            defer @import("antfly_local_sources").storage_docstore.DocStore.freeResults(alloc, rows);
-            if (rows.len == 0) break :blk try alloc.dupe(u8, "null");
-            break :blk try std.json.Stringify.valueAlloc(alloc, rows[0], .{});
-        },
-        .store_report_basis => |store_id| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            if (store_id == 0) return error.InvalidStoreReporterFence;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const basis = try store.storeReportBasis(alloc, svc.metadata_group_id, store_id);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, basis, .{});
-        },
+        .table_retirement_prepare,
+        .table_retirement_submit,
+        .table_retirement_receipt,
+        .table_retirement_queue,
+        .table_retirement_effects,
+        .table_retirement_owner_work,
+        => callTableRetirement(svc, alloc, context, input),
+        .scope_retirement_work,
+        .scope_retirement_manifest,
+        .scope_retirement_submit,
+        .scope_retirement_observation,
+        .scope_retirement_prepare,
+        => callScopeRetirement(svc, alloc, context, input),
+        .restore_coordinator_read,
+        .restore_coordinator_progress,
+        .restore_coordinator_receipt,
+        .restore_coordinator_apply,
+        .restore_coordinator_ack,
+        .backup_cohort_read,
+        .backup_cohort_first,
+        .backup_cohort_write,
+        => if (comptime @TypeOf(svc) == *@import("../metadata/service.zig").MetadataHttpService)
+            callBackupRestore(svc, alloc, context, input)
+        else
+            error.UnsupportedOperation,
         .sql_relation_boot_read => |query| blk: {
             if (!context.setting_admin) return error.Forbidden;
             _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
@@ -2856,26 +3055,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk store.sqlRelationLifetimesJson(alloc, svc.metadata_group_id, query.selection, query.after, query.limit, query.include_hidden);
         },
         .sql_relation_boot_submit => |bytes| @import("../metadata/sql/relation_lifecycle/boot_service.zig").submit(svc, alloc, context, bytes),
-        .scope_retirement_observation => |query| blk: {
-            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.scopeRetirementObservationJson(alloc, svc.metadata_group_id, query);
-        },
-        .scope_retirement_prepare => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.prepareScopeRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, request, context);
-        },
-        .table_retirement_prepare => |guard| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.prepareTableRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, guard, context);
-        },
         .fk_generation_publication_begin => |plan| mutateFkGenerationPublication(svc, alloc, context, .{ .plan_id = plan.id, .child_table_id = plan.child_before.table_id, .expected_revision = 0, .action = .begin, .plan = plan, .catalog_coverage = plan.catalog_coverage }),
         .fk_generation_publication_mutate => |command| mutateFkGenerationPublication(svc, alloc, context, command),
         .sql_completion_ready => blk: {
@@ -2929,20 +3108,14 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .relational_index_begin => |request| beginRelationalIndexPublication(svc, alloc, context, request),
         .relational_index_admission_status => |request| relationalIndexAdmissionStatusJson(svc, alloc, context, request),
         .relational_index_owner_decision => |request| relationalIndexOwnerDecisionJson(svc, alloc, context, request),
-        .schema_validation_owner_read => |request| schemaValidationOwnerRead(svc, alloc, context, request),
-        .schema_validation_discover => |request| schemaValidationDiscover(svc, alloc, context, request),
-        .schema_validation_work => |request| schemaValidationWork(svc, alloc, context, request),
-        .schema_validation_status => |request| blk: {
-            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
-            try request.validate();
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.schemaValidationStatusJson(alloc, svc.metadata_group_id, request);
-        },
-        .schema_validation_prepare => |request| schemaValidationPrepare(svc, alloc, context, request),
-        .schema_validation_receipt_read => |request| schemaValidationReceiptRead(svc, alloc, context, request),
-        .schema_validation_submit => |command| submitSchemaValidation(svc, alloc, context, command),
+        .schema_validation_owner_read,
+        .schema_validation_discover,
+        .schema_validation_work,
+        .schema_validation_status,
+        .schema_validation_prepare,
+        .schema_validation_receipt_read,
+        .schema_validation_submit,
+        => callSchemaValidation(svc, alloc, context, input),
         .relational_index_owner_ack => |request| acknowledgeRelationalIndexOwner(svc, alloc, context, request),
         .relational_index_owner_ack_status => |request| relationalIndexOwnerAckStatusJson(svc, alloc, context, request),
         .relational_index_publish_decide => |request| decideRelationalIndexPublication(svc, alloc, context, request),
@@ -2980,18 +3153,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.prepareRelationCreateJsonWithContext(alloc, svc.metadata_group_id, request, .query_population, context);
         },
-        .fk_initial_create_prepare => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            if (request.creation_copy != null)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.initial_fk_creation_copy_version);
-            if (request.column_sequences.len != 0)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.initial_fk_column_sequences_version);
-            if (request.generated_constraint_names.len != 0)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreatePrepareJsonWithContext(alloc, svc.metadata_group_id, request, context);
-        },
+        .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),
         .constraint_name_prepare => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
@@ -3007,38 +3169,8 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try store.checkConstraintNamesWithContext(alloc, svc.metadata_group_id, request, context);
             break :blk std.json.Stringify.valueAlloc(alloc, true, .{});
         },
-        .fk_initial_child_decision => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialChildDecisionJson(alloc, svc.metadata_group_id, request);
-        },
         .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
         .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command),
-        .fk_initial_create_status => |child_table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreateStatusJson(alloc, svc.metadata_group_id, child_table_id);
-        },
-        .fk_generation_table_locked => |table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkGenerationTableLockedJson(alloc, svc.metadata_group_id, table_id);
-        },
-        .fk_initial_create_work => |after_child_table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreateWorkJson(alloc, svc.metadata_group_id, after_child_table_id);
-        },
-        .fk_initial_parent_decision => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialParentDecisionJson(alloc, svc.metadata_group_id, request);
-        },
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to
         // a future store-bound transport, but never serve it through this
@@ -3308,27 +3440,18 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .managed_checkpoint_authority = query });
         },
+        .native_raft_return_cutover => |command| commitNativeRaftReturn(svc, alloc, context, command, protocol.native_return_cutover_version),
+        .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .write_validation_revision => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .read => blk: {
+            const reads = @import("replicated_reads.zig");
+            try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, @import("../metadata/api.zig").MetadataHead{
-                .metadata_group_id = svc.metadata_group_id,
-                .metadata_incarnation = try svc.metadataIncarnation(),
-                .metadata_epoch = try store.writeValidationRevision(svc.metadata_group_id),
-            }, .{});
+            const identity = if (input == .write_validation_revision) try svc.metadataIncarnation() else null;
+            break :blk reads.project(store, alloc, svc.metadata_group_id, identity, context, input);
         },
-        .write_validation => |name| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const result = try store.tableWriteValidation(alloc, svc.metadata_group_id, name);
-            errdefer alloc.free(result);
-            try context.ensureActive();
-            break :blk result;
-        },
-        .table_status => |target| listTablesJson(svc, alloc, context, target.listing()),
-        .list_tables => |request| listTablesJson(svc, alloc, context, request),
         .published_table_listing => |request| blk: {
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
@@ -3347,45 +3470,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, svc.metadata_group_id, request), .{});
         },
-        .read => |request| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.systemCatalogRead(alloc, svc.metadata_group_id, request);
-        },
-        .table_record_read => |name| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const table = try store.tableByName(alloc, svc.metadata_group_id, name);
-            defer if (table) |value| table_manager.freeTable(alloc, value);
-            const bytes = try std.json.Stringify.valueAlloc(alloc, table, .{});
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
-        .query_definition => |name| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const definition = try store.queryTableDefinition(alloc, svc.metadata_group_id, name);
-            defer if (definition) |value| value.deinit(alloc);
-            break :blk std.json.Stringify.valueAlloc(alloc, definition, .{});
-        },
         .snapshot => snapshotJson(svc, alloc, context),
-        .resolve => |target| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const table = try store.resolveSystemCatalogIdentity(alloc, svc.metadata_group_id, target);
-            defer if (table) |value| value.deinit(alloc);
-            break :blk std.json.Stringify.valueAlloc(alloc, table, .{});
-        },
-        .resolve_many => |request| blk: {
-            if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
-            if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const result = try store.resolveSystemCatalogIdentitiesWithContext(alloc, svc.metadata_group_id, request, context);
-            defer result.deinit(alloc);
-            break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
-        },
         .relation_schema_mutate => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -3435,24 +3520,8 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
         },
         .sql_view_mutate => |request| mutateSqlView(svc, alloc, context, request),
-        .sql_lock_mutate => |request| mutateSqlLocks(svc, alloc, context, request),
-        .sql_lock_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.requiredDecoderVersion());
-            try svc.ensureLinearizableReadWithContext(context);
-            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlLockRead(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_lock_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlLockOutcome(alloc, svc.metadata_group_id, request);
-        },
-        .sql_prepared_mutate => |request| mutateSqlPrepared(svc, alloc, context, request),
+        .sql_lock_mutate, .sql_lock_read, .sql_lock_outcome => callSqlLockAuthority(svc, alloc, context, input),
+        .sql_prepared_mutate, .sql_prepared_read, .sql_prepared_outcome => callSqlPrepared(svc, alloc, context, input),
         .sql_restore_progress => |command| {
             if (!context.setting_admin) return error.Forbidden;
             const control = @import("../metadata/restore_coordinator_control.zig");
@@ -3469,22 +3538,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             var job = try control.reserveCatalog(svc, alloc, request.plan, request.participant, context);
             defer job.deinit();
             return std.json.Stringify.valueAlloc(alloc, job.value, .{});
-        },
-        .sql_prepared_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlPreparedRead(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_prepared_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlPreparedOutcome(alloc, svc.metadata_group_id, request);
         },
         .sql_authorization_mutate => |request| mutateSqlAuthorization(svc, alloc, context, request),
         .sql_authorization_read => |request| blk: {
@@ -3709,14 +3762,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk store.sqlGraphPreparationOutcome(alloc, svc.metadata_group_id, request);
         },
         .sql_graph_preparation_admit => |request| @import("graph_preparation_service.zig").admit(svc, alloc, context, request),
-        .sql_trigger_snapshot => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlTriggerSnapshot(alloc, svc.metadata_group_id, request, context);
-        },
         .sql_routine_snapshot => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -3733,65 +3778,15 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.sqlRoutineOutcome(alloc, svc.metadata_group_id, request);
         },
-        .sql_sequence_prepare => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureSqlSequenceDecoderReadyWithContext(context);
-            try context.ensureActive();
-            break :blk alloc.dupe(u8, "null");
-        },
-        .sql_sequence_mutate => |request| mutateSqlSequence(svc, alloc, context, request),
-        .sql_index_annotations => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.getSqlIndexAnnotations(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
-        .sql_column_sequence_handoffs => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_column_sequences_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.prepareColumnSequenceHandoffs(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
-        .sql_sequence_snapshot => |request| readSqlSequenceSnapshot(svc, alloc, context, request),
-        .sql_sequence_admission_head => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const head = try store.sqlSequenceAdmissionHead(svc.metadata_group_id);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, head, .{});
-        },
-        .sql_sequence_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const outcome = try store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, outcome, .{});
-        },
-        .sql_sequence_counter_mutate => |request| mutateSqlSequenceCounter(svc, alloc, context, request),
-        .sql_sequence_counter_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const result = try store.sqlSequenceCounterOutcome(alloc, svc.metadata_group_id, request);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
-        },
+        .sql_sequence_prepare,
+        .sql_sequence_mutate,
+        .sql_column_sequence_handoffs,
+        .sql_sequence_snapshot,
+        .sql_sequence_admission_head,
+        .sql_sequence_outcome,
+        .sql_sequence_counter_mutate,
+        .sql_sequence_counter_outcome,
+        => callSqlSequence(svc, alloc, context, input),
         .native_memory_create => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             var admitted = context;

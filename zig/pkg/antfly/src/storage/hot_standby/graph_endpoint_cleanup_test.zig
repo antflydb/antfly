@@ -20,7 +20,7 @@ const OpenOptions = engine.OpenOptions;
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
-const ha_primary_mod = @import("primary.zig");
+const ha_primary_mod = @import("../../replication/hot_standby/primary.zig");
 const ha_public_gate_state_mod = @import("public_gate_state.zig");
 const ha_effects_mod = @import("antfly_local_sources").storage_db_replication_effects;
 const replication_effects_mod = ha_effects_mod;
@@ -29,7 +29,7 @@ const replication_ingress = @import("antfly_local_sources").storage_db_replicati
 const publisher_adapter = @import("db_commit.zig");
 test "storage.hot_standby DAG control records require qualified journal readers" {
     const alloc = std.testing.allocator;
-    const api = @import("replication_api.zig");
+    const api = @import("../../replication/hot_standby/replication_api.zig");
     var primary_dir = try TestDirectory.init("ha-dag-fence-primary");
     defer primary_dir.cleanup();
     var replica_dir = try TestDirectory.init("ha-dag-fence-replica");

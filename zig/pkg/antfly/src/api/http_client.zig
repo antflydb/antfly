@@ -4277,10 +4277,27 @@ pub const ApiHttpClient = struct {
         cancellation: ?*const http_common.RequestCancellation,
         encoded_route_fence: ?[]const u8,
     ) !BatchResponse {
+        return self.fetchGroupBatchForwarded(base_uri, group_id, table_name, body, timeout_ms, forwarding, cancellation, encoded_route_fence, null);
+    }
+
+    pub fn fetchGroupBatchForwarded(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        forwarding: ?internal_batch_forwarding.Context,
+        cancellation: ?*const http_common.RequestCancellation,
+        encoded_route_fence: ?[]const u8,
+        request_id: ?u128,
+    ) !BatchResponse {
+        if (request_id != null and (request_id.? == 0 or forwarding == null or encoded_route_fence == null))
+            return error.InvalidBatchRequest;
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            if (forwarding != null) routes.Routes.routed_batch_suffix else routes.Routes.batch_suffix,
+            if (request_id != null) routes.Routes.identified_batch_suffix else if (forwarding != null) routes.Routes.routed_batch_suffix else routes.Routes.batch_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -4291,7 +4308,8 @@ pub const ApiHttpClient = struct {
         var remaining_buf: [10]u8 = undefined;
         var forwards_buf: [3]u8 = undefined;
         var route_deadline_buf: [10]u8 = undefined;
-        var request_headers: [5]http_common.RequestHeader = undefined;
+        var id_buf: [32]u8 = undefined;
+        var request_headers: [6]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
@@ -4323,6 +4341,13 @@ pub const ApiHttpClient = struct {
             request_headers[header_count] = .{
                 .name = route_metadata_api.catalog_route_deadline_ms_header,
                 .value = try std.fmt.bufPrint(&route_deadline_buf, "{d}", .{@max(@as(u32, 1), route_budget_ms)}),
+            };
+            header_count += 1;
+        }
+        if (request_id) |id| {
+            request_headers[header_count] = .{
+                .name = internal_batch_forwarding.request_id_header,
+                .value = try std.fmt.bufPrint(&id_buf, "{x:0>32}", .{id}),
             };
             header_count += 1;
         }
@@ -4387,6 +4412,10 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
+            if (request_id != null and outcome == null) {
+                if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
+            }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
             // an unexpected HTTP status remains an ambiguous forwarded write.
@@ -4444,6 +4473,8 @@ pub const ApiHttpClient = struct {
             std.log.warn("internal group batch returned unexpected status={} uri={s} body={s}", .{ resp.status, uri, preview });
             return error.UnexpectedHttpStatus;
         }
+        if (request_id != null and resp.header(internal_batch_forwarding.outcome_header) != null)
+            return error.RaftBatchWriteOutcomeUnknown;
         const response = BatchResponse{
             .owner_allocator = resp.owner_allocator orelse self.alloc,
             .status = resp.status,
@@ -5185,7 +5216,12 @@ pub const ApiHttpClient = struct {
     }
 
     pub fn fetchGroupOnlineMergeIo(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, request: @import("online_merge_io.zig").contract.Request, timeout_ms: u32, cancellation: ?*const http_common.RequestCancellation) !QueryResponse {
-        const contract = @import("online_merge_io.zig").contract;
+        return self.fetchGroupOnlineMergeIoWithWork(base_uri, group_id, table_name, request, timeout_ms, cancellation, null);
+    }
+
+    pub fn fetchGroupOnlineMergeIoWithWork(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, request: @import("online_merge_io.zig").contract.Request, timeout_ms: u32, cancellation: ?*const http_common.RequestCancellation, work: ?@import("online_merge_io.zig").work_routing.Assignment) !QueryResponse {
+        const wire = @import("online_merge_io.zig");
+        const contract = wire.contract;
         const budget_ms = try contract.serverBudgetMs(timeout_ms);
         var budget_buffer: [16]u8 = undefined;
         const budget = try std.fmt.bufPrint(&budget_buffer, "{d}", .{budget_ms});
@@ -5200,11 +5236,17 @@ pub const ApiHttpClient = struct {
         const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
-        var resp = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = &.{.{ .name = contract.remaining_ms_header, .value = budget }}, .timeout_ms = timeout_ms, .cancellation = cancellation, .max_response_bytes = @import("online_merge_io.zig").contract.max_response_bytes });
+        var headers: [2]http_common.RequestHeader = undefined;
+        headers[0] = .{ .name = contract.remaining_ms_header, .value = budget };
+        const encoded = if (work) |value| try std.json.Stringify.valueAlloc(self.alloc, value, .{}) else null;
+        defer if (encoded) |value| self.alloc.free(value);
+        if (encoded) |value| headers[1] = .{ .name = wire.work_header, .value = value };
+        var resp = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = headers[0..if (encoded != null) 2 else 1], .timeout_ms = timeout_ms, .cancellation = cancellation, .max_response_bytes = contract.max_response_bytes });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
             400 => return error.InvalidMergePage,
+            401, 403 => return error.Forbidden,
             409 => return if (std.mem.eql(u8, resp.body, "online merge source pin missing")) error.OnlineSourcePinMissing else error.OnlineMergeReceiptMismatch,
             422 => return error.OnlineMergeUnavailable,
             408 => return error.Canceled,
@@ -5213,6 +5255,44 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
+    }
+
+    pub fn submitOnlineMergeWrite(self: *ApiHttpClient, base_uri: []const u8, group: u64, table_name: []const u8, request: @import("../replication/online_merge_write.zig").Request, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const wire = @import("../replication/online_merge_write.zig");
+        const timeout_ms = (try context.remainingTimeoutMs()) orelse wire.budget.max_server_budget_ms;
+        var budget_buffer: [10]u8 = undefined;
+        const budget = try std.fmt.bufPrint(&budget_buffer, "{d}", .{try wire.budget.serverBudgetMs(timeout_ms)});
+        const table = try percentEncodePathComponent(self.alloc, table_name);
+        defer self.alloc.free(table);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{ routes.Routes.internal_groups_prefix, group, routes.Routes.tables_prefix, table, wire.suffix });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(body);
+        if (body.len > wire.max_body_bytes) return error.InvalidOnlineMergeCommand;
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        var response = try self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .body = body,
+            .headers = &.{.{ .name = wire.budget.remaining_ms_header, .value = budget }},
+            .timeout_ms = timeout_ms,
+            .cancellation = &cancellation,
+            .max_response_bytes = 1024,
+        });
+        defer response.deinit(self.alloc);
+        return switch (response.status) {
+            204 => {},
+            400, 413 => error.InvalidOnlineMergeCommand,
+            401, 403 => error.Forbidden,
+            408 => error.Canceled,
+            409 => error.OnlineMergeReceiptMismatch,
+            504 => error.Timeout,
+            503 => error.GroupLeaderUnavailable,
+            else => error.UnexpectedHttpStatus,
+        };
     }
 
     pub fn fetchGroupTxnStatus(
@@ -5350,6 +5430,149 @@ pub const ApiHttpClient = struct {
         var parsed = try std.json.parseFromSlice(metadata_transition_state.MergeObservation, self.alloc, response_body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         return parsed.value;
+    }
+
+    pub fn fetchShardWorkOwner(self: *ApiHttpClient, base_uri: []const u8, group: u64, request: @import("../replication/shard_work_routing.zig").Request, context: @import("antfly_local_sources").api_operation.RequestContext) !@import("../replication/shard_work_routing.zig").Token {
+        const wire = @import("../replication/shard_work_routing.zig");
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group, wire.suffix });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(body);
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        const timeout = @min((try context.remainingTimeoutMs()) orelse 1500, 1500);
+        var response = try self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .body = body,
+            .timeout_ms = timeout,
+            .cancellation = &cancellation,
+            .max_response_bytes = wire.max_response_bytes,
+        });
+        defer response.deinit(self.alloc);
+        switch (response.status) {
+            200 => {},
+            401, 403 => return error.Forbidden,
+            404, 405, 503 => return error.GroupLeaderUnavailable,
+            408, 504 => return error.Timeout,
+            else => return error.UnexpectedHttpStatus,
+        }
+        const parsed = try std.json.parseFromSlice(wire.Token.Encoded, self.alloc, response.body, .{});
+        defer parsed.deinit();
+        const token = wire.Token.decode(parsed.value);
+        if (token.group != group or token.node != request.node or token.generation == 0 or token.configuration == 0)
+            return error.OnlineSourceScopeChanged;
+        return token;
+    }
+
+    pub fn fetchSplitCutoverReadiness(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group: u64,
+        request: @import("../metadata/quepaxa_split_cutover.zig").Readiness,
+    ) !bool {
+        const wire = @import("../metadata/quepaxa_split_cutover.zig");
+        const body = try jsonStringifyAlloc(self.alloc, request);
+        defer self.alloc.free(body);
+        const reply = try fetchInternalGroupPostWithTimeout(self, base_uri, group, wire.readiness_suffix, body, 1500);
+        defer self.alloc.free(reply);
+        const parsed = try std.json.parseFromSlice(bool, self.alloc, reply, .{});
+        defer parsed.deinit();
+        return parsed.value;
+    }
+
+    pub fn fetchSplitCutoverReceipt(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        request: @import("../metadata/quepaxa_split_cutover.zig").Request,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !@import("../metadata/quepaxa_split_cutover.zig").Observation {
+        const wire = @import("../metadata/quepaxa_split_cutover.zig");
+        try request.validate();
+        const active = try context.platformDeadline();
+        try active.ensureActive();
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, request.group(), wire.suffix });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        const control: backup_contract.BackupOperationControl = .{
+            .deadline_ns = @min(active.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s),
+            .cancellation = active.cancellation,
+        };
+        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(body);
+        var cancellation = http_common.RequestCancellation{ .borrowed_context = active.cancellation.ptr, .borrowed_is_cancelled = active.cancellation.is_cancelled_fn };
+        var response = try self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .body = body,
+            .timeout_ms = try control.remainingTimeoutMs(),
+            .cancellation = &cancellation,
+            .max_response_bytes = 4096,
+        });
+        defer response.deinit(self.alloc);
+        switch (response.status) {
+            200 => {},
+            400, 413 => return error.InvalidQuePaxaSplitCutover,
+            401, 403 => return error.Forbidden,
+            404, 405, 503 => return error.GroupLeaderUnavailable,
+            408, 504 => return error.TimedOut,
+            409 => {
+                inline for (.{ error.PrefixChanged, error.TopologyChanged, error.SplitSourceProjectionNotReady, error.SplitBootstrapIncomplete }) |err| {
+                    if (std.mem.eql(u8, response.body, @errorName(err))) return err;
+                }
+                return error.TopologyChanged;
+            },
+            else => return error.UnexpectedHttpStatus,
+        }
+        const parsed = try std.json.parseFromSlice(wire.Observation, self.alloc, response.body, .{});
+        defer parsed.deinit();
+        try parsed.value.cut.validate();
+        if (request.expected_cut) |expected| {
+            if (!std.meta.eql(expected, parsed.value.cut)) return error.PrefixChanged;
+        }
+        return parsed.value;
+    }
+
+    pub fn importSplitBatch(self: *ApiHttpClient, base_uri: []const u8, group: u64, body: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const wire = @import("../replication/split_import.zig");
+        if (body.len > wire.max_request_bytes) return error.InvalidBatchRequest;
+        const active = try context.platformDeadline();
+        try active.ensureActive();
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group, wire.suffix });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        const control: backup_contract.BackupOperationControl = .{
+            .deadline_ns = active.deadline_ns orelse (platform_time.monotonicNs() +| 5 * std.time.ns_per_s),
+            .cancellation = active.cancellation,
+        };
+        var cancellation = http_common.RequestCancellation{ .borrowed_context = active.cancellation.ptr, .borrowed_is_cancelled = active.cancellation.is_cancelled_fn };
+        var response = try self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .body = body,
+            .timeout_ms = try control.remainingTimeoutMs(),
+            .cancellation = &cancellation,
+        });
+        defer response.deinit(self.alloc);
+        return switch (response.status) {
+            200 => {},
+            400, 413 => error.InvalidBatchRequest,
+            404, 405, 503 => error.GroupLeaderUnavailable,
+            408, 504 => error.Timeout,
+            409 => blk: {
+                inline for (.{ error.StaleSplitBootstrap, error.SplitReplicationSequenceGap, error.SplitBootstrapIncomplete, error.ConflictingSplitTransition, error.IdentityNamespaceMismatch }) |err| {
+                    if (std.mem.eql(u8, response.body, @errorName(err))) break :blk err;
+                }
+                break :blk error.TopologyChanged;
+            },
+            else => error.UnexpectedHttpStatus,
+        };
     }
 
     pub fn fetchGroupShardExecute(

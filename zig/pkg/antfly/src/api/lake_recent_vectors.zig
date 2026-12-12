@@ -1234,19 +1234,19 @@ test "external lake bounded WAL renewable claims fence stale workers and cleanup
     defer store.deinit();
     var client = store.opened.client;
     const key = "recent-search/7/renewal.json";
-    const job: Job = .{ .table_id = 7, .object_generation = 0, .wal_lsn = 8, .archive_generation = 1, .desired = @splat(1), .cut = @splat(2), .lease_until_ms = nowMs() + lease_ms, .expires_ms = nowMs() + 60_000, .owner_token = @splat(1) };
+    const job: Job = .{ .table_id = 7, .object_generation = 0, .wal_lsn = 8, .archive_generation = 1, .desired = @splat(1), .cut = @splat(2), .lease_until_ms = nowMs() + lease_ms / 2, .expires_ms = nowMs() + 60_000, .owner_token = @splat(1) };
     var claimed = try client.putObject(store.opened.bucket, key, try std.json.Stringify.valueAlloc(work, job, .{}), .{});
     defer claimed.deinit(client.allocator);
     var renewal: Renewal = .{ .store = &store, .key = key, .io = std.testing.io, .record = job, .parent = .{ .io = std.testing.io } };
     try renewal.init(claimed.writeRevision().?);
     defer renewal.deinit();
-    renewal.record.lease_until_ms = nowMs() + lease_ms / 2;
-    renewal.expires.store(renewal.record.lease_until_ms, .release);
+    // The stored claim is half expired, so the renewal is due. Renewal only
+    // runs then, which always moves the lease and therefore the revision.
     try renewal.pulse();
     var observed = try client.getObject(store.opened.bucket, key, .{});
     defer observed.deinit(client.allocator);
     const renewed = try std.json.parseFromSliceLeaky(Job, work, observed.body, .{});
-    try std.testing.expect(renewed.lease_until_ms >= job.lease_until_ms);
+    try std.testing.expect(renewed.lease_until_ms > job.lease_until_ms);
     try std.testing.expectError(error.PreconditionFailed, client.compareAndPut(store.opened.bucket, key, "stale", claimed.writeRevision(), .{}));
     var replacement = job;
     replacement.owner_token = @splat(2);

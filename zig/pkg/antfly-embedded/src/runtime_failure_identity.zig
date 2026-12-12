@@ -1155,6 +1155,12 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_managed_apply_identity, .err = error.InvalidManagedApplyIdentity },
     .{ .status = .lsm_directory_key_missing, .err = error.LsmDirectoryKeyMissing },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
+    .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
+    .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
+    .{ .status = .split_bootstrap_incomplete, .err = error.SplitBootstrapIncomplete },
+    .{ .status = .stale_split_bootstrap, .err = error.StaleSplitBootstrap },
+    .{ .status = .split_replication_sequence_gap, .err = error.SplitReplicationSequenceGap },
+    .{ .status = .conflicting_split_transition, .err = error.ConflictingSplitTransition },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

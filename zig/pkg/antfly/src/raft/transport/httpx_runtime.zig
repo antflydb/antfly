@@ -48,9 +48,7 @@ pub const Runtime = struct {
         host: []const u8,
         port: u16,
     ) !Runtime {
-        const server = try alloc.create(httpx.Server);
-        errdefer alloc.destroy(server);
-        server.* = httpx.Server.initWithConfig(alloc, io, .{
+        return startConfigured(alloc, io, target, .{
             .host = host,
             .port = port,
             .header_read_timeout_ms = 0,
@@ -59,7 +57,36 @@ pub const Runtime = struct {
             .max_connections = 32,
             .borrow_http_runtime_io = true,
             .h1_disconnect_cancellation = .disabled,
-        });
+        }, false);
+    }
+
+    pub fn startQuePaxa(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        target: common.RequestExecutor,
+        host: []const u8,
+        port: u16,
+        max_frame_bytes: usize,
+    ) !Runtime {
+        return startConfigured(alloc, io, target, .{
+            .host = host,
+            .port = port,
+            .max_connections = 32,
+            .max_body_size = max_frame_bytes,
+            .h1_disconnect_cancellation = .disabled,
+        }, true);
+    }
+
+    fn startConfigured(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        target: common.RequestExecutor,
+        config: httpx.ServerConfig,
+        quepaxa_only: bool,
+    ) !Runtime {
+        const server = try alloc.create(httpx.Server);
+        errdefer alloc.destroy(server);
+        server.* = httpx.Server.initWithConfig(alloc, io, config);
         errdefer server.deinit();
 
         const handler = try alloc.create(Handler);
@@ -72,11 +99,14 @@ pub const Runtime = struct {
             .listener = undefined,
             .base_uri = undefined,
         };
-        try server.get(routes.Routes.health, httpx.Handler.bind(handler, Handler.proxy));
-        try server.get(routes.Routes.capabilities, httpx.Handler.bind(handler, Handler.proxy));
-        try server.post(routes.Routes.raft_batch, httpx.Handler.bind(handler, Handler.proxy));
-        try server.post(routes.Routes.snapshot_upload ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));
-        try server.get(routes.Routes.snapshot_fetch ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));
+        try server.post(routes.Routes.quepaxa_peer, httpx.Handler.bind(handler, Handler.proxy));
+        if (!quepaxa_only) {
+            try server.get(routes.Routes.health, httpx.Handler.bind(handler, Handler.proxy));
+            try server.get(routes.Routes.capabilities, httpx.Handler.bind(handler, Handler.proxy));
+            try server.post(routes.Routes.raft_batch, httpx.Handler.bind(handler, Handler.proxy));
+            try server.post(routes.Routes.snapshot_upload ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));
+            try server.get(routes.Routes.snapshot_fetch ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));
+        }
 
         const listener = try alloc.create(httpx.ListenerTask);
         errdefer alloc.destroy(listener);
@@ -94,14 +124,24 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         self.listener.requestStop();
-        self.listener.join() catch |err|
+        self.joinAndDeinit() catch |err|
             std.debug.panic("Raft HTTP listener failed: {s}", .{@errorName(err)});
+    }
+
+    pub fn deinitWithTimeout(self: *Runtime, timeout_ms: u64) !void {
+        self.listener.shutdown(timeout_ms);
+        return self.joinAndDeinit();
+    }
+
+    fn joinAndDeinit(self: *Runtime) !void {
+        const result = self.listener.join();
         self.alloc.destroy(self.listener);
         self.server.deinit();
         self.alloc.destroy(self.server);
         self.alloc.destroy(self.handler);
         self.alloc.free(self.base_uri);
         self.* = undefined;
+        return result;
     }
 
     /// Publish listener shutdown without joining or destroying its owner.

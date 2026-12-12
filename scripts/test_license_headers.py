@@ -89,7 +89,7 @@ class LicenseHeaderTests(unittest.TestCase):
             self.assertEqual(policy.group_for(name, "all"), "apache")
         self.assertEqual(
             policy.group_for(
-                "zig/pkg/antfly/src/storage/hot_standby/primary.zig", "all"
+                "zig/pkg/antfly/src/replication/hot_standby/primary.zig", "all"
             ),
             "apache",
         )
