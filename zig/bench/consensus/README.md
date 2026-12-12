@@ -213,6 +213,9 @@ upgrades that voter, and then admits the same reservation.
 Run the hidden restore voter scenario with the production metadata and data
 binaries to check that the target stays out of public routing and that two
 restarted data voters recover the receipt after the proposer is stopped.
+Pass `--restore-voter-count 5` to commit with three of five data voters and
+recover the same receipt on a cold majority that shares one voter with the
+original majority.
 
 ```sh
 python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \

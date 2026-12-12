@@ -1239,6 +1239,7 @@ class ThreeByThreeBackupCluster:
         data_binary: str | None = None,
         cli_binary: str | None = None,
         auth_enabled: bool | None = None,
+        data_voters: int = 3,
     ):
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
@@ -1246,6 +1247,7 @@ class ThreeByThreeBackupCluster:
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
         self.backend = backend
+        self.data_node_ids = range(4, 4 + data_voters)
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1281,8 +1283,10 @@ class ThreeByThreeBackupCluster:
                 )
                 for port in self.metadata_admin_ports
             ]
-            self.data_ports = list(self.port_reservations.reserve_many(3))
-            self.data_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.data_ports = list(self.port_reservations.reserve_many(data_voters))
+            self.data_raft_ports = list(
+                self.port_reservations.reserve_many(data_voters)
+            )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
                 antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
@@ -1299,7 +1303,7 @@ class ThreeByThreeBackupCluster:
                 setup.enter_context(path.open("w")) for path in self.metadata_log_paths
             ]
             self.data_log_paths = [
-                self.root / f"data-{node_id}.log" for node_id in range(4, 7)
+                self.root / f"data-{node_id}.log" for node_id in self.data_node_ids
             ]
             self.data_log_files = [
                 setup.enter_context(path.open("w")) for path in self.data_log_paths
@@ -1413,6 +1417,11 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": "quepaxa",
+                        **(
+                            {"five_voter_shards": True}
+                            if len(self.data_node_ids) == 5
+                            else {}
+                        ),
                     }
                 )
             )
@@ -1470,7 +1479,7 @@ class ThreeByThreeBackupCluster:
 
         # Start after placement so participant RPCs leave this process even
         # when the same three voters host every shard.
-        node_id = 7
+        node_id = self.data_node_ids.stop
         ports = self.port_reservations.reserve_many(2)
         url = antfly_public_api_url(f"http://{self.host}:{ports[0]}")
         path = self.root / f"data-{node_id}.log"
@@ -1621,7 +1630,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in range(4, 7):
+        for node_id in self.data_node_ids:
             proof = subprocess.run(
                 [
                     self.cli_binary,
@@ -1761,7 +1770,7 @@ class ThreeByThreeBackupCluster:
 
     def all_data_nodes_registered(self) -> bool:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return False
@@ -1795,7 +1804,7 @@ class ThreeByThreeBackupCluster:
         self, table_name: str, *, shard_count: int = 3
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
@@ -1861,8 +1870,8 @@ class ThreeByThreeBackupCluster:
             elif set(statuses) != group_ids or any(
                 status.get("leader_known") is not True
                 or status.get("voter_count_known") is not True
-                or int(status.get("voter_count", 0)) != 3
-                or int(status.get("healthy_voter_reports", 0)) < 3
+                or int(status.get("voter_count", 0)) != len(expected_node_ids)
+                or int(status.get("healthy_voter_reports", 0)) < len(expected_node_ids)
                 for status in statuses.values()
             ):
                 return None
@@ -3379,11 +3388,25 @@ def test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_sele
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=5)],
+    indirect=True,
+)
+def test_five_voter_cluster_backup_restore_overwrites_public_table(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster, overwrite=True
+    )
+
+
 def _three_by_three_cluster_backup_restore(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
+    overwrite: bool = False,
 ) -> None:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
@@ -3393,12 +3416,22 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    _create_cluster_table_when_admitted(
-        cluster,
-        session,
-        table_name,
-        {"num_shards": 3, "description": "3x3 backup and restore docs"},
-    )
+    definition = {"num_shards": 3, "description": "backup and restore docs"}
+    if len(cluster.data_node_ids) == 5:
+        tablespace = f"five_{time.time_ns()}"
+        space = session.post(
+            f"{data_api_url}/tablespaces/{tablespace}",
+            json={"placement_policy_json": json.dumps({"desired_replica_count": 5})},
+            timeout=30,
+        )
+        assert space.status_code == 201, (space.status_code, space.text)
+        definition["tablespace_name"] = tablespace
+        created = session.post(
+            f"{data_api_url}/tables/{table_name}", json=definition, timeout=30
+        )
+        cluster.table_ids[table_name] = int(_check_response(created)["table_id"])
+    else:
+        _create_cluster_table_when_admitted(cluster, session, table_name, definition)
 
     original_topology = wait_until(
         lambda: cluster.fully_replicated_topology(table_name),
@@ -3406,7 +3439,7 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     )
     assert original_topology is not None, (
-        f"table did not reach 3x3 replication before backup\n{cluster.debug_logs()}"
+        f"table did not reach full replication before backup\n{cluster.debug_logs()}"
     )
     original_table_id, original_group_ids = original_topology
 
@@ -3530,7 +3563,7 @@ def _three_by_three_cluster_backup_restore(
         )
         routed_source_groups.add(int(matching_shards[0]["group_id"]))
     assert len(routed_source_groups) == len(source_docs), (
-        "3x3 acceptance documents must exercise a non-empty payload in every shard"
+        "backup acceptance documents must exercise a non-empty payload in every shard"
     )
     assert all(
         (Path(backup_dir) / shard["snapshot_path"]).is_file()
@@ -3541,9 +3574,27 @@ def _three_by_three_cluster_backup_restore(
         int(shard["group_id"]) for shard in table_manifest["shards"]
     } == original_group_ids
 
-    _delete_cluster_table_and_observe(
-        cluster, session, table_name, original_table_id, original_group_ids
-    )
+    if overwrite:
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table_name,
+            {key: {"title": "Changed after backup"} for key in source_docs},
+        )
+        assert wait_until(
+            lambda: all(
+                (doc := _lookup_doc_from_url(session, data_api_url, table_name, key))
+                is not None
+                and doc.get("title") == "Changed after backup"
+                for key in source_docs
+            ),
+            timeout_s=30.0,
+            interval_s=0.5,
+        ), cluster.debug_logs()
+    else:
+        _delete_cluster_table_and_observe(
+            cluster, session, table_name, original_table_id, original_group_ids
+        )
 
     if sibling_topology is not None:
         sibling_id, sibling_groups = sibling_topology
@@ -3741,7 +3792,7 @@ def _three_by_three_cluster_backup_restore(
         "backup_id": backup_id,
         "location": _file_location(backup_dir),
         "connection": BACKUP_CONNECTION,
-        "restore_mode": "fail_if_exists",
+        "restore_mode": "overwrite" if overwrite else "fail_if_exists",
     }
     if damage_sibling:
         damaged = run_restore(restore_payload, "damaged")
@@ -3765,11 +3816,11 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     )
     assert restored_topology is not None, (
-        f"restored table did not converge to 3x3 replication\n{cluster.debug_logs()}"
+        f"restored table did not reach full replication\n{cluster.debug_logs()}"
     )
     restored_table_id, restored_group_ids = restored_topology
-    # Drop removes the catalog binding. Restore allocates a new immutable
-    # destination so stale cleanup for the source cannot affect restored rows.
+    # The new physical owner fences cleanup from the previous table and
+    # remains distinct even when restore replaces an existing binding.
     assert restored_table_id != original_table_id
     assert len(restored_group_ids) == 3
     assert restored_group_ids.isdisjoint(original_group_ids), (

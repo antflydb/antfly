@@ -435,8 +435,12 @@ QuePaxa metadata profile that runs initial QuePaxa placement. Enable it after
 upgrading the data servers. Create a table in a tablespace with
 `desired_replica_count` set to five. The catalog places the full roster
 before opening the shard and data-store reports use the mounted roster.
-Split, merge, replica replacement and restore qualification for five-voter
-shards remain open. The hosted scenario uses the stripped metadata and data
+The public overwrite-restore test verifies that the replacement table keeps
+five voters for each shard and serves the backed-up rows on every voter.
+New hidden five-voter restore placement requires all configured metadata
+peers to advertise decoder support. Split, merge and replica replacement
+qualification for five-voter shards remain open.
+The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 
 The native WAL device model discards all unsynced state immediately after a vote reply and again after an injected sync error on the next vote. It checks the durable preferred binding, the acknowledged recorder state, refusal to serve after the error and recovery of the next vote on retry. It exercises synchronous commits and an asynchronous WAL that requires an explicit barrier. The replica starts in a newly created nested directory. Recovery checks that the entire path to its WAL survives the crash.

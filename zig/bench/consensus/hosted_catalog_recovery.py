@@ -5192,7 +5192,7 @@ def exercise_raft_definitions(binary, root):
         )
 
 
-def exercise_restore_voter_mount(binary, data_binary, root):
+def exercise_restore_voter_mount(binary, data_binary, root, voter_count=3):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
@@ -5200,7 +5200,14 @@ def exercise_restore_voter_mount(binary, data_binary, root):
             ANTFLY_SETTING_AUTHORITY_ISSUER="restore-voter-qualification",
         )
         for voter in (1, 2, 3):
-            start_catalog_voter(cluster, voter, "quepaxa", "provision", "quepaxa")
+            start_catalog_voter(
+                cluster,
+                voter,
+                "quepaxa",
+                "provision",
+                "quepaxa",
+                five_voter_shards=voter_count == 5,
+            )
         await_ready(cluster, (1, 2, 3))
         metadata_node = 2
         status, body = request(cluster, metadata_node, "GET", "/metadata/v1/head")
@@ -5224,7 +5231,7 @@ def exercise_restore_voter_mount(binary, data_binary, root):
                             "table_id": 701,
                             "name": table,
                             "schema_json": "{}",
-                            "desired_replica_count": 3,
+                            "desired_replica_count": voter_count,
                         },
                         "ranges": [
                             {
@@ -5258,7 +5265,8 @@ def exercise_restore_voter_mount(binary, data_binary, root):
             cluster, metadata_node, {"restore_coordinator_apply": json.dumps(reserve)}
         )
         assert admitted["state"] == "importing", admitted
-        voters = (100, 101, 102)
+        voters = tuple(range(100, 100 + voter_count))
+        quorum = voter_count // 2 + 1
         data = {}
         logs = {}
         homes = {}
@@ -5345,6 +5353,9 @@ def exercise_restore_voter_mount(binary, data_binary, root):
                     }
                 },
             )
+            members = wire["genesis"]["members"]
+            assert len(members) == voter_count, members
+            assert {member["node_id"] for member in members} == set(voters), members
             scope = wire["restore_owner"]["scope"]
             route = f"/internal/v1/groups/{shard}/tables/{table}/restore-owner"
 
@@ -5370,15 +5381,21 @@ def exercise_restore_voter_mount(binary, data_binary, root):
                 assert result["phase"] == "importing", result
                 return result
 
+            if voter_count == 5:
+                for node in voters[quorum:]:
+                    proc = data.pop(node)
+                    proc.kill()
+                    proc.wait(timeout=15)
             receipt = retry(lambda: control(voters[0], "begin"))
             for proc in data.values():
                 proc.kill()
                 proc.wait(timeout=15)
             data.clear()
-            for node in voters[1:]:
+            cold = voters[-quorum:]
+            for node in cold:
                 start(node)
 
-            def recovered():
+            def recovered(voter):
                 status, payload = request(
                     cluster,
                     metadata_node,
@@ -5393,9 +5410,10 @@ def exercise_restore_voter_mount(binary, data_binary, root):
                 )
                 for store in snapshot["stores"]:
                     endpoints[store["node_id"]] = store["api_url"]
-                return control(voters[1], "status")
+                return control(voter, "status")
 
-            assert retry(recovered)["receipt"] == receipt["receipt"]
+            for voter in cold:
+                assert retry(lambda: recovered(voter))["receipt"] == receipt["receipt"]
         finally:
             for proc in data.values():
                 if proc.poll() is None:
@@ -5687,7 +5705,16 @@ if __name__ == "__main__":
         default=1,
         help="Spread point reads across this many non-writing voters",
     )
+    parser.add_argument(
+        "--restore-voter-count",
+        type=int,
+        choices=(3, 5),
+        default=3,
+        help="Select the data-shard voter count for --restore-voter-mount",
+    )
     args = parser.parse_args()
+    if args.restore_voter_count != 3 and not args.restore_voter_mount:
+        parser.error("--restore-voter-count requires --restore-voter-mount")
     if args.restore_previous_metadata_binary and (
         not args.restore_coordinator or args.metadata_backend != "quepaxa"
     ):
@@ -5822,7 +5849,10 @@ if __name__ == "__main__":
             raise SystemExit(0)
         if args.restore_voter_mount:
             exercise_restore_voter_mount(
-                args.binary.resolve(), args.data_binary.resolve(), Path(root)
+                args.binary.resolve(),
+                args.data_binary.resolve(),
+                Path(root),
+                args.restore_voter_count,
             )
             print(
                 "A cold QuePaxa data majority recovered the hidden restore scope and its durable admission receipt."

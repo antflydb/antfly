@@ -158,7 +158,7 @@ pub const Genesis = struct {
         try validateReservation(self.table_id, self.fk_reservation);
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or self.members.len != 3) return error.InvalidInitialPlacement;
+            if (self.fk_reservation != null or !supportsRestoreVoterCount(self.members.len)) return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
             try proof.validate(self.group_id);
@@ -234,7 +234,7 @@ pub const Command = struct {
         if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+            if (self.fk_reservation != null or mode != .quepaxa_genesis or !supportsRestoreVoterCount(self.placements.len))
                 return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
@@ -307,8 +307,12 @@ pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager
     };
 }
 
+fn supportsRestoreVoterCount(count: usize) bool {
+    return count == 3 or count == 5;
+}
+
 pub fn eligibleRestore(table: manager.TableRecord) bool {
-    return table.sql_persistence == null and table.desired_replica_count == 3;
+    return table.sql_persistence == null and supportsRestoreVoterCount(table.desired_replica_count);
 }
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {

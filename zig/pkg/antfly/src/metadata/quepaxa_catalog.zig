@@ -686,10 +686,13 @@ pub fn Group(comptime Peer: type) type {
                     if (prefix == null) return error.WrongCatalogCut;
                     const key = if (decoded.value.canceling_restore) restore_cancel_placement_key else restore_placement_key;
                     const version = if (decoded.value.canceling_restore) restore_cancel_placement_decoder_version else restore_placement_decoder_version;
-                    if (try self.decoderCapabilityReady(key, version))
-                        try self.peer.requireDecoderQuorum(version)
-                    else
+                    if (decoded.value.placements.len == 5) {
+                        try self.peer.requireDecoderVersion(topology_protocol.quepaxa_five_voter_restore_version);
+                    } else if (try self.decoderCapabilityReady(key, version)) {
+                        try self.peer.requireDecoderQuorum(version);
+                    } else {
                         try self.peer.requireDecoderVersion(version);
+                    }
                 }
             }
             if (command == .publish_quepaxa_split) {
