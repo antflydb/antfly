@@ -123,7 +123,12 @@ slices and skip staging the old projections. The stripped macOS arm64 CLI
 `f1c9efd80abd` recovered archives with legacy declarations after coordinator
 and owner crashes on Raft and QuePaxa, including an encrypted QuePaxa
 primary. Backups without a usable checkpoint manifest still use legacy
-staging on the recovery volume.
+artifact staging on the recovery volume. When a logical backup without a
+native generation manifest targets a protected primary, the owner imports
+the verified snapshot into an encrypted decoder. It reopens that decoder
+after a restart using its restore-scoped key. The owner test checks that a
+known plaintext value from the archive is absent from the decoder files
+and that a modified key envelope blocks the reopen.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a
