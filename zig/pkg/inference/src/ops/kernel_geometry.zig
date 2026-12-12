@@ -1253,6 +1253,12 @@ pub const UnmaskedAttentionTile = struct {
     hidden: usize,
     elements: usize,
 
+    /// Device score plane used by CUDA's unmasked tiled F32 attention.
+    /// Admission and dispatch must select the same row tile and byte ceiling.
+    pub fn cudaF32(batch: usize, sequence: usize, heads: usize, dim: usize) !UnmaskedAttentionTile {
+        return init(batch, sequence, heads, dim, if (dim == 72) 256 else 512, 64 * 1024 * 1024);
+    }
+
     pub fn init(batch: usize, sequence: usize, heads: usize, dim: usize, preferred_rows: usize, score_limit: usize) !UnmaskedAttentionTile {
         if (batch == 0 or sequence == 0 or heads == 0 or dim == 0 or preferred_rows == 0) return error.InvalidShape;
         const hidden = try std.math.mul(usize, heads, dim);

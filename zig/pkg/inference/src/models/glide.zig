@@ -63,6 +63,8 @@ pub const trace = struct {
 
 pub const decision_config_file = "decision_config.json";
 pub const readout_file = "readout.safetensors";
+pub const metadata_budget_bytes = 2 * 1024 * 1024;
+pub const metadata_budget_tensors = 8192;
 pub const max_options: usize = 255;
 pub const supported_prompt_format = "quick-empty-think-medium-v1";
 
@@ -72,6 +74,7 @@ pub const Pooling = enum { last, cls };
 pub const DecisionConfig = struct {
     backbone: Backbone,
     pooling: Pooling,
+    midloop: bool = false,
     /// Maximum tokens per question prompt (special tokens included).
     max_len: usize,
     /// Encoder truncation keeps this many head tokens plus the tail.
@@ -121,6 +124,37 @@ fn jsonFloat(value: std.json.Value) ?f64 {
     };
 }
 
+// The 27B checkpoint repeats two consecutive parameter-free Euler blocks.
+// Validate the full schedule before selecting its fixed native implementation.
+pub const midloop_blocks = [2][2]usize{ .{ 24, 35 }, .{ 36, 47 } };
+
+fn supportedMidloop(value: std.json.Value) bool {
+    if (value != .object) return false;
+    const obj = value.object;
+    for (obj.keys()) |key| {
+        const fields = [_][]const u8{ "strategy", "conv", "n_gate", "n_lora", "passes", "gamma", "a", "b", "blocks" };
+        for (fields) |known| {
+            if (std.mem.eql(u8, key, known)) break;
+        } else return false;
+    }
+    inline for (.{ "strategy", "conv" }, .{ "euler", "A" }) |key, expected| {
+        const field = obj.get(key) orelse return false;
+        if (field != .string or !std.mem.eql(u8, field.string, expected)) return false;
+    }
+    inline for (.{ "n_gate", "n_lora", "passes" }, .{ 0, 0, 2 }) |key, expected|
+        if (jsonUsize(obj.get(key) orelse return false) != expected) return false;
+    if (obj.get("gamma")) |field| if (jsonFloat(field) != 1.0) return false;
+    if (obj.get("a")) |field| if (jsonUsize(field) != midloop_blocks[0][0]) return false;
+    if (obj.get("b")) |field| if (jsonUsize(field) != midloop_blocks[1][1]) return false;
+    const blocks = obj.get("blocks") orelse return false;
+    if (blocks != .array or blocks.array.items.len != midloop_blocks.len) return false;
+    for (blocks.array.items, midloop_blocks) |block, bounds| {
+        if (block != .array or block.array.items.len != 2) return false;
+        for (block.array.items, bounds) |field, expected| if (jsonUsize(field) != expected) return false;
+    }
+    return true;
+}
+
 pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !DecisionConfig {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return error.InvalidGlideDecisionConfig;
     defer parsed.deinit();
@@ -141,15 +175,21 @@ pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8)
     } else .last;
     if (pooling == .cls and backbone != .encoder) return error.UnsupportedGlidePooling;
     if (obj.get("prompt_format")) |v| switch (v) {
-        .string => |s| if (!std.mem.eql(u8, s, supported_prompt_format)) return error.UnsupportedGlidePromptFormat,
+        .string => |s| {
+            // The 27B publisher renamed the format while retaining the decoder chat template.
+            if (!std.mem.eql(u8, s, supported_prompt_format) and
+                !(backbone == .decoder and std.mem.eql(u8, s, "glide-v1"))) return error.UnsupportedGlidePromptFormat;
+        },
         else => return error.InvalidGlideDecisionConfig,
     };
     if (obj.get("prompt_layout")) |v| switch (v) {
         .string => |s| if (!std.mem.eql(u8, s, "std")) return error.UnsupportedGlidePromptFormat,
         else => return error.InvalidGlideDecisionConfig,
     };
-    // Looped variants carry extra parameter files and backbone surgery.
-    if (obj.get("loop") != null or obj.get("midloop") != null) return error.UnsupportedGlideLoopedCheckpoint;
+    if (obj.get("loop") != null) return error.UnsupportedGlideLoopedCheckpoint;
+    const midloop = obj.get("midloop") != null;
+    if (obj.get("midloop")) |value|
+        if (backbone != .decoder or !supportedMidloop(value)) return error.UnsupportedGlideLoopedCheckpoint;
     if (obj.get("attention_mode")) |v| switch (v) {
         .string => |s| {
             const ok = switch (backbone) {
@@ -195,6 +235,7 @@ pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8)
     return .{
         .backbone = backbone,
         .pooling = pooling,
+        .midloop = midloop,
         .max_len = max_len,
         .trunc_head = trunc_head,
         .temperature = temperature,
@@ -363,6 +404,30 @@ test "GLiDE decision config parses encoder and decoder checkpoints" {
 
     try std.testing.expectError(error.UnsupportedGlideDecisionConfig, parseDecisionConfig(allocator, "{\"format_version\": 2}"));
     try std.testing.expectError(error.InvalidGlideDecisionConfig, parseDecisionConfig(allocator, "{\"format_version\": 1, \"codes\": [\"A\"]}"));
+}
+
+test "GLiDE 27B validates parameter-free Euler sidecar before scheduling extra passes" {
+    const Spec = struct {
+        strategy: []const u8 = "euler",
+        conv: []const u8 = "A",
+        n_gate: usize = 0,
+        n_lora: usize = 0,
+        passes: usize = 2,
+        gamma: f64 = 1.0,
+        blocks: [2][2]usize = midloop_blocks,
+    };
+    const specs = [_]Spec{ .{}, .{ .strategy = "other" }, .{ .n_gate = 1 }, .{ .n_lora = 1 }, .{ .passes = 3 }, .{ .gamma = 0.7 }, .{ .blocks = .{ .{ 24, 34 }, .{ 35, 47 } } } };
+    for (specs, 0..) |spec, i| {
+        const json = try std.json.Stringify.valueAlloc(std.testing.allocator, spec, .{});
+        defer std.testing.allocator.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(i == 0, supportedMidloop(parsed.value));
+        if (i == 0) {
+            try parsed.value.object.put(parsed.arena.allocator(), "learned_gate", .{ .bool = true });
+            try std.testing.expect(!supportedMidloop(parsed.value));
+        }
+    }
 }
 
 test "GLiDE option softmax honours option count and temperature" {

@@ -1,0 +1,222 @@
+{
+  "model": "fastino/GLiDE-27B",
+  "revision": "061c7d4312670f98261c007f5fd24851a64124dc",
+  "hardware": "NVIDIA GB10, SM 12.1",
+  "pytorch": "2.14.1+cu130",
+  "reference_scope": "Independent PyTorch forward, backward and AdamW from native frozen backbone features.",
+  "trainer": "train-glide, CUDA, ReleaseFast",
+  "fixture": {
+    "train": {
+      "path": "zig/pkg/inference/testdata/finetune/glide/routing_train.jsonl",
+      "first_rows": 4,
+      "sha256": "a06cc200e23912705bacd123e3db1412966d99a13b7ceef1fff1f4a04b79d1e6"
+    },
+    "eval": {
+      "path": "zig/pkg/inference/testdata/finetune/glide/routing_eval.jsonl",
+      "first_rows": 2,
+      "sha256": "14c50dd3409a7db834e28fdaf14dbea31a6c722bf1aa68b3ed5fde4df7d92d16"
+    }
+  },
+  "job": {
+    "batch_size": 2,
+    "epochs": 1,
+    "learning_rate": 0.0001,
+    "rank": 4,
+    "alpha": 8,
+    "capture_trajectory": true
+  },
+  "nf4_kernel": {
+    "nvcc": "13.0.88",
+    "ptx_sha256": "24c4571b0349281a0ff4fd73580561504a742d77b64e8ab157da4cd43c89a077",
+    "reference": "PyTorch 2.13.0+cu130 CUDA, bitwise codes, FP32 scales and expanded FP16 values",
+    "tested_elements": [
+      1,
+      63,
+      64,
+      65,
+      4194369,
+      89128960
+    ],
+    "max_code_difference": 0,
+    "max_scale_difference": 0,
+    "max_expanded_difference": 0,
+    "timing": {
+      "elements": 89128960,
+      "launches": 20,
+      "mean_encode_ms": 4.177001571655273,
+      "mean_decode_ms": 1.586894416809082,
+      "scope": "CUDA events, resident input and output, excludes host transfers"
+    }
+  },
+  "runs": {
+    "readout": {
+      "updates": 2,
+      "step_nll": [
+        0.9337145595210168,
+        1.270066745065146
+      ],
+      "initial_eval": {
+        "nll": 1.1671447046651733,
+        "correct": 1,
+        "rows": 2
+      },
+      "final_eval": {
+        "nll": 1.080843119765262,
+        "correct": 1,
+        "rows": 2
+      },
+      "replay": {
+        "script": "check_readout_training.py",
+        "steps": 2,
+        "max_absolute_error": {
+          "gradient": 1.9073486328125e-06,
+          "weight": 3.725290298461914e-09,
+          "loss": 5.0510701843364814e-08
+        },
+        "unchanged_option_rows": 252
+      },
+      "target_weights": [
+        "readout.weight"
+      ],
+      "export_sha256": "9b406d492a2fdfbaf9658d0ceaf4f20e75ffedc1788a7f11ba767975c6a95ccf",
+      "trainer_sha256": "d43b3fd886d09e0050361391b9eb450eba10751986c1fe23727c38c5caaf5ef5"
+    },
+    "lora": {
+      "updates": 2,
+      "step_nll": [
+        0.9337159113733586,
+        1.2093387222573515
+      ],
+      "initial_eval": {
+        "nll": 1.1672187279068367,
+        "correct": 1,
+        "rows": 2
+      },
+      "final_eval": {
+        "nll": 1.1558697999946088,
+        "correct": 1,
+        "rows": 2
+      },
+      "replay": {
+        "script": "check_adapter_training.py",
+        "method": "lora",
+        "model": "GLiDE-27B",
+        "steps": 2,
+        "gradient_checks": 12,
+        "max_absolute_error": {
+          "loss": 7.291237709483589e-06,
+          "gradient": 1.691281795501709e-06,
+          "weight": 5.237925506662577e-06
+        },
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "serving_checked": true,
+        "publisher_gradient": null
+      },
+      "target_weights": [
+        "model.language_model.layers.63.mlp.gate_proj.weight",
+        "model.language_model.layers.63.mlp.up_proj.weight",
+        "model.language_model.layers.63.mlp.down_proj.weight"
+      ],
+      "export_sha256": "d88f5b91057df7d65a0dcf27176261238a6495c42922149b4dbbba0a9ea17557",
+      "trainer_sha256": "ef3406b32349095407c937412cf25b7acc5c47de913db0e4a32db6ceb059024d",
+      "quantization": "none",
+      "merged_cuda_serving": {
+        "ordinary": {
+          "prompts": 2,
+          "max_dlogit_reported": 0.00066,
+          "max_dprob_reported": 0.000142,
+          "decision_flips": 0,
+          "packed_dense_weights": false
+        },
+        "packed": {
+          "prompts": 2,
+          "max_dlogit_reported": 0.00066,
+          "max_dprob_reported": 0.000142,
+          "decision_flips": 0,
+          "packed_dense_weights": true
+        }
+      }
+    },
+    "qlora": {
+      "updates": 2,
+      "step_nll": [
+        0.918077312814596,
+        1.1782555615193557
+      ],
+      "initial_eval": {
+        "nll": 1.236284579825921,
+        "correct": 0,
+        "rows": 2
+      },
+      "final_eval": {
+        "nll": 1.2254548856996275,
+        "correct": 0,
+        "rows": 2
+      },
+      "replay": {
+        "script": "check_adapter_training.py",
+        "method": "qlora",
+        "model": "GLiDE-27B",
+        "steps": 2,
+        "gradient_checks": 12,
+        "max_absolute_error": {
+          "loss": 6.55434504337471e-06,
+          "gradient": 1.214444637298584e-06,
+          "weight": 1.7921411199495196e-06
+        },
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "serving_checked": false,
+        "publisher_gradient": null
+      },
+      "target_weights": [
+        "model.language_model.layers.63.mlp.gate_proj.weight",
+        "model.language_model.layers.63.mlp.up_proj.weight",
+        "model.language_model.layers.63.mlp.down_proj.weight"
+      ],
+      "export_sha256": "32c17a7fec451de17e10b5840934201f15ce8d53cb5a78f7266a528ff19a153e",
+      "trainer_sha256": "ef3406b32349095407c937412cf25b7acc5c47de913db0e4a32db6ceb059024d",
+      "quantization": "nf4-block64",
+      "frozen_nf4_projections": 496,
+      "packed_host_bytes": 13697187840,
+      "streamed_import_rerun": {
+        "trainer_sha256": "bdcf26ca745f70252373ec9b0990db58a70e06e8564439f3145401672d919e6c",
+        "export_sha256": "32c17a7fec451de17e10b5840934201f15ce8d53cb5a78f7266a528ff19a153e",
+        "frozen_nf4_projections": 496,
+        "packed_host_bytes": 13697187840,
+        "steps": 2,
+        "step_nll": [
+          0.918077312814596,
+          1.1782555615193557
+        ],
+        "initial_eval": {
+          "nll": 1.236284579825921,
+          "correct": 0,
+          "rows": 2
+        },
+        "final_eval": {
+          "nll": 1.2254548856996275,
+          "correct": 0,
+          "rows": 2
+        },
+        "replay": {
+          "method": "qlora",
+          "model": "GLiDE-27B",
+          "steps": 2,
+          "gradient_checks": 12,
+          "max_absolute_error": {
+            "loss": 6.55434504337471e-06,
+            "gradient": 1.214444637298584e-06,
+            "weight": 1.7921411199495196e-06
+          },
+          "reference_device": "cpu",
+          "replay": "independent_trajectory",
+          "serving_checked": false,
+          "publisher_gradient": null
+        },
+        "model_load_ms": 225269
+      }
+    }
+  }
+}

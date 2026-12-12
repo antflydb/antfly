@@ -49,6 +49,10 @@ const uploadTempU32 = cuda_compute.uploadTempU32;
 /// GLiDE state carried by `CudaCompute.glide`.
 pub const State = struct {
     cuda: bool = false,
+    gb10_gate_up_workspace: bool = false,
+    gb10_long_temp_cache: bool = false,
+    gb10_vision_attention: bool = false,
+    stream_mapped_upload: bool = false,
     attention: @import("attention.zig").Module = .{},
     delta: @import("delta.zig").Module = .{},
     activation: @import("activation.zig").Module = .{},
@@ -57,18 +61,23 @@ pub const State = struct {
 
 /// GLiDE's four independent DeltaNet projections consume the same input.
 /// Stage it once without concatenating weights or changing GEMM arithmetic.
-pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, hidden: usize) !?[4]CT {
+pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, widths: [4]usize, rows: usize, hidden: usize) !?[4]CT {
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
-        rows < 256 or rows > 16384 or (hidden != 1024 and hidden != 2048) or
+        rows == 0 or rows > 16384 or (rows < 256 and hidden != 5120) or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS")) return null;
+    const expected_widths: [4]usize = switch (hidden) {
+        1024, 2048 => .{ 6144, 2048, 16, 16 },
+        5120 => .{ 10240, 6144, 48, 48 },
+        else => return null,
+    };
+    if (!std.mem.eql(usize, &widths, &expected_widths)) return null;
     const input = tensorFromCt(input_ct);
     try ensureF32(input);
     try ensureCount(input, rows * hidden);
     if (input.buffer.ptr == 0 or input.buffer.len < rows * hidden * 4) return error.InvalidShape;
-    const widths = [_]usize{ 6144, 2048, 16, 16 };
     for (weights, widths) |weight_ct, width| {
         const weight = tensorFromCt(weight_ct);
         if (weight.quant_type != null or weight.dtype != .f16) return null;
@@ -91,6 +100,16 @@ pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weight
     return result;
 }
 
+// The 13.0 Lt heuristic picks a faster FP16 gate/up algorithm on SM121
+// when these FFN tiles can offer workspace. The down GEMM prefers the
+// ordinary heuristic. A new backend or different dimensions keep its policy.
+pub fn gateUpWorkspaceBytes(qualified: bool, rows: usize, hidden: usize, intermediate: usize) usize {
+    return if (qualified and rows >= 704 and rows <= 832 and hidden == 5120 and intermediate == 17408)
+        32 * 1024 * 1024
+    else
+        0;
+}
+
 pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN") or
@@ -99,7 +118,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
     const rows = request.rows;
     const hidden = request.hidden_size;
     const intermediate = request.intermediate_size;
-    if (!((hidden == 1024 and intermediate == 3584) or (hidden == 2048 and intermediate == 6144))) return null;
+    if (!((hidden == 1024 and intermediate == 3584) or (hidden == 2048 and intermediate == 6144) or (hidden == 5120 and intermediate == 17408))) return null;
     const input = tensorFromCt(request.input);
     try ensureF32(input);
     const input_count = try checkedMul(rows, hidden);
@@ -121,25 +140,30 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
     const configured_tile = platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS") orelse 4096;
     if (configured_tile == 0 or configured_tile > 4096) return error.InvalidShape;
     const tile = @min(rows, configured_tile);
-    const layout = try CudaCompute.DenseFfnProgram.Layout.init(tile, hidden, intermediate, 0);
+    const gate_up_bytes = gateUpWorkspaceBytes(self.glide.gb10_gate_up_workspace, tile, hidden, intermediate);
+    const layout = try CudaCompute.DenseFfnProgram.Layout.init(tile, hidden, intermediate, gate_up_bytes);
     const capture = if (self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
     var output = try OwnedF32Output.alloc2(self, rows, hidden, input_count);
     defer output.deinit();
-    var temporary = try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture);
+    const vendor_offset = std.mem.alignForward(usize, layout.scratch_bytes, buffer_mod.DeviceBuffer.allocation_alignment);
+    const temporary_bytes = try std.math.add(usize, vendor_offset, layout.vendor_bytes);
+    var temporary = try SourceLinearTemporary.acquireCachedOrDeclared(self, temporary_bytes, capture);
     defer temporary.deinit(self);
     const staged = try temporary.bank.borrowRange(0, tile * hidden * @sizeOf(f16));
     const activated = try temporary.bank.borrowRange(0, tile * intermediate * @sizeOf(f16));
     const gate_values = try temporary.bank.borrowRange(layout.gate_offset, tile * intermediate * @sizeOf(f32));
     const up_values = try temporary.bank.borrowRange(layout.up_offset, gate_values.len);
     const workspace = cublasLtWorkspace(self);
+    const gate_up_workspace = if (gate_up_bytes != 0) try temporary.bank.borrowRange(vendor_offset, gate_up_bytes) else workspace;
     var first: usize = 0;
     while (first < rows) : (first += tile) {
         const count = @min(tile, rows - first);
         const source = try input.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
         const target = try output.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
         try self.kernels.launchF32ToF16(&self.ctx, staged, source, count * hidden);
-        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, gate_values, staged, gate.buffer, workspace, count, hidden, intermediate);
-        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, workspace, count, hidden, intermediate);
+        const gate_up = if (count == tile) gate_up_workspace else workspace;
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, gate_values, staged, gate.buffer, gate_up, count, hidden, intermediate);
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, gate_up, count, hidden, intermediate);
         try self.glide.activation.run(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(count * intermediate));
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, target, activated, down.buffer, workspace, count, intermediate, hidden);
         self.stats.f16_cublaslt_activation_staging_calls += 1;
@@ -435,7 +459,7 @@ test "GLiDE CUDA shared projection staging matches independent projections" {
             weight.* = try cb.getWeight(name);
             loaded += 1;
         }
-        const actual = (try CudaCompute.glideDeltaProjections(&cb, input, weights, rows, hidden)).?;
+        const actual = (try CudaCompute.glideDeltaProjections(&cb, input, weights, widths, rows, hidden)).?;
         defer for (actual) |value| cb.free(value);
         for (weights, widths, actual) |weight, width, got| {
             const expected = try cb.linearNoBias(input, weight, rows, hidden, width);
@@ -449,9 +473,9 @@ test "GLiDE CUDA shared projection staging matches independent projections" {
         const launches = compute.ctx.stats.kernel_launches;
         var bad = tensorFromCt(input).*;
         bad.buffer.len -= 4;
-        try std.testing.expectError(error.InvalidShape, CudaCompute.glideDeltaProjections(&cb, @ptrCast(&bad), weights, rows, hidden));
+        try std.testing.expectError(error.InvalidShape, CudaCompute.glideDeltaProjections(&cb, @ptrCast(&bad), weights, widths, rows, hidden));
         compute.strict_f32_weights = true;
-        try std.testing.expect((try CudaCompute.glideDeltaProjections(&cb, input, weights, rows, hidden)) == null);
+        try std.testing.expect((try CudaCompute.glideDeltaProjections(&cb, input, weights, widths, rows, hidden)) == null);
         compute.strict_f32_weights = false;
         try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
     }
@@ -681,4 +705,33 @@ test "GLiDE CUDA grouped attention matches dense oracle and rejects invalid work
     request.control = .{ .deadline_ns = 1 };
     try std.testing.expectError(error.Timeout, glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request));
     try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+}
+
+test "GLiDE CUDA GB10 gate and up workspace applies only to the qualified FFN tiles" {
+    const bytes = 32 * 1024 * 1024;
+    for ([_]usize{ 704, 752, 753, 768, 800, 832 }) |rows| try std.testing.expectEqual(bytes, gateUpWorkspaceBytes(true, rows, 5120, 17408));
+    for ([_]usize{ 87, 703, 833, 2088, 4096 }) |rows| try std.testing.expectEqual(0, gateUpWorkspaceBytes(true, rows, 5120, 17408));
+    try std.testing.expectEqual(0, gateUpWorkspaceBytes(true, 753, 2048, 6144));
+    try std.testing.expectEqual(0, gateUpWorkspaceBytes(false, 753, 5120, 17408));
+}
+
+/// GB10 qualification for the GLiDE spatial tower. Other checkpoints retain their own schedules.
+pub fn tryVisionAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
+    if (self.glide.gb10_vision_attention and @import("../../../cudnn_sdpa.zig").singleImageHd72Shape(batch, seq_len, num_heads, head_dim) and
+        !self.ctx.debug_graph_capture_active and !self.debug_cuda_graph_capture_active)
+    {
+        if (platform.env.getenvBoolDefault("ANTFLY_GLIDE_VISION_CUDNN", true)) {
+            if (try cuda_compute.tryReducedVisionCudnnInput(self, tensorFromCt(q_ct), tensorFromCt(k_ct), tensorFromCt(v_ct), null, null, batch, seq_len, num_heads, head_dim, true)) |result| {
+                if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=cudnn_bf16 rows={d} heads=16 dim=72", .{seq_len});
+                return result;
+            }
+        }
+        if (cuda_compute.cudaF32TiledAttentionEnabled(true)) {
+            if (try cuda_compute.tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, true)) |result| {
+                if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=ordered_f32 rows={d} heads=16 dim=72", .{seq_len});
+                return result;
+            }
+        }
+    }
+    return null;
 }

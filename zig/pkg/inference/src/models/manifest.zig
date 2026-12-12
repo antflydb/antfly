@@ -38,6 +38,7 @@ const managed_receipt = @import("../registry/managed_receipt.zig");
 const build_options = @import("build_options");
 const jinja = @import("jinja");
 const glide = @import("glide.zig");
+const safetensors = @import("safetensors.zig");
 
 pub const qwen3_vl_gguf_bundle_family = "qwen3_vl_gguf_bundle/v1";
 pub const qwen3_vl_safetensors_bundle_family = "qwen3_vl_safetensors_bundle/v1";
@@ -438,6 +439,8 @@ pub const ModelManifest = struct {
     /// plus `readout.safetensors` next to a ModernBERT or Qwen3.5 backbone.
     glide_declared: bool = false,
     glide_backbone: glide.Backbone = .decoder,
+    glide_vision: bool = false,
+    glide_midloop: bool = false,
     /// GLiDE sidecars are present but the variant is not servable (looped,
     /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
     /// does not match the declaration). Such checkpoints stay decide-only and
@@ -2250,6 +2253,7 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     };
     defer config.deinit(allocator);
     manifest.glide_backbone = config.backbone;
+    manifest.glide_midloop = config.midloop;
     const arch = manifest.config_model_arch;
     const backbone_ok = switch (config.backbone) {
         .encoder => std.mem.eql(u8, arch, "modernbert"),
@@ -2269,6 +2273,83 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
         };
     };
     if (!backbone_ok or quantized) manifest.glide_unsupported = true;
+    if (!manifest.glide_unsupported and config.midloop)
+        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog);
+}
+
+fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !bool {
+    const patch_weight = "model.visual.patch_embed.proj.weight";
+    // Match nativeWeightArtifactKind: a consolidated file takes precedence
+    // over any index left in the same directory.
+    if (try findFileInSubdirs(allocator, catalog, &safetensors_candidates, &.{""})) |path| {
+        defer allocator.free(path);
+        var budget = safetensors.MetadataBudget{ .bytes = glide.metadata_budget_bytes, .tensors = glide.metadata_budget_tensors };
+        var reader = budget.openReader(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer reader.deinit();
+        const bytes = reader.rawTensorBytes(patch_weight) catch return false;
+        return bytes.len != 0;
+    }
+    for (safetensors_index_candidates) |name| {
+        const path = (try catalog.resolve(name)) orelse continue;
+        defer allocator.free(path);
+        const bytes = c_file.readFileMax(allocator, path, glide.metadata_budget_bytes) catch |err| switch (err) {
+            error.FileTooLarge => return error.ResourceLimitExceeded,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+        if (catalog.find(name)) |artifact| try managed_receipt.verifyArtifactBytes(artifact, bytes);
+        var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, glide.metadata_budget_tensors) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer index.deinit();
+        const shard = index.weight_map.get(patch_weight) orelse return false;
+        return catalog.exists(shard);
+    }
+    return false;
+}
+
+test "GLiDE CUDA discovers image weights in the selected consolidated or indexed checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var catalog = try ArtifactCatalog.initPublished(a, root);
+    defer catalog.deinit();
+    const name = "model.safetensors";
+    const index_name = "model.safetensors.index.json";
+    const index = "{\"weight_map\":{\"model.visual.patch_embed.proj.weight\":\"shard.safetensors\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "" });
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    const header = "{\"model.visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+    const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header ++ "\x01\x02" });
+    try tmp.dir.deleteFile(io, index_name);
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+    try tmp.dir.deleteFile(io, name);
+    const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
+    defer a.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..index.len], index);
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
@@ -2279,7 +2360,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         try removeManifestStrings(manifest.allocator, &manifest.capabilities, &.{ "classification", "extraction", "embedding_similarity", "vision" });
         try appendManifestStrings(manifest.allocator, &manifest.tasks, &.{"decide"});
         try appendManifestStrings(manifest.allocator, &manifest.capabilities, &.{"typed_decisions"});
-        try setManifestInputs(manifest.allocator, manifest, &.{"text"});
+        try setManifestInputs(manifest.allocator, manifest, if (manifest.glide_vision) &.{ "text", "image" } else &.{"text"});
         manifest.model_type = .classifier;
         manifest.model_type_origin = .config;
         return;

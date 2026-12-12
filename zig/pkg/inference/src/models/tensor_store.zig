@@ -509,7 +509,6 @@ pub const TensorStore = struct {
 };
 
 fn discardTensorFileCacheNoop(_: *anyopaque, _: []const u8) void {}
-fn preserveFileCacheOnDeinitNoop(_: *anyopaque) void {}
 
 pub const SafetensorsStore = struct {
     source: *weight_source_mod.SafetensorsSource,
@@ -524,7 +523,7 @@ pub const SafetensorsStore = struct {
         .loadTensorRef = @ptrCast(&loadTensorRefImpl),
         .loadQuantizedStorageRef = @ptrCast(&loadQuantizedStorageRefImpl),
         .discardTensorFileCache = &discardTensorFileCacheNoop,
-        .preserveFileCacheOnDeinit = &preserveFileCacheOnDeinitNoop,
+        .preserveFileCacheOnDeinit = @ptrCast(&preserveFileCacheOnDeinitImpl),
         .ggufFile = @ptrCast(&ggufFileImpl),
         .deinit = @ptrCast(&deinitSelf),
     };
@@ -595,6 +594,10 @@ pub const SafetensorsStore = struct {
         return null;
     }
 
+    fn preserveFileCacheOnDeinitImpl(self: *SafetensorsStore) void {
+        if (self.source.reader.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+    }
+
     fn deinitSelf(self: *SafetensorsStore) void {
         const allocator = self.source.reader.allocator;
         self.source.weightSource().deinit();
@@ -615,7 +618,7 @@ pub const ShardedSafetensorsStore = struct {
         .loadTensorRef = @ptrCast(&loadTensorRefImpl),
         .loadQuantizedStorageRef = @ptrCast(&loadQuantizedStorageRefImpl),
         .discardTensorFileCache = &discardTensorFileCacheNoop,
-        .preserveFileCacheOnDeinit = &preserveFileCacheOnDeinitNoop,
+        .preserveFileCacheOnDeinit = @ptrCast(&preserveFileCacheOnDeinitImpl),
         .ggufFile = @ptrCast(&ggufFileImpl),
         .deinit = @ptrCast(&deinitSelf),
     };
@@ -684,6 +687,10 @@ pub const ShardedSafetensorsStore = struct {
 
     fn ggufFileImpl(_: *ShardedSafetensorsStore) ?*const gguf_mod.format.File {
         return null;
+    }
+
+    fn preserveFileCacheOnDeinitImpl(self: *ShardedSafetensorsStore) void {
+        self.source.reader.keep_file_cache = true;
     }
 
     fn deinitSelf(self: *ShardedSafetensorsStore) void {

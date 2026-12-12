@@ -391,6 +391,8 @@ pub const softcapped_cross_entropy = nativeProfile("softcapped_cross_entropy_f32
 pub const block_scaled_weight_decode_entries = .{
     .nvfp4 = "antfly_decode_e2m1_e4m3_bf16",
     .mxfp8 = "antfly_decode_e4m3_e8m0_bf16",
+    .nf4 = "antfly_decode_nf4_block64_f16",
+    .encode_nf4 = "antfly_encode_bf16_nf4_block64",
 };
 pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
 

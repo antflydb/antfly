@@ -160,6 +160,7 @@ pub const Key = struct {
     local_window_radius: usize = 0,
     padding_mask: bool = false,
     ocr_vision: bool = false,
+    single_image_hd72: bool = false,
     florence_vision: bool = false,
     dense_seq2seq: bool = false,
     dtype: enum { bf16, f16 } = .bf16,
@@ -167,14 +168,14 @@ pub const Key = struct {
 
     fn eql(a: Key, b: Key) bool {
         return a.numerical_contract == b.numerical_contract and a.batch == b.batch and a.q_heads == b.q_heads and a.kv_heads == b.kv_heads and
-            a.sequence == b.sequence and a.dim == b.dim and a.florence_vision == b.florence_vision and a.dense_seq2seq == b.dense_seq2seq and a.dtype == b.dtype and a.ocr_vision == b.ocr_vision and a.local_window_radius == b.local_window_radius and a.padding_mask == b.padding_mask and
+            a.sequence == b.sequence and a.dim == b.dim and a.florence_vision == b.florence_vision and a.dense_seq2seq == b.dense_seq2seq and a.dtype == b.dtype and a.single_image_hd72 == b.single_image_hd72 and a.ocr_vision == b.ocr_vision and a.local_window_radius == b.local_window_radius and a.padding_mask == b.padding_mask and
             @as(u32, @bitCast(a.scale)) == @as(u32, @bitCast(b.scale));
     }
 };
 
 fn keyFingerprint(key: Key) usize {
     var value: usize = key.batch;
-    inline for (.{ @as(usize, @backingInt(key.numerical_contract)), key.q_heads, key.kv_heads, key.sequence, key.dim, key.local_window_radius, @as(usize, @intFromBool(key.florence_vision)), @as(usize, @intFromBool(key.dense_seq2seq)), @as(usize, @backingInt(key.dtype)), @as(usize, @intFromBool(key.ocr_vision)), @as(usize, @intFromBool(key.padding_mask)), @as(usize, @intCast(@as(u32, @bitCast(key.scale)))) }) |part|
+    inline for (.{ @as(usize, @backingInt(key.numerical_contract)), key.q_heads, key.kv_heads, key.sequence, key.dim, key.local_window_radius, @as(usize, @intFromBool(key.florence_vision)), @as(usize, @intFromBool(key.dense_seq2seq)), @as(usize, @backingInt(key.dtype)), @as(usize, @intFromBool(key.ocr_vision)), @as(usize, @intFromBool(key.single_image_hd72)), @as(usize, @intFromBool(key.padding_mask)), @as(usize, @intCast(@as(u32, @bitCast(key.scale)))) }) |part|
         value = (value ^ part) *% 0x9e3779b1;
     return value;
 }
@@ -506,8 +507,15 @@ pub const Module = struct {
     }
 };
 
+pub fn singleImageHd72Shape(batch: usize, sequence: usize, heads: usize, dim: usize) bool {
+    return batch == 1 and heads == 16 and dim == 72 and sequence > 0 and sequence <= 4096 and sequence % 4 == 0;
+}
+
 fn eligible(key: Key, version: usize) bool {
     if (key.batch == 0 or key.sequence == 0 or !std.math.isFinite(key.scale)) return false;
+    if (key.single_image_hd72) return key.dtype == .bf16 and !key.ocr_vision and !key.florence_vision and !key.dense_seq2seq and
+        !key.padding_mask and key.local_window_radius == 0 and key.kv_heads == key.q_heads and
+        singleImageHd72Shape(key.batch, key.sequence, key.q_heads, key.dim) and key.scale == 1.0 / @sqrt(@as(f32, 72));
     if (key.dense_seq2seq) {
         return key.dtype == .f16 and !key.florence_vision and !key.ocr_vision and !key.padding_mask and
             key.local_window_radius == 0 and key.batch <= 8 and key.sequence <= 1500 and key.dim == 64 and

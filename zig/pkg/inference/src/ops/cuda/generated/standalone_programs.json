@@ -834,7 +834,9 @@
     "producer": "block_scaled_weight_decode_bf16.cu",
     "exports": [
       "antfly_decode_e2m1_e4m3_bf16",
-      "antfly_decode_e4m3_e8m0_bf16"
+      "antfly_decode_e4m3_e8m0_bf16",
+      "antfly_decode_nf4_block64_f16",
+      "antfly_encode_bf16_nf4_block64"
     ],
     "nvcc_flags": [
       "--fmad=false",

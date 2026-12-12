@@ -162,13 +162,7 @@ pub fn cudaProfileForArch(
             else
                 null,
             .qwen3_5 => if (model_manifest.glide_declared and !model_manifest.glide_unsupported and
-                model_manifest.glide_backbone == .decoder and cfg.num_hidden_layers == 24 and
-                cfg.num_attention_heads == 8 and cfg.effectiveKVHeads() == 2 and cfg.headDim() == 256 and
-                cfg.qwen35_linear_num_key_heads == 16 and cfg.qwen35_linear_num_value_heads == 16 and
-                ((cfg.hidden_size == 1024 and cfg.intermediate_size == 3584) or
-                    (cfg.hidden_size == 2048 and cfg.intermediate_size == 6144)) and
-                cfg.qwen35_linear_key_head_dim == 128 and cfg.qwen35_linear_value_head_dim == 128 and
-                cfg.qwen35_linear_conv_kernel_dim == 4)
+                model_manifest.glide_backbone == .decoder and glideDecoderGeometrySupported(cfg))
                 .lightonocr3
             else if (task == .generic and model_manifest.isLightOnOcr3() and
                 cfg.hasQwen35VisionArchitectureContract() and
@@ -181,6 +175,23 @@ pub fn cudaProfileForArch(
         },
         .embedding_gemma2 => .embedding_gemma2,
         else => null,
+    };
+}
+
+fn glideDecoderGeometrySupported(cfg: gpt_mod.Config) bool {
+    if (cfg.headDim() != 256 or cfg.qwen35_linear_num_key_heads != 16 or
+        cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or
+        cfg.qwen35_linear_conv_kernel_dim != 4) return false;
+    return switch (cfg.num_hidden_layers) {
+        24 => cfg.num_attention_heads == 8 and cfg.effectiveKVHeads() == 2 and
+            cfg.qwen35_linear_num_value_heads == 16 and
+            ((cfg.hidden_size == 1024 and cfg.intermediate_size == 3584) or
+                (cfg.hidden_size == 2048 and cfg.intermediate_size == 6144)),
+        64 => cfg.num_attention_heads == 24 and cfg.effectiveKVHeads() == 4 and
+            cfg.qwen35_linear_num_value_heads == 48 and cfg.hidden_size == 5120 and
+            cfg.intermediate_size == 17408 and cfg.qwen35_has_linear_attention and
+            cfg.qwen35_full_attention_interval == 4 and !cfg.usesMoe(),
+        else => false,
     };
 }
 
@@ -890,6 +901,21 @@ pub fn prepareWithOptions(
     if (options.glide_nf4 and !model_manifest.glide_declared) return error.ExpectedGlideModel;
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
     cuda_compute.glide.cuda = model_manifest.glide_declared;
+    cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.glide_midloop and !glide_fp32;
+    // Long 27B prompts alternate 4,096-row FFN tiles with the grouped
+    // recurrent and attention activations. Publish the configured maximum
+    // to the managed retention quota; shorter requests use its usual limit.
+    const gb10_glide_decoder = model_manifest.glide_midloop and !glide_fp32 and
+        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
+    cuda_compute.glide.gb10_vision_attention = gb10_glide_decoder and model_manifest.glide_vision;
+    if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !options.glide_nf4) {
+        cuda_compute.glide.gb10_long_temp_cache = true;
+        cuda_compute.runtime_policy.temp_cache_mb = 4096;
+    }
+    cuda_compute.glide.gb10_gate_up_workspace = gb10_glide_decoder and
+        cuda_compute.cublaslt != null and cuda_compute.cublaslt.?.version == 130101 and
+        platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") == null and
+        platform.env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") == null;
     cuda_compute.strict_f32_weights = glide_fp32 or (!model_manifest.glide_declared and (strictF32UploadForProfile(cuda_profile, &model_manifest) or decide_fp32));
     cuda_compute.qualified_decide_fp32 = decide_fp32 and !experimental_deberta_bf16;
     // Source-pinned accurate Tensor Core projections. Explicit FP32 remains
@@ -1006,6 +1032,9 @@ pub fn prepareWithOptions(
             try uploadSeq2seqCudaWeight(cuda_compute, upload.key, upload.loaded, cuda_compute.runtime_policy.seq2seq.projections)
         else
             try uploadGlinerCudaWeight(cuda_compute, upload.key, upload.loaded, gliner_precision);
+        if (cuda_compute.glide.stream_mapped_upload) {
+            if (upload.mmap_bytes) |bytes| try c_file.MmapRegion.releaseMappedPages(bytes);
+        }
         // Upload completion fences all host readers; expert caches retain their own policy.
         if (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null) {
             if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesDontNeed(bytes);
@@ -1014,6 +1043,11 @@ pub fn prepareWithOptions(
     if (options.glide_nf4) {
         if (nf4_count == 0) return error.UnsupportedGlideCheckpoint;
         std.log.info("GLiDE CUDA training frozen_nf4_projections={d} packed_host_bytes={d}", .{ nf4_count, nf4_bytes });
+    }
+    // The source is immutable and every completed upload released its PTEs.
+    // Keep clean OS cache pages available for a replacement worker.
+    if (cuda_compute.glide.stream_mapped_upload) {
+        if (host_weights_owner.weights.tensor_store) |store| store.preserveFileCacheOnDeinit();
     }
     if (cuda_compute.gemma4.ple_host_lease != null) return error.InvalidCudaState;
     if (cuda_compute.stats.gemma4_mapped_upload_chunks != 0)
@@ -1268,9 +1302,20 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
 
 /// Keep one compact projection copy. F16 operands retain more activation
 /// mantissa than BF16 while the residual stream and readout remain F32.
-fn isGlideProjectionWeight(name: []const u8, rank: usize) bool {
+pub fn isGlideProjectionWeight(name: []const u8, rank: usize) bool {
     return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
         std.mem.startsWith(u8, name, "model.language_model.layers.")) and std.mem.endsWith(u8, name, ".weight");
+}
+
+const TensorDType = @import("../backends/tensor.zig").DType;
+
+/// Native LoRA and QLoRA merges retain FP16 transformer projections. Other
+/// weights follow the publisher BF16 checkpoint storage contract.
+pub fn glidePackedDestination(name: []const u8, rank: usize, source: TensorDType) ?TensorDType {
+    const projection = isGlideProjectionWeight(name, rank);
+    if (source == .f16 and projection) return .f16;
+    if (source != .bf16) return null;
+    return if (projection) .f16 else if (rank >= 2) .bf16 else .f32;
 }
 
 fn uploadPackedMappedQ4Mirrors(compute: *cuda_compute_mod.CudaCompute, uploads: []const CudaResidentUpload) !bool {
@@ -1291,9 +1336,9 @@ fn uploadPackedGlideWeights(compute: *cuda_compute_mod.CudaCompute, uploads: []c
     defer compute.allocator.free(plan);
     for (uploads, plan) |upload, *entry| {
         const weight = upload.loaded;
-        if (weight.quantized or weight.quantized_storage != null or weight.tensor.dtype != .bf16) return false;
-        const rank = weight.tensor.shape.len;
-        entry.* = .{ .key = upload.key, .tensor = &weight.tensor, .dtype = if (isGlideProjectionWeight(upload.key, rank)) .f16 else if (rank >= 2) .bf16 else .f32 };
+        if (weight.quantized or weight.quantized_storage != null) return false;
+        const dtype = glidePackedDestination(upload.key, weight.tensor.shape.len, weight.tensor.dtype) orelse return false;
+        entry.* = .{ .key = upload.key, .tensor = &weight.tensor, .dtype = dtype };
     }
     return compute.tryUploadPackedBf16Weights(plan) catch |err| switch (err) {
         error.NonFiniteWeight => error.UnsupportedGlideCheckpoint,
@@ -1309,6 +1354,29 @@ fn uploadGlideCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u
     if (mixed and !projection and loaded.tensor.shape.len >= 2 and loaded.tensor.dtype == .bf16) {
         transferred = true;
         return compute.insertGlideWeightFromTensor(name, &loaded.tensor);
+    }
+    if (projection and loaded.tensor.dtype == .f16) {
+        const count = try loaded.tensor.denseElementCount();
+        if (loaded.tensor.data.len != try std.math.mul(usize, count, 2)) return error.InvalidShape;
+        for (0..count) |i| {
+            const bits = std.mem.readInt(u16, loaded.tensor.data[2 * i ..][0..2], .little);
+            if (!std.math.isFinite(@as(f16, @bitCast(bits)))) return error.UnsupportedGlideCheckpoint;
+        }
+        transferred = true;
+        return compute.insertGlideWeightFromTensor(name, &loaded.tensor);
+    }
+    if (projection and loaded.tensor.dtype == .bf16) {
+        const count = try loaded.tensor.denseElementCount();
+        if (loaded.tensor.data.len != try std.math.mul(usize, count, 2)) return error.InvalidShape;
+        const half = try compute.allocator.alloc(f16, count);
+        defer compute.allocator.free(half);
+        try narrowGlideBf16Projection(loaded.tensor.data, half);
+        var tensor = loaded.tensor;
+        tensor.dtype = .f16;
+        tensor.data = std.mem.sliceAsBytes(half);
+        tensor.mmap_source_bytes = null;
+        transferred = true;
+        return compute.insertGlideWeightFromTensor(name, &tensor);
     }
     var converted = try @import("weight_source.zig").denseF32View(compute.allocator, &loaded.tensor);
     defer converted.deinit();
@@ -1330,6 +1398,35 @@ fn uploadGlideCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u
     return compute.insertGlideWeightFromTensor(name, &tensor);
 }
 
+// Convert directly into the fallback upload so the largest projection does
+// not require an additional full FP32 host matrix on unified-memory devices.
+fn narrowGlideBf16Projection(raw: []const u8, half: []f16) !void {
+    for (half, 0..) |*dest, i| {
+        const bits = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
+        // 0x4780 is BF16 65536, the first BF16 magnitude outside finite F16.
+        if (bits & 0x7fff >= 0x4780) return error.UnsupportedGlideCheckpoint;
+        const value: f32 = @bitCast(@as(u32, bits) << 16);
+        dest.* = @floatCast(value);
+    }
+}
+
+test "GLiDE CUDA fallback projection narrows unaligned BF16 bytes without an FP32 matrix" {
+    const a = std.testing.allocator;
+    const unaligned = try a.alloc(u8, 1 + 258 * 2);
+    defer a.free(unaligned);
+    var half: [258]f16 = undefined;
+    @memset(unaligned, 0);
+    for ([_]u16{ 0x3f80, 0xc020, 0x477f }, 0..) |input, i| {
+        std.mem.writeInt(u16, unaligned[1 + 2 * (255 + i) ..][0..2], input, .little);
+    }
+    try narrowGlideBf16Projection(unaligned[1..], &half);
+    try std.testing.expectEqualSlices(f16, &.{ 1, -2.5, 65280 }, half[255..]);
+    for ([_]u16{ 0x4780, 0xc780, 0x7f80, 0x7fc0 }) |invalid| {
+        std.mem.writeInt(u16, unaligned[1..3], invalid, .little);
+        try std.testing.expectError(error.UnsupportedGlideCheckpoint, narrowGlideBf16Projection(unaligned[1..], &half));
+    }
+}
+
 test "GLiDE CUDA compact projections recognize encoder and wrapped decoder names" {
     try std.testing.expect(isGlideProjectionWeight("model.layers.0.mlp.Wi.weight", 2));
     try std.testing.expect(isGlideProjectionWeight("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 2));
@@ -1337,4 +1434,9 @@ test "GLiDE CUDA compact projections recognize encoder and wrapped decoder names
     try std.testing.expect(!isGlideProjectionWeight("model.language_model.layers.0.input_layernorm.weight", 1));
     try std.testing.expect(!isGlideProjectionWeight("model.language_model.embed_tokens.weight", 2));
     try std.testing.expect(!isGlideProjectionWeight("glide_readout.weight", 2));
+    const merged = "model.language_model.layers.63.mlp.down_proj.weight";
+    try std.testing.expectEqual(@as(?TensorDType, .f16), glidePackedDestination(merged, 2, .bf16));
+    try std.testing.expectEqual(@as(?TensorDType, .f16), glidePackedDestination(merged, 2, .f16));
+    try std.testing.expect(glidePackedDestination(merged, 2, .f32) == null);
+    try std.testing.expect(glidePackedDestination("model.language_model.norm.weight", 1, .f16) == null);
 }

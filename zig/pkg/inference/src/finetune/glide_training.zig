@@ -18,6 +18,8 @@ const std = @import("std");
 const glide = @import("../models/glide.zig");
 const prompt = @import("../pipelines/glide_prompt.zig");
 const factory = @import("../architectures/session_factory.zig");
+const glide_images = @import("../pipelines/glide_images.zig");
+const Tensor = @import("../backends/tensor.zig").Tensor;
 const Session = @import("../backends/session.zig").Session;
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const hf = @import("inference_hf_tokenizer");
@@ -35,16 +37,28 @@ pub const Config = struct {
     eval_file: []const u8,
     output_dir: []const u8,
     method: enum { readout, lora, qlora } = .readout,
+    target: enum { decision, vision } = .decision,
+    vision_layers: enum { last, all } = .last,
+    vision_modules: []const []const u8 = &.{},
     rank: u32 = 8,
     alpha: f32 = 16,
     epochs: u32 = 3,
     batch_size: u32 = 8,
     learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
+
+    fn validate(self: Config) !void {
+        const rate: f32 = @floatCast(self.learning_rate);
+        if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
+        if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
+        if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0)) return error.VisionSettingsRequireVisionTarget;
+    }
 };
 
 const Record = struct {
-    text: []const u8,
+    text: []const u8 = "",
+    image_paths: []const []const u8 = &.{},
     instruction: []const u8,
     options: []const prompt.Option,
     target: usize,
@@ -97,8 +111,7 @@ const FeatureBatch = struct {
         }.less);
         var sorted: [feature_batch_rows][]const i32 = undefined;
         for (order, 0..) |row, i| sorted[i] = self.rows.items[row];
-        const extract = if (self.last_ffn_input) &factory.glideTrainingFfnInputs else &factory.glideTrainingFeatures;
-        const hidden = try extract(session, cb, a, sorted[0..order.len], pad);
+        const hidden = try factory.glideTrainingFeatureRows(session, cb, a, sorted[0..order.len], pad, &.{}, self.last_ffn_input);
         defer a.free(hidden);
         if (hidden.len != order.len * head.hidden_size) return error.InvalidGlideFeatureShape;
         const dest = try result.hidden.addManyAsSlice(a, hidden.len);
@@ -108,6 +121,51 @@ const FeatureBatch = struct {
         self.clear(a);
     }
 };
+
+const PreparedExample = struct {
+    tokens: []i32,
+    media: glide_images.Media,
+    digest: [32]u8,
+
+    pub fn deinit(self: *PreparedExample, a: A) void {
+        a.free(self.tokens);
+        self.media.deinit();
+    }
+};
+
+fn exampleDigest(tokens: []const i32, images: []const Tensor) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    if (images.len > 0) {
+        hash.update("glide-training-images-v1");
+        hash.update(std.mem.asBytes(&tokens.len));
+    }
+    hash.update(std.mem.sliceAsBytes(tokens));
+    // The same text can describe different images. Hash the ordered inputs
+    // seen by the network, so aliases and equivalent encodings still overlap.
+    for (images) |image| {
+        hash.update(std.mem.sliceAsBytes(image.shape));
+        hash.update(image.data);
+    }
+    return hash.finalResult();
+}
+
+/// The arena owns request metadata. The caller releases tokens and patch
+/// tensors through deinit before resetting the arena.
+fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, head: *const glide.Head, r: Record) !PreparedExample {
+    if ((r.text.len == 0 and r.image_paths.len == 0) or r.instruction.len == 0 or r.options.len < 2 or r.options.len > glide.max_options or r.target >= r.options.len) return error.InvalidGlideTrainingExample;
+    for (r.options, 0..) |option, index| {
+        if (option.key.len == 0) return error.InvalidGlideTrainingExample;
+        for (r.options[0..index]) |previous| if (std.mem.eql(u8, previous.key, option.key)) return error.DuplicateGlideOption;
+    }
+    if (r.image_paths.len != 0 and !head.config.midloop) return error.UnsupportedGlideImages;
+    var state = r.text;
+    var media = try glide_images.prepareFiles(arena, scratch, io, session, factory.getGptConfig(session), file, r.image_paths, &state);
+    errdefer media.deinit();
+    const rendered = try prompt.render(scratch, head.config.codes, state, .{ .kind = .choice, .name = "", .instructions = r.instruction, .options = r.options });
+    defer scratch.free(rendered);
+    const tokens = try prompt.encode(scratch, tok, &head.config, rendered);
+    return .{ .tokens = tokens, .media = media, .digest = exampleDigest(tokens, media.tensors) };
+}
 
 fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(64 * 1024 * 1024));
@@ -125,27 +183,30 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
         const parsed = try std.json.parseFromSlice(Record, a, line, .{});
         defer parsed.deinit();
         const r = parsed.value;
-        if (r.text.len == 0 or r.instruction.len == 0 or r.options.len < 2 or r.options.len > glide.max_options or r.target >= r.options.len) return error.InvalidGlideTrainingExample;
-        for (r.options, 0..) |option, index| {
-            if (option.key.len == 0) return error.InvalidGlideTrainingExample;
-            for (r.options[0..index]) |previous| if (std.mem.eql(u8, previous.key, option.key)) return error.DuplicateGlideOption;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var example = try prepareExample(arena.allocator(), a, io, file, session, tok, head, r);
+        defer example.deinit(a);
+        if (training) try train_ids.put(example.digest, {}) else if (train_ids.contains(example.digest)) return error.OverlappingGlideTrainingSplit;
+        try result.labels.append(a, .{ .options = r.options.len, .target = r.target });
+        if (example.media.count > 0) {
+            // Each image row owns distinct patches. Flush ordinary text first so
+            // cached features and labels retain their original dataset order.
+            try batch.flush(a, session, cb, head, pad, &result);
+            const hidden = try factory.glideTrainingFeatureRows(session, cb, a, &.{example.tokens}, pad, example.media.tensors, last_ffn_input);
+            defer a.free(hidden);
+            if (hidden.len != head.hidden_size) return error.InvalidGlideFeatureShape;
+            try result.hidden.appendSlice(a, hidden);
+            try result.batch_ends.append(a, result.hidden.items.len / head.hidden_size);
+            continue;
         }
-        const rendered = try prompt.render(a, head.config.codes, r.text, .{ .kind = .choice, .name = "", .instructions = r.instruction, .options = r.options });
-        defer a.free(rendered);
-        const tokens = try prompt.encode(a, tok, &head.config, rendered);
-        // A successful append transfers the tokens to the pending batch.
-        var owned = true;
-        defer if (owned) a.free(tokens);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(tokens), &digest, .{});
-        if (training) try train_ids.put(digest, {}) else if (train_ids.contains(digest)) return error.OverlappingGlideTrainingSplit;
+        const tokens = example.tokens;
         const next_width = @max(tokens.len, batch.longest);
         if (batch.rows.items.len >= max_batch_rows or next_width > 4096 / (batch.rows.items.len + 1))
             try batch.flush(a, session, cb, head, pad, &result);
         try batch.rows.append(a, tokens);
-        owned = false;
+        example.tokens = &.{}; // The pending text batch owns these tokens.
         batch.longest = @max(batch.longest, tokens.len);
-        try result.labels.append(a, .{ .options = r.options.len, .target = r.target });
     }
     try batch.flush(a, session, cb, head, pad, &result);
     if (result.labels.items.len == 0) return error.EmptyGlideTrainingSplit;
@@ -246,9 +307,29 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
 
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
-    const rate_f32: f32 = @floatCast(cfg.learning_rate);
-    if (cfg.epochs == 0 or cfg.batch_size == 0 or !std.math.isFinite(rate_f32) or rate_f32 <= 0 or cfg.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
-    if (cfg.method != .readout and (cfg.rank == 0 or !std.math.isFinite(cfg.alpha) or cfg.alpha <= 0)) return error.InvalidGlideAdapterConfig;
+    try cfg.validate();
+    if (cfg.target == .vision) {
+        // The decision loss reaches the vision encoder through the entire
+        // decoder. Use the publisher's differentiable CUDA forward for this
+        // target before allocating a native copy of the checkpoint.
+        const job = try std.json.Stringify.valueAlloc(a, cfg, .{});
+        defer a.free(job);
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "python3", "-P", "-u", "-c", @embedFile("train/glide_vision_adapter.py"), "--job-json", job },
+            .stdin = .ignore,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return error.VisionTrainingRequiresPython3,
+            else => return err,
+        };
+        defer child.kill(io);
+        switch (try child.wait(io)) {
+            .exited => |code| if (code != 0) return error.GlideVisionTrainingFailed,
+            else => return error.GlideVisionTrainingFailed,
+        }
+        return;
+    }
     var session = if (cfg.method == .qlora) try factory.createGlideNf4TrainingSession(a, cfg.model_dir) else try factory.createCudaSession(a, cfg.model_dir);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
@@ -284,7 +365,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const active_weights = head.readout[0 .. active_options * head.hidden_size];
     const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
     var trainer = try controller.Trainer.init(a, &cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
-        .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = rate_f32 } }},
+        .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = @floatCast(cfg.learning_rate) } }},
         .max_grad_norm = 0,
         .execution = .resident_cuda,
     });
@@ -352,6 +433,19 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     std.debug.print("GLiDE CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
 }
 
+test "GLiDE CUDA rejects incompatible vision training settings before loading weights" {
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .target = .vision };
+    try std.testing.expectError(error.VisionTargetRequiresLora, cfg.validate());
+    cfg.method = .qlora;
+    try std.testing.expectError(error.VisionTargetRequiresLora, cfg.validate());
+    cfg.target = .decision;
+    cfg.vision_layers = .all;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_layers = .last;
+    cfg.vision_modules = &.{"attn.qkv"};
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+}
+
 test "GLiDE CUDA readout objective scales and masks the gradient for each row" {
     const width = glide.max_options;
     var scores: [2 * width]f32 = @splat(10000);
@@ -364,4 +458,20 @@ test "GLiDE CUDA readout objective scales and masks the gradient for each row" {
     try std.testing.expectEqualSlices(f32, &.{ 0.125, -0.25, 0.125 }, seed[width..][0..3]);
     try std.testing.expect(std.mem.allEqual(f32, seed[2..width], 0));
     try std.testing.expect(std.mem.allEqual(f32, seed[width + 3 ..], 0));
+}
+
+test "GLiDE CUDA training split identity includes ordered image pixels and preserves text identity" {
+    const a = std.testing.allocator;
+    const ids = [_]i32{ 3, 9, 12 };
+    var red = try Tensor.initFloat32(a, "image_patches.0", &.{ 1, 1, 3 }, &.{ 1, 0, 0 });
+    defer red.deinit();
+    var blue = try Tensor.initFloat32(a, "image_patches.1", &.{ 1, 1, 3 }, &.{ 0, 0, 1 });
+    defer blue.deinit();
+    var old_text_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(&ids), &old_text_digest, .{});
+    try std.testing.expectEqual(old_text_digest, exampleDigest(&ids, &.{}));
+    const red_blue = exampleDigest(&ids, &.{ red, blue });
+    try std.testing.expect(!std.mem.eql(u8, &red_blue, &exampleDigest(&ids, &.{ blue, red })));
+    try std.testing.expect(!std.mem.eql(u8, &exampleDigest(&ids, &.{red}), &exampleDigest(&ids, &.{blue})));
+    try std.testing.expectEqual(red_blue, exampleDigest(&ids, &.{ red.borrowedView("other-name"), blue }));
 }

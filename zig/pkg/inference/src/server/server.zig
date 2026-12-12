@@ -3254,6 +3254,7 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.isClipclapGgufBundle()),
         @intFromBool(man.glide_declared),
         @intFromBool(man.glide_unsupported),
+        @intFromBool(man.glide_midloop),
         @backingInt(man.glide_backbone),
     });
 }
@@ -13578,6 +13579,7 @@ pub const Node = struct {
         request: @import("antfly_decisions").Request,
         selected: ResolvedModel,
         max_input_tokens: ?usize,
+        max_decoded_pixels: ?u64,
     };
     const ExtractionV2Input = union(enum) {
         json: []const u8,
@@ -13813,7 +13815,10 @@ pub const Node = struct {
         const loaded = handle.get();
         const head = session_factory.getGlideHead(loaded.session) orelse return error.UnsupportedDecideModel;
         glide_pipeline.trace.mark("acquire model");
+        var media = try @import("../pipelines/glide_images.zig").prepare(a, scratch, loaded.session, session_factory.getGptConfig(loaded.session), request.items, states, decision.max_decoded_pixels, effective);
+        defer media.deinit();
         const options = glide_pipeline.Options{
+            .images = media.rows,
             .max_input_tokens = decision.max_input_tokens,
             // Native forwards allocate their activations on the bounded
             // request heap. Leave half of it for prompts and results (as
@@ -28472,7 +28477,7 @@ pub const Node = struct {
             // Legacy typed requests do not carry a redundant method field.
             _ = envelope.object.swapRemove("decision_method");
         };
-        const public_request = try decision_api.parseValue(a, envelope);
+        const public_request = try decision_api.parseValueWithImageEvidence(a, envelope);
         const request = public_request.inner;
         glide_trace.mark("parse");
         var owned_io: ?std.Io.Threaded = null;
@@ -28489,6 +28494,7 @@ pub const Node = struct {
             try self.loadBoundManifest(a, path, true, selected_control);
         defer manifest.deinit();
         glide_trace.mark("manifest");
+        try validateDecisionMessageEvidence(&manifest, public_request.items);
         if (manifest.embedding_style == .embedding_gemma2) {
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
             return self.decideEmbeddingSimilarity(allocator, a, path, public_request, owner, selected_control);
@@ -28505,13 +28511,29 @@ pub const Node = struct {
             for (request.questions) |question| max_labels = @max(max_labels, question.labels.len);
             const texts = try a.alloc([]const u8, public_request.items.len);
             for (public_request.items, texts) |item, *text| text.* = item.input;
-            try validateTextExecutorInvocation(contract, texts.len, texts, 0, 0, max_labels, glide_input.schema_bytes);
+            var media_bytes: usize = 0;
+            var max_images: usize = 0;
+            for (public_request.items) |item| {
+                max_images = @max(max_images, item.images.len);
+                for (item.images) |image| media_bytes += try std.base64.standard.Decoder.calcSizeForSlice(image.encoded);
+            }
+            try validateInferenceExecutorInvocation(contract, .{
+                .item_count = texts.len,
+                .text_bytes_per_item = maxTextBytes(texts),
+                .media_parts_per_item = max_images,
+                .encoded_media_bytes = media_bytes,
+                .has_text = true,
+                .has_image = max_images > 0,
+                .candidates_per_request = max_labels,
+                .schema_bytes = glide_input.schema_bytes,
+            });
             glide_trace.mark("contract");
             var failure = extraction_v2.FailureContext{};
             var extraction = try self.extractV2WithAdmission(a, .{ .decide_glide = .{
                 .request = public_request,
                 .selected = selected,
                 .max_input_tokens = contract.batch.max_input_tokens_per_item,
+                .max_decoded_pixels = contract.batch.max_decoded_pixels,
             } }, owner, selected_control, &failure, null, "decide");
             defer extraction.deinit();
             glide_trace.mark("admission teardown");
@@ -29440,7 +29462,12 @@ pub const Node = struct {
         return switch (err) {
             error.EmbeddingIdentityMismatch => ctx.status(409).json(.{ .@"error" = "MODEL_IDENTITY_MISMATCH", .message = @errorName(err) }),
             error.InvalidEmbeddingCalibration, error.EmbeddingCalibrationMismatch, error.UnqualifiedEmbeddingCalibration => ctx.status(400).json(.{ .@"error" = "INVALID_CALIBRATION", .message = @errorName(err) }),
-            error.DecideRequestLimitExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
+            error.DecideRequestLimitExceeded, error.DecisionLimitExceeded, error.VisionAdmissionExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
+            error.ImageDecodeFailed, error.ImageTooLarge => readImageErrorResponse(ctx, err),
+            error.InvalidDecisionSpecification,
+            error.UnsupportedGlideImages,
+            error.ImagePlaceholderCountMismatch,
+            error.ImageTokenCountMismatch,
             error.InvalidDecideRequest,
             error.InvalidGeneratorConfig,
             error.InvalidConstrainedGenerationConfig,
@@ -33813,7 +33840,7 @@ pub fn resolvedExecutorModalities(
         .text = manifest_text,
         .image = executor_kind.scoresRerankImages(),
     };
-    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text };
+    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text, .image = manifest_image and executor_kind == .native_vision_decisions };
     if (std.mem.eql(u8, resolved_task, "extract")) return .{
         .text = manifest_text,
         .image = manifest_image,
@@ -34473,6 +34500,7 @@ pub const ResolvedExecutorBatchImplementation = struct {
 /// loops cannot accidentally advertise native batching.
 pub const ResolvedExecutorKind = enum {
     native_generation,
+    native_vision_decisions,
     inkling2_generation,
     compatibility,
     /// Ordered groups are executed serially, with one vector per group.
@@ -34559,13 +34587,16 @@ fn resolvedExecutorKindForNode(node: *const Node, task: []const u8, manifest: *c
         node.lightOnCudaBatchEnabled() and node.lightOnReaderRows() > 1 and
         platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true))
         return .native_lighton_reader;
-    return resolvedExecutorKind(task, manifest);
+    const kind = resolvedExecutorKind(task, manifest);
+    if (kind == .native_vision_decisions and node.session_manager.required_backend != null and node.session_manager.required_backend != .cuda) return .compatibility;
+    return kind;
 }
 
 pub fn resolvedExecutorKind(
     resolved_task: []const u8,
     manifest: *const manifest_mod.ModelManifest,
 ) ResolvedExecutorKind {
+    if (build_options.enable_cuda and manifest.glide_vision and std.mem.eql(u8, resolved_task, "decide")) return .native_vision_decisions;
     if (std.mem.eql(u8, resolved_task, "generate") and manifest.isInkling2())
         return .inkling2_generation;
     if (std.mem.eql(u8, resolved_task, "generate") and
@@ -34658,6 +34689,7 @@ pub fn resolvedExecutorBatchImplementation(
         .max_items = max_items,
         .per_item_failures = std.mem.eql(u8, resolved_task, "generate") or executor_kind == .grouped_dense_embedding,
         .max_media_parts_per_item = switch (executor_kind) {
+            .native_vision_decisions => @import("../architectures/glide_decoder.zig").image_names.len,
             .grouped_dense_embedding => 64,
             else => null,
         },
@@ -35160,12 +35192,39 @@ fn resolvedSelectedExecutorContract(node: *Node, allocator: std.mem.Allocator, s
 
 fn executorMaxImages(resolved_task: []const u8) usize {
     if (std.mem.eql(u8, resolved_task, "read")) return max_read_batch_images;
+    if (std.mem.eql(u8, resolved_task, "decide")) return resolvedTaskMaxItems(resolved_task) * @import("../architectures/glide_decoder.zig").image_names.len;
     if (std.mem.eql(u8, resolved_task, "generate"))
         return std.math.mul(usize, max_generate_batch_items, max_generate_media_parts_per_item) catch
             std.math.maxInt(usize);
     if (std.mem.eql(u8, resolved_task, "embed")) return 64;
     if (std.mem.eql(u8, resolved_task, "extract")) return max_serial_family_batch_items;
     return 1;
+}
+
+/// Direct typed decisions accept message evidence only with a vision-capable GLiDE model.
+fn validateDecisionMessageEvidence(manifest: *const manifest_mod.ModelManifest, items: []const @import("antfly_decisions").Item) !void {
+    for (items) |item| {
+        if (!item.from_messages) continue;
+        if (!manifest.glide_vision) return error.UnsupportedInferenceFeature;
+        for (item.images) |image| {
+            if (!manifestAcceptsExecutorMime(manifest, image.mime)) return error.UnsupportedInferenceMimeType;
+        }
+    }
+}
+
+test "direct GLiDE decision messages require the appropriate model and media capabilities" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier };
+    const Item = @import("antfly_decisions").Item;
+    const text_messages = Item{ .input = "hello", .from_messages = true };
+    try validateDecisionMessageEvidence(&manifest, &.{.{ .input = "hello" }});
+    try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&manifest, &.{text_messages}));
+    manifest.glide_vision = true;
+    try validateDecisionMessageEvidence(&manifest, &.{text_messages});
+    const gif = Item{ .input = "", .images = &.{.{ .mime = "image/gif", .encoded = "AA==" }}, .from_messages = true };
+    try std.testing.expectError(error.UnsupportedInferenceMimeType, validateDecisionMessageEvidence(&manifest, &.{gif}));
+    var caps = [_][]const u8{"inference.mime_type=image/gif"};
+    manifest.capabilities = &caps;
+    try validateDecisionMessageEvidence(&manifest, &.{gif});
 }
 
 fn manifestAcceptsExecutorMime(
@@ -35250,17 +35309,13 @@ test "framed transcription canonicalizes generic audio MIME from physical bytes"
 }
 
 fn validateEncodedImageMime(declared_mime_type: []const u8, bytes: []const u8) !void {
-    const physical = image_pipeline.mimeEssenceForEncoded(bytes) orelse return error.InvalidInferenceMedia;
-    try validateImageMimeEssence(declared_mime_type, physical);
+    const declared = data_uri_mod.mediaTypeEssence(declared_mime_type) catch return error.InvalidInferenceMedia;
+    try image_pipeline.validateEncodedMimeEssence(declared, bytes);
 }
 
 fn validateImageMimeEssence(declared_mime_type: []const u8, physical: []const u8) !void {
     const declared = data_uri_mod.mediaTypeEssence(declared_mime_type) catch return error.InvalidInferenceMedia;
-    if (!std.mem.eql(u8, declared, physical) and
-        !(std.mem.eql(u8, declared, "image/jpg") and std.mem.eql(u8, physical, "image/jpeg")))
-    {
-        return error.InvalidInferenceMedia;
-    }
+    try image_pipeline.validateMimeEssence(declared, physical);
 }
 
 fn measureExecutorDecodedImages(
@@ -42021,7 +42076,7 @@ test "catalog model resolution preserves timeout and scopes generation listing" 
     try std.testing.expectEqual(@as(usize, 64), selected.object.get("model_revision").?.string.len);
 }
 
-test "decide maps model resolution errors to client responses" {
+test "decide maps model resolution and invalid image evidence errors to client responses" {
     const cases = [_]struct { anyerror, u16, []const u8 }{
         .{ error.InvalidModelIdentifier, 400, "INVALID_REQUEST" },
         .{ error.ModelOutsideModelsDir, 400, "INVALID_REQUEST" },
@@ -42032,6 +42087,14 @@ test "decide maps model resolution errors to client responses" {
         .{ error.UnsupportedGlinerDecisionArtifact, 400, "INVALID_MODEL" },
         .{ error.UnsupportedGlinerDecisionBackend, 400, "INVALID_MODEL" },
         .{ error.UnsupportedGlinerDecisionGeometry, 413, "EXTRACTION_LIMIT_EXCEEDED" },
+        .{ error.InvalidDecisionSpecification, 400, "INVALID_REQUEST" },
+        .{ error.ImagePlaceholderCountMismatch, 400, "INVALID_REQUEST" },
+        .{ error.ImageTokenCountMismatch, 400, "INVALID_REQUEST" },
+        .{ error.UnsupportedGlideImages, 400, "INVALID_REQUEST" },
+        .{ error.ImageDecodeFailed, 400, "INVALID_IMAGE" },
+        .{ error.ImageTooLarge, 413, "IMAGE_TOO_LARGE" },
+        .{ error.DecisionLimitExceeded, 413, "REQUEST_TOO_LARGE" },
+        .{ error.VisionAdmissionExceeded, 413, "REQUEST_TOO_LARGE" },
         .{ error.InvalidDecideOutput, 500, "INFERENCE_FAILED" },
     };
     for (cases) |case| {

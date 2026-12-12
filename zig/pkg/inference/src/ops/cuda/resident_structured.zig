@@ -173,6 +173,35 @@ fn allocate(self: *Compute, shape: []const i64, dtype: @import("../../backends/t
     return result;
 }
 
+/// Bind a frozen checkpoint operand to the resident trainer. Acquiring by name
+/// establishes the CUDA context. Converted buffers belong to the same trainer.
+pub fn frozenWeightF32(self: *Compute, name: []const u8, dims: []const i32, add_one: bool) !CT {
+    var value = try api.acquireWeight(self, name);
+    errdefer api.freeTensor(self, value);
+    const source = tensor(value);
+    if (source.shape.len != dims.len or source.quant_type != null) return error.InvalidResidentTrainingShape;
+    for (source.shape, dims) |actual, expected| if (actual != expected) return error.InvalidResidentTrainingShape;
+    if (source.dtype != .f32) {
+        if (source.dtype != .f16 and source.dtype != .bf16) return error.UnsupportedResidentTrainingDType;
+        const count = try resident.shapeElements(i32, dims, .{});
+        if (source.elem_count != count or source.buffer.len < count * 2) return error.InvalidResidentTrainingShape;
+        const widened = try allocate(self, source.shape, .f32, .{});
+        errdefer api.freeTensor(self, widened);
+        try self.scalar_clamp_kernel.widen16Bit(&self.ctx, source.buffer.ptr, tensor(widened).buffer.ptr, count, source.dtype == .bf16);
+        api.freeTensor(self, value);
+        value = widened;
+    }
+    if (add_one) {
+        const input = try check(self, value, .f32, .{});
+        const shifted = try allocate(self, input.shape, .f32, .{});
+        errdefer api.freeTensor(self, shifted);
+        try self.kernels.launchAddScalarF32(&self.ctx, tensor(shifted).buffer, input.buffer, input.elem_count, 1);
+        api.freeTensor(self, value);
+        value = shifted;
+    }
+    return value;
+}
+
 fn setShape(self: *Compute, ct: CT, shape: []const i64, limits: resident.Limits) !CT {
     const t = tensor(ct);
     if (try resident.shapeElements(i64, shape, limits) != t.elem_count) return error.InvalidResidentTrainingShape;

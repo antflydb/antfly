@@ -79,9 +79,24 @@ def is_projection(name, value):
 
 def checkpoint_index(base):
     index_path = base / "model.safetensors.index.json"
-    if index_path.is_file():
-        return json.loads(index_path.read_text())
     shard = "model.safetensors"
+    if not (base / shard).is_file():
+        return json.loads(index_path.read_text())
+    # A valid single-shard index should agree with its only file. Other
+    # indexes can be leftovers from a sharded layout; the native loader
+    # selects the consolidated file even if an obsolete index is malformed.
+    if index_path.is_file() and index_path.stat().st_size <= 2 * 1024**2:
+        try:
+            index = json.loads(index_path.read_bytes())
+        except (UnicodeError, json.JSONDecodeError):
+            index = None
+        mapping = index.get("weight_map") if isinstance(index, dict) else None
+        if (
+            isinstance(mapping, dict)
+            and mapping
+            and all(name == shard for name in mapping.values())
+        ):
+            return index
     with safe_open(base / shard, framework="pt", device="cpu") as reader:
         return {"weight_map": dict.fromkeys(reader.keys(), shard)}
 
@@ -108,6 +123,29 @@ def publish(stage, output):
 def merge(base, run, output):
     if output.exists():
         raise FileExistsError(output)
+    # Snapshot sources before staging, including when the destination is
+    # under the original checkpoint. Avoid copying the staging tree into itself.
+    destination = output.resolve()
+    sources = [
+        path
+        for path in base.iterdir()
+        if not path.name.startswith(".")
+        and not destination.is_relative_to(path.resolve())
+    ]
+    inputs = [path for path in sources if path.is_file()]
+    inputs.extend(run / name for name in ("report.json", "adapter_model.safetensors"))
+
+    def identity(path):
+        stat = path.stat()
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+
+    initial = {path: identity(path) for path in inputs}
     report = json.loads((run / "report.json").read_text())
     expected_quant = {"lora": "none", "qlora": "nf4-block64"}[report["method"]]
     if report["quantization"] != expected_quant:
@@ -124,25 +162,22 @@ def merge(base, run, output):
         raise ValueError("adapter and checkpoint targets differ")
     scale = report["alpha"] / report["rank"]
     nf4 = report["method"] == "qlora"
-    dtype = {"f16": torch.float16, "f32": torch.float32}[
+    dtype = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32}[
         report.get("projection_dtype", "f16")
-    ]
-    # Snapshot sources before staging, including when the destination is
-    # under the original checkpoint. Avoid copying the staging tree into itself.
-    destination = output.resolve()
-    sources = [
-        path
-        for path in base.iterdir()
-        if not path.name.startswith(".")
-        and not destination.is_relative_to(path.resolve())
     ]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "model"
         stage.mkdir()
         shards = set(index["weight_map"].values())
+        index_path = base / "model.safetensors.index.json"
+        weight_files = shards | {index_path.name}
         for path in sources:
-            if path.name not in shards:
+            # Old publisher shards can each be several GB. Preserve all
+            # sidecars regardless of the contents of an obsolete index.
+            if shards == {"model.safetensors"} and path.match("model-*.safetensors"):
+                continue
+            if path.name not in weight_files:
                 if path.is_dir():
                     shutil.copytree(path, stage / path.name)
                 elif path.is_file():
@@ -160,6 +195,14 @@ def merge(base, run, output):
                 }
                 if set(reader.keys()) != expected:
                     raise ValueError(f"weight index differs from shard {shard}")
+                if not nf4 and targets.isdisjoint(expected):
+                    # Vision-only LoRA leaves every decoder shard unchanged. Copy
+                    # their original bytes without materializing or reserializing them.
+                    total_bytes += sum(
+                        reader.get_tensor(name).nbytes for name in expected
+                    )
+                    shutil.copyfile(base / shard, stage / shard)
+                    continue
                 metadata = reader.metadata()
                 for name in reader.keys():
                     value = reader.get_tensor(name)
@@ -181,10 +224,15 @@ def merge(base, run, output):
                     total_bytes += value.numel() * value.element_size()
                 save_file(values, stage / shard, metadata=metadata)
         index.setdefault("metadata", {})["total_size"] = total_bytes
-        if (base / "model.safetensors.index.json").is_file():
+        if index_path.is_file():
             (stage / "model.safetensors.index.json").write_text(
                 json.dumps(index, indent=2)
             )
+        if any(identity(path) != old for path, old in initial.items()) or any(
+            path.is_file() != (path in initial)
+            for path in (index_path, base / "model.safetensors")
+        ):
+            raise RuntimeError("source checkpoint or adapter changed during the merge")
         publish(stage, output)
 
 
