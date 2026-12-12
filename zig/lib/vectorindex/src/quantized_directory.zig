@@ -1328,6 +1328,11 @@ pub const VerifiedReader = struct {
     /// positional read populates the kernel cache only. The mapped entry is
     /// still authoritative, including its independent CRC and layout checks.
     pub fn readOrdered(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype) !ReadStats {
+        return self.readOrderedBounded(alloc, io, selected, source, ordered_limit);
+    }
+
+    pub fn readOrderedBounded(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize) !ReadStats {
+        if (span_limit != ordered_limit and span_limit != 1024 * 1024) return error.InvalidOrderedReadSetup;
         var stats: ReadStats = .{};
         if (self.pending.len == 0 or selected.bit_length != self.pending.len) return error.InvalidOrderedReadSetup;
         if (selected.count() < 2) return stats;
@@ -1362,7 +1367,7 @@ pub const VerifiedReader = struct {
                     continue;
                 }
                 const loc = self.locationAt(first) orelse return error.InvalidQuantizedDirectory;
-                if (loc.len > ordered_limit) {
+                if (loc.len > span_limit) {
                     selected.unset(first);
                     progress = true;
                     continue;
@@ -1373,12 +1378,12 @@ pub const VerifiedReader = struct {
                 var length = loc.len;
                 while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
                     const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
-                    if (next.offset != loc.offset + length or next.len > ordered_limit - length or !self.pending[pos].tryLock()) break;
+                    if (next.offset != loc.offset + length or next.len > span_limit - length or !self.pending[pos].tryLock()) break;
                     length += next.len;
                     pos += 1;
                 }
                 try source.check();
-                if (buf.len == 0) buf = alloc.alloc(u8, ordered_limit) catch return stats;
+                if (buf.len == 0) buf = alloc.alloc(u8, span_limit) catch return stats;
                 try source.read(@intCast(loc.offset), buf[0..length]);
                 stats.calls += 1;
                 stats.bytes += length;
@@ -2283,11 +2288,8 @@ test "quantized directory carries extended RaBitQ columns through both writers" 
     broken.ex_factors.len += 2;
 }
 
-test "ordered posting reads coordinate eight callers and release claims on failure" {
-    const alloc = std.testing.allocator;
-    var writer = try Writer.init(alloc, 3, 2);
-    defer writer.deinit();
-    const set = proto.RaBitQuantizedVectorSet{
+fn orderedTestSet() proto.RaBitQuantizedVectorSet {
+    return proto.RaBitQuantizedVectorSet{
         .metric = .cosine,
         .centroid = @constCast(&[_]f32{ 1, 2, 3 }),
         .codes = .{ .count = 2, .width = 1, .data = @constCast(&[_]u64{ 7, 9 }) },
@@ -2297,6 +2299,55 @@ test "ordered posting reads coordinate eight callers and release claims on failu
         .centroid_dot_products = @constCast(&[_]f32{ 2.25, 2.5 }),
         .centroid_norm = 3.5,
     };
+}
+
+test "ordered posting reads widen contiguous spans without crossing a hole" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = orderedTestSet();
+    const total = 5000;
+    for (1..total + 1) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    const Source = struct {
+        dir: *VerifiedReader,
+        limit: usize,
+        largest: usize = 0,
+
+        pub fn check(_: *@This()) !void {}
+        pub fn read(self: *@This(), offset: usize, out: []u8) !void {
+            const hole = self.dir.locationAt(total / 2).?;
+            try std.testing.expect(out.len <= self.limit);
+            try std.testing.expect(offset + out.len <= hole.offset or offset >= hole.offset + hole.len);
+            self.largest = @max(self.largest, out.len);
+            @memcpy(out, self.dir.reader.data[offset..][0..out.len]);
+        }
+    };
+    var stats: [2]VerifiedReader.ReadStats = undefined;
+    for ([_]usize{ VerifiedReader.ordered_limit, 1024 * 1024 }, &stats) |limit, *result| {
+        var reader = try VerifiedReader.init(alloc, encoded);
+        defer reader.deinit();
+        reader.mapped_checksum_reads = true;
+        try reader.enableOrderedReads();
+        var bits = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+        defer bits.deinit(alloc);
+        bits.unset(total / 2);
+        var src = Source{ .dir = &reader, .limit = limit };
+        result.* = try reader.readOrderedBounded(alloc, std.testing.io, &bits, &src, limit);
+        try std.testing.expectEqual(@as(usize, 0), bits.count());
+        for (0..total) |n| try std.testing.expectEqual(n == total / 2, reader.needsVerificationAt(n));
+        if (limit > VerifiedReader.ordered_limit) try std.testing.expect(src.largest > VerifiedReader.ordered_limit);
+    }
+    try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
+    try std.testing.expect(stats[1].calls < stats[0].calls);
+}
+
+test "ordered posting reads coordinate eight callers and release claims on failure" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = orderedTestSet();
     for (1..6) |id| try writer.append(id, &set);
     const encoded = try writer.build();
     defer alloc.free(encoded);
@@ -2338,6 +2389,9 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     defer selected.deinit(alloc);
     selected.unset(2);
     const io = std.testing.io;
+    try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 0));
+    try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024 + 1));
+    try std.testing.expectError(error.InjectedReadError, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024));
     try std.testing.expectError(error.InjectedReadError, reader.readOrdered(alloc, io, &selected, &source));
     source.fault = .cancel;
     try std.testing.expectError(error.Cancelled, reader.readOrdered(alloc, io, &selected, &source));

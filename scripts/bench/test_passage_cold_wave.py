@@ -123,6 +123,27 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 overlap["concurrent_recovery_io"], dict(reads=77, bytes=9000)
             )
             self.assertEqual(overlap["physical_reads"], 4)
+            before = (
+                "passage_resident warm=false after=false rss_kib=30 "
+                "anon_kib=23 file_kib=7 peak_kib=80\n"
+            )
+            after = before.replace("after=false", "after=true").replace(
+                "rss_kib=30", "rss_kib=50"
+            )
+            path.write_text(before + after + receipt)
+            sample = db_wave(path, plan, 1)[2]["resident_kib"]
+            self.assertEqual(sample["before"]["rss"], 30)
+            self.assertEqual(sample["after"]["rss"], 50)
+            for invalid in (
+                before,
+                after + before,
+                before * 2 + after,
+                before + after.replace("peak_kib=80", "peak_kib=10"),
+                before + after.replace("warm=false", "warm=true"),
+            ):
+                path.write_text(invalid + receipt)
+                with self.assertRaisesRegex(ValueError, "resident memory"):
+                    db_wave(path, plan, 1)
             self.assertIsNone(stats["db_open_before_wave"])
             opened = "passage_page_open ns=88000000000 reads=8939 bytes=347348992\n"
             path.write_text(opened + receipt)

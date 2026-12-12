@@ -205,6 +205,28 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             raise ValueError(f"{path}: expected one {phase=} {tag}")
         return rows[0]
 
+    resident = {}
+    samples = [line for line in lines if line.startswith("passage_resident ")]
+    for line in samples:
+        match = re.fullmatch(
+            r"passage_resident warm=(true|false) after=(true|false) rss_kib=(\d+) "
+            r"anon_kib=(\d+) file_kib=(\d+) peak_kib=(\d+)",
+            line,
+        )
+        if not match:
+            raise ValueError(f"{path}: invalid resident memory sample")
+        if match[1] != phase:
+            continue
+        label = "after" if match[2] == "true" else "before"
+        if label in resident:
+            raise ValueError(f"{path}: duplicate resident memory sample")
+        rss, anon, file, high = map(int, match.groups()[2:])
+        if not 0 < rss <= high or max(anon, file) > rss:
+            raise ValueError(f"{path}: invalid resident memory size")
+        resident[label] = dict(rss=rss, anon=anon, file=file, peak=high)
+    if samples and list(resident) != ["before", "after"]:
+        raise ValueError(f"{path}: missing or reversed resident memory samples")
+
     preparation = None
     redirects = None
     builds = [line for line in lines if line.startswith("passage_alias_build ")]
@@ -370,6 +392,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             physical_reads=reads,
             physical_bytes=size,
             peak_rss_kib=peak,
+            **(dict(resident_kib=resident) if resident else {}),
             primary_pages_evicted_by_fixture=primary_pages,
             alias_preparation=preparation if not warm else None,
             alias_redirects=redirects,

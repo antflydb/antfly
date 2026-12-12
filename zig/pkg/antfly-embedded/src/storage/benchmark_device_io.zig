@@ -153,3 +153,44 @@ test "cold benchmark verifies zero resident file pages before reading" {
     try std.testing.expectEqual(try std.math.divCeil(usize, bytes.len, std.heap.pageSize()), try evictMappedFile(std.testing.allocator, file, mapping));
     try std.testing.expectEqualSlices(u8, &bytes, mapping);
 }
+
+/// Sample outside timed intervals. VmHWM includes all generation setup.
+pub fn waveResidentMemory(warm: bool, after: bool) !void {
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ANTFLY_BENCH_WAVE_RSS") == null) return;
+    const io = std.testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/status", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var stream = file.readerStreaming(io, &buffer);
+    const raw = try stream.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
+    defer std.heap.page_allocator.free(raw);
+    const counts = try residentCounts(raw);
+    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+}
+
+fn residentCounts(raw: []const u8) ![4]u64 {
+    var counts: [4]u64 = @splat(0);
+    var seen: [4]bool = @splat(false);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const name = fields.next() orelse continue;
+        for ([_][]const u8{ "VmRSS:", "RssAnon:", "RssFile:", "VmHWM:" }, 0..) |label, i| {
+            if (!std.mem.eql(u8, name, label)) continue;
+            if (seen[i]) return error.InvalidMemorySample;
+            seen[i] = true;
+            counts[i] = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidMemorySample, 10);
+            if (!std.mem.eql(u8, fields.next() orelse return error.InvalidMemorySample, "kB")) return error.InvalidMemorySample;
+        }
+    }
+    for (seen) |present| if (!present) return error.InvalidMemorySample;
+    return counts;
+}
+
+test "wave RSS separates anonymous and file pages from lifetime peak" {
+    const sample = "VmHWM:\t902 kB\nVmRSS: 345 kB\nRssFile: 245 kB\nRssAnon: 100 kB\n";
+    try std.testing.expectEqual([4]u64{ 345, 100, 245, 902 }, try residentCounts(sample));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts("VmRSS: 123 kB"));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts(sample ++ "VmRSS: 123 kB"));
+    try std.testing.expectError(error.InvalidMemorySample, residentCounts("VmRSS: 123 B\nRssAnon: 100 kB\nRssFile: 23 kB\nVmHWM: 123 kB"));
+}
