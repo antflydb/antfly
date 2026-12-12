@@ -470,8 +470,10 @@ python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN"
 ```
 
 The command verifies the scope, inventory digest, targets and audit
-timestamps for each report. For a restore-access vault it also requires
-an owning-vault report covering the same target keys. Exit 0 means all
+timestamps for each report. For each managed S3 archive, it checks that
+the file and field wrapping keys cover every managed table in the
+inventory exactly once. A restore-access vault requires an owning-vault
+report covering the same target keys. Exit 0 means all
 planned scopes are clear, 1 means a verified dependency remains, and 2
 means some evidence is missing, stale, inconsistent or changed during
 reconciliation. The JSON includes the plan and report digests and

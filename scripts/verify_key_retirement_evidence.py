@@ -26,6 +26,7 @@ from pathlib import Path
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     current_generations,
+    managed_table_inventory,
     recovery_generation,
     unique_fields,
 )
@@ -226,15 +227,30 @@ def cloud_status(mode, report, keys, ciphers):
         for copy in copies:
             references = [copy["kms_key_arn"], copy["wrapping_key_id"]]
             suites = [copy["cipher"]]
-            if copy.get("format") == "managed_afe":
+            archive_format = copy.get("format", "afe")
+            if archive_format == "managed_afe":
+                expected_tables, _ = managed_table_inventory(copy)
                 tables = evidence_rows(copy["managed_tables"])
-                if not tables:
-                    raise ValueError("missing S3 managed table evidence")
+                if string_set([table["table"] for table in tables]) != set(
+                    expected_tables
+                ):
+                    raise ValueError("S3 managed table evidence differs from inventory")
                 for table in tables:
-                    references.extend(
-                        (table["file_wrapping_key_id"], table["field_wrapping_key_id"])
+                    table_keys = (
+                        table["file_wrapping_key_id"],
+                        table["field_wrapping_key_id"],
                     )
+                    if any(not isinstance(key, str) or not key for key in table_keys):
+                        raise ValueError("invalid S3 managed table wrapping key")
+                    references.extend(table_keys)
                     suites.append(table.get("file_cipher"))
+            elif archive_format != "afe" or copy.keys() & {
+                "tables",
+                "ordinary_tables",
+                "managed_tables",
+                "recovery_profile",
+            }:
+                raise ValueError("invalid S3 archive format evidence")
             used = bool(ciphers.intersection(suites))
             if (ciphers and set(suites).difference(ARCHIVE_CIPHERS)) or copy[
                 "uses_retiring_archive_cipher"

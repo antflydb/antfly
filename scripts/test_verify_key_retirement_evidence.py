@@ -118,14 +118,18 @@ def retirement(tmp_path):
         wrapping_key_id="current",
         cipher="aes256-gcm",
         format="managed_afe",
+        tables=["documents", "relations"],
+        ordinary_tables=["ordinary"],
         uses_retiring_archive_cipher=False,
         required_retiring_keys=[],
         managed_tables=[
             dict(
+                table=name,
                 file_wrapping_key_id="current",
                 field_wrapping_key_id="current",
                 file_cipher="aes256-gcm",
             )
+            for name in ("documents", "relations")
         ],
     )
     scope(
@@ -186,6 +190,42 @@ def test_missing_or_mismatched_evidence_fails_closed(retirement, audit, change):
     assert report["status"] == "unverified"
     rejected = {row["id"] for row in report["scopes"] if row["status"] == "unverified"}
     assert rejected == ({"view"} if audit == "vaults" else {audit})
+
+
+@pytest.mark.parametrize(
+    "change", ("missing", "duplicate", "ordinary", "unkeyed", "plain", "unknown")
+)
+def test_s3_requires_complete_managed_table_evidence(retirement, change):
+    _, reports, write, now = retirement
+    copy = reports["s3"]["copies"][0]
+    tables = copy["managed_tables"]
+    if change == "missing":
+        tables.pop()
+    elif change == "duplicate":
+        tables[1]["table"] = tables[0]["table"]
+    elif change == "ordinary":
+        tables[1]["table"] = copy["ordinary_tables"][0]
+    elif change == "unkeyed":
+        tables[1]["field_wrapping_key_id"] = None
+    elif change == "plain":
+        copy.pop("format")
+    else:
+        copy["format"] = "unknown"
+
+    reconciled = evidence.reconcile(write(), lambda: now)
+    assert reconciled["status"] == "unverified"
+    rejected = [
+        row["id"] for row in reconciled["scopes"] if row["status"] == "unverified"
+    ]
+    assert rejected == ["s3"]
+
+
+def test_s3_retains_support_for_plain_archive_evidence(retirement):
+    _, reports, write, now = retirement
+    copy = reports["s3"]["copies"][0]
+    for field in ("format", "tables", "ordinary_tables", "managed_tables"):
+        del copy[field]
+    assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
 
 
 def test_missing_report_does_not_hide_other_dependency(retirement):
