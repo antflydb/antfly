@@ -5907,7 +5907,8 @@ const Run = struct {
         };
         try self.put(try self.reasonKey(value.assertion.id, value.revision), reasons);
         var record = try self.retainedRecord(value);
-        record.recorded_at = self.import_time orelse self.service.context.now_ms;
+        // Never expose a later claim or correction before it was known.
+        record.recorded_at = @max(value.recorded_at, self.import_time orelse self.service.context.now_ms);
         try self.put(try key(self.a, "assertion", record.assertion.id), record);
         try self.put(try historyKey(self.a, record.assertion.id, self.state.revision), record);
         try self.indexRestatement(record);
@@ -6017,27 +6018,45 @@ const Run = struct {
         if (self.objectTyped(claim.predicate) and try self.canonical(claim.value) == null) return;
         if (incoming.lifecycle != .active or incoming.stale or claim.modality != .actual or claim.role == .hypothesized or claim.stability != .settled or !self.singlePredicate(claim.predicate)) return;
         if (!try self.retained(incoming, 0)) return;
-        for (try self.canonicalGroup(claim, incoming.owner)) |candidate| {
+        const group = try self.canonicalGroup(claim, incoming.owner);
+        // Check vetoes before changing any competing claim. Group iteration
+        // order must not let a withdrawn restatement displace an active fact.
+        if (self.state.config.features.prefer_authority) for (group) |old| {
+            try self.service.context.check();
+            if (eql(u8, old.assertion.id, claim.id) or old.stale) continue;
+            self.authorize(old.owner, old.assertion.visibility) catch continue;
+            if (!try self.sameCanonicalGroup(claim, old.assertion)) return error.MemoryCorruptState;
+            const withdrawn = old.lifecycle == .retracted and old.explicit_disposition != null;
+            if (withdrawn) {
+                if (!try self.sameCanonicalValue(claim, old.assertion)) continue;
+            } else {
+                if (old.lifecycle != .active or old.assertion.modality != .actual or old.assertion.role == .hypothesized or old.assertion.stability != .settled) continue;
+                if (try self.sameCanonicalValue(claim, old.assertion) or !intervalsOverlap(claim, old.assertion)) continue;
+            }
+            if (!try self.retained(old, 0)) continue;
+            const valid = if (!withdrawn and old.assertion.valid_from != null and (claim.valid_from == null or old.assertion.valid_from.? > claim.valid_from.?)) old.assertion.valid_from else claim.valid_from;
+            const prior = (try self.authority(old.assertion, valid)) orelse continue;
+            const fresh = (try self.authority(claim, valid)) orelse continue;
+            if (prior < fresh or (!withdrawn and prior == fresh)) continue;
+            var current = incoming;
+            current.lifecycle = .superseded;
+            current.reason = if (withdrawn) "An explicit retraction covers this value" else "Higher-authority assertion takes precedence";
+            if (!withdrawn) {
+                current.superseded_by = old.assertion.id;
+                current.superseded_valid_at = old.assertion.valid_from;
+                if (old.assertion.valid_from) |start| if (claim.valid_from == null or claim.valid_from.? < start) {
+                    current.assertion.valid_to = start;
+                };
+            }
+            current.revision = self.state.revision;
+            try self.putAssertion(current);
+            return;
+        };
+        for (group) |candidate| {
             try self.service.context.check();
             if (eql(u8, candidate.assertion.id, claim.id)) continue;
             var old = (try self.assertion(candidate.assertion.id)) orelse continue;
-            if (self.state.config.features.prefer_authority and old.lifecycle == .retracted and old.explicit_disposition != null and
-                try self.sameCanonicalValue(claim, old.assertion) and try self.retained(old, 0))
-            {
-                self.authorize(old.owner, old.assertion.visibility) catch continue;
-                const prior = (try self.authority(old.assertion, claim.valid_from)) orelse continue;
-                const fresh = (try self.authority(claim, claim.valid_from)) orelse continue;
-                // Explicit withdrawal also wins a tie with a repetition
-                // from the same source. An active correction lifts the veto.
-                if (prior >= fresh) {
-                    var current = (try self.assertion(claim.id)).?;
-                    current.lifecycle = .superseded;
-                    current.reason = "An explicit retraction covers this value";
-                    current.revision = self.state.revision;
-                    try self.putAssertion(current);
-                    return;
-                }
-            }
+            if (self.state.config.features.prefer_authority and old.lifecycle == .superseded and old.assertion.valid_to == null) continue;
             if (old.explicit_disposition) |baseline| if (baseline.lifecycle == .superseded or baseline.lifecycle == .retracted) continue;
             if (old.lifecycle == .retracted or old.stale or old.assertion.modality != .actual or old.assertion.role == .hypothesized or old.assertion.stability != .settled) continue;
             if (try self.canonical(old.assertion.subject) == null) continue;

@@ -9971,6 +9971,7 @@ test "memory authority preference protects reviews and explicit retractions" {
         if (retract) {
             const old = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, "review", "{}", ""), .{});
             _ = try svc.execute(a, .correct, "", try std.json.Stringify.valueAlloc(a, .{ .id = "review", .lifecycle = "retracted", .expected_revision = old.revision, .reason = "wrong" }, .{}), "withdraw");
+            _ = try authorityNewFact(&store, 2);
         } else {
             claim.value = "Terraform";
             claim.statement = "Terraform";
@@ -9981,6 +9982,10 @@ test "memory authority preference protects reviews and explicit retractions" {
         _ = try svc.execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = &.{claim} }, .{}), "repeat");
         const result = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, claim.id, "{}", ""), .{});
         try std.testing.expectEqual(m.types.Lifecycle.superseded, result.lifecycle);
+        if (retract) {
+            const alternative = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, "new", "{}", ""), .{});
+            try std.testing.expectEqual(m.types.Lifecycle.active, alternative.lifecycle);
+        }
     }
 }
 
