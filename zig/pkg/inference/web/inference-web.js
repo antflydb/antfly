@@ -1180,7 +1180,8 @@ export class InferenceWeb {
    * Load config.json, processor_config.json and either model.safetensors or
    * NVIDIA's GGUF export (*.gguf), as a Map or object of Blobs.
    */
-  loadDiarizationBundle(files, onProgress) {
+  /** `options.plans` runs the model's forwards through plan execution. */
+  loadDiarizationBundle(files, onProgress, options = {}) {
     this._requireDiarizationWorker();
     const map = files instanceof Map ? files : new Map(Object.entries(files));
     const gguf = [...map.keys()].some((name) => name.endsWith('.gguf'));
@@ -1190,7 +1191,13 @@ export class InferenceWeb {
     // NVIDIA's Sortformer GGUF carries its configuration; anything else needs config.json.
     if (!map.has('config.json') && !gguf) throw new Error('Diarization bundle is missing config.json');
     this._diarizationGeneration = Symbol();
-    return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
+    return this._workerCall('diarization-load', { files: map, plans: !!options.plans }, [], { onProgress }).then(r => r.model);
+  }
+
+  /** Plan statistics of the loaded diarizer, or null when it runs eagerly. */
+  diarizationPlanStats() {
+    this._requireDiarizationWorker();
+    return this._workerCall('diarization-plan-stats').then(r => r.stats);
   }
 
   unloadDiarizationBundle() {

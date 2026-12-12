@@ -18,7 +18,7 @@ import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
 import { WhisperSession } from './runtime/whisper-session.js';
-import { blobReader, diarize, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
+import { blobReader, diarize, diarizerPlanStats, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
 import { ParakeetSession } from './runtime/parakeet-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
@@ -1366,6 +1366,8 @@ self.onmessage = async (e) => {
         resetDiarizer();
         const controller = new AbortController();
         diarizerLoad = controller;
+        // Plans apply to models finalized after the switch.
+        abi.exports.inference_set_plans?.(e.data.plans ? 1 : 0);
         const loaded = await loadDiarizer({
           signal: controller.signal,
           abi,
@@ -1381,6 +1383,11 @@ self.onmessage = async (e) => {
         diarizerLoad = null;
         diarizer = loaded;
         self.postMessage({ type: 'diarization-load-done', id, model: { format: diarizer.format, weightBytes: diarizer.weightBytes, tensorCount: diarizer.tensorCount } });
+        break;
+      }
+      case 'diarization-plan-stats': {
+        if (!diarizer) throw new Error('No diarization model is loaded');
+        self.postMessage({ type: 'diarization-plan-stats-done', id, stats: diarizerPlanStats(abi, diarizer) });
         break;
       }
       case 'diarization-run': {

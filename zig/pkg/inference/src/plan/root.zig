@@ -39,6 +39,10 @@ pub const Stats = compute.Stats;
 /// Set by tests to turn plans on or off without the environment.
 pub var test_override: ?bool = null;
 
+/// Set by hosts without an environment (the browser build's
+/// `inference_set_plans`); takes precedence over ANTFLY_INFERENCE_PLAN.
+pub var host_override: ?bool = null;
+
 /// Whether the process asked for plan execution. Plans are opt-in
 /// (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity on Metal, CUDA and
 /// WebGPU hardware.
@@ -46,6 +50,7 @@ pub fn requested() bool {
     if (@import("builtin").is_test) {
         if (test_override) |value| return value;
     }
+    if (host_override) |value| return value;
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return false;
     return std.mem.eql(u8, value, "1");
 }
@@ -632,12 +637,15 @@ test "plan compute asks state-dependent optional entries every time" {
     const x = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
     defer cb.free(x);
     // Same shapes every call: a shape-keyed prediction would answer null.
-    try std.testing.expect((try cb.ensureDeviceResident(x)) == null);
-    for (0..2) |_| {
-        const copy = (try cb.ensureDeviceResident(x)) orelse return error.TestUnexpectedResult;
-        cb.free(copy);
+    var answers: [3]bool = undefined;
+    for (&answers) |*answered| {
+        const result = try cb.ensureDeviceResident(x);
+        answered.* = result != null;
+        if (result) |copy| cb.free(copy);
     }
     try plan.end();
+    std.debug.print("state-dependent entry: answers {any}, calls {d}\n", .{ answers, State.calls });
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, &answers);
     try std.testing.expectEqual(@as(usize, 3), State.calls);
 }
 

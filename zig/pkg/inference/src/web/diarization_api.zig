@@ -41,6 +41,7 @@ const wasm_compute = @import("../ops/wasm_compute.zig");
 const ops = @import("../ops/ops.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const WeightPool = @import("weight_pool.zig").WeightPool;
+const plan_mod = @import("../plan/root.zig");
 
 pub const abi_version: u32 = 1;
 pub const max_models = 2;
@@ -56,15 +57,52 @@ pub const Model = struct {
     tensors: usize = 0,
     weight_bytes: usize = 0,
     finalized: bool = false,
+    /// Forwards run through a plan when the page asked for plans
+    /// (`inference_set_plans`) before `finalize`; otherwise eagerly.
+    session: ?plan_mod.Session = null,
+
+    const Forward = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        input: []const f32,
+        rows: usize,
+
+        fn discard(self: @This(), result: []f32) void {
+            self.allocator.free(result);
+        }
+    };
 
     fn embed(context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.embed(&self.cb, allocator, self.config, features, frames);
+        const Embed = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.embed(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        const forward = Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames };
+        if (self.session) |*session| return session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, forward);
+        return Embed.run(forward, &self.cb);
     }
 
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.stepLogits(&self.cb, allocator, self.config, embeds, rows);
+        const Step = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        const forward = Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows };
+        if (self.session) |*session| return session.run(plan_mod.key("diarization-step", &.{rows}), Step, forward);
+        return Step.run(forward, &self.cb);
+    }
+
+    /// Plan statistics, or null when forwards run eagerly.
+    pub fn planStats(self: *const Model) ?plan_mod.Stats {
+        const session = self.session orelse return null;
+        const plan = session.active() orelse return null;
+        return plan.stats;
     }
 
     fn backend(self: *Model) analysis.Backend {
@@ -82,7 +120,7 @@ fn findSlot(handle: u32) !*Slot {
     return error.InvalidHandle;
 }
 
-fn get(handle: u32) !*Model {
+pub fn get(handle: u32) !*Model {
     return (try findSlot(handle)).model.?;
 }
 
@@ -156,6 +194,7 @@ pub fn finalize(handle: u32) !void {
         try arch.validateWeights(model.config, model, Lookup.contains);
     }
     model.silence = try arch.silenceEmbedding(&model.cb, model.backing, model.config);
+    if (plan_mod.requested()) model.session = plan_mod.Session.init(model.backing, model.cb, true, null);
     model.finalized = true;
     model.pool.packing = false;
 }
@@ -164,6 +203,7 @@ pub fn unload(handle: u32) void {
     const slot = findSlot(handle) catch return;
     const model = slot.model.?;
     for (&streams) |*entry| if (entry.stream) |stream| if (stream.model == model) closeStream(entry);
+    if (model.session) |*session| session.deinit();
     model.cb.deinit();
     if (model.silence.len != 0) model.backing.free(model.silence);
     model.pool.deinit();
