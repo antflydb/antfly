@@ -455,6 +455,307 @@ def verify_ebs_retirement(request, args):
     }
 
 
+BACKUP_VAULT_ARN = re.compile(
+    r"arn:[^:\s]+:backup:([^:\s]+):([0-9]{12}):backup-vault:([a-zA-Z0-9_-]{2,50})"
+)
+RECOVERY_POINT_ARN = re.compile(r"arn:[^:\s]+:[^:\s]+:[^:\s]*:[^:\s]*:[^\s]+")
+
+
+def backup_vault_inventory(raw, account, region):
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(document, dict)
+        or document.keys() != {"version", "account_id", "region", "vaults"}
+        or type(document["version"]) is not int
+        or document["version"] != 1
+        or (document["account_id"], document["region"]) != (account, region)
+        or not isinstance(document["vaults"], list)
+    ):
+        raise VerificationError(
+            "expected a version 1 vault inventory for the exact account and Region"
+        )
+
+    def key_arn(key):
+        return key is None or isinstance(key, str) and KMS_KEY_ARN.fullmatch(key)
+
+    vaults = {}
+    for vault in document["vaults"]:
+        required = {"vault_arn", "kms_key_arn", "recovery_points"}
+        if not isinstance(vault, dict) or not required <= vault.keys() <= required | {
+            "source_vault_arn"
+        }:
+            raise VerificationError("invalid backup vault inventory entry")
+        arn = vault["vault_arn"]
+        scope = BACKUP_VAULT_ARN.fullmatch(arn)
+        source = vault.get("source_vault_arn")
+        if (
+            not scope
+            or scope.groups()[:2] != (region, account)
+            or arn in vaults
+            or not key_arn(vault["kms_key_arn"])
+            or not isinstance(vault["recovery_points"], list)
+            or (
+                source is not None
+                and (
+                    not BACKUP_VAULT_ARN.fullmatch(source)
+                    or source == arn
+                    or vault["recovery_points"]
+                )
+            )
+        ):
+            raise VerificationError(
+                "invalid or duplicate backup vault scope or inventory"
+            )
+        points = {}
+        for entry in vault["recovery_points"]:
+            if not isinstance(entry, dict) or entry.keys() != {
+                "recovery_point_arn",
+                "kms_key_arn",
+            }:
+                raise VerificationError("invalid recovery point inventory entry")
+            point = entry["recovery_point_arn"]
+            if (
+                not RECOVERY_POINT_ARN.fullmatch(point)
+                or point in points
+                or not key_arn(entry["kms_key_arn"])
+            ):
+                raise VerificationError(
+                    "invalid or duplicate recovery point ARN or key"
+                )
+            points[point] = entry["kms_key_arn"]
+        vaults[arn] = (vault["kms_key_arn"], source, points)
+    return vaults
+
+
+def backup_encryption_key(row, encrypted):
+    key = row.get("EncryptionKeyArn")
+    kind = row.get("EncryptionKeyType")
+    if kind not in (None, "AWS_OWNED_KMS_KEY", "CUSTOMER_MANAGED_KMS_KEY"):
+        raise VerificationError("unknown AWS Backup encryption key type")
+    if encrypted is True:
+        if key is None and kind == "AWS_OWNED_KMS_KEY":
+            return None
+        if isinstance(key, str) and KMS_KEY_ARN.fullmatch(key):
+            return key
+    elif encrypted is False and key is None and kind is None:
+        return None
+    raise VerificationError("AWS Backup encryption key evidence is incomplete")
+
+
+def backup_recovery_points(request, name, vault_arn):
+    def read_points(*filters):
+        points = {}
+        for row in complete_aws_listing(
+            request(
+                "backup",
+                "list-recovery-points-by-backup-vault",
+                "--backup-vault-name",
+                name,
+                *filters,
+            ),
+            "RecoveryPoints",
+        ):
+            arn = row["RecoveryPointArn"]
+            parent = row.get("ParentRecoveryPointArn")
+            is_parent = row.get("IsParent", False)
+            status = row["Status"]
+            if (
+                not RECOVERY_POINT_ARN.fullmatch(arn)
+                or arn in points
+                or row.get("BackupVaultArn", vault_arn) != vault_arn
+                or row.get("BackupVaultName", name) != name
+                or (
+                    parent is not None
+                    and (parent == arn or not RECOVERY_POINT_ARN.fullmatch(parent))
+                )
+                or type(is_parent) is not bool
+                or status
+                not in ("COMPLETED", "AVAILABLE", "PARTIAL", "EXPIRED", "STOPPED")
+            ):
+                raise VerificationError("invalid or changing AWS Backup recovery point")
+            points[arn] = {
+                "kms_key_arn": backup_encryption_key(row, row["IsEncrypted"]),
+                "parent_recovery_point_arn": parent,
+                "is_parent": is_parent,
+                "status": status,
+                "encrypted": row["IsEncrypted"],
+            }
+        return points
+
+    points = read_points()
+    children_by_parent = {}
+    for arn, point in points.items():
+        parent = point["parent_recovery_point_arn"]
+        if parent is not None:
+            children_by_parent.setdefault(parent, set()).add(arn)
+    pending = [arn for arn, point in points.items() if point["is_parent"]]
+    verified_parents = set()
+    while pending:
+        parent = pending.pop()
+        if parent in verified_parents:
+            continue
+        children = read_points("--by-parent-recovery-point-arn", parent)
+        if not children or not children_by_parent.get(parent, set()) <= children.keys():
+            raise VerificationError("incomplete composite recovery point membership")
+        for arn, child in children.items():
+            if child["parent_recovery_point_arn"] != parent or (
+                arn in points and points[arn] != child
+            ):
+                raise VerificationError("composite recovery point membership changed")
+            points[arn] = child
+            if child["is_parent"]:
+                pending.append(arn)
+        verified_parents.add(parent)
+    if any(
+        point["parent_recovery_point_arn"] is not None
+        and point["parent_recovery_point_arn"] not in verified_parents
+        for point in points.values()
+    ):
+        raise VerificationError("recovery point is missing its composite parent")
+    return points
+
+
+def verify_backup_vault_retirement(request, args):
+    if not re.fullmatch(r"[0-9]{12}", args.account_id) or any(
+        not KMS_KEY_ARN.fullmatch(key) for key in args.retiring_key
+    ):
+        raise VerificationError(
+            "expected a 12-digit account ID and immutable retiring KMS key ARNs"
+        )
+    observed = recovery_generation(Path(args.inventory).absolute())
+    raw = observed[0].read_bytes()
+    expected = backup_vault_inventory(raw, args.account_id, args.region)
+    identity = request("sts", "get-caller-identity")
+    if (
+        identity["Account"] != args.account_id
+        or not identity["Arn"]
+        or not identity["UserId"]
+    ):
+        raise VerificationError(
+            "audit credentials do not match the expected AWS account"
+        )
+
+    def capture():
+        vaults = {}
+        for listed in complete_aws_listing(
+            request("backup", "list-backup-vaults"), "BackupVaultList"
+        ):
+            arn, name = listed["BackupVaultArn"], listed["BackupVaultName"]
+            scope = BACKUP_VAULT_ARN.fullmatch(arn)
+            if (
+                not scope
+                or scope.groups() != (args.region, args.account_id, name)
+                or arn in vaults
+            ):
+                raise VerificationError("unexpected or duplicate owned backup vault")
+            detail = request(
+                "backup", "describe-backup-vault", "--backup-vault-name", name
+            )
+            kind = detail.get("VaultType", "BACKUP_VAULT")
+            if (
+                detail["BackupVaultArn"] != arn
+                or detail["BackupVaultName"] != name
+                or listed.get("VaultType", "BACKUP_VAULT") != kind
+                or detail.get("VaultState", "AVAILABLE") != "AVAILABLE"
+                or any(
+                    listed.get(field, detail.get(field)) != detail.get(field)
+                    for field in ("EncryptionKeyArn", "EncryptionKeyType")
+                )
+            ):
+                raise VerificationError(
+                    "backup vault metadata differs from the listing"
+                )
+            source = detail.get("SourceBackupVaultArn")
+            if kind == "RESTORE_ACCESS_BACKUP_VAULT":
+                if (
+                    source is None
+                    or not BACKUP_VAULT_ARN.fullmatch(source)
+                    or source == arn
+                ):
+                    raise VerificationError(
+                        "restore access vault is missing its source"
+                    )
+                key, points = None, {}
+            else:
+                if (
+                    kind not in ("BACKUP_VAULT", "LOGICALLY_AIR_GAPPED_BACKUP_VAULT")
+                    or source is not None
+                ):
+                    raise VerificationError("unsupported backup vault evidence")
+                key = backup_encryption_key(detail, True)
+                points = backup_recovery_points(request, name, arn)
+            vaults[arn] = {
+                "kms_key_arn": key,
+                "source_vault_arn": source,
+                "vault_type": kind,
+                "recovery_points": points,
+            }
+        return vaults
+
+    vaults = capture()
+    actual = {
+        arn: (
+            vault["kms_key_arn"],
+            vault["source_vault_arn"],
+            {
+                point_arn: point["kms_key_arn"]
+                for point_arn, point in vault["recovery_points"].items()
+            },
+        )
+        for arn, vault in vaults.items()
+    }
+    if actual != expected:
+        raise VerificationError(
+            "backup vault or recovery point inventory differs from AWS"
+        )
+    if capture() != vaults:
+        raise VerificationError(
+            "backup vaults or recovery points changed during verification"
+        )
+    confirmed = request("sts", "get-caller-identity")
+    if any(
+        confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
+    ) or not current_generations([observed]):
+        raise VerificationError(
+            "backup vault inventory or audit identity changed during verification"
+        )
+
+    retiring = set(args.retiring_key)
+    reports = []
+    in_use = False
+    for arn, vault in sorted(vaults.items()):
+        points = []
+        for point_arn, point in sorted(vault["recovery_points"].items()):
+            matched = sorted(retiring.intersection((point["kms_key_arn"],)))
+            in_use |= bool(matched)
+            points.append(
+                {
+                    **point,
+                    "recovery_point_arn": point_arn,
+                    "required_retiring_keys": matched,
+                }
+            )
+        matched = sorted(retiring.intersection((vault["kms_key_arn"],)))
+        in_use |= bool(matched)
+        reports.append(
+            {
+                **vault,
+                "vault_arn": arn,
+                "recovery_points": points,
+                "required_retiring_keys": matched,
+            }
+        )
+    return {
+        "status": "retirement_dependency" if in_use else "verified_clear",
+        "account_id": args.account_id,
+        "region": args.region,
+        "audit_principal": identity["Arn"],
+        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "retiring_keys": sorted(retiring),
+        "vaults": reports,
+    }
+
+
 def verify_bucket_key(audit, scope, bucket_key):
     defaults = audit("s3api", "get-bucket-encryption", *scope)
     rules = defaults["ServerSideEncryptionConfiguration"]["Rules"]
@@ -1242,6 +1543,13 @@ def main(argv=None):
     ebs_retirement.add_argument("--account-id", required=True)
     ebs_retirement.add_argument("--inventory", required=True, type=Path)
     ebs_retirement.add_argument("--retiring-key", action="append", required=True)
+    vault_retirement = modes.add_parser(
+        "backup-vault-retirement",
+        help="audit AWS Backup vaults and retained recovery points",
+    )
+    vault_retirement.add_argument("--account-id", required=True)
+    vault_retirement.add_argument("--inventory", required=True, type=Path)
+    vault_retirement.add_argument("--retiring-key", action="append", required=True)
     s3_scope = argparse.ArgumentParser(add_help=False)
     for flag in (
         "bucket",
@@ -1374,6 +1682,8 @@ def main(argv=None):
             )
         elif args.mode == "ebs-retirement":
             report = verify_ebs_retirement(audit, args)
+        elif args.mode == "backup-vault-retirement":
+            report = verify_backup_vault_retirement(audit, args)
         elif args.mode in ("s3-restore", "s3-retirement"):
 
             def recover(*operation):
@@ -1436,13 +1746,13 @@ def main(argv=None):
         subprocess.TimeoutExpired,
     ) as error:
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
-        if args.mode in ("ebs-retirement", "s3-retirement"):
+        if args.mode in ("backup-vault-retirement", "ebs-retirement", "s3-retirement"):
             print(json.dumps({"status": "unverified"}))
             return 2
         return 1
     print(json.dumps(report, sort_keys=True))
     return int(
-        args.mode in ("ebs-retirement", "s3-retirement")
+        args.mode in ("backup-vault-retirement", "ebs-retirement", "s3-retirement")
         and report["status"] == "retirement_dependency"
     )
 

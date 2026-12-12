@@ -5913,7 +5913,10 @@ attached EBS volumes, snapshot-backed replacements, and pinned S3 recovery
 reads. The EBS retirement audit reconciles an account and Region's active
 volumes and owned snapshots, including associated snapshot keys and the
 default EBS key. Recycle Bin resources block that audit until their keys
-can be accounted for. The S3 check can verify the recovery workload's IAM role ID,
+can be accounted for. The AWS Backup vault audit checks separately
+configured vault keys and retained recovery-point keys, including children
+of composite backups. Restore-access views record their source vault for
+a separate audit in the owning account. The S3 check can verify the recovery workload's IAM role ID,
 and the TLS evidence can verify the exact version requested. For a
 single-table portable AFE archive, `s3-restore` also authenticates the
 complete retained object, restores it to a protected Lite file, and

@@ -303,6 +303,251 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual((status, report), (2, {"status": "unverified"}))
             self.assertFalse(calls)
 
+    def test_backup_vault_retirement_includes_composite_and_air_gapped_keys(self):
+        account, region = "123456789012", "us-west-2"
+        base = f"arn:aws:backup:{region}:{account}"
+        key_base = f"arn:aws:kms:{region}:{account}:key"
+        current, child_key, empty_key = (
+            f"{key_base}/{name}"
+            for name in ("current", "historical-child", "old-empty")
+        )
+        identity = {
+            "Account": account,
+            "Arn": f"arn:aws:iam::{account}:role/audit",
+            "UserId": "audit",
+        }
+        names = ("standard", "air-gapped", "empty", "access")
+        standard, air, empty, access = (f"{base}:backup-vault:{name}" for name in names)
+        parent, child, copy = (
+            f"{base}:recovery-point:{name}" for name in ("parent", "child", "copy")
+        )
+        source = f"arn:aws:backup:{region}:999999999999:backup-vault:shared-source"
+        vaults = {
+            "standard": {
+                "BackupVaultArn": standard,
+                "BackupVaultName": "standard",
+                "EncryptionKeyArn": current,
+            },
+            "air-gapped": {
+                "BackupVaultArn": air,
+                "BackupVaultName": "air-gapped",
+                "VaultType": "LOGICALLY_AIR_GAPPED_BACKUP_VAULT",
+                "EncryptionKeyType": "AWS_OWNED_KMS_KEY",
+            },
+            "empty": {
+                "BackupVaultArn": empty,
+                "BackupVaultName": "empty",
+                "EncryptionKeyArn": empty_key,
+            },
+            "access": {
+                "BackupVaultArn": access,
+                "BackupVaultName": "access",
+                "VaultType": "RESTORE_ACCESS_BACKUP_VAULT",
+            },
+        }
+        parent_point = {
+            "RecoveryPointArn": parent,
+            "BackupVaultArn": standard,
+            "Status": "PARTIAL",
+            "IsEncrypted": True,
+            "EncryptionKeyArn": current,
+            "IsParent": True,
+        }
+        child_point = {
+            "RecoveryPointArn": child,
+            "BackupVaultArn": standard,
+            "Status": "COMPLETED",
+            "IsEncrypted": True,
+            "EncryptionKeyArn": child_key,
+            "ParentRecoveryPointArn": parent,
+        }
+        copied_point = {
+            "RecoveryPointArn": copy,
+            "BackupVaultArn": air,
+            "Status": "COMPLETED",
+            "IsEncrypted": True,
+            "EncryptionKeyType": "AWS_OWNED_KMS_KEY",
+        }
+        inventory = dict(
+            version=1,
+            account_id=account,
+            region=region,
+            vaults=[
+                dict(
+                    vault_arn=standard,
+                    kms_key_arn=current,
+                    recovery_points=[
+                        dict(recovery_point_arn=parent, kms_key_arn=current),
+                        dict(recovery_point_arn=child, kms_key_arn=child_key),
+                    ],
+                ),
+                dict(
+                    vault_arn=air,
+                    kms_key_arn=None,
+                    recovery_points=[
+                        dict(recovery_point_arn=copy, kms_key_arn=None),
+                    ],
+                ),
+                dict(vault_arn=empty, kms_key_arn=empty_key, recovery_points=[]),
+                dict(
+                    vault_arn=access,
+                    kms_key_arn=None,
+                    source_vault_arn=source,
+                    recovery_points=[],
+                ),
+            ],
+        )
+
+        list_vaults = ("backup", "list-backup-vaults")
+        list_points = ("backup", "list-recovery-points-by-backup-vault")
+        child_listing = (
+            *list_points,
+            "--backup-vault-name",
+            "standard",
+            "--by-parent-recovery-point-arn",
+            parent,
+        )
+        replies = {
+            ("sts", "get-caller-identity"): identity,
+            list_vaults: {"BackupVaultList": list(vaults.values())},
+            (*list_points, "--backup-vault-name", "standard"): {
+                "RecoveryPoints": [parent_point]
+            },
+            (*list_points, "--backup-vault-name", "air-gapped"): {
+                "RecoveryPoints": [copied_point]
+            },
+            (*list_points, "--backup-vault-name", "empty"): {"RecoveryPoints": []},
+            child_listing: {"RecoveryPoints": [child_point]},
+        }
+        for name, vault in vaults.items():
+            details = {**vault, "VaultState": "AVAILABLE"}
+            if name == "access":
+                details["SourceBackupVaultArn"] = source
+            replies["backup", "describe-backup-vault", "--backup-vault-name", name] = (
+                details
+            )
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "vault-inventory.json"
+            raw = json.dumps(inventory)
+            flags = [
+                "--region",
+                region,
+                "--profile",
+                "observer",
+                "backup-vault-retirement",
+                "--account-id",
+                account,
+                "--inventory",
+                str(path),
+            ]
+
+            def run(keys, *, changes=None, second_pass=False, manifest=raw):
+                path.write_text(manifest)
+                changes = changes or {}
+                calls = {}
+
+                def request(actual_region, profile, *command, timeout=90):
+                    self.assertEqual((region, "observer"), (actual_region, profile))
+                    calls[command] = calls.get(command, 0) + 1
+                    if command in changes and (not second_pass or calls[command] == 2):
+                        return changes[command]
+                    return replies[command]
+
+                argv = [
+                    *flags,
+                    *(arg for key in keys for arg in ("--retiring-key", key)),
+                ]
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=request),
+                    patch("builtins.print") as output,
+                ):
+                    status = main(argv)
+                return status, json.loads(output.call_args.args[0]), calls
+
+            status, report, calls = run([child_key, empty_key])
+            self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
+            self.assertEqual(calls, {command: 2 for command in replies})
+            self.assertEqual(
+                report["inventory_sha256"], hashlib.sha256(raw.encode()).hexdigest()
+            )
+            by_vault = {vault["vault_arn"]: vault for vault in report["vaults"]}
+            points = {
+                point["recovery_point_arn"]: point
+                for point in by_vault[standard]["recovery_points"]
+            }
+            self.assertEqual(points[child]["required_retiring_keys"], [child_key])
+            self.assertEqual(points[child]["parent_recovery_point_arn"], parent)
+            self.assertEqual(by_vault[empty]["required_retiring_keys"], [empty_key])
+            self.assertIsNone(by_vault[air]["recovery_points"][0]["kms_key_arn"])
+            self.assertEqual(by_vault[access]["source_vault_arn"], source)
+            self.assertEqual(by_vault[access]["recovery_points"], [])
+
+            status, report, _ = run([f"{key_base}/unused"])
+            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+            for label, changes, second in (
+                (
+                    "partial vault listing",
+                    {list_vaults: {**replies[list_vaults], "NextToken": "more"}},
+                    False,
+                ),
+                ("missing child", {child_listing: {"RecoveryPoints": []}}, False),
+                (
+                    "missing encrypted child key",
+                    {
+                        child_listing: {
+                            "RecoveryPoints": [
+                                {**child_point, "EncryptionKeyArn": None},
+                            ]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "changed child key",
+                    {
+                        child_listing: {
+                            "RecoveryPoints": [
+                                {**child_point, "EncryptionKeyArn": current},
+                            ]
+                        }
+                    },
+                    True,
+                ),
+                (
+                    "child from another vault",
+                    {
+                        child_listing: {
+                            "RecoveryPoints": [
+                                {**child_point, "BackupVaultArn": air},
+                            ]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "not yet stable",
+                    {
+                        child_listing: {
+                            "RecoveryPoints": [
+                                {**child_point, "Status": "CREATING"},
+                            ]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "changed identity",
+                    {("sts", "get-caller-identity"): {**identity, "UserId": "other"}},
+                    True,
+                ),
+            ):
+                with self.subTest(case=label):
+                    status, report, _ = run(
+                        [child_key], changes=changes, second_pass=second
+                    )
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+
     def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
         recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")

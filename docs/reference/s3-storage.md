@@ -242,6 +242,42 @@ while collecting the evidence and applying the decision. Separately run
 the recovery drill to verify that the replacement instance can open the
 restored database. [AWS Backup vaults](https://docs.aws.amazon.com/aws-backup/latest/devguide/backup-vaults.html)
 
+### Reconciling AWS Backup vault keys before retirement
+
+Run `backup-vault-retirement` against the account that owns the vaults,
+in every Region that holds retained copies. Supply an independently
+maintained version 1 inventory with `version`, `account_id`, `region`
+and `vaults`. Each vault entry has a `vault_arn`, `kms_key_arn` and
+a `recovery_points` list. Each point has a `recovery_point_arn` and
+its own `kms_key_arn`. Use full key ARNs and JSON `null` for an
+unencrypted recovery point or a point explicitly protected by an AWS-owned
+key with no exposed ARN. Include the configured key on empty vaults.
+[Vault metadata](https://docs.aws.amazon.com/cli/latest/reference/backup/describe-backup-vault.html) · [Recovery point metadata](https://docs.aws.amazon.com/cli/latest/reference/backup/list-recovery-points-by-backup-vault.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  backup-vault-retirement --account-id "$ACCOUNT_ID" --inventory "$VAULT_INVENTORY" \
+  --retiring-key "$RETIRED_KEY_ARN"
+```
+
+The audit lists owned vaults and recovery points twice and separately
+enumerates each composite parent's registered children. Standard and
+logically air-gapped vaults are covered. A restore-access vault is a view
+of the source vault. Record its `source_vault_arn`, a null key and an
+empty `recovery_points` list, and verify the source vault from its own
+account and Region. Vault types whose encryption evidence is unsupported
+leave the audit unverified.
+[Logically air-gapped vaults and restore views](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html)
+
+The audit identity needs `backup:ListBackupVaults`,
+`backup:DescribeBackupVault`, and `backup:ListRecoveryPointsByBackupVault`.
+Pause and drain backup, copy and lifecycle work before taking the inventory.
+The command returns 0 when the verified owned-vault scope is clear of the
+selected keys, 1 when a vault or point still requires a selected key, and 2
+when evidence is incomplete or changes. Reconcile this report with the
+EBS audit, including associated snapshot keys, and record a restore
+drill under the production recovery identity before retiring a key.
+
 ### Inspecting retained S3 versions
 
 Use the S3 check on a newly written object in each artifact, manifest, WAL,
