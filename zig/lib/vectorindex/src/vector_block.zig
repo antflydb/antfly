@@ -1125,6 +1125,9 @@ pub const EntryView = struct {
 
 pub const Reader = struct {
     data: []const u8,
+    // Empty for native readers. The compact view borrows both immutable
+    // mappings. Payload locations always address the native block.
+    compact: []const u8 = &.{},
     index_offset: usize,
     count: usize,
     generation: u64,
@@ -1155,7 +1158,58 @@ pub const Reader = struct {
         residual_checksum: u32,
     };
 
+    /// Append header, packed key offsets, keys and the unchanged native
+    /// index/footer. The caller owns framing and publication of the image.
+    pub fn appendMetadata(self: Reader, allocator: Allocator, out: *std.ArrayList(u8), limit: usize) !void {
+        const start = out.items.len;
+        errdefer out.shrinkRetainingCapacity(start);
+        if (start > limit) return error.MetadataTooLarge;
+        const cap = @min(limit - start, std.math.maxInt(u32));
+        // Native admission already proved count * index_entry_size fits.
+        const base = header_size + self.count * 4;
+        const tail = self.data.len - self.index_offset;
+        if (base > cap or tail > cap - base) return error.MetadataTooLarge;
+        const source = self.metadata();
+        try out.appendSlice(allocator, source[0..header_size]);
+        try out.appendNTimes(allocator, 0, self.count * 4);
+        for (0..self.count) |row| {
+            const key = self.sourceIdentityAt(row).key;
+            const offset = out.items.len - start;
+            if (key.len > cap - tail - offset) return error.MetadataTooLarge;
+            writeU32(out.items[start + header_size + row * 4 ..][0..4], @intCast(offset));
+            try out.appendSlice(allocator, key);
+        }
+        try out.appendSlice(allocator, source[source.len - tail ..]);
+    }
+
+    fn metadata(self: Reader) []const u8 {
+        return if (self.compact.len == 0) self.data else self.compact;
+    }
+
+    fn indexBytes(self: Reader) []const u8 {
+        const bytes = self.metadata();
+        return bytes[bytes.len - (self.data.len - self.index_offset) ..];
+    }
+
+    fn keyOffset(self: Reader, row: usize, native: usize) usize {
+        if (self.compact.len == 0) return native;
+        return readU32(self.compact[header_size + row * 4 ..][0..4]);
+    }
+
     pub fn init(data: []const u8) !Reader {
+        return initView(data, data, false);
+    }
+
+    /// Both slices must remain immutable and pinned together. The expected
+    /// admission checksum comes from the selected native manifest descriptor.
+    /// Payload CRCs are checked on demand, as for a native reader.
+    pub fn initWithMetadata(payload: []const u8, image: []const u8, expected: u32) !Reader {
+        const r = try initView(payload, image, true);
+        if (r.admissionChecksum() != expected) return error.VectorBlockDescriptorMismatch;
+        return r;
+    }
+
+    fn initView(payload: []const u8, data: []const u8, split: bool) !Reader {
         if (data.len < header_size + footer_size) return error.CorruptedVectorBlock;
         if (!std.mem.eql(u8, data[0..8], &magic)) return error.CorruptedVectorBlock;
         const block_version = readU16(data[8..10]);
@@ -1177,7 +1231,7 @@ pub const Reader = struct {
         if (readU64(footer[16..24]) != covered_source_sequence) return error.CorruptedVectorBlock;
         const count_raw = readU64(footer[8..16]);
         const index_region = checked_region.exactTail(
-            data.len,
+            payload.len,
             footer_size,
             header_size,
             readU64(footer[0..8]),
@@ -1185,9 +1239,13 @@ pub const Reader = struct {
             index_entry_size,
         ) catch return error.CorruptedVectorBlock;
         const count = std.math.cast(usize, count_raw) orelse return error.CorruptedVectorBlock;
-        if (readU32(footer[32..36]) != Crc32.hash(index_region.slice(data))) return error.VectorBlockIndexChecksumMismatch;
+        if (index_region.len > data.len - footer_size - header_size) return error.CorruptedVectorBlock;
+        const index_start = data.len - footer_size - index_region.len;
+        if (split and (data.len > std.math.maxInt(u32) or count * 4 > index_start - header_size)) return error.CorruptedVectorBlock;
+        if (readU32(footer[32..36]) != Crc32.hash(data[index_start..][0..index_region.len])) return error.VectorBlockIndexChecksumMismatch;
         var reader: Reader = .{
-            .data = data,
+            .data = payload,
+            .compact = if (split) data else &.{},
             .index_offset = index_region.offset,
             .count = count,
             .generation = generation,
@@ -1204,10 +1262,11 @@ pub const Reader = struct {
     /// their own lazy checksums; this binds the validated header, footer, and
     /// index checksum without rereading the potentially multi-GiB vector data.
     pub fn admissionChecksum(self: Reader) u32 {
+        const bytes = self.metadata();
         var identity: [12]u8 = undefined;
-        writeU32(identity[0..4], readU32(self.data[36..40]));
-        writeU32(identity[4..8], readU32(self.data[self.data.len - footer_size + 32 ..][0..4]));
-        writeU32(identity[8..12], readU32(self.data[self.data.len - footer_size + 48 ..][0..4]));
+        writeU32(identity[0..4], readU32(bytes[36..40]));
+        writeU32(identity[4..8], readU32(bytes[bytes.len - footer_size + 32 ..][0..4]));
+        writeU32(identity[8..12], readU32(bytes[bytes.len - footer_size + 48 ..][0..4]));
         return Crc32.hash(&identity);
     }
 
@@ -1293,7 +1352,7 @@ pub const Reader = struct {
 
     pub fn indexHashAt(self: Reader, row: usize) u64 {
         std.debug.assert(row < self.count);
-        return readU64(self.data[self.index_offset + row * index_entry_size ..][0..8]);
+        return readU64(self.indexBytes()[row * index_entry_size ..][0..8]);
     }
 
     /// Metadata-only access for immutable source mark bitmaps. Admission has
@@ -1301,7 +1360,7 @@ pub const Reader = struct {
     /// when verifying/copying a marked value.
     pub fn sourceIdentityAt(self: Reader, index: usize) struct { key: []const u8, hash: u64, source_sequence: u64, revision: u64, dims: u32, vector: bool } {
         const found = self.entryAssumeValidated(index);
-        return .{ .key = self.data[found.key_offset..][0..found.key_len], .hash = found.hash, .source_sequence = found.source_sequence, .revision = found.revision, .dims = found.dims, .vector = (found.flags & tombstone_flag) == 0 };
+        return .{ .key = self.metadata()[found.key_offset..][0..found.key_len], .hash = found.hash, .source_sequence = found.source_sequence, .revision = found.revision, .dims = found.dims, .vector = (found.flags & tombstone_flag) == 0 };
     }
 
     pub fn sourceIndex(self: Reader, key: []const u8, hash: u64) ?usize {
@@ -1361,8 +1420,8 @@ pub const Reader = struct {
 
     fn entry(self: Reader, index: usize) !Entry {
         if (index >= self.count) return error.CorruptedVectorBlock;
-        const raw = self.data[self.index_offset + index * index_entry_size ..][0..index_entry_size];
-        const entry_value: Entry = .{
+        const raw = self.indexBytes()[index * index_entry_size ..][0..index_entry_size];
+        var entry_value: Entry = .{
             .hash = readU64(raw[0..8]),
             .key_offset = std.math.cast(usize, readU64(raw[8..16])) orelse return error.CorruptedVectorBlock,
             .key_len = readU32(raw[16..20]),
@@ -1381,6 +1440,12 @@ pub const Reader = struct {
             .residual_checksum = readU32(raw[84..88]),
         };
         if (entry_value.key_offset < header_size or entry_value.key_offset > self.index_offset or entry_value.key_len > self.index_offset - entry_value.key_offset) return error.CorruptedVectorBlock;
+        if (self.compact.len != 0) {
+            const off = self.keyOffset(index, entry_value.key_offset);
+            const end = self.compact.len - (self.data.len - self.index_offset);
+            if (off > end or entry_value.key_len > end - off) return error.CorruptedVectorBlock;
+            entry_value.key_offset = off;
+        }
         if (entry_value.source_sequence > self.covered_source_sequence) return error.CorruptedVectorBlock;
         if ((entry_value.flags & ~tombstone_flag) != 0) return error.CorruptedVectorBlock;
         const tombstone = (entry_value.flags & tombstone_flag) != 0;
@@ -1415,10 +1480,10 @@ pub const Reader = struct {
 
     fn entryAssumeValidated(self: Reader, index: usize) Entry {
         std.debug.assert(index < self.count);
-        const raw = self.data[self.index_offset + index * index_entry_size ..][0..index_entry_size];
+        const raw = self.indexBytes()[index * index_entry_size ..][0..index_entry_size];
         return .{
             .hash = readU64(raw[0..8]),
-            .key_offset = @intCast(readU64(raw[8..16])),
+            .key_offset = self.keyOffset(index, @intCast(readU64(raw[8..16]))),
             .key_len = readU32(raw[16..20]),
             .key_checksum = readU32(raw[20..24]),
             .source_sequence = readU64(raw[24..32]),
@@ -1437,14 +1502,14 @@ pub const Reader = struct {
     }
 
     fn entryKey(self: Reader, entry_value: Entry) ![]const u8 {
-        const bytes = self.data[entry_value.key_offset..][0..entry_value.key_len];
+        const bytes = self.metadata()[entry_value.key_offset..][0..entry_value.key_len];
         if (Crc32.hash(bytes) != entry_value.key_checksum) return error.VectorBlockKeyChecksumMismatch;
         return bytes;
     }
 
     fn compareEntryKeyAssumeValidated(self: Reader, entry_value: Entry, hash: u64, key_value: []const u8) std.math.Order {
         if (entry_value.hash != hash) return std.math.order(entry_value.hash, hash);
-        const key = self.data[entry_value.key_offset..][0..entry_value.key_len];
+        const key = self.metadata()[entry_value.key_offset..][0..entry_value.key_len];
         return std.mem.order(u8, key, key_value);
     }
 
@@ -1453,10 +1518,15 @@ pub const Reader = struct {
     }
 
     fn validateAndCount(self: Reader) !?u64 {
+        var key_cursor = header_size + self.count * 4;
         var unique_bytes: ?u64 = 0;
         var previous: ?Writer.OrderingKey = null;
         for (0..self.count) |i| {
             const current = try self.entry(i);
+            if (self.compact.len != 0) {
+                if (current.key_offset != key_cursor) return error.CorruptedVectorBlock;
+                key_cursor += current.key_len;
+            }
             const current_key = try self.entryKey(current);
             if (keyHash(current_key) != current.hash) return error.CorruptedVectorBlock;
             if ((current.hash & (@as(u64, self.shard_count) - 1)) != self.shard_id) return error.CorruptedVectorBlock;
@@ -1478,6 +1548,7 @@ pub const Reader = struct {
             }
             previous = ordering;
         }
+        if (self.compact.len != 0 and key_cursor != self.compact.len - (self.data.len - self.index_offset)) return error.CorruptedVectorBlock;
         return unique_bytes;
     }
 
@@ -1533,14 +1604,31 @@ test "clustered projection arena preserves lookup exact residuals and single-cop
         defer alloc.free(b);
         try std.testing.expectEqual(a.len, b.len);
         try std.testing.expect(!std.mem.eql(u8, a, b));
-        const reader = try Reader.init(b);
-        for (&rows) |*row| {
-            const found = try reader.get(&row.key, 10, row.ordinal);
-            if (row.ordinal % 7 == 0) {
-                try std.testing.expect(found == .tombstone);
-            } else {
-                var decoded: [65]f32 = undefined;
-                try std.testing.expectEqualSlices(f32, &row.vector, try found.vector.decodeExactInto(&decoded));
+        for ([_][]const u8{ a, b }) |block| {
+            const native = try Reader.init(block);
+            var image: std.ArrayList(u8) = .empty;
+            defer image.deinit(alloc);
+            try native.appendMetadata(alloc, &image, block.len);
+            const split = try Reader.initWithMetadata(block, image.items, native.admissionChecksum());
+            try std.testing.expectEqual(native.distinct_digest_vector_bytes, split.distinct_digest_vector_bytes);
+            for (0..native.count) |i| {
+                const id = native.sourceIdentityAt(i);
+                try std.testing.expectEqualSlices(u8, id.key, split.sourceIdentityAt(i).key);
+                try std.testing.expectEqual(native.indexHashAt(i), split.indexHashAt(i));
+                try std.testing.expectEqual(native.sourceIndex(id.key, id.hash), split.sourceIndex(id.key, id.hash));
+                try std.testing.expectEqualDeep(try native.locationAt(i), try split.locationAt(i));
+                try std.testing.expectEqualDeep(try native.entryAt(i), try split.entryAt(i));
+            }
+            for ([_]Reader{ native, split }) |reader| {
+                for (&rows) |*row| {
+                    const found = try reader.get(&row.key, 10, row.ordinal);
+                    if (row.ordinal % 7 == 0) {
+                        try std.testing.expect(found == .tombstone);
+                    } else {
+                        var decoded: [65]f32 = undefined;
+                        try std.testing.expectEqualSlices(f32, &row.vector, try found.vector.decodeExactInto(&decoded));
+                    }
+                }
             }
         }
     }
@@ -1874,4 +1962,48 @@ test "vector block detects residual corruption lazily" {
     encoded[@intFromPtr(residual.ptr) - @intFromPtr(encoded.ptr)] ^= 0xff;
     const reader = try Reader.init(encoded);
     try std.testing.expectError(error.VectorBlockResidualChecksumMismatch, reader.get("artifact-a", 1, null));
+}
+
+test "compact vector metadata requires the exact descriptor and canonical key spans" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 5, 0, 1, 3);
+    defer writer.deinit();
+    try writer.appendVector("abc", 1, 7, &.{ 1, 2 });
+    try writer.appendTombstone("abc", 2, 8);
+    const raw = try writer.build();
+    defer alloc.free(raw);
+    const reader = try Reader.init(raw);
+    const crc = reader.admissionChecksum();
+    var image: std.ArrayList(u8) = .empty;
+    defer image.deinit(alloc);
+    try reader.appendMetadata(alloc, &image, 1024);
+    const size = image.items.len;
+    try std.testing.expectError(error.MetadataTooLarge, reader.appendMetadata(alloc, &image, 2 * size - 1));
+    try std.testing.expectEqual(size, image.items.len);
+    const bytes = image.items;
+    try std.testing.expectError(error.VectorBlockDescriptorMismatch, Reader.initWithMetadata(raw, bytes, crc ^ 1));
+    try std.testing.expectError(error.CorruptedVectorBlock, Reader.initWithMetadata(raw[1..], bytes, crc));
+    for (0..size) |n| {
+        if (Reader.initWithMetadata(raw, bytes[0..n], crc)) |_| return error.AcceptedTruncation else |_| {}
+    }
+    const p = header_size + 4;
+    const off = readU32(bytes[p..][0..4]);
+    for ([_]u32{ 0, off - 3, std.math.maxInt(u32) }) |bad| {
+        writeU32(bytes[p..][0..4], bad);
+        try std.testing.expectError(error.CorruptedVectorBlock, Reader.initWithMetadata(raw, bytes, crc));
+    }
+    writeU32(bytes[p..][0..4], off);
+    bytes[off] ^= 1;
+    try std.testing.expectError(error.VectorBlockKeyChecksumMismatch, Reader.initWithMetadata(raw, bytes, crc));
+    bytes[off] ^= 1;
+    const split = try Reader.initWithMetadata(raw, bytes, crc);
+    // Poison native metadata to catch accidental fallback in lookup paths.
+    @memset(raw[reader.index_offset..], 0);
+    @memset(raw[0..header_size], 0);
+    try std.testing.expect((try split.get("abc", 1, 7)) == .vector);
+    try std.testing.expect((try split.get("abc", 2, 8)) == .tombstone);
+    try std.testing.expect((try split.get("abc", 0, null)) == .missing);
+    try std.testing.expect((try split.get("xyz", 3, null)) == .missing);
+    try std.testing.expectEqual(crc, split.admissionChecksum());
+    try split.validate();
 }

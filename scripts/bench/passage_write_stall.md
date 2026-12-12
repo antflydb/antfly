@@ -3049,3 +3049,44 @@ read cost. A serving implementation would need to emit metadata at
 generation build time, bind it to the manifest, preserve lazy payload
 checks and retain a verified native fallback. No production format or
 readiness behavior changed.
+
+#### Lookups through a retained metadata view
+
+The current fixture uses the same commands as the admission experiment.
+To reproduce the earlier scratch-buffer run, use `0f8c0f9745` on main or
+`88c9ea7fb3` on v0.3.x. The new binary on both branches had SHA-256
+`db39b2f2e38073de1d9fd16dcc2961fb495ec682be6a1f92f7726950f4af421c`.
+
+The compact reader borrows the native mapping for payloads and the
+sequential image for keys and indexes. It keeps the original index
+and footer bytes. Key offsets in the image must form an exact contiguous
+partition in index order. Admission checks the original key CRCs,
+hashes, order, shard, native offsets, sequence, generation and descriptor
+checksum. The fixture also checks each image slice against a SHA-256
+digest retained since preparation. The native control uses the same
+reader code with no auxiliary slice.
+
+Preparation took 1.899 s with a cached source. The new image used
+139,473,268 bytes. Each cold pass verified eviction of 910,258 pages.
+The VM, read limit and trial order were unchanged. Each admission was
+followed by a separately timed scan of all 1,122,307 identities,
+resolving each key at its sequence and revision. The scan checks each
+returned vector row against its original index position.
+
+| Layout | Cold s | Reads | Device MB | Warm ms | Lookup after cold admission (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 62.461 | 8,183 | 880.70 | 8.91 | 18.67 |
+| Compact | 1.601 | 187 | 139.48 | 109.63 | 18.22 |
+| Compact | 0.716 | 186 | 139.48 | 109.61 | 18.07 |
+| Native | 59.179 | 8,183 | 880.70 | 8.99 | 18.92 |
+
+All eight scans and all four warm admissions issued zero device reads.
+The last phase used compact readers to retrieve one live vector per
+block, checking all 3,072 payload CRCs and native byte addresses.
+Cold RSS after admission was 134 MiB for compact and 620 MiB for native.
+Both arms retained the same anonymous image buffer. The native RSS
+increase came from file-backed pages. The warm compact arm rereads,
+hashes and validates the whole image on every open. The per-row scan
+reuses the admitted reader. These measurements do not include publishing
+the image with a new generation or serving overlapping HTTP queries.
+The ordinary store still opens native files.
