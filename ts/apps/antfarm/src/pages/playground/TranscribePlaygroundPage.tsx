@@ -33,7 +33,6 @@ import {
   rawAnswers,
   rawRequests,
   readTranscribeForm,
-  readTranscribeRun,
   SPLIT_AFTER_SECONDS,
   segmentRange,
   segmentStatus,
@@ -80,8 +79,8 @@ export function TranscribePlaygroundPage() {
   const address = useToolForm<TranscribeForm>({
     tool: "transcribe",
     path: TRANSCRIBE_PATH,
-    read: readTranscribeRun,
-    readPartial: readTranscribeForm,
+    // The settings an address holds load into the form. The audio is never in it.
+    read: (params) => readTranscribeForm(params),
     write: transcribeParams,
     initial: defaultTranscribeForm,
     draft: false,

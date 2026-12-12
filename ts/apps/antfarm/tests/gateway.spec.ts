@@ -45,7 +45,7 @@ async function installGatewayApi(
   return { ...api, sent };
 }
 
-test("Inference gateway runs a model the address names and keeps the request in the address", async ({
+test("Inference gateway runs a model the address names and keeps its choices in the address", async ({
   page,
 }) => {
   const api = await installGatewayApi(page, (_operation, body, route) =>
@@ -70,21 +70,86 @@ test("Inference gateway runs a model the address names and keeps the request in 
     },
   ]);
   await expect(page).toHaveURL(/op=embeddings/);
+  // The request's JSON stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("body")).toBe(false);
+  expect(page.url()).not.toContain("Hello");
 
   // Raw shows the request and the response; the address keeps the view.
   await content(page).getByRole("radio", { name: "Raw" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again fills the form and sends nothing.
+  // Opening the address again fills the form and sends nothing until the person runs it.
   await page.reload();
   await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText("embeddings");
   await expect(content(page).getByRole("group", { name: "Request" })).toContainText("Hello world");
+  await page.waitForTimeout(400);
   expect(api.sent).toHaveLength(1);
+  await content(page).getByRole("button", { name: "Run request" }).click();
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
+  expect(api.sent).toHaveLength(2);
 
   await content(page).getByRole("button", { name: "Reset request" }).click();
   await expect(content(page).getByLabel("Model")).toHaveValue("");
   await expect(page).toHaveURL(/\/gateway$/);
+  expect(api.errors).toEqual([]);
+});
+
+test("Inference gateway keeps an edited request for the visit, and never in the browser's storage", async ({
+  page,
+}) => {
+  const api = await installGatewayApi(page, (_operation, _body, route) =>
+    route.fulfill({ json: {} })
+  );
+  await page.goto("/gateway?model=generators%2Fchat");
+  const editor = content(page).getByLabel("JSON request");
+  await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText(
+    "chat/completions"
+  );
+  const body = '{"messages":[{"role":"user","content":"hi"}],"api_key":"marker-gateway-key"}';
+  await editor.fill(body);
+  const stored = () =>
+    page.evaluate(() =>
+      [localStorage, sessionStorage]
+        .flatMap((storage) => Object.keys(storage).map((key) => `${key}=${storage.getItem(key)}`))
+        .join("\n")
+    );
+  // Another view and back keeps the request.
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/view=raw/);
+  await content(page).getByRole("radio", { name: "Response" }).click();
+  await expect(page).not.toHaveURL(/view=raw/);
+  await expect(editor).toHaveValue(body);
+  expect(await stored()).not.toContain("marker-gateway-key");
+
+  // A request body an earlier build kept in the browser's storage is removed when the console starts.
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'antfarm.drafts:["/db/v1",null]:playground.gateway.draft',
+      JSON.stringify({ model: "generators/chat", request: '{"api_key":"marker-old-key"}' })
+    )
+  );
+  await page.reload();
+  await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText(
+    "chat/completions"
+  );
+  await expect(editor).not.toHaveValue(/marker-/);
+  expect(await stored()).not.toContain("marker-");
+  expect(api.sent).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
+test("Inference gateway opens an older address that holds a request's JSON, ignores it, and takes it out", async ({
+  page,
+}) => {
+  const api = await installGatewayApi(page, (_operation, _body, route) =>
+    route.fulfill({ json: {} })
+  );
+  await page.goto("/gateway?op=embeddings&body=%7B%22input%22%3A%5B%22secret%22%5D%7D");
+  await expect(page).not.toHaveURL(/body=/);
+  await expect(page).toHaveURL(/op=embeddings/);
+  expect(page.url()).not.toContain("secret");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

@@ -158,6 +158,8 @@ function TimeSeries({ table }: { table: Table }) {
               on: "typing",
               how: REFRESH_HOW,
               request: timeSeriesParams(form).toString(),
+              // A query of the table's own time series reads the server and nothing else.
+              onlyReadsServer: true,
               running,
               needs: current.needs,
             }

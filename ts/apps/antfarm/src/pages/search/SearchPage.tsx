@@ -25,6 +25,7 @@ import {
   formatSearchTime,
   formOfRequest,
   fullTextIndexes,
+  namesJsonRequest,
   projectionHint,
   type ResultOrder,
   readSearchDraft,
@@ -38,6 +39,7 @@ import {
   SEARCH_BEFORE,
   SEARCH_DESCRIPTION,
   SEARCH_EMPTY,
+  SEARCH_OLD_PARAMS,
   SEARCH_VIEWS,
   type SearchContext,
   type SearchDraft,
@@ -50,6 +52,7 @@ import {
   searchHits,
   searchKindSentence,
   searchModels,
+  searchOnlyReadsServer,
   searchParamsOfDraft,
   searchPath,
   searchRefusalData,
@@ -84,24 +87,44 @@ function Search({ context }: { context: SearchContext }) {
   const navigate = useNavigate();
   const view = readSearchView(params);
 
-  // The request in the address is the request that was run.
+  // The address holds the request that was run. A request written as JSON is
+  // named in the address, and its JSON is held here: the JSON this visit ran
+  // under that address. Arriving from a link, a reload or the history runs a
+  // request that only reads the table. A request that reaches a model, a
+  // generator or a connection fills the form in and waits until the person
+  // runs it in this visit.
   const addressKey = searchRequestKey(params);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
-  const ran = useMemo(() => {
-    const held = readSearchDraft(params);
+  const [ranJson, setRanJson] = useState<{ key: string; json: string } | null>(null);
+  const heldJson = ranJson && ranJson.key === addressKey ? ranJson.json : null;
+  const [submitted, setSubmitted] = useState<string | null>(null);
+  const live = submitted === addressKey;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address, or the JSON run, changes
+  const inAddress = useMemo(() => {
+    const held = readSearchDraft(params, heldJson);
     return held?.mode === "form"
       ? { ...held, form: withLiveIndexes(held.form, context.indexes) }
       : held;
-  }, [addressKey, context.indexes]);
-  const ranRequest = useMemo(() => {
-    if (!ran) return null;
-    const { request, needs } = requestOfDraft(ran, context);
+  }, [addressKey, heldJson, context.indexes]);
+  const addressRequest = useMemo(() => {
+    if (!inAddress) return null;
+    const { request, needs } = requestOfDraft(inAddress, context);
     return needs ? null : request;
-  }, [ran, context]);
+  }, [inAddress, context]);
+  const runs = live || (addressRequest !== null && searchOnlyReadsServer(addressRequest));
+  const ran = runs ? inAddress : null;
+  const ranRequest = runs ? addressRequest : null;
 
-  const [draft, setDraft] = useState<SearchDraft>(
-    () => ran ?? { mode: "form", form: emptySearchForm() }
-  );
+  // An address that names a request written as JSON, with none run, shows the
+  // JSON editor with the request on the page, and runs nothing until the
+  // person runs it.
+  const shownDraft = (shown: SearchDraft | null): SearchDraft => {
+    if (inAddress) return inAddress;
+    if (!namesJsonRequest(params)) return { mode: "form", form: emptySearchForm() };
+    if (shown?.mode === "json") return shown;
+    const form = shown?.form ?? emptySearchForm();
+    return { mode: "json", json: requestJson(requestOfForm(form, context).request) };
+  };
+  const [draft, setDraft] = useState<SearchDraft>(() => shownDraft(null));
   const [refused, setRefused] = useState<string | null>(null);
   // Arriving at another request, by a link or the back button, shows that
   // request. The address this page wrote itself holds what is already shown.
@@ -110,9 +133,25 @@ function Search({ context }: { context: SearchContext }) {
   useEffect(() => {
     if (written.current === addressKey) return;
     written.current = addressKey;
-    setDraft(ran ?? { mode: "form", form: emptySearchForm() });
+    setSubmitted(null);
+    // The result of another request does not stand under this one.
+    setHeld(null);
+    setDraft(shownDraft);
     setRefused(null);
   }, [addressKey]);
+
+  // An older address that holds a request's JSON loses it, and it is not read.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the address is compared
+  useEffect(() => {
+    if (!SEARCH_OLD_PARAMS.some((name) => params.has(name))) return;
+    const next = new URLSearchParams(params);
+    for (const name of SEARCH_OLD_PARAMS) next.delete(name);
+    const query = next.toString();
+    navigate(query ? `${searchPath(table)}?${query}` : searchPath(table), {
+      replace: true,
+      preventScrollReset: true,
+    });
+  }, [params]);
 
   const search = useSearch(table, ranRequest);
   // The last result stays on the page while the next request runs, and when it fails.
@@ -141,10 +180,18 @@ function Search({ context }: { context: SearchContext }) {
     const { request, needs } = requestOfDraft(next, context);
     if (needs || !request) return;
     const key = searchRequestKey(searchParamsOfDraft(next));
-    if (ran && key === addressKey) {
+    // JSON runs from here: the address only names it.
+    if (next.mode === "json") setRanJson({ key, json: next.json });
+    setSubmitted(key);
+    const same =
+      ran !== null &&
+      (next.mode === "form" || JSON.stringify(request) === JSON.stringify(ranRequest));
+    if (key === addressKey && same) {
       search.refetch();
       return;
     }
+    // A request under the same address runs once it is submitted.
+    if (key === addressKey) return;
     written.current = key;
     navigate(searchPath(table, next, view), { preventScrollReset: true });
   };
@@ -171,6 +218,8 @@ function Search({ context }: { context: SearchContext }) {
   };
 
   const reset = () => {
+    setRanJson(null);
+    setSubmitted(null);
     setDraft({ mode: "form", form: emptySearchForm() });
     setRefused(null);
     setHeld(null);

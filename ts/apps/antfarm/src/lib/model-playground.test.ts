@@ -3,20 +3,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "./api-request";
 import { draftKey } from "./drafts";
 import {
+  boundDraft,
   busyWait,
+  clearBoundDraft,
   clearDraft,
+  keepBoundDraft,
   keepDraft,
   modelsTaking,
   noModelSentence,
-  readAddressTexts,
   readDraft,
   runModel,
   startingModel,
-  TEXT_ADDRESS_LIMIT,
   toolConnections,
   toolErrorMessage,
   toolFailureData,
-  writeAddressTexts,
 } from "./model-playground";
 
 const words = { check: "the query", failed: "The documents could not be reranked" };
@@ -119,33 +119,6 @@ describe("failures", () => {
   });
 });
 
-describe("address texts", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("holds short texts whole", () => {
-    const params = new URLSearchParams();
-    writeAddressTexts(params, "rerank", "doc", ["one", "two"]);
-    expect(params.getAll("doc")).toEqual(["one", "two"]);
-    expect(readAddressTexts(params, "rerank", "doc")).toEqual({
-      texts: ["one", "two"],
-      whole: true,
-    });
-  });
-
-  it("keeps long texts in the browser and their start in the address", () => {
-    const long = ["a".repeat(TEXT_ADDRESS_LIMIT), "b".repeat(10)];
-    const params = new URLSearchParams();
-    writeAddressTexts(params, "rerank", "doc", long);
-    expect(params.toString().length).toBeLessThan(TEXT_ADDRESS_LIMIT + 100);
-    expect(readAddressTexts(params, "rerank", "doc")).toEqual({ texts: long, whole: true });
-
-    localStorage.clear();
-    const read = readAddressTexts(params, "rerank", "doc");
-    expect(read.whole).toBe(false);
-    expect(read.texts[1]).toBe("b".repeat(10));
-  });
-});
-
 describe("drafts", () => {
   beforeEach(() => localStorage.clear());
 
@@ -163,6 +136,44 @@ describe("drafts", () => {
     expect(readDraft("rerank")).toBe(null);
     localStorage.setItem(draftKey("playground.rerank.draft"), "{");
     expect(readDraft("rerank")).toBe(null);
+  });
+
+  it("keeps a draft for each connection, so one does not replace another", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "mine" });
+    keepBoundDraft("rerank", "other-inference", { model: "other-rerank", query: "theirs" });
+    expect(boundDraft("rerank", "local-inference", "")).toEqual({
+      model: "mock-rerank",
+      query: "mine",
+    });
+    clearBoundDraft("rerank", "other-inference");
+    expect(boundDraft("rerank", "other-inference", "")).toBe(null);
+    expect(boundDraft("rerank", "local-inference", "")).not.toBe(null);
+  });
+
+  it("gives a draft back for the same connection and model", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "local-inference", "mock-rerank")).toEqual({
+      model: "mock-rerank",
+      query: "q",
+    });
+    expect(boundDraft("rerank", "local-inference", "")).toEqual({
+      model: "mock-rerank",
+      query: "q",
+    });
+  });
+
+  it("does not give a draft entered for another connection or another model", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "other-inference", "")).toBe(null);
+    expect(boundDraft("rerank", "other-inference", "mock-rerank")).toBe(null);
+    expect(boundDraft("rerank", "local-inference", "other-rerank")).toBe(null);
+    expect(boundDraft("embed", "local-inference", "")).toBe(null);
+  });
+
+  it("does not give a draft kept for no connection", () => {
+    keepDraft("rerank", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "local-inference", "mock-rerank")).toBe(null);
+    expect(boundDraft("rerank", "", "")).toBe(null);
   });
 });
 

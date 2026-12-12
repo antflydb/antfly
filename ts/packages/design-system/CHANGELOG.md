@@ -28,6 +28,14 @@
   key is not taken when the request cannot run, or on a workbench with no run button. The
   second click of a double click on the run button is ignored, so a double click starts
   one run and does not cancel it.
+- A `WorkbenchPage` that runs without the button (`run.on: "change"` or `"typing"`) does
+  not run the request it opens with. It starts running once the person has changed
+  something on the page: a field of the request, a sample or the reset. A change the page
+  makes by itself, such as a field a loaded list fills in, does not start a run. A page
+  whose request only reads the server's own tables and indexes says so with
+  `run.onlyReadsServer`, and then runs the request it opens with and every change to it.
+- `DESIGN.md`: a workbench field that can hold a credential is never kept in the
+  browser's storage. It lasts in memory for as long as the page is open.
 - A `WorkbenchPage` that runs as the person types (`run.on: "typing"`) announces a run
   only once it has settled. Its status line is not a live region, and a run that is still
   out is not announced.

@@ -14,7 +14,7 @@ import {
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { useId, useMemo } from "react";
+import { useEffect, useId, useMemo } from "react";
 import { ChoiceField, TextField } from "@/components/fields";
 import { useAddressForm } from "@/hooks/use-address-form";
 import { useSelectedInferenceModelNames } from "@/hooks/use-connections";
@@ -24,6 +24,7 @@ import {
   CHUNKING_DESCRIPTION,
   CHUNKING_EMPTY,
   CHUNKING_LIMITS,
+  CHUNKING_OLD_PARAMS,
   CHUNKING_VIEWS,
   type ChunkedDocument,
   type ChunkingForm,
@@ -45,8 +46,10 @@ import {
   type FoundDocument,
   findRequest,
   foundSummary,
+  keepChunkingText,
   pickedDocuments,
   readChunkingForm,
+  readChunkingText,
   readView,
   SEPARATORS,
   textRequest,
@@ -168,9 +171,14 @@ function ChunkingExplorer({ table, indexes }: { table: string; indexes: Explorer
     path: chunkingExplorerPath(table),
     read: readChunkingForm,
     write: (form) => chunkingParams(form),
-    initial: defaultChunkingForm,
+    // Typed text is kept as a draft in this browser, never in the address.
+    initial: () => ({ ...defaultChunkingForm(), text: readChunkingText() }),
+    strip: CHUNKING_OLD_PARAMS,
   });
   const { form, ran, setForm } = address;
+  useEffect(() => {
+    keepChunkingText(form.text);
+  }, [form.text]);
   const chunked = chunkedIn(address.params);
   const sourceId = useId();
   const textId = useId();
@@ -231,14 +239,14 @@ function ChunkingExplorer({ table, indexes }: { table: string; indexes: Explorer
     // A new search picks every document it finds.
     const next = { ...form, picks: null };
     setForm(next);
-    const moved = address.submit(find.refetch, chunkingParams(next));
+    const moved = address.submit(find.refetch, chunkingParams(next), next);
     if (moved && !findChanged) find.refetch();
   };
   const runChunk = () => {
     if (!live.settings) return;
     const next = byText ? form : { ...form, picks: picked };
     setForm(next);
-    const moved = address.submit(chunk.refetch, chunkingParams(next, true));
+    const moved = address.submit(chunk.refetch, chunkingParams(next, true), next);
     const same =
       chunked &&
       sameRequest(live.settings, ranSettings) &&
@@ -287,6 +295,7 @@ function ChunkingExplorer({ table, indexes }: { table: string; indexes: Explorer
         label: "Reset request",
         onSelect: () => {
           cancel();
+          keepChunkingText("");
           address.reset();
         },
       }}

@@ -11,6 +11,7 @@ import {
   runSearch,
   type SearchRequest,
   type SearchResult,
+  searchOnlyReadsServer,
   searchQueryKey,
 } from "@/lib/search";
 
@@ -43,6 +44,10 @@ export function useSearch(
     enabled: table !== "" && request !== null,
     // A search answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
+    // A request that waits for the person is let go once no page shows it,
+    // so a run after the history returns to it is asked again. A request that
+    // only reads the table keeps its result, which the history shows again.
+    ...(request && !searchOnlyReadsServer(request) ? { gcTime: 0 } : {}),
     retry: false,
   });
   return {

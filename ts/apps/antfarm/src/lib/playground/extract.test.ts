@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   dataJson,
   dataRows,
@@ -14,7 +14,6 @@ import {
   instanceCount,
   labelCounts,
   readExtractForm,
-  readPartialExtractForm,
   shownEntities,
   withSample,
 } from "./extract";
@@ -82,13 +81,11 @@ describe("extract request", () => {
 });
 
 describe("extract address", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("round-trips an entity request through the address", () => {
+  it("round-trips an entity request through the address, with the text of the form held", () => {
     const form = entitySample();
     const params = extractParams(form);
     params.set("model", "mock-extractor");
-    const read = readExtractForm(params);
+    const read = readExtractForm(params, form);
     expect(read?.mode).toBe("entities");
     expect(params.has("lowest")).toBe(false);
     expect(read && extractRequest(read).request).toEqual(extractRequest(form).request);
@@ -98,24 +95,35 @@ describe("extract address", () => {
     const form = { ...dataSample(), spans: true, threshold: "45" };
     const params = extractParams(form);
     params.set("model", "mock-extractor");
-    const read = readExtractForm(params);
+    const read = readExtractForm(params, form);
     expect(read?.mode).toBe("structured");
+    expect(read?.structures).toBe(form.structures);
     expect(read && extractRequest(read).request).toEqual(extractRequest(form).request);
   });
 
-  it("does not run an address without text or labels", () => {
-    expect(readExtractForm(new URLSearchParams("label=person"))).toBe(null);
-    expect(readExtractForm(new URLSearchParams("text=hello"))).toBe(null);
-    expect(readExtractForm(new URLSearchParams("mode=structured&text=hello&schema=nope"))).toBe(
+  it("never holds the text", () => {
+    for (const form of [entitySample(), dataSample()]) {
+      const params = extractParams({ ...form, text: "marker-extract-text" });
+      expect(params.toString()).not.toContain("marker-extract-text");
+      expect(params.has("text")).toBe(false);
+    }
+  });
+
+  it("holds no request without labels, or without a form held", () => {
+    expect(readExtractForm(new URLSearchParams("label=person"), null)).toBe(null);
+    expect(
+      readExtractForm(new URLSearchParams("label=person"), defaultExtractForm())?.labels
+    ).toEqual(["person"]);
+    expect(readExtractForm(new URLSearchParams(), entitySample())).toBe(null);
+    expect(readExtractForm(new URLSearchParams("mode=structured&schema=nope"), dataSample())).toBe(
       null
     );
   });
 
-  it("loads the start of a long text and does not run it", () => {
-    const params = extractParams({ ...entitySample(), text: "x".repeat(3000) });
-    localStorage.clear();
-    expect(readExtractForm(params)).toBe(null);
-    expect(readPartialExtractForm(params)?.text.length).toBeLessThan(3000);
+  it("ignores a text an older address held", () => {
+    const params = new URLSearchParams("label=person&text=marker-old-text");
+    expect(readExtractForm(params, null)).toBe(null);
+    expect(readExtractForm(params, entitySample())?.text).toBe(entitySample().text);
   });
 });
 
