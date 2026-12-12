@@ -122,6 +122,33 @@ pub const Spool = struct {
         return .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
     }
 
+    /// Each staged file has its own cipher under the one wrapped tree key.
+    pub fn openTreeFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8, total: u64, tree: *const Cipher, identity: []const u8, read_only: bool) !Spool {
+        var cipher: Cipher = .{ .file_id = tree.file_id, .key = undefined, .suite = tree.suite };
+        errdefer cipher.deinit();
+        var derive = std.crypto.auth.hmac.sha2.HmacSha256.init(&tree.key);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&derive));
+        derive.update("antfly/restore/vector-file/v1\x00");
+        derive.update(identity);
+        derive.final(&cipher.key);
+
+        const buffer = try alloc.create(Buffer);
+        errdefer alloc.destroy(buffer);
+        const file = if (read_only)
+            try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false })
+        else
+            try fs.createFilePortable(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+        errdefer file.close(io);
+        var spool: Spool = .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
+        std.crypto.secureZero(u8, &cipher.key);
+        errdefer if (spool.cipher) |*key| key.deinit();
+        if (read_only) {
+            const info = try file.stat(io);
+            if (info.kind != .file or info.size != try spool.physicalSize(total)) return error.InvalidRestoreSourceCheckpoint;
+        }
+        return spool;
+    }
+
     pub fn deinit(self: *Spool) void {
         self.file.close(self.io);
         if (self.cipher) |*cipher| cipher.deinit();

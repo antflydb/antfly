@@ -84,12 +84,45 @@ pub fn checkpointWalPathAlloc(alloc: Allocator, root_dir: []const u8, generation
 pub const RetainedBlock = struct {
     shared: *Shared,
 
-    const MappedPayload = @import("../segment_source.zig").MappedArtifact;
+    const segment_source = @import("../segment_source.zig");
+    const MappedPayload = segment_source.MappedArtifact;
+
+    const RangeBlock = struct {
+        source: segment_source.Source,
+        directory: vector_block.Reader.OwnedDirectory,
+
+        fn open(alloc: Allocator, storage: lsm_backend.Storage, path: []const u8, length: u64) !*RangeBlock {
+            var source = try storage.openLeasedImmutableSource(alloc, path);
+            errdefer source.close();
+            if (source.len() != length) return error.VectorBlockDescriptorMismatch;
+            const self = try alloc.create(RangeBlock);
+            errdefer alloc.destroy(self);
+            self.source = source;
+            self.directory = try vector_block.Reader.initRange(alloc, .{
+                .context = self,
+                .logical_len = std.math.cast(usize, length) orelse return error.FileTooBig,
+                .read_into = read,
+            });
+            return self;
+        }
+
+        fn read(ptr: *anyopaque, offset: usize, out: []u8) !void {
+            const self: *RangeBlock = @ptrCast(@alignCast(ptr));
+            try self.source.readInto(offset, out);
+        }
+
+        fn destroy(self: *RangeBlock, alloc: Allocator) void {
+            self.directory.deinit(alloc);
+            self.source.close();
+            alloc.destroy(self);
+        }
+    };
 
     const Payload = union(enum) {
         mapped: MappedPayload,
         heap: []u8,
         protected: *protected_block.Block,
+        ranges: *RangeBlock,
     };
 
     const Shared = struct {
@@ -116,13 +149,14 @@ pub const RetainedBlock = struct {
         return switch (self.shared.payload) {
             .mapped => |value| value.bytes,
             .heap => |bytes_value| bytes_value,
-            .protected => unreachable, // Range-backed files never expose one contiguous plaintext image.
+            .protected, .ranges => unreachable, // Range-backed files never expose one contiguous plaintext image.
         };
     }
 
     pub fn len(self: RetainedBlock) usize {
         return switch (self.shared.payload) {
             .protected => |owner| @intCast(owner.pages.length),
+            .ranges => |owner| @intCast(owner.source.len()),
             else => self.bytes().len,
         };
     }
@@ -135,6 +169,7 @@ pub const RetainedBlock = struct {
             },
             .mapped => |value| try value.readAllAt(out, offset),
             .protected => |owner| try owner.pages.readInto(offset, out),
+            .ranges => |owner| try owner.source.readInto(offset, out),
         }
     }
 
@@ -145,7 +180,7 @@ pub const RetainedBlock = struct {
         if (self.shared.refs.load(.acquire) != 1) return null;
         return switch (self.shared.payload) {
             .mapped => |mapped| mapped.bytes,
-            .heap, .protected => null,
+            .heap, .protected, .ranges => null,
         };
     }
 
@@ -171,6 +206,7 @@ pub const RetainedBlock = struct {
             },
             .heap => |heap| shared.alloc.free(heap),
             .protected => |owner| owner.destroy(shared.alloc),
+            .ranges => |owner| owner.destroy(shared.alloc),
         }
         shared.alloc.destroy(shared);
     }
@@ -2114,7 +2150,7 @@ pub const Store = struct {
         defer self.alloc.free(active_path);
         const active = if (self.directory_owner) |*scope| blk: {
             const mode: protected_wal.ReadMode = if (recover_active) .{ .recover = max_wal_bytes - @as(usize, @intCast(sealed_bytes)) } else .{ .prefix = @intCast(self.wal_committed_bytes - sealed_bytes) };
-            const result = protected_wal.read(self.alloc, scope, active_path, self.wal_generation, mode, true) catch |err| switch (err) {
+            const result = protected_wal.readSource(self.alloc, scope, self.storage, active_path, self.wal_generation, mode) catch |err| switch (err) {
                 error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) break :blk try self.alloc.alloc(u8, 0) else return err,
                 else => return err,
             };
@@ -2141,7 +2177,7 @@ pub const Store = struct {
             defer self.alloc.free(path);
             const chunk = bytes[pos..][0..@intCast(extent.committed_bytes)];
             if (self.directory_owner) |*scope| {
-                const plain = (try protected_wal.read(self.alloc, scope, path, extent.generation, .{ .exact = chunk.len }, true)).bytes;
+                const plain = (try protected_wal.readSource(self.alloc, scope, self.storage, path, extent.generation, .{ .exact = chunk.len })).bytes;
                 defer self.freeWalBytes(plain);
                 @memcpy(chunk, plain);
             } else {
@@ -3571,7 +3607,8 @@ pub const Opened = struct {
     /// Grow one caller-owned buffer to the largest exact candidate seen by this
     /// operation. Existing contiguous generations preserve their borrowed view.
     pub fn getWithReadBuffer(self: *const Opened, key: []const u8, hash: u64, sequence: u64, expected_revision: ?u64, buffer: *std.ArrayList(u8), alloc: Allocator) !vector_block.Lookup {
-        if (self.store.blockOwner() == null) return self.getHashed(key, hash, sequence, expected_revision);
+        if (self.store.blockOwner() == null and !self.store.storage.vtable.authenticated_immutable_ranges)
+            return self.getHashed(key, hash, sequence, expected_revision);
         const found = try self.locateHashed(key, hash, sequence, expected_revision);
         return switch (found) {
             .missing => .missing,
@@ -4182,7 +4219,9 @@ pub const Opened = struct {
 
     fn exactMappedEnabled(self: *const Opened, located: LocatedValue) bool {
         const manager = self.resource_manager orelse return false;
-        return manager.dense_exact_mapped and located == .block and (located.block.owner orelse self).store.blockOwner() == null and located.block.location.encoding == .float32;
+        if (!manager.dense_exact_mapped or located != .block or located.block.location.encoding != .float32) return false;
+        const store = &(located.block.owner orelse self).store;
+        return store.blockOwner() == null and !store.storage.vtable.authenticated_immutable_ranges;
     }
 
     // Mapped float32 batches can range from already resident to one fault per
@@ -5471,7 +5510,8 @@ fn openInternalWithState(
     validated: []const ValidatedBlock,
     directory_owner: ?*const lsm_backend.WalProtection,
 ) !Opened {
-    if (directory_owner != null and !storage.supportsHostPathGenerationPublication()) return error.UnsupportedVectorBlockStorage;
+    if (directory_owner != null and !storage.supportsHostPathGenerationPublication() and
+        (!read_only or !storage.vtable.authenticated_immutable_ranges)) return error.UnsupportedVectorBlockStorage;
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
@@ -5931,6 +5971,16 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
             return error.VectorBlockDescriptorMismatch;
         return .{ .block = try RetainedBlock.init(store.alloc, .{ .protected = protected }), .reader = reader };
     }
+    if (store.storage.vtable.authenticated_immutable_ranges) {
+        if (descriptor.bytes > max_block_bytes) return error.VectorBlockTooLarge;
+        const range = try RetainedBlock.RangeBlock.open(store.alloc, store.storage, path, descriptor.bytes);
+        errdefer range.destroy(store.alloc);
+        const reader = range.directory.reader;
+        if (reader.generation != descriptor.generation or reader.shard_id != descriptor.shard_id or
+            reader.covered_source_sequence != descriptor.covered_source_sequence or reader.admissionChecksum() != descriptor.admission_checksum)
+            return error.VectorBlockDescriptorMismatch;
+        return .{ .block = try RetainedBlock.init(store.alloc, .{ .ranges = range }), .reader = reader };
+    }
     const mapped = store.storage.mapValidatedImmutableArtifact(store.alloc, path, false, descriptor, vector_block.Reader, validateBlockBytes) catch |err| switch (err) {
         error.FileNotFound => return error.MissingVectorBlock,
         error.EmptySegment => return error.VectorBlockDescriptorMismatch,
@@ -6346,7 +6396,7 @@ test "vector block positional lookup reads mmap payload through admitted descrip
     defer opened.deinit();
     switch (opened.blocks[0].shared.payload) {
         .mapped => {},
-        .heap, .protected => return error.ExpectedMappedVectorBlock,
+        .heap, .protected, .ranges => return error.ExpectedMappedVectorBlock,
     }
     var payload_scratch: [256]u8 = undefined;
     const located = (try opened.locateHashed(

@@ -64,23 +64,45 @@ pub fn read(a: Allocator, parent: *const cipher.Protection, path: []const u8, ge
     return readScoped(a, &scope, path, generation, mode, collect, frame_magic);
 }
 
+const Source = @import("../segment_source.zig").Source;
+
+pub fn readSource(a: Allocator, parent: *const cipher.Protection, storage: storage_io.Storage, path: []const u8, generation: u64, mode: ReadMode) !ReadResult {
+    if (!storage.vtable.authenticated_immutable_ranges) return read(a, parent, path, generation, mode, true);
+    var source = try storage.openLeasedImmutableSource(a, path);
+    defer source.close();
+    var scope = vectorScope(parent);
+    defer scope.deinit();
+    return readBacking(a, &scope, .{ .ranges = source }, source.len(), generation, mode, true, frame_magic, null);
+}
+
+const Backing = union(enum) {
+    file: std.Io.File,
+    ranges: Source,
+    fn readAt(self: Backing, io: std.Io, out: []u8, offset: u64) !void {
+        switch (self) {
+            .file => |file| if (try file.readPositionalAll(io, out, offset) != out.len) return error.EndOfStream,
+            .ranges => |source| try source.readInto(offset, out),
+        }
+    }
+};
+
 pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8) !ReadResult {
     const file = try std.Io.Dir.cwd().openFile(scope.io, path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(scope.io);
     const stat = try file.stat(scope.io);
     if (stat.kind != .file) return error.UnsupportedFileType;
-    return readScopedFile(a, scope, file, stat.size, generation, mode, collect, magic, null);
+    return readBacking(a, scope, .{ .file = file }, stat.size, generation, mode, collect, magic, null);
 }
 
 /// Verify a complete immutable extent without materializing its plaintext.
 pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8) !Verification {
     var audit: Audit = .{};
-    const result = try readScopedFile(a, scope, file, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
+    const result = try readBacking(a, scope, .{ .file = file }, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
     defer a.free(result.bytes);
     return .{ .sha256 = audit.hash.finalResult(), .aes256_gcm_records = audit.aes, .xchacha20_poly1305_records = audit.xchacha };
 }
 
-fn readScopedFile(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, file_size: u64, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8, audit: ?*Audit) !ReadResult {
+fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, file_size: u64, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8, audit: ?*Audit) !ReadResult {
     const limit = switch (mode) {
         inline else => |value| value,
     };
@@ -97,7 +119,7 @@ fn readScopedFile(a: Allocator, scope: *const cipher.Protection, file: std.Io.Fi
     var physical: u64 = 0;
     while (physical < file_size and (mode == .recover or logical < limit)) {
         const n: usize = @intCast(@min(cipher.header_len, file_size - physical));
-        if (try file.readPositionalAll(scope.io, buffer[0..n], physical) != n) return error.EndOfStream;
+        try source.readAt(scope.io, buffer[0..n], physical);
         const prefix = @min(n, magic.len);
         if (!std.mem.eql(u8, buffer[0..prefix], magic[0..prefix])) return error.InvalidVectorWalMagic;
         const position = cipher.Position{ .lane = .main, .segment = generation, .offset = logical };
@@ -109,7 +131,7 @@ fn readScopedFile(a: Allocator, scope: *const cipher.Protection, file: std.Io.Fi
         if (header.len > limit - logical) return error.VectorWalTooLarge;
         used = @max(used, size);
         const tail = buffer[cipher.header_len..size];
-        if (try file.readPositionalAll(scope.io, tail, physical + cipher.header_len) != tail.len) return error.EndOfStream;
+        try source.readAt(scope.io, tail, physical + cipher.header_len);
         if (audit) |report| report.hash.update(buffer[0..size]);
         const frame = (try header.openBody(buffer[0..size])) orelse return error.EndOfStream;
         if (audit) |report| switch (header.suite()) {

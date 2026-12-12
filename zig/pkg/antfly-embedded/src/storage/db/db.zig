@@ -877,6 +877,8 @@ pub const OpenOptions = struct {
     /// An authenticated restore decoder needs rows and schema layouts, never
     /// source projections. Do not open intentionally omitted index artifacts.
     primary_only_readonly: bool = false,
+    /// Lease-capable, authenticated file view used only by a restore decoder.
+    restore_source_vector_storage: ?lsm_backend_mod.Storage = null,
     /// Immutable query cuts retain the full catalog while opening only these assets.
     query_indexes: ?[]const []const u8 = null,
     initial_owner_range: ?range_state_mod.InitialOwnerRange = null,
@@ -3465,6 +3467,7 @@ pub const DB = struct {
     native_index_build_cache: native_index_control.BuildCache = .{},
     schema_audit_cache: @import("relational/schema_change/schema_audit_cache.zig").Cache = .{},
     source_vector_storage: ?*lsm_backend_mod.NativeStorage = null,
+    restore_source_vector_lease: ?lsm_backend_mod.Storage.Lease = null,
     closed: bool = false,
     close_workers_drained: bool = false,
     stable_address: bool = false,
@@ -4934,6 +4937,11 @@ pub const DB = struct {
                 db.source_pin_cleanup.epoch.store(0, .release);
             }
             const table_storage_started_ns = monotonicTimeNs();
+            if (opts.restore_source_vector_storage) |storage| {
+                if (opts.open_mode != .query_readonly or !opts.primary_only_readonly or !storage.vtable.authenticated_immutable_ranges)
+                    return error.UnsupportedOperation;
+                db.restore_source_vector_lease = try storage.acquireLease();
+            }
             try db.initializeTableStorage(opts.table_storage, stored_settings, admitted_primary_policy);
             profile.table_storage_ns = elapsedSince(table_storage_started_ns);
             if (opts.physical_root_mode == .filesystem_managed) {
@@ -5922,7 +5930,9 @@ pub const DB = struct {
             owned.deinit();
             self.alloc.destroy(owned);
         };
-        const storage = if (external_read)
+        const storage = if (self.restore_source_vector_lease) |lease|
+            lease.view
+        else if (external_read)
             self.primary_lsm_storage orelse return error.VectorStoreRequiresLocalSingleShardTable
         else owned: {
             const value = try self.alloc.create(lsm_backend_mod.NativeStorage);
@@ -7394,6 +7404,7 @@ pub const DB = struct {
             source.deinit();
             self.alloc.destroy(source);
         }
+        if (self.restore_source_vector_lease) |*lease| lease.deinit();
         if (self.source_vector_storage) |storage| {
             storage.deinit();
             self.alloc.destroy(storage);

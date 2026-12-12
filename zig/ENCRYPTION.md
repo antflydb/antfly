@@ -144,10 +144,9 @@ origin and any repository schema proof before publication. Owner tests resumed
 a bounded transfer after a cold reopen, rejected damage to the encrypted
 spool before publication, and finished importing with the repository
 unavailable once the decoder had been published. They also exercised a
-destination without a keyring. Logical archives with external source-vector
-files still require the historical tree restore path and an encrypted
-staging volume. The stripped macOS arm64 CLI `04bc98ee2882` passed the two native
-crash-recovery cases and the portable QuePaxa regression after this change.
+destination without a keyring. The stripped macOS arm64 CLI `04bc98ee2882`
+passed the two native crash-recovery cases and the portable QuePaxa
+regression after this change.
 
 A protected restore owner can also pin a compatible native manifest for a
 previously created restore plan that omitted the manifest digest. It hashes
@@ -158,10 +157,23 @@ and decoder reopen. An enrolled physical source-vector checkpoint retains
 its ciphertext and still requires its archived wrapping key. The stripped
 owner suite resumed a preexisting plan across a restart, rejected damage to
 the local proof, and recovered the exact vector from the staged ciphertext.
-It also rejected recovery without the archive key. Plaintext source-vector
-files still need an encrypted staging volume. The stripped macOS arm64 CLI
+It also rejected recovery without the archive key. The stripped macOS arm64 CLI
 `725394d15d47` passed the legacy native crash-recovery regressions on Raft
 and QuePaxa and the portable QuePaxa regression.
+
+Bounded physical restores into a protected primary now encrypt all staged
+source-vector files, including those in older archives that stored vectors
+in plaintext. The files share one wrapped tree key and derive separate file
+keys from their authenticated paths. The decoder opens block directories and
+reads payload ranges through the staged ciphertext. An interrupted transfer
+discards raw source-vector files left by an older partial staging attempt.
+The owner suite recovered vectors from both archive formats after restart
+and rejected ciphertext damage before using the decoder. Already prepared
+or published generations from earlier builds still follow their original
+staging format. Logical archives with external vectors continue to require
+encrypted staging volumes. The stripped macOS arm64 CLI `529abcfcb090`
+passed the native Raft and QuePaxa crash-recovery cases, the portable
+QuePaxa regression, and the standalone source-vector restart case.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a

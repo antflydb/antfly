@@ -24,6 +24,7 @@ const spool_mod = @import("restore_spool.zig");
 const progress_domain = "antfly/restore/spool/repository-progress/v1";
 const native_progress_domain = "antfly/restore/spool/native-progress/v1";
 pub const native_protected_progress_name = "progress.enc";
+pub const native_vector_progress_name = "progress-vectors.enc";
 const fs = @import("antfly_runtime_fs").fs_paths;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const Sha = std.crypto.hash.sha2.Sha256;
@@ -53,7 +54,7 @@ const Checkpoint = struct {
     }
 };
 
-fn writeAtomic(alloc: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
+pub fn writeAtomic(alloc: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
     const temp = try std.fmt.allocPrint(alloc, "{s}.next", .{path});
     defer alloc.free(temp);
     _ = try native.writeFileDurable(io, temp, bytes);
@@ -392,7 +393,10 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         defer alloc.free(receipt);
         _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, io, root, seal);
     }
-    const protected_path = try std.fs.path.join(alloc, &.{ root, native_protected_progress_name });
+    const vector_spool = @import("restore_vector_spool.zig");
+    const protect_vectors = protection != null and vector_spool.hasVectors(loaded.value());
+    const protected_name = if (protect_vectors) native_vector_progress_name else native_protected_progress_name;
+    const protected_path = try std.fs.path.join(alloc, &.{ root, protected_name });
     defer alloc.free(protected_path);
     const checkpoint_path = if (protection != null) protected_path else try std.fs.path.join(alloc, &.{ root, "progress" });
     defer if (protection == null) alloc.free(checkpoint_path);
@@ -406,6 +410,11 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     // to authenticate the staged prefix under the current policy.
     const encoded = native.readFileAlloc(alloc, io, checkpoint_path, 4096 + spool_mod.overhead) catch |err| switch (err) {
         error.FileNotFound => fresh: {
+            if (protect_vectors) {
+                const plain_vectors = try std.fs.path.join(alloc, &.{ root, "files", "source-vectors" });
+                defer alloc.free(plain_vectors);
+                try std.Io.Dir.cwd().deleteTree(io, plain_vectors);
+            }
             if (cipher != null) try forgetLegacyNativeProgress(alloc, io, root);
             break :fresh null;
         },
@@ -432,6 +441,8 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     }
     _ = try checkpoint.hash();
     if (checkpoint.file == loaded.value().artifacts.len and checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
+    var vector_cipher: ?spool_mod.Cipher = null;
+    defer if (vector_cipher) |*key| key.deinit();
     var remaining: usize = byte_budget;
     var visited: usize = 0;
     while (checkpoint.file < loaded.value().artifacts.len) {
@@ -451,6 +462,19 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         if (remaining == 0) {
             try save(alloc, io, checkpoint_path, checkpoint, cipher);
             return null;
+        }
+        if (protect_vectors and vector_spool.isVector(artifact.path)) {
+            if (checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
+            const tree = try std.fs.path.join(alloc, &.{ root, "files", vector_spool.basename });
+            defer alloc.free(tree);
+            if (vector_cipher == null) vector_cipher = try vector_spool.openTree(alloc, io, tree, scope, protection.?, true);
+            if (!try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, remaining)) {
+                try save(alloc, io, checkpoint_path, checkpoint, cipher);
+                return null;
+            }
+            checkpoint.file += 1;
+            try save(alloc, io, checkpoint_path, checkpoint, cipher);
+            continue;
         }
         const from = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source.snapshot_path, artifact.path });
         defer alloc.free(from);
@@ -519,7 +543,7 @@ fn requireNativeManifestDigest(source: @import("../metadata/restore_staging.zig"
 /// The restore plan pins the native manifest. That manifest pins the whole
 /// source envelope, so its owner may be used only after both hashes match.
 /// A reopened decoder repeats this bounded verification before calling KMS.
-pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, work_root: []const u8, source: @import("../metadata/restore_staging.zig").SourceArtifact) !?[]u8 {
+pub fn loadRetainedNativeManifest(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, work_root: []const u8, source: @import("../metadata/restore_staging.zig").SourceArtifact) !?native.LoadedManifest {
     if (source.format != .native or source.native_manifest_size_bytes == 0) return null;
     const retained_path = try std.fs.path.join(alloc, &.{ decoder, retained_native_manifest });
     defer alloc.free(retained_path);
@@ -535,9 +559,11 @@ pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []con
     };
     defer alloc.free(raw);
     try requireNativeManifestDigest(source, raw);
-    var manifest = try native.parseManifestBytes(alloc, raw);
-    defer manifest.deinit();
-    const expected = for (manifest.value().artifacts) |artifact| {
+    return try native.parseManifestBytes(alloc, raw);
+}
+
+pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, manifest: *const native.Manifest) !?[]u8 {
+    const expected = for (manifest.artifacts) |artifact| {
         if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "primary-lsm/" ++ directory_key.basename)) break artifact;
     } else return null;
     const envelope_path = try std.fs.path.join(alloc, &.{ decoder, expected.install_path });

@@ -632,6 +632,8 @@ pub const Storage = struct {
         map_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         /// Mapping pins the existing backing file without copying it to scratch.
         direct_immutable_mapping: bool = false,
+        /// The provider authenticates every range against an immutable file identity.
+        authenticated_immutable_ranges: bool = false,
         /// Bypasses cached descriptors and resolves the current pathname.
         map_fresh_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8, FreshMappingCachePolicy) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         open_immutable_source: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").Source = null,

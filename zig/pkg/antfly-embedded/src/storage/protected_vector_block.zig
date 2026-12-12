@@ -99,28 +99,50 @@ pub const Sink = struct {
 };
 
 pub const Block = struct {
-    mapping: MappedArtifact,
+    backing: Backing,
     pages: cipher.Reader,
     directory: vector_block.Reader.OwnedDirectory,
     tiny: []u8,
 
+    const Source = @import("../segment_source.zig").Source;
+    const Backing = union(enum) {
+        mapped: MappedArtifact,
+        ranges: Source,
+
+        fn view(self: Backing) Source {
+            return switch (self) {
+                .mapped => |mapped| .{ .contiguous = mapped.bytes },
+                .ranges => |ranges| ranges,
+            };
+        }
+
+        fn close(self: *Backing) void {
+            switch (self.*) {
+                .mapped => |*mapped| mapped.deinit(),
+                .ranges => |*ranges| ranges.close(),
+            }
+        }
+    };
+
     pub fn open(alloc: Allocator, storage: lsm.Storage, path: []const u8, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
-        return openMapped(alloc, try storage.mapDirectImmutableArtifact(alloc, path), owner, generation, shard, length);
+        if (storage.vtable.authenticated_immutable_ranges)
+            return openBacking(alloc, .{ .ranges = try storage.openLeasedImmutableSource(alloc, path) }, owner, generation, shard, length);
+        return openBacking(alloc, .{ .mapped = try storage.mapDirectImmutableArtifact(alloc, path) }, owner, generation, shard, length);
     }
 
     pub fn openFresh(alloc: Allocator, storage: lsm.Storage, path: []const u8, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
-        return openMapped(alloc, try storage.mapFreshImmutableArtifact(alloc, path, .preserve_cached), owner, generation, shard, length);
+        return openBacking(alloc, .{ .mapped = try storage.mapFreshImmutableArtifact(alloc, path, .preserve_cached) }, owner, generation, shard, length);
     }
 
-    fn openMapped(alloc: Allocator, mapping: MappedArtifact, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
-        var owned_mapping = mapping;
-        errdefer owned_mapping.deinit();
+    fn openBacking(alloc: Allocator, backing: Backing, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
+        var owned = backing;
+        errdefer owned.close();
         const self = try alloc.create(Block);
         errdefer alloc.destroy(self);
-        self.mapping = owned_mapping;
+        self.backing = owned;
         var scope = shardScope(owner, shard);
         defer scope.deinit();
-        self.pages = try cipher.Reader.open(.{ .contiguous = self.mapping.bytes }, &scope.runs.?, generation);
+        self.pages = try cipher.Reader.open(self.backing.view(), &scope.runs.?, generation);
         errdefer self.pages.deinit();
         if (self.pages.length != length) return error.VectorBlockDescriptorMismatch;
         // A sub-page block is already authenticated in one operation. Keep its
@@ -150,7 +172,7 @@ pub const Block = struct {
         std.crypto.secureZero(u8, self.tiny);
         alloc.free(self.tiny);
         self.pages.deinit();
-        self.mapping.deinit();
+        self.backing.close();
         alloc.destroy(self);
     }
 };
