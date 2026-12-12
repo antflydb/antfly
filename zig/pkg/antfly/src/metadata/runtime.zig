@@ -1058,7 +1058,13 @@ pub fn runFromIterator(
     if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
-    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
+    // Co-located agent activation and replay run on this pool. They can apply
+    // retained commands just like the catalog and need the same stack budget.
+    const stack_size = if (cli.agent_profile_path != null)
+        @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size
+    else
+        setup_io_thread_stack_size;
+    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = stack_size });
     defer setup_io.deinit();
     const runtime_cadence = antfly.raft.RuntimeCadence.fromMillis(
         cli.raft_tick_ms,

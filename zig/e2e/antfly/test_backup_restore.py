@@ -3226,14 +3226,14 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
-    def write_keyring(name):
+    def write_keyring(name, key_id="journal"):
         path = tmp_path / name
         path.touch(mode=0o600)
         path.write_text(
             json.dumps(
                 {
-                    "active": "journal",
-                    "keys": [{"id": "journal", "key": secrets.token_hex(32)}],
+                    "active": key_id,
+                    "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
                 }
             )
         )
@@ -3241,6 +3241,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
 
     ring = write_keyring("journal.json")
     metadata_ring = write_keyring("metadata.json")
+    next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
     wrong_ring = write_keyring("wrong.json")
     journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
     metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
@@ -3336,6 +3337,24 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
                 assert not projection.exists()
             finally:
                 retained_projection.rename(projection)
+
+            owner = f"quepaxa-metadata/{scope}/{catalog_kind}/{catalog_id}/1/1"
+            rewrapped = subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-directory-primary",
+                    projection,
+                    owner,
+                    metadata_ring,
+                    next_metadata_ring,
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            assert rewrapped.returncode == 0, rewrapped.stderr.decode(errors="replace")
+            assert_recovery_rejected(cluster.process_env)
+            cluster.process_env[metadata_keyring] = str(next_metadata_ring)
             cluster.restart_crashed_node(metadata=True, index=0)
 
             for process in cluster.data_procs:

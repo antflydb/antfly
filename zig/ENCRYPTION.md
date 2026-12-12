@@ -4053,6 +4053,15 @@ Both settings reject a published store that is missing its original envelope
 while a keyring is configured. A store with an enrolled envelope also
 requires its configured keyring when reopened.
 
+To rotate one voter's wrapping key, stop that voter and run
+`antfly storage rewrap-directory-primary` on its journal or projection
+directory with the current and replacement keyrings. Restart the voter with
+the matching keyring setting before proceeding to another voter. Derive the
+owner ID from trusted replica configuration. It consists of the purpose
+(`quepaxa-wal` or `quepaxa-metadata`), the lowercase hexadecimal encoding
+of the 32-byte incarnation, and the decimal application ID, group ID, epoch,
+and voter ID, joined with slashes.
+
 Use encrypted volumes for QuePaxa table state, checkpoint staging, and other
 local files. A retained journal or projection needs its envelope and wrapping
 key in addition to its ciphertext. Existing plaintext stores require a
@@ -4172,6 +4181,15 @@ manifest journals, including compatibility projections rebuilt during
 logical restore and the files left by native HBC promotion. Lake partition
 spools require separate storage protection. Existing directory owners retain
 their enrolled index format until logical migration.
+
+After merging the HBC default change from `490ca80237`, the stripped
+macOS arm64 library `2be076549d39` reopened an encrypted index produced
+by pre-upgrade library `8c820598f777`. It queried the previous index,
+added a new index with the updated default, and cold-reopened and queried
+both indexes after writing to them. Three SDK vector recovery cases also
+passed, including a large encrypted vector restore. This run skipped the
+separate v13 archive fixture, which requires a pinned v13 library.
+[Vector recovery cases](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 
 When a freshly enrolled directory table uses `dense_embeddings: vector_store`,
 its `source-vectors` store derives a table-specific key distinct from the ANN
