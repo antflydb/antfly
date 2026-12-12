@@ -8238,7 +8238,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -15545,7 +15545,7 @@ pub const EmbeddingsIndexConfig = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -30053,7 +30053,7 @@ pub const IndexConfig = struct {
     algorithm: ?DenseIndexAlgorithm = null,
     /// LEANN tuning (dense only; requires algorithm=leann).
     leann: ?LeannIndexConfig = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)

@@ -222,7 +222,7 @@ fn testNativeExecution(typed_vectors: bool, double_vectors: bool) !void {
         var loader: native.VectorLoader = .{ .backend = &vectors, .dims = 2 };
         var hbc_config: local.storage_hbc_adapter.HBCConfig = .{ .dims = 2 };
         try native.applyStoredQuantization(a, &hbc_config, root);
-        try std.testing.expectEqual(@as(u8, if (typed_vectors) 4 else 1), hbc_config.quantization_bits);
+        try std.testing.expectEqual(@as(u8, 4), hbc_config.quantization_bits);
         var index = try local.storage_hbc_adapter.HBCIndex.openWithLsmOptions(a, "/published-bulk", hbc_config, .{ .storage = reader.storage(), .backend_options = .{ .backend = .{ .read_only = true, .create_if_missing = false } } });
         defer index.close();
         index.setIo(std.testing.io);
@@ -378,6 +378,10 @@ test "external lake execution dense quantization reconstructs defaults and rejec
     const dense = @import("lake_index_native_dense.zig");
     var config: local.storage_hbc_adapter.HBCConfig = .{ .dims = 768 };
     try dense.applyQuantizationJson(std.testing.allocator, &config, "{}");
+    try std.testing.expectEqual(@as(u8, 4), config.quantization_bits);
+    try std.testing.expect(config.use_random_ortho_trans);
+    config = .{ .dims = 768 };
+    try dense.applyQuantizationJson(std.testing.allocator, &config, "{\"quantization_bits\":1}");
     try std.testing.expectEqual(@as(u8, 1), config.quantization_bits);
     try std.testing.expect(!config.use_random_ortho_trans);
     try dense.applyQuantizationJson(std.testing.allocator, &config, "{\"quantization_bits\":4,\"quantization_refine\":\"all\"}");
@@ -396,10 +400,18 @@ test "external lake execution legacy quantization reopens actual codec and rebui
     try dense.applyStoredQuantization(std.testing.allocator, &config, root);
     try std.testing.expectEqual(@as(u8, 1), config.quantization_bits);
     try std.testing.expect(!config.use_random_ortho_trans);
-    try std.testing.expect(dense.canReuseQuantization(4, config));
+    try std.testing.expect(try dense.canReuseQuantization(std.testing.allocator, root, config));
     try dense.applyQuantizationJson(std.testing.allocator, &config, root.config_json);
-    try std.testing.expect(!dense.canReuseQuantization(4, config));
-    try std.testing.expect(dense.canReuseQuantization(5, config));
+    try std.testing.expect(!try dense.canReuseQuantization(std.testing.allocator, root, config));
+    var v5 = root;
+    v5.version = 5;
+    try std.testing.expect(try dense.canReuseQuantization(std.testing.allocator, v5, config));
+    v5.config_json = "{}";
+    try dense.applyQuantizationJson(std.testing.allocator, &config, "{}");
+    try std.testing.expect(!try dense.canReuseQuantization(std.testing.allocator, v5, config));
+    try dense.applyStoredQuantization(std.testing.allocator, &config, v5);
+    try std.testing.expectEqual(@as(u8, 1), config.quantization_bits);
+    try std.testing.expect(!config.use_random_ortho_trans);
 }
 
 test "external lake execution resumes a fused authored source after durable receipt interruption" {

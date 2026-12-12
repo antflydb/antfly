@@ -105,7 +105,11 @@ See [the benchmark results and reproduction notes](bench/vectors/exact_search_po
 
 ## Multi-bit RaBitQ codes
 
-`quantization_bits` (dense index config, 1 to 8, default 1) adds extended
+New quantized HBC indexes default to 4 bits per dimension. One-dimensional
+indexes use 1 bit. Existing indexes retain their stored width on reopen.
+Set `quantization_bits: 1` to keep only the original 1-bit codes.
+
+Values of `quantization_bits` from 2 through 8 add extended
 RaBitQ codes ([Gao et al., SIGMOD 2025](https://arxiv.org/abs/2409.09913),
 `antfly_vector.rabitq_ex`) next to the 1-bit codes in every quantized set.
 They describe the same residual against the same centroid with B bits per
@@ -144,7 +148,7 @@ default) scans all 100k vectors here:
 
 | Codes | Heap (k * rerank_factor) | Recall@10 | Rescored/q | Exact reranks/q | ms/query |
 |---|---:|---:|---:|---:|---:|
-| 1-bit (default) | 20 | 0.559 | 0 | 19 | 1.52 |
+| 1-bit | 20 | 0.559 | 0 | 19 | 1.52 |
 | 1-bit | 80 | 0.719 | 0 | 76 | 2.29 |
 | 1-bit | 320 | 0.834 | 0 | 274 | 4.13 |
 | 2-bit, margin 2 | 80 | 0.937 | 37,533 | 64 | 3.58 |

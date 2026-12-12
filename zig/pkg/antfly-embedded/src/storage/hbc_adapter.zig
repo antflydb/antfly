@@ -6804,7 +6804,7 @@ pub const HBCIndex = struct {
                             .use_quantization = config.use_quantization,
                             .quantizer_seed = config.quantizer_seed,
                             .metric = @as(u8, @intCast(@backingInt(config.metric))),
-                            .quantization_bits = config.quantization_bits,
+                            .quantization_bits = config.newIndexBits(),
                         };
 
                         var meta_buf: [IndexMetadata.encoded_size]u8 = undefined;
@@ -6909,16 +6909,7 @@ pub const HBCIndex = struct {
         effective_config.use_quantization = metadata.use_quantization;
         effective_config.quantizer_seed = metadata.quantizer_seed;
         // The stored bit count wins, like the other quantizer settings.
-        effective_config.quantization_bits = metadata.quantization_bits;
-        if (effective_config.quantization_bits == 0 or effective_config.quantization_bits > 8) return error.Corrupted;
-        // Extended codes assume randomly rotated vectors.
-        if (effective_config.quantization_bits > 1 and !effective_config.use_random_ortho_trans)
-            return error.QuantizationBitsRequireRotation;
-        // Extended codes need at least two dimensions. Root postings are
-        // unquantized, so without this check the first split would fail on
-        // writes that were already accepted.
-        if (effective_config.quantization_bits > 1 and effective_config.dims < 2)
-            return error.InvalidIndexConfig;
+        try effective_config.applyStoredBits(metadata.quantization_bits);
 
         var quantizer = try quantizer_mod.RaBitQuantizer.init(
             alloc,
@@ -38031,6 +38022,24 @@ fn multiBitRecall(alloc: Allocator, idx: *HBCIndex, data: []const f32, queries: 
     }
     _ = alloc;
     return @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(nq * k));
+}
+
+test "hbc defaults to four bits and reopens one-bit indexes without rotation" {
+    for ([_]u8{ 0, 1 }) |requested| {
+        var tp: TestPath = .{};
+        const path = tp.init();
+        defer tp.cleanup();
+        const expected: u8 = if (requested == 0) 4 else 1;
+        {
+            var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = requested });
+            defer index.close();
+            try std.testing.expectEqual(expected, index.config.quantization_bits);
+        }
+        var reopened = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8 });
+        defer reopened.close();
+        try std.testing.expectEqual(expected, reopened.config.quantization_bits);
+        try std.testing.expectEqual(expected > 1, reopened.config.use_random_ortho_trans);
+    }
 }
 
 test "hbc multi-bit codes refine leaf admission and survive reopen" {

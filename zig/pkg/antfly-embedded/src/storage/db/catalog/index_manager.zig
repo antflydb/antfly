@@ -38309,7 +38309,8 @@ const DenseConfig = struct {
     use_random_ortho_trans: bool = false,
     /// `quantization_bits` in the index config (1 to 8). Above 1 also turns
     /// on `use_random_ortho_trans`, which extended RaBitQ codes assume.
-    quantization_bits: u8 = 1,
+    /// Zero defers selection to HBC creation or persisted metadata.
+    quantization_bits: u8 = 0,
     quantization_refine: @FieldType(hbc_mod.HBCConfig, "quantization_refine") = .near_cutoff,
     lazy_posting_maintenance: bool = false,
     auto_posting_maintenance_max_postings: usize = 0,
@@ -39354,7 +39355,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
             if (value != .integer or value.integer < 1 or value.integer > 8) return error.InvalidIndexConfig;
             break :blk @intCast(value.integer);
-        } else 1,
+        } else 0,
         .quantization_refine = if (root.object.get("quantization_refine")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;

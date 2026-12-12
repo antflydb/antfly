@@ -34,6 +34,13 @@ pub fn supportsMetadata(version: u16) bool {
 /// Reconstruct codec options on every build and reopen; rotation is required by
 /// multi-bit quantization and must agree with the persisted projection.
 pub fn applyQuantization(config: *local.storage_hbc_adapter.HBCConfig, value: std.json.Value) !void {
+    config.quantization_bits = config.defaultBits();
+    config.use_random_ortho_trans = false;
+    config.quantization_refine = .near_cutoff;
+    try applyCodecFields(config, value);
+}
+
+fn applyCodecFields(config: *local.storage_hbc_adapter.HBCConfig, value: std.json.Value) !void {
     if (value != .object) return error.InvalidIndexConfig;
     if (value.object.get("quantization_bits")) |bits| {
         if (bits != .integer or bits.integer < 1 or bits.integer > 8) return error.InvalidIndexConfig;
@@ -59,13 +66,24 @@ pub fn applyQuantizationJson(a: A, config: *local.storage_hbc_adapter.HBCConfig,
 // v4 lake writers ignored quantization recipe fields and emitted the default
 // one-bit, unrotated codec. Preserve that actual representation on reopen.
 pub fn applyStoredQuantization(a: A, config: *local.storage_hbc_adapter.HBCConfig, root: Root) !void {
-    if (root.version >= 5) return applyQuantizationJson(a, config, root.config_json);
     config.quantization_bits = 1;
     config.quantization_refine = .near_cutoff;
     config.use_random_ortho_trans = false;
+    // v5 writers before the four-bit default omitted the width for one bit.
+    // New writers record the resolved width even when the recipe omits it.
+    if (root.version >= 5) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, root.config_json, .{});
+        defer parsed.deinit();
+        try applyCodecFields(config, parsed.value);
+    }
 }
-pub fn canReuseQuantization(version: u16, desired: local.storage_hbc_adapter.HBCConfig) bool {
-    return version >= 5 or (desired.quantization_bits == 1 and !desired.use_random_ortho_trans and desired.quantization_refine == .near_cutoff);
+
+pub fn canReuseQuantization(a: A, root: Root, desired: local.storage_hbc_adapter.HBCConfig) !bool {
+    var stored = desired;
+    try applyStoredQuantization(a, &stored, root);
+    return stored.quantization_bits == desired.quantization_bits and
+        stored.use_random_ortho_trans == desired.use_random_ortho_trans and
+        stored.quantization_refine == desired.quantization_refine;
 }
 
 pub const Root = struct {
@@ -206,7 +224,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         const configuration = configs.object.get(wanted.name).?;
         const whole_row = @import("lake_enrichment_units.zig").configured(configuration, "template") != null or !@import("lake_row_input_recipes.zig").configurationReusable(configuration);
         const config = try local.api_table_index_config.parseIndexConfig(ca, wanted.name, public_config);
-        const normalized = try std.json.parseFromSliceLeaky(std.json.Value, ca, config.config_json, .{});
+        var normalized = try std.json.parseFromSliceLeaky(std.json.Value, ca, config.config_json, .{});
         const dims = std.math.cast(u32, normalized.object.get("dims").?.integer) orelse return error.InvalidVectorDimensions;
         const metric = normalized.object.get("metric").?.string;
         const hbc = local.storage_hbc_adapter;
@@ -222,7 +240,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         } else null;
         if (prior) |declaration| {
             const root = try loadRoot(ca, store.*, declaration.artifact, cancellation, null);
-            if (canReuseQuantization(root.version, options) and std.mem.eql(u8, &root.recipe, &recipe)) {
+            if (std.mem.eql(u8, &root.recipe, &recipe) and try canReuseQuantization(ca, root, options)) {
                 try result.append(out, declaration);
                 continue;
             }
@@ -234,7 +252,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             if (!rebuild.bindingsEqual(binding, previous_binding)) continue;
             const root = try loadRoot(ca, store.*, declaration.artifact, cancellation, null);
             if (!std.mem.eql(u8, &root.recipe, &recipe) or !std.mem.eql(u8, &root.generation.domain, &store.upload_scope.?.domain)) continue;
-            if (!canReuseQuantization(root.version, options)) continue;
+            if (!try canReuseQuantization(ca, root, options)) continue;
             break root;
         } else null;
         if (provider.resume_work) |work| if (work.file != null and seed != null) {
@@ -637,7 +655,8 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             break :full try files.publishCheckpointPaged(a, &vector_checkpoint, posting_root, "vectors/", store, cancellation, output_bytes, if (seed) |root| .{ .root = root.generation, .navigation = &navigation } else if (source_work) |root| .{ .root = root.generation, .navigation = &navigation } else null);
         };
         probe.finish("dense_upload", upload_started);
-        const root: Root = .{ .binding = binding, .config_json = config.config_json, .dims = dims, .metric = metric, .generation = generation, .recipe = recipe, .file_states = if (source_work == null and !plan.isPaged()) plan.files else &.{}, .file_directory = if (source_work) |root| root.file_directory else if (plan.isPaged()) try plan.publishDirectory(a, store, generation.domain, cancellation) else null };
+        try normalized.object.put(ca, "quantization_bits", .{ .integer = options.quantization_bits });
+        const root: Root = .{ .binding = binding, .config_json = try std.json.Stringify.valueAlloc(ca, normalized, .{}), .dims = dims, .metric = metric, .generation = generation, .recipe = recipe, .file_states = if (source_work == null and !plan.isPaged()) plan.files else &.{}, .file_directory = if (source_work) |root| root.file_directory else if (plan.isPaged()) try plan.publishDirectory(a, store, generation.domain, cancellation) else null };
         const bytes = try std.json.Stringify.valueAlloc(ca, root, .{});
         if (bytes.len > files.max_root_bytes) return error.NativeLakeFilesTooLarge;
         if (provider.resume_work) |work| try stores.chargeReadBudget(&work.native_output_left, bytes.len);
