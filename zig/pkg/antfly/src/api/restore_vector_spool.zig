@@ -23,22 +23,11 @@ const staging = local.storage_db_restore_staging_contract;
 const spool = @import("restore_spool.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const sha = std.crypto.hash.sha2.Sha256;
+const materialization = @import("restore_materialization.zig");
 
 pub const basename = ".restore-vector-spool";
-const prefix = "source-vectors/";
 pub const marker_name = "scope.enc";
 const marker_domain = "antfly/restore/vector-tree/v1";
-
-pub fn isVector(path: []const u8) bool {
-    return std.mem.startsWith(u8, path, prefix);
-}
-
-pub fn hasVectors(manifest: *const native.Manifest) bool {
-    for (manifest.artifacts) |artifact| {
-        if (isVector(artifact.path)) return true;
-    }
-    return false;
-}
 
 pub fn openTree(alloc: std.mem.Allocator, io: std.Io, path: []const u8, scope: staging.Scope, key: local.common_directory_key.Managed, create: bool) !spool.Cipher {
     const marker = try std.fs.path.join(alloc, &.{ path, marker_name });
@@ -60,7 +49,7 @@ pub fn openTree(alloc: std.mem.Allocator, io: std.Io, path: []const u8, scope: s
         try cipher.sealAt(io, marker_domain, 0, &binding, &.{}, &sealed);
         // A protected marker, envelope and their directory must survive before
         // any durable cursor can acknowledge this tree.
-        try @import("restore_materialization.zig").writeAtomic(alloc, io, marker, &sealed);
+        try materialization.writeAtomic(alloc, io, marker, &sealed);
         const parent = std.fs.path.dirname(path).?;
         try fs.syncDirPortable(io, parent);
         try fs.syncDirPortable(io, std.fs.path.dirname(parent).?);
@@ -74,7 +63,7 @@ fn partPath(alloc: std.mem.Allocator, root: []const u8, identity: []const u8) ![
     return std.fs.path.join(alloc, &.{ root, &std.fmt.bytesToHex(digest, .lower) });
 }
 
-pub fn stepPart(alloc: std.mem.Allocator, io: std.Io, location: *@import("backups.zig").BackupLocation, snapshot: []const u8, root: []const u8, artifact: native.Artifact, scope: staging.Scope, cipher: *const spool.Cipher, cancellation: @import("antfly_cancellation").CancellationToken, limit: usize) !bool {
+pub fn stepPart(alloc: std.mem.Allocator, io: std.Io, location: *@import("backups.zig").BackupLocation, snapshot: []const u8, root: []const u8, artifact: native.Artifact, scope: staging.Scope, cipher: *const spool.Cipher, cancellation: @import("antfly_cancellation").CancellationToken, limit: usize) !materialization.DownloadProgress {
     const part = try partPath(alloc, root, artifact.install_path);
     defer alloc.free(part);
     try fs.createDirPathPortable(io, part);
@@ -86,13 +75,40 @@ pub fn stepPart(alloc: std.mem.Allocator, io: std.Io, location: *@import("backup
     _ = std.fmt.hexToBytes(&digest, artifact.sha256) catch return error.InvalidNativeBackupManifest;
     var file = try spool.Spool.openTreeFile(alloc, io, path, artifact.size_bytes, cipher, artifact.install_path, false);
     defer file.deinit();
-    const done = try @import("restore_materialization.zig").stepVerifiedDownload(alloc, io, location, .{
+    const progress = try materialization.stepVerifiedDownload(alloc, io, location, .{
         .path = from,
         .size = artifact.size_bytes,
         .digest = digest,
     }, scope, part, &file, cancellation, limit);
-    if (done) try fs.syncDirPortable(io, root);
-    return done;
+    if (progress.status != .pending) try fs.syncDirPortable(io, root);
+    return progress;
+}
+
+/// Keep the resumable transfer intact until the logical decoder publishes.
+/// Link only immutable ciphertext and its credentials into the candidate.
+fn retainTree(alloc: std.mem.Allocator, io: std.Io, source_root: []const u8, decoder: []const u8, manifest: *const native.Manifest, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    const destination = try std.fs.path.join(alloc, &.{ decoder, basename });
+    defer alloc.free(destination);
+    try fs.createDirPathPortable(io, destination);
+    for ([_][]const u8{ marker_name, spool.key_name }) |control| try link(alloc, io, source_root, destination, control);
+    for (manifest.artifacts) |artifact| {
+        if (!native.isSourceVectorPath(artifact.install_path)) continue;
+        try cancellation.check();
+        const from = try partPath(alloc, source_root, artifact.install_path);
+        defer alloc.free(from);
+        const to = try partPath(alloc, destination, artifact.install_path);
+        defer alloc.free(to);
+        try fs.createDirPathPortable(io, to);
+        try link(alloc, io, from, to, "body.enc");
+    }
+}
+
+fn link(alloc: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, name: []const u8) !void {
+    const source = try std.fs.path.join(alloc, &.{ from, name });
+    defer alloc.free(source);
+    const destination = try std.fs.path.join(alloc, &.{ to, name });
+    defer alloc.free(destination);
+    try std.Io.Dir.hardLink(.cwd(), source, .cwd(), destination, io, .{});
 }
 
 pub const View = struct {
@@ -108,8 +124,8 @@ pub const View = struct {
     active_identity: []const u8 = "",
     active: ?spool.Spool = null,
 
-    pub fn open(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, loaded: *?native.LoadedManifest, scope: staging.Scope, key: local.common_directory_key.Managed) !*View {
-        const root = try std.fs.path.join(alloc, &.{ decoder, basename });
+    pub fn open(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, staged_tree: ?[]const u8, loaded: *?native.LoadedManifest, scope: staging.Scope, key: local.common_directory_key.Managed) !*View {
+        const root = if (staged_tree) |path| try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ decoder, basename });
         errdefer alloc.free(root);
         const db_prefix = try std.fmt.allocPrint(alloc, "{s}/", .{decoder});
         errdefer alloc.free(db_prefix);
@@ -119,7 +135,7 @@ pub const View = struct {
         var files: std.StringHashMapUnmanaged(u64) = .empty;
         errdefer files.deinit(alloc);
         for (manifest.value().artifacts) |artifact| {
-            if (isVector(artifact.install_path)) try files.put(alloc, artifact.install_path, artifact.size_bytes);
+            if (native.isSourceVectorPath(artifact.install_path)) try files.put(alloc, artifact.install_path, artifact.size_bytes);
         }
         if (files.count() == 0) return error.InvalidRestoreSourceCheckpoint;
         const self = try alloc.create(View);
@@ -127,6 +143,10 @@ pub const View = struct {
         std.crypto.secureZero(u8, &cipher.key);
         loaded.* = null;
         return self;
+    }
+
+    pub fn linkInto(self: *const View, decoder: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        try retainTree(self.alloc, self.io, self.root, decoder, self.manifest.value(), cancellation);
     }
 
     pub fn release(self: *View) void {

@@ -30136,7 +30136,9 @@ pub const DB = struct {
                         (input.manifest == null and decoder_opts.primary_backend.lsm.directory_key == null))
                         return error.InvalidBackupRequest;
                     if (input.manifest) |manifest| {
-                        if (!native_backup.supportsLogicalRestoreDecoder(manifest)) return error.UnsupportedBackupFormat;
+                        if (!native_backup.isLogical(manifest) or
+                            (native_backup.hasSourceVectors(manifest) and decoder_opts.restore_source_vector_storage == null))
+                            return error.UnsupportedBackupFormat;
                         if (input.repository_schema_digest != null) {
                             const origin = manifest.primary.origin orelse return error.RestoreSourceProofMissing;
                             const namespace = origin.namespace orelse return error.RestoreSourceProofMissing;

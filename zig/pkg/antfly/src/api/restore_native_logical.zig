@@ -45,11 +45,12 @@ pub fn stepPinnedPart(alloc: std.mem.Allocator, io: std.Io, location: *repositor
     var spool = try Spool.open(alloc, io, directory, artifact.size_bytes, protection);
     errdefer spool.deinit();
     const materialization = @import("restore_materialization.zig");
-    if (!try materialization.stepVerifiedDownload(alloc, io, location, .{
+    const progress = try materialization.stepVerifiedDownload(alloc, io, location, .{
         .path = from,
         .size = artifact.size_bytes,
         .digest = digest,
-    }, scope, directory, &spool, cancellation, byte_budget)) {
+    }, scope, directory, &spool, cancellation, byte_budget);
+    if (progress.status != .reopened) {
         spool.deinit();
         return null;
     }

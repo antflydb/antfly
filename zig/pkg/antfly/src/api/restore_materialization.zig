@@ -187,11 +187,12 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
 pub fn stepPortableDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
     if (byte_budget == 0 or byte_budget > chunk_bytes or source.format != .portable or
         !std.mem.eql(u8, &scope.source_artifact_digest, &source.artifact_sha256)) return error.RestoreSourceProofMissing;
-    return stepVerifiedDownload(alloc, io, location, .{
+    const progress = try stepVerifiedDownload(alloc, io, location, .{
         .path = source.snapshot_path,
         .size = source.artifact_size_bytes,
         .digest = source.artifact_sha256,
     }, scope, root, artifact, cancellation, byte_budget);
+    return progress.status == .reopened;
 }
 
 pub const Download = struct {
@@ -200,9 +201,14 @@ pub const Download = struct {
     digest: staging.Digest,
 };
 
+pub const DownloadProgress = struct {
+    status: enum { pending, committed, reopened },
+    bytes_read: usize = 0,
+};
+
 /// The caller pins the download declaration, either directly in the restore
 /// scope or through an authenticated native manifest.
-pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: Download, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
+pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: Download, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !DownloadProgress {
     if (byte_budget == 0 or byte_budget > chunk_bytes or artifact.total != source.size) return error.InvalidBackupRange;
     try cancellation.check();
     const state_path = try std.fmt.allocPrint(alloc, "{s}/progress", .{root});
@@ -281,14 +287,14 @@ pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *bac
             try cipher.sealAt(io, progress_domain, 0, &scope.digest(), payload[0 .. payload.len - spool_mod.overhead], payload);
             try writeAtomic(alloc, io, state_path, payload);
         } else try save(alloc, io, state_path, checkpoint, null);
-        return false;
+        return .{ .status = if (checkpoint.file == 1) .committed else .pending, .bytes_read = bytes.len };
     }
     if (checkpoint.offset != source.size or physical_size != try artifact.physicalSize(source.size)) return error.InvalidRestoreSourceCheckpoint;
     var finished_hash = try checkpoint.hash();
     var finished_digest: [32]u8 = undefined;
     finished_hash.final(&finished_digest);
     if (!std.mem.eql(u8, &finished_digest, &source.digest)) return error.InvalidRestoreSourceCheckpoint;
-    return true;
+    return .{ .status = .reopened };
 }
 
 fn parseTransferCheckpoint(alloc: std.mem.Allocator, bytes: []const u8) !Checkpoint {
@@ -366,13 +372,13 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     }
     var keep = false;
     defer if (!keep) loaded.deinit();
-    // Logical archives use the authenticated spool and record decoder.
-    // Source-vector generations still require the historical tree reader.
-    if (std.mem.eql(u8, loaded.value().primary.artifact_format, "antfly-kv-stream")) {
-        if (!native.supportsLogicalRestoreDecoder(loaded.value())) return error.UnsupportedBackupFormat;
+    const logical = native.isLogical(loaded.value());
+    const has_vectors = native.hasSourceVectors(loaded.value());
+    if (logical and !has_vectors) {
         keep = true;
         return loaded;
     }
+    if (logical and protection == null) return error.UnsupportedBackupFormat;
     if (source.cohort_seal) |seal| {
         const receipt_path = try std.fmt.allocPrint(alloc, "{s}/backup-seal-receipt.json", .{root});
         defer alloc.free(receipt_path);
@@ -394,7 +400,7 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, io, root, seal);
     }
     const vector_spool = @import("restore_vector_spool.zig");
-    const protect_vectors = protection != null and vector_spool.hasVectors(loaded.value());
+    const protect_vectors = protection != null and has_vectors;
     const protected_name = if (protect_vectors) native_vector_progress_name else native_protected_progress_name;
     const protected_path = try std.fs.path.join(alloc, &.{ root, protected_name });
     defer alloc.free(protected_path);
@@ -453,7 +459,8 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         }
         visited += 1;
         const artifact = loaded.value().artifacts[checkpoint.file];
-        if (artifact.role == .projection or artifact.role == .shared_acceleration) {
+        const source_vector = native.isSourceVectorPath(artifact.path);
+        if (artifact.role == .projection or artifact.role == .shared_acceleration or (logical and !source_vector)) {
             if (checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
             checkpoint.file += 1;
             continue;
@@ -463,12 +470,14 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
             try save(alloc, io, checkpoint_path, checkpoint, cipher);
             return null;
         }
-        if (protect_vectors and vector_spool.isVector(artifact.path)) {
+        if (protect_vectors and source_vector) {
             if (checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
             const tree = try std.fs.path.join(alloc, &.{ root, "files", vector_spool.basename });
             defer alloc.free(tree);
             if (vector_cipher == null) vector_cipher = try vector_spool.openTree(alloc, io, tree, scope, protection.?, true);
-            if (!try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, remaining)) {
+            const progress = try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, remaining);
+            remaining -= progress.bytes_read;
+            if (progress.status == .pending) {
                 try save(alloc, io, checkpoint_path, checkpoint, cipher);
                 return null;
             }

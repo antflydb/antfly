@@ -170,10 +170,23 @@ discards raw source-vector files left by an older partial staging attempt.
 The owner suite recovered vectors from both archive formats after restart
 and rejected ciphertext damage before using the decoder. Already prepared
 or published generations from earlier builds still follow their original
-staging format. Logical archives with external vectors continue to require
-encrypted staging volumes. The stripped macOS arm64 CLI `529abcfcb090`
+staging format. The stripped macOS arm64 CLI `529abcfcb090`
 passed the native Raft and QuePaxa crash-recovery cases, the portable
 QuePaxa regression, and the standalone source-vector restart case.
+
+A protected destination also uses this transfer for native logical archives
+with plaintext-format source vectors and a verifiable native manifest. It
+authenticates the vector files independently, initializes the encrypted
+logical primary, and uses the staged ciphertext to validate the decoder.
+It hard-links the immutable ciphertext into the candidate before publication,
+so a retry can reuse the authenticated download. Multiple small vector files
+can share one transfer turn's byte budget. The stripped owner suite recovered
+both a current logical export and a legacy-format fixture with external
+vector references. It resumed with the repository unavailable and rejected
+damaged vector ciphertext. Logical archives with external vectors and no
+verifiable native manifest still need the historical recovery path. The
+stripped macOS arm64 CLI `d9e9fcff2dba` passed the Raft and QuePaxa recovery
+regressions and the standalone source-vector restart case.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a

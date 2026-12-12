@@ -3366,7 +3366,7 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
     require_namespace: bool,
     cancellation: CancellationToken,
 ) !?ArtifactIntegrity {
-    return verifiedLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, null, cancellation);
+    return verifyLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, null, false, cancellation);
 }
 
 /// Also validates the exact receipt bytes from the hashed tree when the
@@ -3378,6 +3378,19 @@ pub fn verifiedLegacyNativeManifestIdentity(
     shard: *const ShardSnapshot,
     require_namespace: bool,
     cohort_seal: ?native_seal.Handle,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
+    return verifyLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, cohort_seal, true, cancellation);
+}
+
+fn verifyLegacyNativeManifestIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cohort_seal: ?native_seal.Handle,
+    encrypted_vector_staging: bool,
     cancellation: CancellationToken,
 ) !?ArtifactIntegrity {
     try cancellation.check();
@@ -3419,8 +3432,7 @@ pub fn verifiedLegacyNativeManifestIdentity(
     var manifest = try native_backup.parseManifestBytes(alloc, raw);
     defer manifest.deinit();
     if (capture.receipt_size > native_seal.max_export_receipt_bytes) return null;
-    if (!std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint") and
-        !native_backup.supportsLogicalRestoreDecoder(manifest.value())) return null;
+    if (native_backup.isLogical(manifest.value()) and !encrypted_vector_staging and native_backup.hasSourceVectors(manifest.value())) return null;
     if (require_namespace) {
         const origin = manifest.value().primary.origin orelse return null;
         if (origin.namespace == null) return null;
