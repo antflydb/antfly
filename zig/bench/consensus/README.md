@@ -315,8 +315,10 @@ during that data interval. The admission retry count includes a separate
 count of replies that explicitly confirmed the statement was unapplied. If the catalog returns an uncertain receipt, the
 client observes its original recovery token through a second data voter.
 The lookup has its own 25-second budget and contributes to DDL latency.
-After the cold data check, the harness stops all metadata voters, reopens two
-and checks each sequence's catalog identity on the cold majority.
+After both workloads finish, the harness checks that a committed receipt
+resolves and that a fresh nonce for the same statement remains unknown.
+After the cold data check, it stops all metadata voters, reopens two and
+checks each sequence's catalog identity on the cold majority.
 
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
@@ -360,6 +362,21 @@ All three passing trials confirmed 32 catalog creates during the timed data
 workload and verified them after a cold metadata restart. The second Raft
 trial still encountered an uncertain receipt, and all nine lookup attempts
 were unavailable. Only the first pair yielded a matched throughput comparison.
+
+The next build preserves the distinction between a successful lookup with
+no retained outcome and an unavailable lookup. In the 16-client probe,
+the previous Raft binaries resolved the committed receipt but timed out
+on the unsubmitted nonce. The rebuilt metadata server returned an unknown
+outcome for that nonce with both the previous and rebuilt data servers.
+Catalog forwarding also preserves the HTTP server's explicit dispatch
+rejection while keeping ambiguous transport failures eligible for observation.
+
+All four subsequent 32-client runs passed, including the exact receipt
+checks and cold recovery of all 32 creates per trial. Across the two
+interleaved pairs, median data throughput was 168 ops/s for Raft and
+263 ops/s for QuePaxa. The median per-trial p99s for update, strong read,
+and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
+and 657 ms on QuePaxa.
 [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
 #### Earlier indexed and unindexed trials

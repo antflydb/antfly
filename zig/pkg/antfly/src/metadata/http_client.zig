@@ -1874,6 +1874,12 @@ pub const MetadataHttpClient = struct {
         };
         defer response.deinit(self.alloc);
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
+            // httpx sends this response when it rejects a request before
+            // dispatching the handler. Preserve that proof across forwarding.
+            if (response.status == 503 and std.mem.eql(u8, response.body, "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}")) {
+                possible_submission = false;
+                return error.RaftMutationRequestNotSent;
+            }
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;
         };
@@ -6503,6 +6509,40 @@ test "SQL command fence remains bound to the authenticated internal HTTP body" {
     defer a.free(response);
     try std.testing.expectEqualStrings("{}", response);
     try std.testing.expectEqual(@as(usize, 1), executor.calls);
+}
+
+test "system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 503,
+        body: []const u8 = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}",
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("sequence-test-secret", "sequence-test");
+    const input: @import("../system_catalog/server_call.zig").Call = .{ .sql_sequence_mutate = .{
+        .admission = .{ .nonce = @splat(1), .head = 0 },
+        .incarnation = @splat(2),
+        .target = .{ .table = "counter" },
+        .namespace_id = 2,
+        .operation = .{ .create = .{ .options = .{} } },
+    } };
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
+    var submitted = false;
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(!submitted);
+    executor.status = 500;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    executor = .{ .body = "service unavailable" };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
 }
 
 test "SQL policy publication HTTP preserves definite native refusal only with nonadmission evidence" {

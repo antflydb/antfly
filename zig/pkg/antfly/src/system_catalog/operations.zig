@@ -807,7 +807,7 @@ test "sequence catalog counter service never issues previews or replays ambiguou
     try t.expectEqual(@as(usize, 1), svc.proposals);
 }
 
-test "sequence catalog service uses actual outcomes and preserves proposal ambiguity without retries" {
+test "system catalog sequence service uses actual outcomes and preserves proposal ambiguity without retries" {
     const t = std.testing;
     const sequence = @import("sequence_catalog.zig");
     const Store = struct {
@@ -815,11 +815,13 @@ test "sequence catalog service uses actual outcomes and preserves proposal ambig
         observed: sequence.Outcome = .{ .success = .{ .revision = 2, .identity = .{ .id = 42, .generation = 1 }, .removed = 0 } },
         reads: usize = 0,
         missing: bool = false,
+        unavailable: bool = false,
         pub fn sqlSequencePreflight(self: *@This(), _: std.mem.Allocator, _: u64, _: sequence.Mutation) !sequence.Outcome {
             return self.preview;
         }
         pub fn sqlSequenceOutcome(self: *@This(), _: std.mem.Allocator, _: u64, _: sequence.Mutation) !sequence.Outcome {
             self.reads += 1;
+            if (self.unavailable) return error.MetadataSnapshotUnavailable;
             if (self.missing) return error.MetadataMutationOutcomeUnknown;
             return self.observed;
         }
@@ -923,6 +925,16 @@ test "sequence catalog service uses actual outcomes and preserves proposal ambig
     svc = .{ .store = .{ .missing = true } };
     try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
     try t.expectEqual(@as(usize, 1), svc.proposals);
+    {
+        var observer: Svc = .{ .store = .{ .missing = true } };
+        const bytes = try readSqlSequenceOutcome(&observer, t.allocator, context, request);
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings("null", bytes);
+        try t.expectEqual(@as(usize, 0), observer.proposals);
+        try t.expectEqual(@as(usize, 1), observer.store.reads);
+        observer.store.unavailable = true;
+        try t.expectError(error.MetadataSnapshotUnavailable, readSqlSequenceOutcome(&observer, t.allocator, context, request));
+    }
     var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = std.math.maxInt(usize) });
     svc = .{ .fail_reply = &failing };
     try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, failing.allocator(), context, request));
@@ -2903,15 +2915,7 @@ pub fn callSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operatio
             try context.ensureActive();
             break :blk std.json.Stringify.valueAlloc(alloc, head, .{});
         },
-        .sql_sequence_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const outcome = try store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, outcome, .{});
-        },
+        .sql_sequence_outcome => |request| readSqlSequenceOutcome(svc, alloc, context, request),
         .sql_sequence_counter_mutate => |request| mutateSqlSequenceCounter(svc, alloc, context, request),
         .sql_sequence_counter_outcome => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
@@ -2924,6 +2928,19 @@ pub fn callSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operatio
         },
         else => error.UnsupportedOperation,
     };
+}
+
+fn readSqlSequenceOutcome(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("sequence_catalog.zig").Mutation) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try request.validate();
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const outcome: ?@import("sequence_catalog.zig").Outcome = store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request) catch |err| switch (err) {
+        error.MetadataMutationOutcomeUnknown => null,
+        else => return err,
+    };
+    try context.ensureActive();
+    return std.json.Stringify.valueAlloc(alloc, outcome, .{});
 }
 
 pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {

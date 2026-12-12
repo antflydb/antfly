@@ -593,7 +593,25 @@ def create_mixed_catalog_sequences(api, observer, names, ready):
                 reply,
             )
         samples.append((begin, time.monotonic_ns()))
-    return samples, outcomes
+    return samples, outcomes, receipt
+
+
+def assert_exact_sql_catalog_receipt(api, receipt):
+    endpoint = api + "/db/v1/sql"
+    committed = observe_sql_catalog_operation(endpoint, receipt, timeout=5)
+    assert committed["state"] == "committed", committed["state"]
+
+    original = receipt["recovery_token"]
+    token = json.loads(base64.urlsafe_b64decode(original + "=" * (-len(original) % 4)))
+    # Keep the catalog binding and statement identical, with a nonce that
+    # was never submitted. Matching the name alone would give a false commit.
+    token["request"]["admission"]["nonce"] = list(secrets.token_bytes(16))
+    absent = base64.urlsafe_b64encode(json.dumps(token).encode()).decode().rstrip("=")
+    unknown = observe_sql_catalog_operation(
+        endpoint, {"recovery_token": absent}, timeout=5
+    )
+    assert unknown["state"] == "unknown", unknown["state"]
+    assert unknown["name"] == committed["name"], unknown["name"]
 
 
 def measure_public_mixed_rows(
@@ -751,9 +769,13 @@ def measure_public_mixed_rows(
         ready.wait()
         results = [future.result() for future in futures]
         data_finished = time.monotonic_ns()
-        catalog_samples, catalog_outcomes = (
-            catalog_future.result() if catalog_future is not None else ([], Counter())
+        catalog_samples, catalog_outcomes, catalog_receipt = (
+            catalog_future.result()
+            if catalog_future is not None
+            else ([], Counter(), None)
         )
+    if catalog_receipt is not None:
+        assert_exact_sql_catalog_receipt(readers[0], catalog_receipt)
     elapsed = data_finished - begin
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
@@ -798,6 +820,7 @@ def measure_public_mixed_rows(
             "not_applied_retries": catalog_outcomes["not_applied_retries"],
             "dispatch_retries": catalog_outcomes["dispatch_retries"],
             "recovered_commit_receipts": catalog_outcomes["recovered_commit_receipts"],
+            "verified_exact_receipt": True,
         }
     print(
         json.dumps(

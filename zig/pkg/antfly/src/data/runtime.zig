@@ -40140,10 +40140,10 @@ const RemoteMetadataSource = struct {
                 return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
             }
         }.call, .{ .alloc = alloc, .request = request, .input = input }) catch |err| {
-            // Leader discovery can hit the local HTTP executor capacity limit
-            // before sending the mutation. The mutation transport separately
-            // reports possible delivery as MetadataMutationOutcomeUnknown.
-            if (input == .sql_sequence_mutate and err == error.ConcurrencyUnavailable)
+            // Discovery can exhaust capacity before sending the mutation.
+            // NotLeader here also proves non-admission: the forwarding client
+            // requires an explicit owner response or proof of non-delivery.
+            if (input == .sql_sequence_mutate and (err == error.ConcurrencyUnavailable or err == error.NotLeader))
                 return error.MetadataMutationNotApplied;
             return err;
         };
