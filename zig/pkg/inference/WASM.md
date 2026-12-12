@@ -431,14 +431,21 @@ Without `-Dwebgpu=true`, the binary has no WebGPU imports and runs pure SIMD. Wi
 | `web/shaders/generated/tile_gemm_f32.wgsl`, `tile_gemm_f32_rows4.wgsl` | Matmul with B transposed, generated from the tile `Gemm` description (64×64 register tiles; 4×256 for a few rows) |
 | `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention (online softmax over key tiles) for every f32 attention: masks, local windows, causal, grouped KV, cached decode and cross attention |
 
-Activations, norms, and element-wise ops stay on WASM SIMD (faster than GPU round-trip for these sizes).
+Once a tensor lives on the GPU, activations, norms, slices, transposes, reductions and rope stay there too, through the generated kernels below; a tensor with only a host copy keeps them on WASM SIMD.
 
 **Generated kernels:** a WGSL kernel with a Metal or CUDA generator is generated too, into `web/shaders/generated/` (do not edit):
 
-- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col, flash attention (every f32 attention entry point) and Parakeet's relative attention.
+- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col, flash attention (every f32 attention entry point), Parakeet's relative attention, and:
+  - elementwise `tile_relu`, `tile_silu`, `tile_sigmoid`, `tile_gelu`, `tile_scale` and the GLU `tile_glu_rows`;
+  - `tile_copy`, a strided copy (rank up to 6) for slices, transposes and broadcasts;
+  - `tile_add_layer_norm` (residual add then LayerNorm, keeping the sum) and `tile_gated_depthwise_silu` (the Conformer convolution module's GLU, depthwise convolution with folded batch norm, and SiLU in one pass);
+  - row reductions `tile_softmax`, `tile_log_softmax`, `tile_row_sum`, `tile_row_max`, `tile_row_mean` (other axes are permuted last with `tile_copy` first);
+  - `tile_rope` (interleaved or half-split pairs), `tile_embed` (embedding lookup) and `tile_argmax` (greedy decoding reads back one index).
+  - `tile_conv2d`, a direct NCHW convolution with groups (dense, depthwise and pointwise), for the FastConformer subsampling stem.
+- Every GEMM, f32 and quantized, ends in a runtime epilogue selected by a uniform: bias, bias+ReLU, bias+GELU, bias+SiLU, bias then scale, or bias plus a residual. The fused `linearRelu`, `linearGelu`, `linearSilu`, `linearScaled` and `linearAdd` ops use it.
 - `zig build quant-kernel-codegen -- --write` wraps each quant block recipe (`src/graph/quant_recipe.zig`, the arithmetic the Metal and CUDA quant kernels lower) in the tile `QuantGemm` and `QuantMmv` schedules, giving q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k.
 
-The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention, elementwise, softmax, reduction and broadcast shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference.
+Generated kernels dispatch through one import, `gpu_kernel(name, buffers, params, groups)`: storage buffers bind in order and the params words form the uniform after them. The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention and the binary/unary elementwise shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-kernel-conformance.mjs` checks the elementwise, copy, normalization, convolution, reduction, rope, embedding and argmax kernels and every GEMM epilogue.
 
 ### Synchronous GPU Downloads
 Worker-based architecture for correct synchronous GPU buffer reads.
@@ -464,6 +471,21 @@ gpu_download(id, ptr, size)
   ← copies SAB → WASM memory
   ← returns to Zig code
 ```
+
+**Batching.** Everything except a readback is fire-and-forget, so neither side submits per operation:
+
+- The worker queues fire-and-forget commands (dispatches, buffer creates and frees, uploads) and posts them as one `gpu-batch` message. It posts before any synchronous command, when the queue holds 256 commands or 64 MiB of uploads, at a frame boundary (`gpu_flush`), and when it finishes a request.
+- `WebGPUOps` records dispatches and copies into one command encoder, with consecutive dispatches in one compute pass. Their parameters go into one uniform arena with 256-byte slots, written once per batch. The batch is submitted when a readback needs it, when it holds 1024 commands, or at the end of the task that recorded it.
+- A `writeBuffer` into a buffer the open batch uses submits the batch first, because queue writes would otherwise overtake recorded commands. A buffer the batch uses is destroyed only after submission.
+- `WasmCompute` maps command frames (`decoderRuntimeBeginFrame` and its submit, flush and cancel) to `gpu_flush`. Parakeet's encoder opens one frame per group of up to four layers.
+
+**Buffer reuse.** Op outputs come from size-keyed pools rather than fresh allocations:
+
+- `wasm_extern.createBuffer` reuses a freed buffer of the same size (up to 192 MiB pooled). Generated-kernel outputs and temporary uploads record their exact size and are recycled on release, so a streaming step that frees and recreates the same sizes every chunk sends no create or free message.
+- `WebGPUOps` keeps its own pool (256 MiB) for frees that reach it, including those from direct mode.
+- Reused buffers keep their old contents, and every kernel writes its whole output.
+- A GPU result allocates its host copy only when something reads it back.
+- `ensureDeviceResident` uploads a plain F32 host tensor once. Sortformer's step input and Parakeet's folded convolution parameters use it.
 
 **Requirements for worker mode:**
 - Page must be cross-origin isolated (COOP/COEP headers) for `SharedArrayBuffer`
@@ -524,17 +546,36 @@ Client-side speech-to-text.
 ### Parakeet Transcription
 Client-side speech-to-text with NVIDIA Parakeet (FastConformer encoder with a CTC or TDT head), sharing `src/architectures/parakeet.zig` with the native CLI.
 
-**WASM exports:** `parakeet_abi_version` (1), `parakeet_create` (config, processor and tokenizer JSON), `parakeet_register_tensor` (one tensor: name, outer-first int64 shape, GGML type id, bytes), `parakeet_finalize`, `parakeet_transcribe` (mono f32 PCM at any sample rate into a UTF-8 buffer), `parakeet_last_stats` (encoder frames, tokens, audio seconds) and `parakeet_unload`. Registration accepts F32, F16, BF16, Q8_0, Q4_0 and Q4_K.
+**WASM exports:** `parakeet_abi_version` (2), `parakeet_create` (config, processor and tokenizer JSON), `parakeet_register_tensor` (one tensor: name, outer-first int64 shape, GGML type id, bytes), `parakeet_finalize`, `parakeet_transcribe` (mono f32 PCM at any sample rate, plus an optional JSON dictionary for that request, into a UTF-8 buffer), `parakeet_last_stats` (encoder frames, tokens, audio seconds, dictionary entries used) and `parakeet_unload`. Registration accepts F32, F16, BF16, Q8_0, Q4_0 and Q4_K.
 
 **Weights:** `model.safetensors` (F32) or a `model.<FORMAT>.gguf` variant written by `antfly-inference-dev quantize <dir> --target gguf --format f16|q8_0|q4_0|q4_k`. Variants keep the Hugging Face tensor names, so one loader serves every precision.
+
+**Browser client:** Load a Parakeet model directory through `@antfly/web`'s
+`Inference.loadModel()`, with `config.json`, `tokenizer.json`, an optional
+`processor_config.json` or `preprocessor_config.json`, and a supported weight
+file. For the 0.6B models in the browser, use `model.Q4_0.gguf` with
+`precision: "q4_0"` or `model.F16.gguf` with `precision: "fp16"`. Call
+`Inference.transcribe({ audio, dictionary })` with a clip of at most 30 seconds.
+The result value contains `text` and `dictionary_entries_used`. A dictionary
+applies to that request; Parakeet does not accept `prompt` or `max_tokens`.
+
+`backend: "webgpu"` uses the browser worker to run the FastConformer
+projections, relative-position attention and convolutions on the GPU. The TDT
+predictor remains on WASM CPU, with one encoder readback per window. WebGPU
+requires the WebGPU runtime and cross-origin isolation (COOP/COEP headers).
+The client uses CPU for checkpoints over its 1 GiB WebGPU buffer budget,
+including the 0.6B F16 model. Select Q4_0 for WebGPU with that model.
+Use `backend: "wasm"` to run entirely on CPU; both use the same decoder.
 
 **JS API:** `web/runtime/parakeet-session.js` parses either header, streams one tensor at a time through a byte-range reader (`blobReader(file)` in the browser), then `transcribeParakeet()` returns text and stats. Peak memory is the model plus one tensor. While a model loads, `src/web/weight_pool.zig` packs weight payloads into 64 MiB blocks, because the wasm allocator rounds each large allocation plus its header up to a power of two and the encoder's power-of-two matrices would otherwise take twice their size. The TDT 0.6B v3 model runs in about 470 MB of wasm32 memory as Q4_0 and 1.5 GB as F16; F32 (2.5 GB of weights) exceeds the 2 GiB wasm32 limit and needs the wasm64 module (3.4 GB, Node 24). The module has no host clock, so callers time `parakeet_transcribe` themselves.
 
 NVIDIA's own GGUF exports (for example `parakeet-tdt-0.6b-v3.q8_0.gguf`, 714 MB) keep NeMo module names; registration maps them to the `transformers` names (`models/parakeet_nemo_names.zig`) and skips the tensors the architecture recomputes, so they load in the browser and natively alike.
 
-**Worker API:** `InferenceWeb.loadParakeetBundle(files)` (config, tokenizer, optional processor config, and `model.safetensors` or a `.gguf`) and `transcribeParakeet({ audio })` run in worker mode on WebGPU or WASM SIMD.
+**Worker API:** `InferenceWeb.loadParakeetBundle(files)` (config, tokenizer, optional processor config, and `model.safetensors` or a `.gguf`) and `transcribeParakeet({ audio, dictionary })` run in worker mode on WebGPU or WASM SIMD. Loading again replaces the current model: requests still waiting on the old one are cancelled, and a failed load leaves no Parakeet model loaded. A second load while one is in progress is rejected. When Whisper is also loaded, `transcribe` uses whichever bundle loaded last and falls back to the other on unload; `transcribeParakeet` always uses Parakeet. It has no length limit and rejects `prompt` and `max_tokens`, like `transcribe`.
 
-**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`; in Chromium on WebGPU and WASM SIMD, `PARAKEET_MODEL=<dir> PARAKEET_WEIGHTS=<file> WEBGPU_WASM=<webgpu build> CPU_WASM=<cpu build> PLAYWRIGHT_CHANNEL=chrome node web/test-parakeet-webgpu.mjs`. On an M4 Max the TDT 0.6B v3 Q8_0 export transcribes at about real time on WebGPU and 2.2x real time on WASM SIMD.
+**Dictionary:** Pass a JSON array of names with each `parakeet_transcribe` call (`transcribeParakeet(abi, model, pcm, rate, names)` in JS); it applies to that request only. The TDT decoder only switches to a name after the name's first token is the decoder's own choice. A close continuation can then beat a blank (no-token) decision. If the phrase does not complete, the decoder restores its original choice, so single-token entries are skipped and not counted as used. Once rolled-back guesses have used 12 decoder steps in one 20-second chunk, the decoder starts no new guesses for the rest of that chunk. CTC models reject a non-empty dictionary.
+
+**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--dictionary names.json] [--json] audio.wav...`; in Chromium on WebGPU and WASM SIMD, `PARAKEET_MODEL=<dir> PARAKEET_WEIGHTS=<file> WEBGPU_WASM=<webgpu build> CPU_WASM=<cpu build> PLAYWRIGHT_CHANNEL=chrome node web/test-parakeet-webgpu.mjs`. On an M4 Max the TDT 0.6B v3 Q8_0 export transcribes a short clip at about 0.2–0.25× real time on WebGPU (rtf, lower is faster) and about real time on WASM SIMD.
 
 ### Speaker Diarization
 NVIDIA Nemotron 3 Diarization over the server's incremental speaker analysis (`src/web/diarization_api.zig`), from `model.safetensors` or NVIDIA's Q8_0 GGUF export (107 MB, NeMo names, fused QKV). NVIDIA's streaming Sortformer loads from its GGUF alone (NVIDIA's v2 export, or v2.1 through `scripts/sortformer/export_gguf.py`): `loadDiarizer` passes the GGUF metadata as the configuration. Its FastConformer runs on the same generated WebGPU kernels as Parakeet's.
@@ -543,7 +584,7 @@ NVIDIA Nemotron 3 Diarization over the server's incremental speaker analysis (`s
 
 **JS API:** `web/runtime/diarization-session.js`; in worker mode `InferenceWeb.loadDiarizationBundle`, `diarize` and `openDiarizationStream`.
 
-**Tests:** `DIARIZATION_MODEL=<dir> node web/test-diarization-wasm.mjs` (WASM SIMD; whole recording equals a live stream; the GGUF export agrees with safetensors) and `web/test-diarization-webgpu.mjs` (Chromium, WebGPU against WASM SIMD). WebGPU diarizes the low-latency profile at 0.25x real time.
+**Tests:** `DIARIZATION_MODEL=<dir> node web/test-diarization-wasm.mjs` (WASM SIMD; whole recording equals a live stream; the GGUF export agrees with safetensors) and `web/test-diarization-webgpu.mjs` (Chromium, WebGPU against WASM SIMD). On an M4 Max, WebGPU diarizes the low-latency profile at about 0.1× real time with Nemotron 3 or Sortformer v2, and a whole recording with Sortformer v2's offline profile at about 0.005×.
 
 ### CLAP Audio Embeddings
 Audio+text multimodal search in the browser.
@@ -881,6 +922,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/shaders/generated/tile_gemm_f32*.wgsl` | Generated register-tiled matmul with B transposed |
 | `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention for every f32 attention (mask, window, causal with a cached-decode offset, grouped KV, cross); no length limit, head size up to 256 |
 | `web/shaders/generated/quant_{gemm,mmv}_<format>.wgsl` | Generated quantized GEMM (64x64 register tiles) and MMV for q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k |
+| `web/shaders/generated/tile_{copy,softmax,row_*,rope,embed,argmax,...}.wgsl` | Generated layout, reduction, normalization-epilogue and decoding kernels, dispatched through `gpu_kernel` |
 | `web/index.html` | Demo page with embedding + reranking UI |
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |

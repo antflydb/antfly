@@ -22,6 +22,11 @@
 // A reader is `{ size, read(offset, length) -> Promise<Uint8Array> }`.
 // `blobReader(blob)` adapts a File/Blob; Node callers can wrap a file handle.
 
+import { inspectBundle } from './extraction-bundle.js';
+import { verifyBundlePins } from './bundle-integrity.js';
+
+export const PARAKEET_ABI_VERSION = 2;
+
 const SAFETENSORS_TYPES = { F32: 0, F16: 1, BF16: 30 };
 const GGUF_BLOCK = {
   0: [1, 4], 1: [1, 2], 30: [1, 2], // F32, F16, BF16
@@ -259,13 +264,21 @@ export async function loadParakeet({ abi, config, processor, tokenizer, weights,
 }
 
 // The module has no host clock; time calls on the JavaScript side.
-const STAT_NAMES = ['encoderFrames', 'tokens', 'audioSeconds'];
+const STAT_NAMES = ['encoderFrames', 'tokens', 'audioSeconds', 'dictionaryEntriesUsed'];
 
-/** Transcribe mono Float32 PCM. Returns `{ text, stats }`. */
-export function transcribeParakeet(abi, model, pcm, sampleRate) {
+/** Transcribe mono Float32 PCM. `dictionary` is an optional array of names to
+ * prefer in this request only (TDT checkpoints). Returns `{ text, stats }`;
+ * `stats.dictionaryEntriesUsed` counts the entries the decoder could use. */
+export function transcribeParakeet(abi, model, pcm, sampleRate, dictionary) {
   if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0xffffffff) {
     throw new RangeError('Invalid PCM sample rate');
   }
+  if (dictionary !== undefined && (!Array.isArray(dictionary) || dictionary.some(entry => typeof entry !== 'string'))) {
+    throw new TypeError('dictionary must be an array of strings');
+  }
+  // A zero length means no dictionary; the pointer stays a valid allocation.
+  const dictionaryBytes = dictionary?.length ? textEncoder.encode(JSON.stringify(dictionary)) : new Uint8Array(0);
+  const dictionaryCapacity = Math.max(1, dictionaryBytes.length);
   const pcmBytes = Math.max(4, pcm.length * 4);
   const Ptr = abi.memoryModel === 'wasm64' ? BigUint64Array : Uint32Array;
   const ptrBytes = Ptr.BYTES_PER_ELEMENT;
@@ -275,7 +288,7 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     if (!ptr) throw abi.error(`WASM alloc failed for ${size} bytes`);
     return ptr;
   };
-  let pcmPtr, resultPtr, textPtr, statsPtr;
+  let pcmPtr, resultPtr, textPtr, statsPtr, dictionaryPtr;
   let written = 0;
   const start = performance.now();
   try {
@@ -283,7 +296,12 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     resultPtr = alloc(ptrBytes);
     statsPtr = alloc(statsBytes);
     abi.writeArray(Float32Array, pcmPtr, pcm);
-    written = abi.offset(abi.invoke('parakeet_transcribe_alloc', [model.handle, pcmPtr, abi.size(pcm.length), sampleRate, resultPtr]));
+    dictionaryPtr = alloc(dictionaryCapacity);
+    abi.writeArray(Uint8Array, dictionaryPtr, dictionaryBytes);
+    written = abi.offset(abi.invoke('parakeet_transcribe_alloc', [
+      model.handle, pcmPtr, abi.size(pcm.length), sampleRate,
+      dictionaryPtr, abi.size(dictionaryBytes.length), resultPtr,
+    ]));
     [textPtr] = abi.readCopy(Ptr, resultPtr, 1);
     const text = textDecoder.decode(abi.readCopy(Uint8Array, textPtr, written));
     abi.invoke('parakeet_last_stats', [model.handle, statsPtr, abi.size(STAT_NAMES.length)]);
@@ -296,9 +314,102 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     abi.free(textPtr, written);
     abi.free(resultPtr, ptrBytes);
     abi.free(pcmPtr, pcmBytes);
+    abi.free(dictionaryPtr, dictionaryCapacity);
   }
 }
 
 export function unloadParakeet(abi, model) {
   if (model?.handle) abi.exports.parakeet_unload(model.handle);
+}
+
+export function validateParakeetRequest({ prompt, max_tokens, dictionary }) {
+  if (prompt !== undefined) throw new TypeError('Parakeet does not support prompt; use dictionary for names and terms');
+  if (max_tokens !== undefined) throw new TypeError('Parakeet does not support max_tokens');
+  if (dictionary !== undefined && (!Array.isArray(dictionary) || dictionary.some(entry => typeof entry !== 'string')))
+    throw new TypeError('dictionary must be an array of strings');
+}
+
+// Owns one streamed model. Decoding and dictionary biasing stay in the shared
+// native/WASM implementation; only audio downmixing and request lifetime live here.
+export class ParakeetSession {
+  constructor(abi) {
+    this.abi = abi;
+  }
+
+  /** Loading again replaces the current model; it is released first so both
+   * never share wasm32 memory. Concurrent loads are rejected. */
+  async load(files, precision, progress) {
+    if (this.loading) throw new Error('Parakeet bundle load in progress');
+    this.loading = true;
+    try {
+      const abi = this.abi;
+      if (abi.exports.parakeet_abi_version?.() !== PARAKEET_ABI_VERSION ||
+          !['parakeet_create', 'parakeet_register_tensor', 'parakeet_finalize',
+            'parakeet_transcribe_alloc', 'parakeet_last_stats', 'parakeet_unload'].every(name => typeof abi.exports[name] === 'function'))
+        throw Object.assign(new Error('Parakeet WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
+      this.#release();
+      const info = await inspectBundle(files, precision);
+      if (info.architecture !== 'parakeet') throw new Error('Expected a Parakeet bundle');
+      await verifyBundlePins(abi, info, progress);
+      const file = info.weights[0];
+      const tokenizer = await info.files.get('tokenizer.json').text();
+      progress?.({ stage: 'weights', file, loaded: 0, total: info.bytes });
+      const model = await loadParakeet({
+        abi, config: info.config, processor: info.processor, tokenizer, weights: blobReader(info.files.get(file)),
+        onProgress: p => progress?.({ stage: 'weights', file, loaded: p.loaded, total: p.total }),
+      });
+      try {
+        progress?.({ stage: 'weights', file, loaded: info.bytes, total: info.bytes });
+        this.bundle = { model, config: info.config };
+        const { files: _, processor: _processor, ...publicInfo } = info;
+        return { ...publicInfo, format: model.format, weightBytes: model.weightBytes, tensorCount: model.tensorCount };
+      } catch (error) {
+        if (!abi.invalidated) unloadParakeet(abi, model);
+        throw error;
+      }
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  unload() {
+    if (this.loading) throw new Error('Parakeet bundle load in progress');
+    this.#release();
+  }
+
+  #release() {
+    if (!this.bundle) return;
+    const { model } = this.bundle;
+    this.bundle = undefined;
+    unloadParakeet(this.abi, model);
+  }
+
+  transcribe({ samples, sampleRate, channels }, max_tokens, prompt, dictionary, maxDuration = 30) {
+    validateParakeetRequest({ max_tokens, prompt, dictionary });
+    if (!this.bundle) throw new Error('Load a Parakeet bundle before transcribing');
+    if (!(samples instanceof Float32Array) || !Number.isInteger(channels) || channels <= 0 || samples.length % channels ||
+        !Number.isInteger(sampleRate) || sampleRate <= 0)
+      throw new TypeError('Parakeet requires interleaved Float32 PCM with valid channels and sample rate');
+    if (!samples.length) throw new Error('Decoded audio clip is empty');
+    if (samples.length / channels / sampleRate > maxDuration) throw new Error(`Audio clip exceeds ${maxDuration} seconds; split it before transcribing`);
+    const { model, config } = this.bundle;
+    if (dictionary?.length && config.model_type !== 'parakeet_tdt')
+      throw new Error('Parakeet dictionary biasing requires a TDT model');
+    const abi = this.abi, start = performance.now();
+    let pcm = samples;
+    if (channels !== 1) {
+      pcm = new Float32Array(samples.length / channels);
+      for (let frame = 0; frame < pcm.length; frame++) {
+        let sum = 0;
+        for (let channel = 0; channel < channels; channel++) sum += samples[frame * channels + channel];
+        pcm[frame] = sum / channels;
+      }
+    }
+    const { text, stats } = transcribeParakeet(abi, model, pcm, sampleRate, dictionary);
+    const { dictionaryEntriesUsed, ...timing } = stats;
+    return {
+      value: { text, dictionary_entries_used: dictionaryEntriesUsed },
+      stats: timing, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength,
+    };
+  }
 }

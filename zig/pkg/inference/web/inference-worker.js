@@ -19,7 +19,7 @@ import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
 import { WhisperSession } from './runtime/whisper-session.js';
 import { blobReader, diarize, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
-import { loadParakeet, transcribeParakeet, unloadParakeet } from './runtime/parakeet-session.js';
+import { ParakeetSession } from './runtime/parakeet-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
 const INFERENCE_RUNTIME_ID = '__ANTFLY_RUNTIME_ID__';
@@ -67,6 +67,8 @@ const TEXT_DECODER = new TextDecoder();
 // --- GPU command helpers ---
 
 function gpuSync(msg) {
+  // Queued commands run first; the main thread handles messages in order.
+  flushGpu();
   Atomics.store(ctrl, 0, 0);   // response not ready
   self.postMessage({ type: 'gpu-sync', ...msg });
   const deadline = performance.now() + 30000;
@@ -83,8 +85,34 @@ function gpuSync(msg) {
   }
 }
 
+// Fire-and-forget commands are queued and posted as one 'gpu-batch' message:
+// before any synchronous command, when the queue fills, at a frame boundary
+// (`gpu_flush`), and when the worker finishes handling a request. The main
+// thread records a batch into one command buffer.
+const GPU_BATCH_COMMANDS = 256;
+const GPU_BATCH_TRANSFER_BYTES = 64 << 20;
+let gpuQueue = [];
+let gpuQueueTransfers = [];
+let gpuQueueBytes = 0;
+
 function gpuAsync(msg, transfer) {
-  self.postMessage({ type: 'gpu', ...msg }, transfer || []);
+  gpuQueue.push({ type: 'gpu', ...msg });
+  if (transfer) {
+    for (const buffer of transfer) {
+      gpuQueueTransfers.push(buffer);
+      gpuQueueBytes += buffer.byteLength;
+    }
+  }
+  if (gpuQueue.length >= GPU_BATCH_COMMANDS || gpuQueueBytes >= GPU_BATCH_TRANSFER_BYTES) flushGpu();
+}
+
+function flushGpu() {
+  if (gpuQueue.length === 0) return;
+  const msgs = gpuQueue, transfer = gpuQueueTransfers;
+  gpuQueue = [];
+  gpuQueueTransfers = [];
+  gpuQueueBytes = 0;
+  self.postMessage({ type: 'gpu-batch', msgs }, transfer);
 }
 
 function gpuTransferChunkSize(byteLength) {
@@ -148,32 +176,11 @@ function toJsIndex(value, label) {
   return value >>> 0;
 }
 
-function readU32Params(memoryFn, ptr) {
-  return Array.from(new Uint32Array(memoryFn().buffer, toJsIndex(ptr, 'WASM pointer'), 8));
-}
-
-function reduceMessage(memoryFn, cmd, input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) {
-  return {
-    cmd,
-    input,
-    out,
-    outLen,
-    reduceCount,
-    inRank,
-    outRank,
-    inputShape: readU32Params(memoryFn, inputShapePtr),
-    outShape: readU32Params(memoryFn, outShapePtr),
-    reduced: readU32Params(memoryFn, reducedPtr),
-    inStrides: readU32Params(memoryFn, inStridesPtr),
-    outStrides: readU32Params(memoryFn, outStridesPtr),
-    keptAxes: readU32Params(memoryFn, keptAxesPtr),
-    reducedAxes: readU32Params(memoryFn, reducedAxesPtr),
-  };
-}
-
 function getGpuImports(memoryFn) {
   return {
     gpu_is_available: () => gpuSync({ cmd: 'is_available' }),
+
+    gpu_flush: () => flushGpu(),
 
     gpu_create_buffer: (size) => gpuCreateBuffer(size),
 
@@ -208,7 +215,16 @@ function getGpuImports(memoryFn) {
       gpuAsync({ cmd: 'matmul_transb', a, b, out, m, n, k });
     },
     gpu_matmul_transb_f16: (a, b, out, m, n, k) => gpuAsync({ cmd: 'matmul_transb_f16', a, b, out, m, n, k }),
-    gpu_modern_op: (input, indices, out, len, mode, dim, stride, offset, seq, theta) => gpuAsync({ cmd: 'modern_op', input, indices, out, len, mode, dim, stride, offset, seq, theta }),
+    gpu_kernel: (namePtr, nameLen, buffersPtr, bufferCount, paramsPtr, paramCount, x, y, z) => {
+      const bytes = memoryFn().buffer;
+      gpuAsync({
+        cmd: 'kernel',
+        name: TEXT_DECODER.decode(new Uint8Array(bytes, toJsIndex(namePtr, 'WASM pointer'), nameLen >>> 0)),
+        buffers: Array.from(new Uint32Array(bytes, toJsIndex(buffersPtr, 'WASM pointer'), bufferCount >>> 0)),
+        params: Array.from(new Uint32Array(bytes, toJsIndex(paramsPtr, 'WASM pointer'), paramCount >>> 0)),
+        groups: [x, y, z],
+      });
+    },
     gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_relative_attention: (qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) => gpuAsync({ cmd: 'relative_attention', qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
@@ -285,53 +301,6 @@ function getGpuImports(memoryFn) {
       gpuAsync({ cmd: 'gelu', input, out, len });
     },
 
-    gpu_softmax: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'softmax', input, out, rows, dim });
-    },
-
-    gpu_log_softmax: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'log_softmax', input, out, rows, dim });
-    },
-
-    gpu_reduce_sum_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_sum_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_max_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_max_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_mean_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_mean_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_sum: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_sum', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_reduce_max: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_max', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_reduce_mean: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_mean', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_broadcast_in_dim: (input, out, outLen, outRank, inRank, targetShapePtr, inputShapePtr, axesPtr, outStridesPtr, inStridesPtr) => {
-      gpuAsync({
-        cmd: 'broadcast_in_dim',
-        input,
-        out,
-        outLen,
-        outRank,
-        inRank,
-        targetShape: readU32Params(memoryFn, targetShapePtr),
-        inputShape: readU32Params(memoryFn, inputShapePtr),
-        axes: readU32Params(memoryFn, axesPtr),
-        outStrides: readU32Params(memoryFn, outStridesPtr),
-        inStrides: readU32Params(memoryFn, inStridesPtr),
-      });
-    },
 
     gpu_matmul_transb_q4_0: (a, b, out, m, n, k) => {
       gpuAsync({ cmd: 'matmul_transb_q4_0', a, b, out, m, n, k });
@@ -591,15 +560,6 @@ self.onmessage = async (e) => {
             gpu_abs: () => {},
             gpu_erf: () => {},
             gpu_gelu: () => {},
-            gpu_softmax: () => {},
-            gpu_log_softmax: () => {},
-            gpu_reduce_sum_last_dim: () => {},
-            gpu_reduce_max_last_dim: () => {},
-            gpu_reduce_mean_last_dim: () => {},
-            gpu_reduce_sum: () => {},
-            gpu_reduce_max: () => {},
-            gpu_reduce_mean: () => {},
-            gpu_broadcast_in_dim: () => {},
             gpu_matmul_transb_q4_0: () => {},
             gpu_matmul_transb_q4_1: () => {},
             gpu_matmul_transb_q5_0: () => {},
@@ -658,7 +618,8 @@ self.onmessage = async (e) => {
             gpu_attention: () => {},
             gpu_attention_local: () => {},
             gpu_matmul_transb_f16: () => {},
-            gpu_modern_op: () => {},
+            gpu_kernel: () => {},
+            gpu_flush: () => {},
             gpu_conv1d_im2col: () => {},
             gpu_relative_attention: () => {},
             gpu_deberta_disentangled_attention: () => {},
@@ -681,6 +642,7 @@ self.onmessage = async (e) => {
         wasm.init();
         extraction = new ExtractionSession(wasm, abi);
         whisper = new WhisperSession(abi);
+        parakeet = new ParakeetSession(abi);
 
         self.postMessage({ type: 'init-done', id, runtimeId: INFERENCE_RUNTIME_ID });
         break;
@@ -1350,6 +1312,24 @@ self.onmessage = async (e) => {
         break;
       }
 
+      // --- Parakeet worker handlers ---
+
+      case 'parakeet-load': {
+        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }));
+        self.postMessage({ type: 'parakeet-load-done', id, model });
+        break;
+      }
+      case 'parakeet-run': {
+        const result = parakeet.transcribe(e.data.pcm, undefined, undefined, e.data.dictionary, e.data.maxDuration);
+        self.postMessage({ type: 'parakeet-run-done', id, result });
+        break;
+      }
+      case 'parakeet-unload': {
+        parakeet.unload();
+        self.postMessage({ type: 'parakeet-unload-done', id });
+        break;
+      }
+
       // --- Whisper worker handlers ---
 
       case 'whisper-load': {
@@ -1365,38 +1345,6 @@ self.onmessage = async (e) => {
       case 'whisper-unload': {
         whisper.unload();
         self.postMessage({ type: 'whisper-unload-done', id });
-        break;
-      }
-
-      // --- Parakeet worker handlers ---
-
-      case 'parakeet-load': {
-        const files = e.data.files;
-        if (parakeet) unloadParakeet(abi, parakeet);
-        parakeet = null;
-        const weights = files.get('model.safetensors') ?? [...files].find(([name]) => name.endsWith('.gguf'))?.[1];
-        parakeet = await loadParakeet({
-          abi,
-          config: new Uint8Array(await files.get('config.json').arrayBuffer()),
-          processor: files.has('processor_config.json') ? new Uint8Array(await files.get('processor_config.json').arrayBuffer())
-            : files.has('preprocessor_config.json') ? new Uint8Array(await files.get('preprocessor_config.json').arrayBuffer()) : null,
-          tokenizer: new Uint8Array(await files.get('tokenizer.json').arrayBuffer()),
-          weights: blobReader(weights),
-          onProgress: progress => self.postMessage({ type: 'progress', id, ...progress }),
-        });
-        self.postMessage({ type: 'parakeet-load-done', id, model: { format: parakeet.format, weightBytes: parakeet.weightBytes, tensorCount: parakeet.tensorCount } });
-        break;
-      }
-      case 'parakeet-run': {
-        if (!parakeet) throw new Error('No Parakeet model is loaded');
-        const result = transcribeParakeet(abi, parakeet, e.data.pcm, e.data.sampleRate);
-        self.postMessage({ type: 'parakeet-run-done', id, result });
-        break;
-      }
-      case 'parakeet-unload': {
-        if (parakeet) unloadParakeet(abi, parakeet);
-        parakeet = null;
-        self.postMessage({ type: 'parakeet-unload-done', id });
         break;
       }
 
@@ -2169,5 +2117,7 @@ self.onmessage = async (e) => {
   } catch (err) {
     const failure = abi?.error(err) ?? err;
     self.postMessage({ type: 'error', id, ...serializeWasmError(failure) });
+  } finally {
+    flushGpu();
   }
 };

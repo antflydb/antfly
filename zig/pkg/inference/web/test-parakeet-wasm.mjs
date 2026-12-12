@@ -15,7 +15,7 @@
 // limitations under the License.
 
 // Usage: PARAKEET_MODEL=<hf dir> [PARAKEET_MEMORY_MODEL=wasm64] node test-parakeet-wasm.mjs
-//        [--weights model.F16.gguf] [--json] audio.wav...
+//        [--weights model.F16.gguf] [--dictionary names.json] [--json] audio.wav...
 // Streams weights into wasm memory and transcribes each 16-bit PCM WAV file.
 // F32 weights of a 0.6B model exceed the 2 GiB wasm32 limit; use wasm64.
 
@@ -29,9 +29,11 @@ import { loadParakeet, transcribeParakeet, unloadParakeet } from './runtime/para
 const args = process.argv.slice(2);
 let weightsName = 'model.safetensors';
 let json = false;
+let dictionaryPath = null;
 const audio = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--weights') weightsName = args[++i];
+  else if (args[i] === '--dictionary') dictionaryPath = args[++i];
   else if (args[i] === '--json') json = true;
   else audio.push(args[i]);
 }
@@ -92,7 +94,7 @@ function readWav(path) {
 const root = process.env.ANTFLY_INFERENCE_WASM_ROOT ?? fileURLToPath(new URL('../', import.meta.url));
 const memoryModel = process.env.PARAKEET_MEMORY_MODEL ?? 'wasm32';
 const { wasm, abi } = await instantiateAntflyInferenceWasm(root, { memoryModel });
-assert.equal(wasm.parakeet_abi_version(), 1);
+assert.equal(wasm.parakeet_abi_version(), 2);
 
 const weights = fileReader(join(modelDir, weightsName));
 const loadStart = performance.now();
@@ -107,14 +109,17 @@ weights.close();
 const loadMs = performance.now() - loadStart;
 if (!json) console.log(`loaded ${model.tensorCount} tensors (${(model.weightBytes / 1e6).toFixed(0)} MB, ${model.format}) in ${loadMs.toFixed(0)} ms; ${memoryModel} memory ${(wasm.memory.buffer.byteLength / 1e6).toFixed(0)} MB`);
 
+const dictionary = dictionaryPath ? JSON.parse(fs.readFileSync(dictionaryPath, 'utf8')) : undefined;
+
 for (const path of audio) {
   const { pcm, rate } = readWav(path);
-  const { text, stats } = transcribeParakeet(abi, model, pcm, rate);
+  const { text, stats } = transcribeParakeet(abi, model, pcm, rate, dictionary);
   const totalMs = stats.elapsedMs;
   if (json) {
     console.log(JSON.stringify({ audio: path, weights: weightsName, text, audio_seconds: stats.audioSeconds, weight_bytes: model.weightBytes, load_ms: loadMs, memory_bytes: wasm.memory.buffer.byteLength, memory_model: memoryModel, total_ms: totalMs, rtf: totalMs / 1000 / stats.audioSeconds, ...stats }));
   } else {
-    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}: ${text}`);
+    const entries = dictionary ? ` dictionary=${stats.dictionaryEntriesUsed}/${dictionary.length}` : '';
+    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}${entries}: ${text}`);
   }
 }
 unloadParakeet(abi, model);
