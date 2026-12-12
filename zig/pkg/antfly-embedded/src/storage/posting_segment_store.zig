@@ -153,6 +153,16 @@ pub const RetainedSegment = union(enum) {
         return if (self == .shared) self.shared.payload.isMapped() else self == .mapped;
     }
 
+    /// Borrows the artifact while the benchmark pins this generation.
+    pub fn benchmarkMapping(self: RetainedSegment) ?@import("../segment_source.zig").MappedArtifact {
+        if (!@import("builtin").is_test) @compileError("fixture only");
+        return switch (self) {
+            .mapped => |m| m,
+            .shared => |v| v.payload.benchmarkMapping(),
+            .heap => null,
+        };
+    }
+
     pub fn mappedBytes(self: RetainedSegment) ?[]align(std.heap.page_size_min) u8 {
         return switch (self) {
             .mapped => |artifact| artifact.bytes,

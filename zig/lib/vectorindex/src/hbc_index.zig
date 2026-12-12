@@ -4660,6 +4660,24 @@ fn scoreLeafMemberIds(
             filtered_count = selected;
         }
     }
+    // Record physical positions only after all ID, prefix and key predicates.
+    // Emit empty leaves too. Logical keys and vector values stay out of the trace.
+    if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+        var pos: usize = 0;
+        var begin: usize = 0;
+        while (begin < member_ids.len) : (begin += 64) {
+            const end = @min(member_ids.len, begin + 64);
+            var mask: u64 = 0;
+            while (pos < filtered_count) : (pos += 1) {
+                const physical = if (direct_native_scoring) pos else scratch.positions[pos];
+                if (physical >= end) break;
+                if (physical < begin) return error.InvalidPhysicalRowOrder;
+                mask |= @as(u64, 1) << @intCast(physical - begin);
+            }
+            std.debug.print("passage_eligible ordinal={d} posting={d} start={d} mask={x}\n", .{ ordinal, leaf_id, begin, mask });
+        }
+        if (pos != filtered_count) return error.InvalidPhysicalRowOrder;
+    };
     if (filtered_count == 0) return;
     profile.traversal_eligible_vectors += @intCast(filtered_count);
     const scoring_member_ids = if (direct_native_scoring) member_ids else scratch.member_ids[0..filtered_count];
