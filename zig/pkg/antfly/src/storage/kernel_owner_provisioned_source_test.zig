@@ -957,9 +957,9 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     };
     {
         const time = @import("antfly_platform").time;
-        const entry = owner_source.entries.items[0];
-        entry.exclusive_active = true;
-        defer entry.exclusive_active = false;
+        var exclusive = try owner_source.exclusiveLeaseForTest(7001);
+        defer exclusive.deinit();
+        const entry = exclusive.entry;
         const started = time.monotonicNs();
         try Admission.expectTimeout(owner_source.readSource().queryGroupLocal(alloc, 7001, "articles", .{
             .execution_deadline_ns = started + 20 * std.time.ns_per_ms,
@@ -986,7 +986,14 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     // Registry contention must use the same interruptible wait, not a spin lock
     // that prevents the request from reaching its cancellation checks.
     {
-        try std.testing.expect(owner_source.mutex.tryLock());
+        // Let the status publisher finish any current registry visit.
+        // Start the request budget only after this fixture owns the lock.
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| std.time.ns_per_s;
+        while (!owner_source.mutex.tryLock()) {
+            if (clock.monotonicNs() >= until) return error.TestRegistryBusy;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
         defer owner_source.mutex.unlock();
         try Admission.expectTimeout(owner_source.readSource().queryGroupLocal(alloc, 7001, "articles", .{
             .execution_deadline_ns = @import("antfly_platform").time.monotonicNs() + 20 * std.time.ns_per_ms,

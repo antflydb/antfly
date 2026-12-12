@@ -338,6 +338,15 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
         paused_once: std.atomic.Value(bool) = .init(false),
         proof_calls: usize = 0,
         proof_available: bool = true,
+        release_borrowers: std.Io.Event = .unset,
+        saturated: std.atomic.Value(usize) = .init(0),
+        release_on_retry: std.atomic.Value(bool) = .init(false),
+
+        fn onSaturation(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.saturated.fetchAdd(1, .monotonic);
+            if (self.release_on_retry.load(.acquire)) self.release_borrowers.set(std.testing.io);
+        }
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
         const restored_ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 4, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
@@ -432,7 +441,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     defer a.destroy(probe);
     try probe.init(routed.source());
     defer probe.deinit();
-    reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
+    reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause, .primary_saturated = Fixture.onSaturation };
     defer f.done.set(io);
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
@@ -513,6 +522,71 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     try probe.check("", false);
     try std.testing.expect(f.proof_calls >= 6);
     try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
+    if (!publish_restore) {
+        // Negative control. Hold every primary borrower inside the actual
+        // opening callback. A ninth read exhausts the admission budget even
+        // though this owner has already returned an authorized document.
+        const Pool = struct {
+            fixture: *Fixture,
+            read: abi.OpeningLookup,
+            ctx: ?*anyopaque,
+            entered: std.atomic.Value(usize) = .init(0),
+            full: std.Io.Event = .unset,
+
+            fn hold(ptr: ?*anyopaque, req: *const abi.JsonOperationRequest, out: *abi.VersionedOwnedBytes) callconv(.c) abi.Status {
+                const self: *@This() = @ptrCast(@alignCast(ptr.?));
+                if (self.entered.fetchAdd(1, .monotonic) + 1 == Source.OpeningLookup.max_borrowers) self.full.set(std.testing.io);
+                self.fixture.release_borrowers.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(12), .clock = .awake } }) catch return .storage_read_temporarily_unavailable;
+                return self.read(self.ctx, req, out);
+            }
+
+            fn readOne(source: *Source) anyerror!void {
+                var row = (try Source.lookupGroupLocal(source, std.testing.allocator, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+                defer row.deinit(std.testing.allocator);
+                try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", row.json);
+            }
+        };
+        Source.lock(&reader.mutex.state);
+        const opening = reader.mutex.reservations.forGroup(2).?.lookup.?;
+        var pool: Pool = .{ .fixture = &f, .read = opening.read.?, .ctx = opening.ctx };
+        opening.read = Pool.hold;
+        opening.ctx = &pool;
+        reader.mutex.unlock();
+        defer {
+            Source.lock(&reader.mutex.state);
+            opening.read = pool.read;
+            opening.ctx = pool.ctx;
+            reader.mutex.unlock();
+        }
+        var tasks: [Source.OpeningLookup.max_borrowers]std.Io.Future(anyerror!void) = undefined;
+        var started: usize = 0;
+        defer {
+            f.release_borrowers.set(io);
+            for (tasks[0..started]) |*task| task.await(io) catch {};
+        }
+        for (&tasks) |*task| {
+            task.* = try io.concurrent(Pool.readOne, .{&reader});
+            started += 1;
+        }
+        try pool.full.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        const before = platform_time.monotonicNs();
+        try probe.checkStorageBusy();
+        try std.testing.expect(platform_time.monotonicNs() -| before >= 5 * std.time.ns_per_s);
+        const observed = f.saturated.load(.acquire);
+        try std.testing.expect(observed > 1);
+        // Release only after a new point read actually observes saturation.
+        // No primaryAvailable notification follows. Retrying must suffice.
+        f.release_on_retry.store(true, .release);
+        try probe.check("?consistency=stale", false);
+        try std.testing.expect(f.saturated.load(.acquire) > observed);
+        try std.testing.expect(f.release_borrowers.isSet());
+        while (started != 0) {
+            started -= 1;
+            try tasks[started].await(io);
+        }
+        try probe.check("", false);
+        try std.testing.expect(!f.done.isSet() and !f.expired.load(.acquire));
+    }
     // The retained start served the document once before both read modes
     // failed about five seconds later. Keep dense open paused across that window.
     const probe_until = platform_time.monotonicNs() + 6 * std.time.ns_per_s;
@@ -835,7 +909,7 @@ test "startup reconciliation keeps an admitted busy owner for the next read and 
     var ack = try pin.owner().batchJson("docs", "{\"inserts\":{\"marker\":{\"page\":\"persisted-page\"}},\"sync_level\":\"write\"}");
     ack.deinit();
     const original = pin.entry;
-    pin.releaseStartupPreparation(true, true);
+    pin.releaseStartupPreparation(true, .busy);
     try std.testing.expectEqual(@as(usize, 1), source.ownerCountForTest());
     var next = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
     defer next.deinit();
@@ -847,13 +921,104 @@ test "startup reconciliation keeps an admitted busy owner for the next read and 
     next.requestTransientRetirement();
     next.deinit();
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+    // Control: replay the former unpromoted-busy disposition against the
+    // same root. Hold physical close where storage would drain workers.
+    {
+        const io = std.testing.io;
+        var gate: ColdOwnerOverlapFixture = .{};
+        source.test_apply_control_hooks = .{ .ptr = &gate, .before_close = ColdOwnerOverlapFixture.pauseClose };
+        defer {
+            gate.resume_close.set(io);
+            source.test_apply_control_hooks = null;
+        }
+        var old = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .{});
+        defer old.deinit();
+        var last = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+        // Always unblock the closer, even when spawning its worker fails.
+        defer {
+            gate.resume_close.set(io);
+            last.deinit();
+        }
+        old.releaseStartupPreparation(true, .busy);
+        var closing = try io.concurrent(ColdOwnerOverlapFixture.release, .{&last});
+        defer {
+            gate.resume_close.set(io);
+            closing.await(io);
+        }
+        try gate.closing.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        // A lone read now exhausts the real owner transition budget.
+        const start = platform_time.monotonicNs();
+        var point: ProvisionedKernelOwnerSource.OpeningPointRequest = .{ .json = "{}", .consistency = .stale };
+        var controls = ProvisionedKernelOwnerSource.ReadControls.forLookup(.{});
+        controls.point_request = &point;
+        try std.testing.expectError(error.StorageBusy, source.acquireDescriptorWithMode(
+            1,
+            "docs",
+            path,
+            descriptor,
+            false,
+            .resident,
+            controls,
+        ));
+        try std.testing.expect(point.closing > 1 and point.transient_reads == 0 and point.saturated == 0);
+        try std.testing.expect(platform_time.monotonicNs() -| start >= 5 * std.time.ns_per_s);
+    }
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+
+    // A transient peer prevents promotion. The last peer's departure used
+    // to close the primary, synchronously draining its background work.
+    var inspection = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .{});
+    defer inspection.deinit();
+    var peer = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+    defer peer.deinit();
+    var loaded: ProvisionedKernelOwnerSource.LoadedDescriptor = .{
+        .path = @constCast(path),
+        .generation = inspection.entry.generation,
+        .identity = inspection.entry.identity,
+        .schema_json = inspection.entry.schema_json,
+        .indexes_json = inspection.entry.indexes_json,
+    };
+    var publication: ProvisionedKernelOwnerSource.StartupOwnerPublication = .{
+        .source = &source,
+        .group = 1,
+        .table = "docs",
+        .descriptor = &loaded,
+        .options = .{},
+        .trace_id = null,
+    };
+    try std.testing.expectEqualStrings("other_owner_leases", publication.tryPromote(&inspection).?);
+    try std.testing.expect(publication.reader_conflict);
+    const held = inspection.entry;
+    inspection.releaseStartupPreparation(true, if (publication.reader_conflict) .reader_conflict else .busy);
+    peer.deinit();
+    try std.testing.expectEqual(@as(usize, 1), source.ownerCountForTest());
+    var fresh = source.tryPinStartupOwner(1, "docs", descriptor) orelse return error.PrimaryRetiredDuringRetry;
+    defer fresh.deinit();
+    try std.testing.expect(fresh.entry == held and !fresh.entry.resident);
+    var verified = try fresh.owner().lookupJson("docs", "{\"key\":\"marker\",\"include_all_fields\":true}");
+    defer verified.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, verified.bytes(), "persisted-page") != null);
+    var second = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+    defer second.deinit();
+    // Even with another reader present, a generation change wins.
+    loaded.generation +%= 1;
+    try std.testing.expectEqualStrings("owner_descriptor", publication.tryPromote(&fresh).?);
+    try std.testing.expect(!publication.reader_conflict and !fresh.exclusive);
+    second.deinit();
+    loaded.generation = fresh.entry.generation;
+    try std.testing.expect(publication.tryPromote(&fresh) == null);
+    try std.testing.expect(fresh.exclusive);
+    fresh.requestTransientRetirement();
+    fresh.deinit();
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+
     // An unpromoted candidate cannot be carried across a failed publication
     // fence. An admitted reconciliation error must also retire the new owner.
     var stale = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .{});
-    stale.releaseStartupPreparation(true, true);
+    stale.releaseStartupPreparation(true, .busy);
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
     var failed = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .exclusive_if_idle, .transient, .{});
-    failed.releaseStartupPreparation(true, false);
+    failed.releaseStartupPreparation(true, .abandon);
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
 }
 
@@ -1278,6 +1443,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     const ApplyControlTestHooks = struct {
         in_recovery: ?*const fn (*anyopaque, u64) void = null,
         primary_available: ?*const fn (*anyopaque) void = null,
+        primary_saturated: ?*const fn (*anyopaque) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
         before_close: ?*const fn (*anyopaque) void = null,
@@ -1521,13 +1687,18 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.source.mutex.unlock();
         }
 
-        fn releaseStartupPreparation(self: *Lease, opened_transient: bool, retry: bool) void {
+        fn releaseStartupPreparation(self: *Lease, opened_transient: bool, retry: StartupRetry) void {
             // Promotion checks the catalog, generation and restore fences.
             // A busy storage pass after promotion still needs this owner for
             // the next inspection. Releasing the exclusive lease admits a
             // foreground reader without closing and reopening the same root.
             // Keep it transient so a completed idle pass can retire it.
-            if (opened_transient and !(retry and self.exclusive)) self.requestTransientRetirement();
+            const keep = switch (retry) {
+                .abandon => false,
+                .busy => self.exclusive,
+                .reader_conflict => true,
+            };
+            if (opened_transient and !keep) self.requestTransientRetirement();
             self.deinit();
         }
 
@@ -3318,6 +3489,23 @@ pub const ProvisionedKernelOwnerSource = struct {
         return alloc.dupe(u8, response.bytes());
     }
 
+    pub fn exclusiveLeaseForTest(self: *ProvisionedKernelOwnerSource, group: u64) !Lease {
+        if (!@import("builtin").is_test) @compileError("test fixture only");
+        const until = platform_time.monotonicNs() +| std.time.ns_per_s;
+        while (platform_time.monotonicNs() < until) {
+            if (self.mutex.tryLock()) {
+                defer self.mutex.unlock();
+                for (self.entries.items) |entry| {
+                    if (entry.group_id != group or entry.retired or entry.closing or entry.transient_retirement_pending) continue;
+                    if (tryReserveEntryLeaseLocked(entry, .exclusive_if_idle))
+                        return .{ .source = self, .entry = entry, .exclusive = true };
+                }
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestOwnerBusy;
+    }
+
     pub fn ownerCountForTest(self: *ProvisionedKernelOwnerSource) usize {
         lock(&self.mutex);
         defer self.mutex.unlock();
@@ -3542,7 +3730,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         return null;
     }
 
+    const StartupRetry = enum { abandon, busy, reader_conflict };
+
     const StartupOwnerPublication = struct {
+        reader_conflict: bool = false,
         source: *ProvisionedKernelOwnerSource,
         group: u64,
         table: []const u8,
@@ -3591,6 +3782,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         fn begin(self: *@This()) !bool {
+            self.reader_conflict = false;
             if (self.options.cancelled()) return error.Canceled;
             if (self.options.yield_check) |check| if (check.requested()) return self.declined("foreground_waiter");
             const fence = self.options.startup_publication.?;
@@ -3603,14 +3795,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Capture the decision under the registry lock and log after releasing
         // it. Tracing must not extend admission waits for unrelated groups.
         fn tryPromote(self: *@This(), pin: *Lease) ?[]const u8 {
+            self.reader_conflict = false;
             const source = self.source;
             if (!source.mutex.tryLock()) return "owner_registry";
             defer source.mutex.unlock();
             const e = pin.entry;
-            if (!@import("owner_apply_pins.zig").solePreparationPin(&e.active_users, &e.pending_apply_releases)) return "other_owner_leases";
+            const sole = @import("owner_apply_pins.zig").solePreparationPin(&e.active_users, &e.pending_apply_releases);
             if (e.exclusive_active or e.exclusive_pending) return "exclusive_owner";
             if (e.retired or e.closing or e.transient_retirement_pending) return "retiring_owner";
             if (!exactApplyDescriptor(e, self.descriptor.view())) return "owner_descriptor";
+            if (!sole) {
+                // Only a live lease prevented promotion. Keep the exact
+                // current primary through the next inspection. No prepared
+                // state transfers and the next attempt repeats every fence.
+                self.reader_conflict = !e.catalog_deferred and !e.opened_for_historical_apply;
+                return "other_owner_leases";
+            }
             e.repair_configuration = null;
             e.exclusive_active = true;
             pin.exclusive = true;
@@ -3646,7 +3846,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view());
         var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
         var opened_transient = false;
-        var retry_preparation = false;
+        var retry_preparation: StartupRetry = .abandon;
         defer if (shared) |*pin| {
             // Successful publication transfers the lease below. On every other
             // exit the pin still fences the root through physical retirement.
@@ -3694,7 +3894,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             };
             if (publication.failure) |err| return err;
             if (staged_result.?.state == .busy) {
-                retry_preparation = true;
+                retry_preparation = if (publication.reader_conflict) .reader_conflict else .busy;
+                if (opened_transient and publication.reader_conflict) report(trace_id, group_id, "retry_shared_owner");
                 if (opened_transient and pin.exclusive) report(trace_id, group_id, "retry_prepared_owner");
                 return .{ .result = .{ .state = .busy } };
             }
@@ -4480,6 +4681,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     // The opener owns this stack object until withdrawal drains every reader.
     // All admission fields are protected by the short-held registry state lock.
     const OpeningLookup = struct {
+        const max_borrowers = 8;
         source: *ProvisionedKernelOwnerSource,
         group: u64,
         table: []const u8,
@@ -4545,6 +4747,11 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const OpeningPointRequest = struct {
+        initial_wait: ?anyerror = null,
+        last_wait: ?anyerror = null,
+        saturated: usize = 0,
+        transient_reads: usize = 0,
+        closing: usize = 0,
         json: []const u8,
         response: client.VersionedResponse = .{},
         found: bool = false,
@@ -5545,6 +5752,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         var reason = initial_error;
+        if (controls.point_request) |point| point.initial_wait = initial_error;
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.point_request != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
@@ -5555,6 +5763,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // lock collision can only join an open for this request's group.
             // An initial miss has no waiter yet: retry admission to see whether
             // the requested owner became warm before the slow path started.
+            if (controls.point_request) |point| point.last_wait = reason;
             const joined = switch (reason) {
                 error.StorageKernelColdSlotBusy => waiter.pending,
                 // Point requests may have missed primaryAvailable. Only
@@ -5875,7 +6084,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                     opening.matches(group_id, table_name, raw_descriptor, controls.catalog_observation))
                 {
                     // Borrowers release their slots independently of dense open.
-                    if (opening.users.load(.acquire) >= 8) return error.StorageKernelOwnerTransitionRequired;
+                    if (opening.users.load(.acquire) >= OpeningLookup.max_borrowers) {
+                        point.saturated +|= 1;
+                        if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
+                            if (hooks.primary_saturated) |notify| notify(hooks.ptr);
+                        };
+                        return error.StorageKernelOwnerTransitionRequired;
+                    }
                     _ = opening.users.fetchAdd(1, .monotonic);
                     self.mutex.unlock();
                     const status = opening.read.?(opening.ctx, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(point.json) }, &point.response.response);
@@ -5893,7 +6108,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                         // failure needs another admission attempt, just like a
                         // saturated borrower pool. No second readiness wake
                         // will arrive while the dense open still owns the slot.
-                        error.StorageReadTemporarilyUnavailable => return error.StorageKernelOwnerTransitionRequired,
+                        error.StorageReadTemporarilyUnavailable => {
+                            point.transient_reads +|= 1;
+                            return error.StorageKernelOwnerTransitionRequired;
+                        },
                         else => {
                             return tracePointError(group_id, point.consistency, "opening_kernel_lookup", err);
                         },
@@ -5936,6 +6154,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (entry.group_id != group_id) continue;
             if (controls.startup_shared_open and (!std.mem.eql(u8, entry.table_name, table_name) or entry.retired or entry.closing or
                 entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor))) return error.StartupOwnerNeedsExclusiveReconcile;
+            if (entry.closing) {
+                if (controls.point_request) |point| point.closing +|= 1;
+            }
             const peer = try self.mutex.reservations.peerForExistingOwner(entry.closing);
             if (!std.mem.eql(u8, entry.table_name, table_name)) continue;
             // During another group's recovery, only an exact warm lease may
@@ -7063,7 +7284,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.acquirePreparedOwner(group_id, table_name)
         else
             self.acquireWithControls(group_id, table_name, controls) catch |err| {
-                if (err != error.OpeningPointReadCompleted) return tracePointError(group_id, consistency, "owner_admission", err);
+                if (err != error.OpeningPointReadCompleted) {
+                    if (db_types.write_stall_trace.enabled()) if (point.initial_wait) |initial| {
+                        std.log.info("antfly_stall_point_wait group={d} consistency={s} initial={s} last={s} saturated={d} transient_reads={d} closing={d} err={s} at_ns={d}", .{
+                            group_id, @tagName(consistency), @errorName(initial), @errorName(point.last_wait orelse initial), point.saturated, point.transient_reads, point.closing, @errorName(err), platform_time.monotonicNs(),
+                        });
+                    };
+                    return tracePointError(group_id, consistency, "owner_admission", err);
+                }
                 defer if (point.found) point.response.deinit();
                 try controls.check();
                 if (!point.found) return null;

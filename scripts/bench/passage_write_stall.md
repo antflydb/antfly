@@ -2882,3 +2882,46 @@ ordered reference and projected pages. Warm waves issued zero device
 reads. These DB trials exclude HTTP and concurrent recovery. A production
 design would need bounded residency, invalidation and publication tied
 to the authoritative primary read view.
+
+#### Startup reader contention and retirement controls
+
+Run `ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig build antfly-storage-owner-source-test`
+from `zig/`. For focused iterations, use `-Dstorage-owner-source-test-filter=`
+with one of these substrings.
+
+* `startup reconciliation keeps an admitted busy owner` exercises the
+  former retirement decision after a shared inspection. The final peer
+  starts closing the primary. Pausing that close makes a lone lookup
+  exhaust the five-second transition budget with StorageBusy. The test
+  checks that the lookup encountered closing and neither saturation nor
+  a transient storage response. It repeats with a current descriptor and
+  an actual promotion refusal due to a live peer. After release, the same
+  transient primary still returns the acknowledged marker. A changed
+  generation blocks promotion even with a peer present. An exact retry
+  can promote and the idle owner can retire.
+* `query joins cold owner recovery and reads its acknowledged document`
+  first verifies successful tenant-scoped reads. The negative control
+  holds eight opening callbacks and checks that the ninth request returns
+  HTTP 503 with storage_read_temporarily_unavailable and Retry-After 1.
+  A new request releases the borrowers only after observing saturation.
+  The original eight reads and both tenant probes must then succeed while
+  dense recovery remains paused. A failed consistency proof has a
+  separate group-leader response.
+
+For a failed admission, `antfly_stall_point_wait` reports the initial
+and last wait reasons and counts encounters with a closing owner, full
+borrower pool or transient opening read. Counts measure retries by one
+lookup. The coordinator can already have completed the read barrier
+before invoking the local storage lookup with stale consistency.
+`retry_shared_owner` identifies a deferred publication that preserved an
+exact shared owner. The next publication repeats the catalog and
+descriptor checks. It cannot reuse a partially prepared generation.
+
+In seven historical starts with 503s and paired replacement DB open
+timestamps, the writer opened twice, 7.45–80.00 seconds apart. The
+ten-503 start recorded a competing lease before the gap. The original
+logs lack per-request closing counters. A second open alone cannot
+identify the cause. In eight later traced diagnostic starts, all 648
+public probes were correct despite 22 internal owner admission
+timeouts. Neither injected failure identifies an individual historical
+HTTP failure conclusively.
