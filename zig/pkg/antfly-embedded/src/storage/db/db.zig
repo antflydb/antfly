@@ -30083,7 +30083,9 @@ pub const DB = struct {
     /// Materialize, validate and close a disposable source decoder as one owner
     /// operation. The caller retains staging authority and publishes only after
     /// this returns; file handles, DB/store state and IO adapters never escape.
-    pub fn materializeRestoreSourceDecoder(staged_generation: *const generation_lifecycle.StagedGeneration, alloc: Allocator, io: std.Io, path: []const u8, opts: OpenOptions, plan: @import("../restore_decoder_contract.zig").Plan) !void {
+    pub const RestoreSourceDecoderPlan = @import("../restore_decoder_contract.zig").Plan;
+
+    pub fn materializeRestoreSourceDecoder(staged_generation: *const generation_lifecycle.StagedGeneration, alloc: Allocator, io: std.Io, path: []const u8, opts: OpenOptions, plan: RestoreSourceDecoderPlan) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("materializeRestoreSourceDecoder", .{ staged_generation, alloc, io, path, opts, plan });
         try plan.cancellation.check();
         try staged_generation.validatePath(path);
@@ -30102,12 +30104,15 @@ pub const DB = struct {
             .portable => {
                 var decoder = try DB.open(alloc, path, decoder_opts);
                 defer decoder.close();
-                const file = try std.Io.Dir.cwd().openFile(io, plan.source_path, .{});
-                defer file.close(io);
-                const stat = try file.stat(io);
-                if (plan.cohort_seal) |seal| {
-                    try decoder.importCohortPortableFileIntoUnpublishedEmpty(alloc, io, file, stat.size, .{ .seal = seal, .namespace = plan.expected_namespace }, plan.cancellation);
-                } else try decoder.importPortableFileIntoUnpublishedEmpty(alloc, io, file, stat.size, plan.expected_namespace);
+                const proof: ?portable_backup.CohortProof = if (plan.cohort_seal) |seal| .{ .seal = seal, .namespace = plan.expected_namespace } else null;
+                if (plan.portable_reader) |reader| {
+                    try decoder.importPortableLogicalSourceFile(alloc, io, reader.file, reader.size, plan.expected_namespace, proof, plan.cancellation, reader, &.{});
+                } else {
+                    const file = try std.Io.Dir.cwd().openFile(io, plan.source_path, .{});
+                    defer file.close(io);
+                    const stat = try file.stat(io);
+                    try decoder.importPortableLogicalSourceFile(alloc, io, file, stat.size, plan.expected_namespace, proof, plan.cancellation, null, &.{});
+                }
                 try @import("../portable_decoder.zig").bindRange(alloc, decoder.core.store, plan.owner_range);
             },
         }
@@ -53599,7 +53604,8 @@ pub const DB = struct {
             if (companion.read_schema_json.len != 0) return error.UnsupportedBackupMigrationState;
             break :names try @import("../../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(companion_arena.allocator(), companion.indexes_json);
         } else &.{};
-        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source, context_producers);
+        var reader = @import("../backup_codec.zig").FileReader.initEncrypted(&source);
+        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &reader, context_producers);
         try source.checkUnchanged();
     }
 
@@ -53608,7 +53614,7 @@ pub const DB = struct {
         return self.importPortableLogicalSourceFile(alloc, io, file, file_size, proof.namespace, proof, cancellation, null, &.{});
     }
 
-    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, encrypted: ?*@import("../encrypted_backup.zig").IndexedFile, context_producers: []const []const u8) !void {
+    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, reader: ?*@import("../backup_codec.zig").FileReader, context_producers: []const []const u8) !void {
         if (self.open_mode == .status_only or self.open_mode == .query_readonly) return error.UnsupportedOperation;
 
         lockApply(self);
@@ -53623,9 +53629,8 @@ pub const DB = struct {
             .unpublished_staging = true,
             .context_producers = context_producers,
         };
-        if (encrypted) |source| {
-            var reader = @import("../backup_codec.zig").FileReader.initEncrypted(source);
-            try portable_backup.importUnpublishedPortableReader(alloc, self.core.store, &reader, opts);
+        if (reader) |source| {
+            try portable_backup.importUnpublishedPortableReader(alloc, self.core.store, source, opts);
         } else try portable_backup.importPortableFileWithOptions(alloc, self.core.store, io, file, file_size, opts);
         try self.finishPortableImportLocked(alloc, target_identity, cohort);
     }

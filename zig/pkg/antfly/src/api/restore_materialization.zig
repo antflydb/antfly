@@ -90,6 +90,16 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
     try fs.createDirPathPortable(io, root);
     var artifact = try spool_mod.Spool.open(alloc, io, root, source.artifact_size_bytes, protection);
     defer artifact.deinit();
+    if (!try stepPortableDownload(alloc, io, location, source, scope, root, &artifact, cancellation, byte_budget)) return false;
+    return stepPortableDecoder(alloc, io, artifact.reader(), source, scope, owner_range, root, protection, cancellation);
+}
+
+/// Download and authenticate a bounded archive prefix before either decoder
+/// consumes it. The caller owns the spool and holds the generation lock.
+pub fn stepPortableDownload(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, artifact: *spool_mod.Spool, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
+    if (byte_budget == 0 or byte_budget > chunk_bytes or source.format != .portable or
+        !std.mem.eql(u8, &scope.source_artifact_digest, &source.artifact_sha256)) return error.RestoreSourceProofMissing;
+    try cancellation.check();
     const state_path = try std.fmt.allocPrint(alloc, "{s}/progress", .{root});
     defer alloc.free(state_path);
     const max_progress = 4096 + if (artifact.cipher == null) @as(usize, 0) else spool_mod.block_bytes + spool_mod.overhead;
@@ -173,7 +183,7 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
     var finished_digest: [32]u8 = undefined;
     finished_hash.final(&finished_digest);
     if (!std.mem.eql(u8, &finished_digest, &source.artifact_sha256)) return error.InvalidRestoreSourceCheckpoint;
-    return stepPortableDecoder(alloc, io, artifact.reader(), source, scope, owner_range, root, protection, cancellation);
+    return true;
 }
 
 fn parseTransferCheckpoint(alloc: std.mem.Allocator, bytes: []const u8) !Checkpoint {

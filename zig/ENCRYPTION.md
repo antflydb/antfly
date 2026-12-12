@@ -130,10 +130,17 @@ Owner tests covered reopening a partial download, rebuilding an older
 index, replaying an interrupted locator write, and rejecting damage to an
 archive frame, a verifier cursor, or an encrypted index record. The
 stripped macOS arm64 CLI `fa58ff869b5b` passed both mixed QuePaxa restore
-drills, ordinary cluster backup and restore, and Raft key rotation. Legacy
-single-pass archive staging still relies on encrypted volumes. Plaintext
-staging generations beyond the peer
-verifier index still need upgrade and migration qualification.
+drills, ordinary cluster backup and restore, and Raft key rotation.
+Legacy portable restores without a cohort or repository schema proof also
+use the authenticated spool and encrypted decoder when the destination
+primary is protected. The download resumes by byte range and verifies the
+full archive SHA-256 before import. The stripped restore owner suite
+verified restart during this download, rejection of a damaged archive frame
+before publication, and recovery of rows and vector queries after repair.
+The compatibility decoder reads through the spool and may use the host
+scratch directory for schema validation. Legacy native staging and older
+plaintext staging generations still need
+upgrade and migration qualification.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py)
 
 ## Implementation coverage
@@ -5351,6 +5358,18 @@ copies with the deployed recovery identity and record evidence for the
 provider and proxy connections. Before retiring a key, reconcile Antfly's
 live and retained key dependencies, the operator's voter recovery results,
 and Colony's cloud copies and recovery permissions.
+
+| Deployment gate | Evidence required |
+|---|---|
+| Fresh and replacement storage | Colony records the encryption key on each attached volume and retained source snapshot, plus the key policy for backup buckets. The operator verifies that each replacement PVC uses the approved storage class and gates voter admission on quorum health and Antfly recovery verification. |
+| Retained backup recovery | Antfly verifies the archive and reports whether the restored generation is ready to publish. The operator runs the drill in an isolated cluster. Colony verifies that the recovery identity can read the retained copy and unwrap its key from that environment. |
+| Key retirement | Antfly identifies the key versions required by live generations and retained artifacts. The operator verifies every affected voter after rotation and reopen. Colony reconciles provider-side copies and recovery grants before removing the old key. |
+| Post-quantum rollout | Antfly enforces and reports the configured peer protocol minimums. The operator stages changes across voters and verifies health after each rollout step. Colony records the negotiated protection from deployed clients through proxies and on storage and KMS connections wherever the endpoint exposes that evidence. |
+
+The AWS deployment runbook includes read-only checks with JSON output for
+attached EBS volumes, snapshot-backed replacements, and pinned S3 recovery
+reads. Use that evidence alongside the Antfly restore result.
+[Storage verification runbook](../docs/reference/s3-storage.md)
 
 Upgrades from upstream preserve data Raft protocol 80 for split
 finalization acknowledgments. Context and artifact gates in the

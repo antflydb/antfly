@@ -226,6 +226,25 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
         if (try candidate.publish() != .durable) return error.RestoreSourceDurabilityUncertain;
         return true;
     }
+    var portable_owner: [64]u8 = undefined;
+    if (source.artifact.format == .portable) {
+        if (portableDecoderKey(target, input.scope, &portable_owner)) |protection| {
+            try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, completed_work);
+            var spool = try @import("../api/restore_spool.zig").Spool.open(alloc, env.io, completed_work, source.artifact.artifact_size_bytes, protection);
+            defer spool.deinit();
+            if (!try materialization.stepPortableDownload(alloc, env.io, location, source.artifact, input.scope, completed_work, &spool, context.cancellation, env.source_byte_budget)) return false;
+            var reader = spool.reader();
+            try publishSinglePassDecoder(alloc, env, &transition, input.scope, protection, .{
+                .format = .portable,
+                .source_path = "",
+                .portable_reader = &reader,
+                .expected_namespace = input.scope.source_namespace,
+                .owner_range = owner_range,
+                .cancellation = context.cancellation,
+            }, context);
+            return true;
+        }
+    }
     const artifact_path = try std.fmt.allocPrint(alloc, "{s}.artifact", .{env.cache_path});
     defer alloc.free(artifact_path);
     var artifact_transition = try generation.beginProcessExclusiveWithRuntimeAndIo(artifact_path, env.runtime, env.io);
@@ -250,20 +269,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     if (source.artifact.cohort_seal) |seal| {
         if (source.artifact.format == .native) _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, env.io, artifact.path(), seal);
     }
-    try context.ensureActive();
-    var candidate = try transition.beginStaging();
-    defer candidate.deinit();
-    var opts: db.OpenOptions = .{
-        .backend_runtime = env.runtime,
-        .identity_namespace = input.scope.source_namespace,
-        .start_index_workers = false,
-        .start_optional_runtimes = false,
-        .staged_generation = &candidate,
-    };
-    var portable_owner: [64]u8 = undefined;
-    if (source.artifact.format == .portable)
-        opts.primary_backend.lsm.directory_key = portableDecoderKey(target, input.scope, &portable_owner);
-    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, .{
+    try publishSinglePassDecoder(alloc, env, &transition, input.scope, null, .{
         .format = switch (source.artifact.format) {
             .native => .native,
             .portable => .portable,
@@ -273,16 +279,31 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
         .owner_range = owner_range,
         .cohort_seal = source.artifact.cohort_seal,
         .cancellation = context.cancellation,
-    });
+    }, context);
+    return true;
+}
+
+fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, scope: staging.Scope, protection: ?@import("antfly_local_sources").common_directory_key.Managed, plan: db.DB.RestoreSourceDecoderPlan, context: operation.RequestContext) !void {
+    try context.ensureActive();
+    var candidate = try transition.beginStaging();
+    defer candidate.deinit();
+    var opts: db.OpenOptions = .{
+        .backend_runtime = env.runtime,
+        .identity_namespace = scope.source_namespace,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .staged_generation = &candidate,
+    };
+    opts.primary_backend.lsm.directory_key = protection;
+    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, plan);
 
     const candidate_marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{candidate.path()});
     defer alloc.free(candidate_marker);
-    _ = try native_backup.writeFileDurable(env.io, candidate_marker, &input.scope.digest());
+    _ = try native_backup.writeFileDurable(env.io, candidate_marker, &scope.digest());
     try candidate.seal();
     try context.ensureActive();
     const result = try candidate.publish();
     if (result != .durable) return error.RestoreSourceDurabilityUncertain;
-    return true;
 }
 
 /// Reclaim corpus files through the existing durable retired-generation GC.
@@ -762,7 +783,7 @@ test "restore owner verified decoder is reused across pages and terminal cleanup
 }
 
 test "restore owner independent repository snapshot resumes without a synthetic cohort seal and preserves source identity and schema" {
-    try testVerifiedDecoderOrigin(true, true, false);
+    try testVerifiedDecoderOrigin(true, true, false, false);
 }
 
 test "restore owner verified decoder portable resumes and preserves vector projections" {
@@ -1369,18 +1390,22 @@ fn requireRepositorySchema(alloc: std.mem.Allocator, decoder: *db.DB, artifact: 
 }
 
 test "restore owner verified decoder authenticates an encrypted native checkpoint across reopen" {
-    try testVerifiedDecoderOrigin(false, false, true);
+    try testVerifiedDecoderOrigin(false, false, true, false);
 }
 
 test "restore owner verified decoder protects portable staging across reopen" {
-    try testVerifiedDecoderOrigin(true, false, true);
+    try testVerifiedDecoderOrigin(true, false, true, false);
 }
 
 fn testVerifiedDecoder(comptime portable: bool) !void {
-    return testVerifiedDecoderOrigin(portable, false, false);
+    return testVerifiedDecoderOrigin(portable, false, false, false);
 }
 
-fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool, comptime encrypted: bool) !void {
+test "restore owner verified decoder protects a legacy portable archive and rejects a damaged spool before publication" {
+    try testVerifiedDecoderOrigin(true, false, true, true);
+}
+
+fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool, comptime encrypted: bool, comptime single_pass: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1425,7 +1450,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try source.core.store.put(audience.publication_audience_prefix ++ "own\x00\x00srv:11", "");
         try source.core.store.put(audience.publication_audience_prefix ++ "external\x00\x00srv:12", "");
     }
-    const seal: ?@import("antfly_local_sources").storage_db_native_backup_seal.Handle = if (repository) null else seal: {
+    const seal: ?@import("antfly_local_sources").storage_db_native_backup_seal.Handle = if (repository or single_pass) null else seal: {
         const source_identity = try source.relationalTopologyIdentity();
         const source_fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 101, .owner_group_id = 101, .admission_epoch = source_identity.next_epoch, .namespace = source_identity.namespace, .catalog_digest = source_identity.catalog_digest };
         try source.applyRelationalTopologyControl(.{ .fence = source_fence, .action = .begin }, null);
@@ -1440,7 +1465,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         defer file.close(std.testing.io);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(std.testing.io, &buffer);
-        if (repository) try @import("antfly_local_sources").storage_portable_backup.exportPortableToWriter(alloc, source.core.store, &writer.interface) else try source.exportBackupCohortPortable(seal.?, &writer.interface, .{}, .none);
+        if (repository or single_pass) try @import("antfly_local_sources").storage_portable_backup.exportPortableToWriter(alloc, source.core.store, &writer.interface) else try source.exportBackupCohortPortable(seal.?, &writer.interface, .{}, .none);
         try writer.interface.flush();
         try file.sync(std.testing.io);
     } else _ = try source.exportBackupCohort(seal.?, "source-image", .none);
@@ -1557,22 +1582,39 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     var changed_proof = source_request;
     changed_proof.artifact.artifact_sha256[0] ^= 1;
     try std.testing.expectError(error.RestoreStagingScopeChanged, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = changed_proof }, .{}));
-    test_fail_after_source_stage_rename = true;
-    defer test_fail_after_source_stage_rename = false;
-    for (0..200) |_| {
-        const pending_source = executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{}) catch |err| {
-            try std.testing.expectEqual(error.InjectedSourceStageRenameFailure, err);
-            break;
-        };
-        try std.testing.expectEqual(@as(u64, 0), pending_source.rows);
-    } else return error.SourceMaterializationDidNotConverge;
-    // Restart/retry after the directory move no longer needs the repository,
-    // the verified file copy loop, or a corpus-wide metadata installation pass.
     var staged_source = source_request;
-    staged_source.location = "/does-not-exist/restore-owner-test";
-    test_fail_after_source_publication = true;
-    defer test_fail_after_source_publication = false;
-    try std.testing.expectError(error.InjectedSourcePublicationFailure, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{}));
+    if (single_pass) {
+        const request: Request = .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 };
+        try std.testing.expectEqual(@as(u64, 0), (try executeResident(alloc, &target, env, request, .{})).rows);
+        const spool_path = try std.fmt.allocPrint(alloc, "{s}.materializing/source.afb.enc", .{cache_path});
+        defer alloc.free(spool_path);
+        const spool = try std.Io.Dir.cwd().openFile(std.testing.io, spool_path, .{ .mode = .read_write });
+        defer spool.close(std.testing.io);
+        var first_byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try spool.readPositionalAll(std.testing.io, &first_byte, 0));
+        try spool.writePositionalAll(std.testing.io, &.{first_byte[0] ^ 1}, 0);
+        try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+        const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{cache_path});
+        defer alloc.free(marker);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, marker, .{}));
+        try spool.writePositionalAll(std.testing.io, &first_byte, 0);
+    } else {
+        test_fail_after_source_stage_rename = true;
+        defer test_fail_after_source_stage_rename = false;
+        for (0..200) |_| {
+            const pending_source = executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{}) catch |err| {
+                try std.testing.expectEqual(error.InjectedSourceStageRenameFailure, err);
+                break;
+            };
+            try std.testing.expectEqual(@as(u64, 0), pending_source.rows);
+        } else return error.SourceMaterializationDidNotConverge;
+        // Restart/retry after the directory move no longer needs the repository,
+        // the verified file copy loop, or a corpus-wide metadata installation pass.
+        staged_source.location = "/does-not-exist/restore-owner-test";
+        test_fail_after_source_publication = true;
+        defer test_fail_after_source_publication = false;
+        try std.testing.expectError(error.InjectedSourcePublicationFailure, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{}));
+    }
     const first = blk: {
         var request_arena = std.heap.ArenaAllocator.init(alloc);
         defer request_arena.deinit();

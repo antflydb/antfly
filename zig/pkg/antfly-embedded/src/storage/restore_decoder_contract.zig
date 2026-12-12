@@ -19,6 +19,7 @@ pub const Format = enum { native, portable };
 pub const Plan = struct {
     format: Format,
     source_path: []const u8,
+    portable_reader: ?*@import("backup_codec.zig").FileReader = null,
     expected_namespace: @import("db/doc_identity_namespace.zig").Namespace,
     owner_range: @import("byte_range.zig").ByteRange,
     cohort_seal: ?@import("db/native_backup_seal_contract.zig").Handle = null,
