@@ -1,0 +1,102 @@
+\* All TLC check configs for QuePaxaRaftHandoff.tla, one section per check (converted
+\* from the upstream QuePaxaRaftHandoff.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = TRUE
+    AllSources = TRUE
+    BindPlan = TRUE
+    DurableSeal = TRUE
+    CheckImage = TRUE
+
+INVARIANTS
+    OldOwnersFenced
+    OneDestination
+    PreservedPrefix
+    MountedImage
+
+==== BadNoCleanTail expect=PreservedPrefix
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = FALSE
+    AllSources = TRUE
+    BindPlan = TRUE
+    DurableSeal = TRUE
+    CheckImage = TRUE
+
+INVARIANTS
+    PreservedPrefix
+
+==== BadNoAllSources expect=OldOwnersFenced
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = TRUE
+    AllSources = FALSE
+    BindPlan = TRUE
+    DurableSeal = TRUE
+    CheckImage = TRUE
+
+INVARIANTS
+    OldOwnersFenced
+
+==== BadNoBindPlan expect=OneDestination
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = TRUE
+    AllSources = TRUE
+    BindPlan = FALSE
+    DurableSeal = TRUE
+    CheckImage = TRUE
+
+INVARIANTS
+    OneDestination
+
+==== BadNoDurableSeal expect=OldOwnersFenced
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = TRUE
+    AllSources = TRUE
+    BindPlan = TRUE
+    DurableSeal = FALSE
+    CheckImage = TRUE
+
+INVARIANTS
+    OldOwnersFenced
+
+==== BadNoCheckImage expect=MountedImage
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {a, b, c}
+    Targets = {x, y}
+    CleanTail = TRUE
+    AllSources = TRUE
+    BindPlan = TRUE
+    DurableSeal = TRUE
+    CheckImage = FALSE
+
+INVARIANTS
+    MountedImage

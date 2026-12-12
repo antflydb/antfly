@@ -1,0 +1,295 @@
+\* All TLC check configs for QuePaxaSlot.tla, one section per check.
+\* Sections are verbatim TLC config syntax extracted by scripts/tla-check.sh.
+\* Each Bad* mutant removes one mechanism of lib/quepaxa/src/root.zig and
+\* must produce two different decided values (Agreement), not just break
+\* an auxiliary invariant.
+
+==== positive tier=fast
+\* One round, two proposers, backup priorities all equal (ties broken by author).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderMonotone
+
+==== heavy-priorities tier=heavy
+\* One round with two backup priority levels: every relative order and tie.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 3
+    MaxRound = 1
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderMonotone
+
+==== heavy-rounds tier=heavy
+\* Two rounds: leaderless round 2 after round 1 fails to decide.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 2
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderMonotone
+
+==== heavy-crash tier=heavy
+\* One restart of either proposer, with step-4 replies held across it.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 1
+    Crashable = {0, 1}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderMonotone
+
+==== BadFastAny expect=Agreement
+\* Fast decision on one high reply: the backup can win the other majority.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = TRUE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    Agreement
+
+==== BadSingleQuorum expect=Agreement
+\* One reply completes a step: disjoint quorums decide independently.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = TRUE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    Agreement
+
+==== BadForgetBinding expect=Agreement
+\* The restarted preferred proposer offers a new value at priority High.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 1
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = TRUE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    Agreement
+
+==== BadNoCarry expect=Agreement
+\* Phase 3 keeps its own proposal: round 2 can undo a round-1 slow decision.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 2
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = TRUE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    Agreement
+
+==== keep-previous-on-skip tier=manual
+\* Not a mutant: Algorithm 3 resets the prior-step aggregate when a recorder
+\* skips steps, and this checks that agreement survives without the reset at
+\* these bounds (786,525 states, about 30 s). A 10-minute random simulation
+\* with three proposers, three rounds and High = 3 (about 100,000 traces)
+\* also found no violation. If this ever fails, the reset is load-bearing.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 2
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {4}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = TRUE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderMonotone
+
+==== BadIgnoreSubmitted tier=heavy expect=Agreement
+\* A pre-crash request delivered after the backup restarts with a new value is
+\* counted as an acknowledgement of the new proposal; two values decide at step 6.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 1
+    Crashable = {1}
+    HeldSteps = {}
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = TRUE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    Agreement

@@ -1,0 +1,97 @@
+\* All TLC check configs for QuePaxaToRaft.tla, one section per check (converted
+\* from the upstream QuePaxaToRaft.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = TRUE
+    BindImage = TRUE
+    RequireImage = TRUE
+    RequireReceipt = TRUE
+    DurableSourceFence = TRUE
+
+INVARIANTS
+    SingleDestination
+    SourceFenced
+    MountedImage
+    PreservedEffect
+    ReceiptPreserved
+
+==== BadNoBindDestination expect=SingleDestination
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = FALSE
+    BindImage = TRUE
+    RequireImage = TRUE
+    RequireReceipt = TRUE
+    DurableSourceFence = TRUE
+
+INVARIANTS
+    SingleDestination
+
+==== BadNoBindImage expect=PreservedEffect
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = TRUE
+    BindImage = FALSE
+    RequireImage = TRUE
+    RequireReceipt = TRUE
+    DurableSourceFence = TRUE
+
+INVARIANTS
+    PreservedEffect
+
+==== BadNoRequireImage expect=MountedImage
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = TRUE
+    BindImage = TRUE
+    RequireImage = FALSE
+    RequireReceipt = TRUE
+    DurableSourceFence = TRUE
+
+INVARIANTS
+    MountedImage
+
+==== BadNoRequireReceipt expect=ReceiptPreserved
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = TRUE
+    BindImage = TRUE
+    RequireImage = TRUE
+    RequireReceipt = FALSE
+    DurableSourceFence = TRUE
+
+INVARIANTS
+    ReceiptPreserved
+
+==== BadNoDurableSourceFence expect=SourceFenced
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Destinations = {raftA, raftB}
+    BindDestination = TRUE
+    BindImage = TRUE
+    RequireImage = TRUE
+    RequireReceipt = TRUE
+    DurableSourceFence = FALSE
+
+INVARIANTS
+    SourceFenced

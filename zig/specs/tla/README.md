@@ -91,6 +91,8 @@ anchors):
 | `serverless/` | `pkg/antfly/src/serverless` | `AntflyServerlessPublication` |
 | `storage/db/` | `pkg/antfly-embedded/src/storage` (transactions, derived indexes, enrichment) and distributed-transaction recovery | `AntflyTransaction` (+ `MC`, `TraceAntflyTransaction`), `AntflyDistributedTransactionRecovery` (+ `TraceAntflyDistributedTransactionRecovery`), `AntflyDerivedReplay`, `AntflyIndexLifecycle`, `AntflyEnrichmentLease` |
 | `storage/hot_standby/` | `pkg/antfly/src/storage/hot_standby` | `AntflyHAFailoverHandoff` |
+| `quepaxa/` | `lib/quepaxa`, `pkg/antfly/src/quepaxa`, the `quepaxa_*` host adapters | `QuePaxaSlot` (all rounds), `QuePaxaRound`, `QuePaxaSlowRecovery`, `QuePaxaJobOwner`, `QuePaxaRead`, `QuePaxaApplication`, `QuePaxaResult`, `QuePaxaMembership`, `QuePaxaSplitPlacement`, `QuePaxaAgentPlacement`, `QuePaxaRaftHandoff`, `QuePaxaToRaft` |
+| `replication/` | the contract between the host and either consensus engine (`pkg/antfly/src/replication`) | `ReplicatedGroup` |
 | root | | vendored etcd raft family (`etcdraft`, `MCetcdraft`, `Traceetcdraft`), `AntflySnapshotTransfer` (+ `SnapshotTransferMC`), `AntflyLsmLifecycle` |
 
 Module names must be unique across the tree, because checks resolve modules
@@ -383,3 +385,38 @@ promotion wait (exactly the grace period).
 - **AntflyLsmLifecycle**: allocation-failure safety of LSM cleanup ownership
   handoffs (provisioned cache entry retirement, mutable read snapshot
   retirement, `IndexWriter.removeSegments` temporaries). Safety only.
+
+## QuePaxa models
+
+QuePaxa (`lib/quepaxa`) is an opt-in replacement for Raft on metadata and
+data groups; Raft is still the default. Every model under `quepaxa/` runs
+through the same dispatcher (`make tla-check-quepaxa-*` are aliases).
+
+- **QuePaxaSlot**: agreement for one slot across any number of rounds
+  (bounded by `MaxRound`), following `Slot` in `lib/quepaxa/src/root.zig`.
+  Competing proposers draw per-recorder priorities nondeterministically.
+  Requests may be lost, delayed, duplicated or reordered, and proposers may
+  restart with a new value. Besides `Agreement` and `Validity` it checks
+  `DecisionLocks`: once a value is decided, every later round's request
+  carries it. Each mutant removes one mechanism of the Zig code and produces
+  two decided values: the all-high fast-path test, the majority quorum, the
+  preferred voter's durable binding, the phase-3 carry, and the comparison
+  of `submitted` against what this incarnation sent. That last one is a
+  short trace: a pre-crash request delivered after a restart would otherwise
+  count as an acknowledgement of the new proposal. The manual
+  `keep-previous-on-skip` section is expected to pass. It records that
+  dropping Algorithm 3's prior-aggregate reset produced no violation within
+  the bounds tried. Liveness is probabilistic in QuePaxa and is not checked.
+- The other `QuePaxa*` models came from upstream (#2093), where they ran
+  from plain `.cfg` files. Each correctness switch (`PinSlot`, `FastAll`,
+  `RememberBinding`, ...) is now a `Bad*` section pinned to the property it
+  breaks. All 31 produce counterexamples. They take single-slot agreement as
+  a premise, which `QuePaxaSlot` checks.
+
+`replication/ReplicatedGroup` states what host code needs from either engine:
+an agreed log, single ownership defined by the last decided grant, and fresh
+reads. Raft fences owner work by term order (`-generation`). QuePaxa pins the
+slot (`positive`), which also guarantees that the work was computed on the
+immediately preceding state. `BadGenerationNotPinned` records that Raft does
+not give that guarantee. `quepaxa/ENGINE_COUPLING.md` classifies each
+existing model by how much of it depends on Raft specifically.

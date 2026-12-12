@@ -1,0 +1,52 @@
+\* All TLC check configs for QuePaxaResult.tla, one section per check (converted
+\* from the upstream QuePaxaResult.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    KeepWaiter = TRUE
+    SyncResults = TRUE
+    ReadOriginal = TRUE
+
+INVARIANTS
+    PublishedResult
+    ClientResult
+
+==== BadNoKeepWaiter expect=PublishedResult
+
+SPECIFICATION Spec
+
+CONSTANTS
+    KeepWaiter = FALSE
+    SyncResults = TRUE
+    ReadOriginal = TRUE
+
+INVARIANTS
+    PublishedResult
+
+==== BadNoSyncResults expect=PublishedResult
+
+SPECIFICATION Spec
+
+CONSTANTS
+    KeepWaiter = TRUE
+    SyncResults = FALSE
+    ReadOriginal = TRUE
+
+INVARIANTS
+    PublishedResult
+
+==== BadNoReadOriginal expect=ClientResult
+
+SPECIFICATION Spec
+
+CONSTANTS
+    KeepWaiter = TRUE
+    SyncResults = TRUE
+    ReadOriginal = FALSE
+
+INVARIANTS
+    ClientResult

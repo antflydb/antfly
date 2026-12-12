@@ -1,0 +1,51 @@
+\* All TLC check configs for QuePaxaRound.tla, one section per check (converted
+\* from the upstream QuePaxaRound.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=core
+
+SPECIFICATION Spec
+
+CONSTANTS
+    RememberBinding = TRUE
+    Need = 2
+    FastAll = TRUE
+
+INVARIANTS
+    Agreement
+
+==== BadNoRememberBinding expect=Agreement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    RememberBinding = FALSE
+    Need = 2
+    FastAll = TRUE
+
+INVARIANTS
+    Agreement
+
+==== BadNoFastAll expect=Agreement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    RememberBinding = TRUE
+    Need = 2
+    FastAll = FALSE
+
+INVARIANTS
+    Agreement
+
+==== BadNeed1 expect=Agreement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    RememberBinding = TRUE
+    Need = 1
+    FastAll = TRUE
+
+INVARIANTS
+    Agreement

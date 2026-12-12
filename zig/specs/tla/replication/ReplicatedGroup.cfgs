@@ -1,0 +1,80 @@
+\* All TLC check configs for ReplicatedGroup.tla, one section per check.
+\* Sections are verbatim TLC config syntax extracted by scripts/tla-check.sh.
+\* `positive` is the QuePaxa slot pin and `generation` is Raft's structural
+\* fence. BadGenerationNotPinned records that Raft's fence does not give
+\* PreparedOnCurrentState; a model that assumes it relies on QuePaxa's pin.
+
+==== positive tier=fast
+\* Fence = "slot": QuePaxaJobOwner's PinSlot.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "slot"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    TypeOK
+    OwnerOrdered
+    PreparedOnCurrentState
+    FreshRead
+
+==== generation tier=fast
+\* Fence = "generation": Raft's term order.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "generation"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    TypeOK
+    OwnerOrdered
+    FreshRead
+
+==== BadNoFence expect=OwnerOrdered
+\* Publication with no fence lets a deposed owner's work land after a new grant.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "none"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    OwnerOrdered
+
+==== BadGenerationNotPinned expect=PreparedOnCurrentState
+\* Raft's fence admits a command between prepare and publish.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "generation"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    PreparedOnCurrentState
+
+==== BadServeEarly expect=FreshRead
+\* A read served without the barrier misses entries decided before it began.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "slot"
+    BuggyServeEarly = TRUE
+
+INVARIANTS
+    FreshRead

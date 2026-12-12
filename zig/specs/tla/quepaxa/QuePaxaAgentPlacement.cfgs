@@ -1,0 +1,61 @@
+\* All TLC check configs for QuePaxaAgentPlacement.tla, one section per check (converted
+\* from the upstream QuePaxaAgentPlacement.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Sources = {a, b}
+    NoSource = none
+    PinFirstSlot = TRUE
+    VerifyDestination = TRUE
+    FenceRaft = TRUE
+
+INVARIANTS
+    PublicationAuthorized
+    SingleSource
+    RaftNamespaceFenced
+
+==== BadNoPinFirstSlot expect=PublicationAuthorized
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Sources = {a, b}
+    NoSource = none
+    PinFirstSlot = FALSE
+    VerifyDestination = TRUE
+    FenceRaft = TRUE
+
+INVARIANTS
+    PublicationAuthorized
+
+==== BadNoVerifyDestination expect=PublicationAuthorized
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Sources = {a, b}
+    NoSource = none
+    PinFirstSlot = TRUE
+    VerifyDestination = FALSE
+    FenceRaft = TRUE
+
+INVARIANTS
+    PublicationAuthorized
+
+==== BadNoFenceRaft expect=RaftNamespaceFenced
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Sources = {a, b}
+    NoSource = none
+    PinFirstSlot = TRUE
+    VerifyDestination = TRUE
+    FenceRaft = FALSE
+
+INVARIANTS
+    RaftNamespaceFenced

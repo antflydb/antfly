@@ -1,0 +1,27 @@
+\* All TLC check configs for QuePaxaJobOwner.tla, one section per check (converted
+\* from the upstream QuePaxaJobOwner.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    LastSlot = 5
+    PinSlot = TRUE
+
+INVARIANTS
+    PublicationFenced
+
+==== BadNoPinSlot expect=PublicationFenced
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    LastSlot = 5
+    PinSlot = FALSE
+
+INVARIANTS
+    PublicationFenced
