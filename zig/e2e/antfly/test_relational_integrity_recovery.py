@@ -610,18 +610,30 @@ def _schema(parent=None):
             )
             for crash in ("owner", "reply_loss", "frontend")
         ],
-        pytest.param(
-            "transaction_resolve",
-            "reply_loss",
-            {
-                "pgwire": {
-                    "max_transactions": 1,
-                    "max_transaction_waiters": 0,
-                    "idle_transaction_timeout_ms": 180000,
-                }
-            },
-            id="reply-loss-with-full-pgwire-pools",
-        ),
+        *[
+            pytest.param(
+                "transaction_resolve",
+                "reply_loss",
+                {
+                    "backend": backend,
+                    "pgwire": {
+                        "max_transactions": 1,
+                        "max_transaction_waiters": 0,
+                        "idle_transaction_timeout_ms": 180000,
+                    },
+                },
+                id=case_id,
+                marks=pytest.mark.skipif(
+                    backend == "quepaxa"
+                    and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+                ),
+            )
+            for backend, case_id in (
+                ("raft", "reply-loss-with-full-pgwire-pools"),
+                ("quepaxa", "quepaxa-reply-loss-with-full-pgwire-pools"),
+            )
+        ],
     ],
     indirect=["owner_link_fault", "three_by_three_backup_cluster"],
 )
@@ -737,6 +749,7 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             while (remaining := deadline - time.monotonic()) > 0.1:
                 result = requests.post(
                     f"{mutation_api}/tables/{parent}/batch",
+                    auth=session.auth,
                     json={"deletes": ["0:parent"], "sync_level": "write"},
                     timeout=remaining,
                     headers={"Connection": "close"},

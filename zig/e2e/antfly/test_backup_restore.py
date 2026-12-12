@@ -2254,13 +2254,13 @@ def test_quepaxa_metadata_worker_discovery_ignores_stale_assignments(tmp_path):
 class PgwireBackupCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
 
-    def __init__(self, binary, pgwire_options, **binaries):
+    def __init__(self, binary, pgwire_options, **options):
         self.pgwire_options = pgwire_options
-        super().__init__(binary, **binaries)
+        super().__init__(binary, **options)
 
     def _write_config(self):
         super()._write_config()
-        self.pgwire_ports = self.port_reservations.reserve_many(3)
+        self.pgwire_ports = self.port_reservations.reserve_many(len(self.data_node_ids))
         self.data_configs = []
         for index, port in enumerate(self.pgwire_ports):
             config = json.loads(self.config_path.read_text())
@@ -2308,7 +2308,10 @@ def three_by_three_backup_cluster(
 
     options = getattr(request, "param", None)
     if isinstance(options, dict) and "pgwire" in options:
-        cluster = PgwireBackupCluster(binary, options["pgwire"], **binaries)
+        options = options.copy()
+        cluster = PgwireBackupCluster(
+            binary, options.pop("pgwire"), **binaries, **options
+        )
     elif isinstance(options, dict) and "backend" in options:
         cluster = ThreeByThreeBackupCluster(binary, **binaries, **options)
     else:
