@@ -13141,7 +13141,13 @@ pub const HBCIndex = struct {
             null;
         if (opened.segments[0].isMapped()) {
             if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
-            if (quantized_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (quantized_directory) |*directory| {
+                directory.mapped_checksum_reads = true;
+                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS")) {
+                    // Optional acceleration must never fail generation open.
+                    directory.enableOrderedReads() catch {};
+                }
+            }
         }
         var quantized_directory_owned = quantized_directory != null;
         errdefer if (quantized_directory_owned) if (quantized_directory) |*directory| directory.deinit();
@@ -13211,9 +13217,7 @@ pub const HBCIndex = struct {
         if (setup) |limit| {
             if (!directory.mapped_checksum_reads or (limit != 131072 and limit != 262144)) return error.InvalidPostingGroupLimit;
             if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_DB_ORDERED_READS")) {
-                if (directory.benchmark_pending.len != 0) return error.AlreadyInitialized;
-                directory.benchmark_pending = try directory.alloc.alloc(std.atomic.Mutex, directory.reader.posting_count);
-                @memset(directory.benchmark_pending, .unlocked);
+                if (directory.pending.len == 0) try directory.enableOrderedReads();
             } else directory.benchmark_span = limit;
         }
         return directory.benchmark_groups.swap(0, .monotonic);
@@ -19515,90 +19519,40 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
-    /// Synthetic read-only generation only. Sort by authenticated directory
-    /// slot after bandwidth admission. Keep scoring in the original probe
-    /// order. Overlays, sparse frontiers and projections stay on demand.
-    fn benchmarkReadSelected(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
-        if (!builtin.is_test) @compileError("fixture only");
+    /// Called only after exact selected-byte admission, while the transaction
+    /// pins both the selected handles and their immutable backing mapping.
+    fn readSelectedInOrder(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
-        const pending = dir.benchmark_pending;
-        if (pending.len == 0 or probes.len < 2 or pending.len > probes.len *| 8) return;
-        const mapping = root.retained_segments[0].benchmarkMapping() orelse return error.NoMappedBase;
-        const base = @intFromPtr(dir.reader.data.ptr);
-        const origin = @intFromPtr(mapping.bytes.ptr);
-        if (base < origin or base - origin > mapping.bytes.len or dir.reader.data.len > mapping.bytes.len - (base - origin)) return error.InvalidQuantizedDirectory;
-        const offset = base - origin;
-        var ids: []?u64 = &.{};
-        defer self.alloc.free(ids);
-        var remaining: usize = 0;
+        const count = dir.pending.len;
+        if (count == 0 or probes.len < 2 or count > probes.len *| 8 or root.retained_segments.len == 0) return;
+        var selected: ?std.DynamicBitSetUnmanaged = null;
+        defer if (selected) |*bits| bits.deinit(self.alloc);
         for (probes) |probe| {
             const handle = probe.native_scan_handle orelse continue;
             if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or !dir.canGroupColdEntry(handle.entry_index)) continue;
-            if (ids.len == 0) {
-                ids = try self.alloc.alloc(?u64, pending.len);
-                @memset(ids, null);
-            }
-            if (ids[handle.entry_index] == null) remaining += 1;
-            ids[handle.entry_index] = probe.posting_id;
+            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            selected.?.set(handle.entry_index);
         }
-        if (remaining == 0) return;
-        const limit = 256 * 1024;
-        var reads: usize = 0;
-        var bytes: usize = 0;
-        while (remaining != 0) {
-            try vectorindex_search_types.checkCancelled(req);
-            if (dir.benchmark_active.fetchAdd(1, .acq_rel) >= 4) {
-                _ = dir.benchmark_active.fetchSub(1, .release);
-                try std.Io.sleep(std.testing.io, .fromMicroseconds(250), .awake);
-                continue;
+        if (selected == null) return;
+        const mapping = root.retained_segments[0].borrowMapping() orelse return;
+        if (mapping.try_read_into == null) return;
+        const base = @intFromPtr(dir.reader.data.ptr);
+        const origin = @intFromPtr(mapping.bytes.ptr);
+        if (base < origin or base - origin > mapping.bytes.len or dir.reader.data.len > mapping.bytes.len - (base - origin)) return error.InvalidQuantizedDirectory;
+        const Source = struct {
+            artifact: @import("../segment_source.zig").MappedArtifact,
+            start: usize,
+            request: *const SearchRequest,
+            pub fn check(s: @This()) !void {
+                try vectorindex_search_types.checkCancelled(s.request.*);
             }
-            defer _ = dir.benchmark_active.fetchSub(1, .release);
-            const buffer = try self.alloc.alloc(u8, limit);
-            defer self.alloc.free(buffer);
-            const before = remaining;
-            var i: usize = 0;
-            while (i < ids.len) {
-                const first = i;
-                i += 1;
-                const id = ids[first] orelse continue;
-                if (!dir.needsVerificationAt(first)) {
-                    ids[first] = null;
-                    remaining -= 1;
-                    continue;
-                }
-                try vectorindex_search_types.checkCancelled(req);
-                const loc = dir.entryLocation(id) orelse return error.InvalidQuantizedDirectory;
-                if (loc.len > limit) {
-                    ids[first] = null;
-                    remaining -= 1;
-                    continue;
-                }
-                if (!pending[first].tryLock()) continue;
-                // A claim covers immutable slots only. No registry lock or
-                // admission mutex is held during the positional read.
-                defer for (pending[first..i]) |*claim| claim.unlock();
-                if (!dir.needsVerificationAt(first)) continue;
-                var length = loc.len;
-                while (i < ids.len) {
-                    const next = ids[i] orelse break;
-                    const range = dir.entryLocation(next) orelse return error.InvalidQuantizedDirectory;
-                    if (range.offset != loc.offset + length or range.len > limit - length or !dir.needsVerificationAt(i) or !pending[i].tryLock()) break;
-                    length += range.len;
-                    i += 1;
-                }
-                try mapping.readAllAt(buffer[0..length], offset + @as(usize, @intCast(loc.offset)));
-                reads += 1;
-                bytes += length;
-                for (first..i) |slot| {
-                    _ = try dir.getAtWithAdvice(slot, ids[slot].?, true);
-                    ids[slot] = null;
-                    remaining -= 1;
-                }
+            pub fn read(s: @This(), offset: usize, out: []u8) !void {
+                try s.artifact.readAllAt(out, s.start + offset);
             }
-            if (before == remaining) try std.Io.sleep(std.testing.io, .fromMicroseconds(250), .awake);
-        }
-        std.debug.print("passage_ordered_reads calls={d} bytes={d}\n", .{ reads, bytes });
+        };
+        const ordered = try dir.readOrdered(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req });
+        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d}\n", .{ ordered.calls, ordered.bytes });
     }
 
     fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
@@ -19608,6 +19562,7 @@ pub const HBCIndex = struct {
         if (!builtin.is_test and !enabled) return;
         const root = experimentalPostingRootState(generation) orelse return;
         const directory = if (root.quantized_directory) |*dir| dir else return;
+        if (directory.pending.len != 0) return;
         if (builtin.is_test and !enabled and directory.benchmark_span == 0) return;
         const count = directory.reader.posting_count;
         // At most one byte of auxiliary bitmap per selected probe. Sparse
@@ -19678,7 +19633,7 @@ pub const HBCIndex = struct {
         self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
-        if (builtin.is_test and builtin.os.tag == .linux) try self.benchmarkReadSelected(generation, probes, req);
+        if (builtin.os.tag == .linux) try self.readSelectedInOrder(generation, probes, req);
         lease.deferred_flat_bandwidth = false;
     }
 

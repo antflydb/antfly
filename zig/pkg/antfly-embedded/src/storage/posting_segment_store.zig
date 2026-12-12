@@ -153,12 +153,11 @@ pub const RetainedSegment = union(enum) {
         return if (self == .shared) self.shared.payload.isMapped() else self == .mapped;
     }
 
-    /// Borrows the artifact while the benchmark pins this generation.
-    pub fn benchmarkMapping(self: RetainedSegment) ?@import("../segment_source.zig").MappedArtifact {
-        if (!@import("builtin").is_test) @compileError("fixture only");
+    /// Borrows the artifact while the caller pins this generation.
+    pub fn borrowMapping(self: RetainedSegment) ?@import("../segment_source.zig").MappedArtifact {
         return switch (self) {
             .mapped => |m| m,
-            .shared => |v| v.payload.benchmarkMapping(),
+            .shared => |v| v.payload.borrowMapping(),
             .heap => null,
         };
     }
