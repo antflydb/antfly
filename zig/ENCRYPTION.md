@@ -5977,6 +5977,9 @@ rotation drills. The inspector counted the captured record with its
 recovery keyring and expected directory owner and reported incomplete
 scans when either credential was wrong. The recovery drills verified the
 expected records on every replacement data voter after cold restart.
+Both QuePaxa drills also passed on stripped package `c1ff7c378cbe`.
+The retained native AFE audit matched the exact ciphertext and reported
+the historical primary wrapping key alongside the independent outer key.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
