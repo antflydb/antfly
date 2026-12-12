@@ -24,6 +24,25 @@ from passage_scope_oracle import VECTOR, build, captured_plan
 
 
 class ScopeOracleTest(unittest.TestCase):
+    def test_implicit_public_row_is_ranked_without_a_view_override(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            vector = [1] + [0] * 767
+            doc = hashlib.sha256(b"public\0page").hexdigest()
+            source = {
+                "page": "page",
+                "a": vector,
+                "views": {"archive": {"retention_years": 5}},
+            }
+            path.write_text(json.dumps(source) + "\n")
+            queries = [{"a": vector, "tenant": "public", "filter": None}]
+            plan = {"queries": [{"ordinal": 0, "vector": vector, "rows": [{"id": 1}]}]}
+            expected = json.dumps([(doc, "page")], separators=(",", ":")).encode()
+            self.assertEqual(
+                build(plan, queries, {1: doc}, [path], None, k=1),
+                {"0": hashlib.sha256(expected).hexdigest()},
+            )
+
     def test_tie_order_source_scope_and_payload(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "rows.jsonl"

@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 
 from passage_rerank_oracle import score_plan, verify
-from passage_rerank_replay import OPENING_ARRIVALS_NS, parse_wave
+from passage_rerank_replay import parse_wave
 
 
 def below_all_controls(pairs, metric):
@@ -56,10 +56,7 @@ def compare(receipts, original, vectors, device):
                     ("cold", lines[:boundary]),
                     ("warm", lines[boundary:]),
                 ):
-                    wave = parse_wave(section, device, 0, scheduled=width == 8)
-                    if width == 8 and wave["wave_s"] < OPENING_ARRIVALS_NS[-1] / 1e9:
-                        raise ValueError(f"{name}: wave ended before final dispatch")
-                    row[phase] = wave
+                    row[phase] = parse_wave(section, device, 0, scheduled=width == 8)
                 if row["cold"]["reads"] <= 0 or row["cold"]["read_bytes"] <= 0:
                     raise ValueError(f"{name}: cold trial has no device reads")
                 pairs.append(row)

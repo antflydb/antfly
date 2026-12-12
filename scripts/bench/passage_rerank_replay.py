@@ -17,6 +17,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -62,6 +63,12 @@ def device_read_delta(before_lines, after_lines, device):
 
 
 def parse_wave(lines, device, ordinal, *, scheduled=False):
+    header = (
+        re.fullmatch(r"WAVE warm=(?:true|false) ns=(\d+)", lines[0]) if lines else None
+    )
+    if header is None:
+        raise ValueError("missing or invalid wave summary")
+    wave_ns = int(header[1])
     first, second = lines.index("BEFORE"), lines.index("AFTER")
     reads, size = device_read_delta(
         lines[first + 1 : second], lines[second + 1 :], device
@@ -80,6 +87,12 @@ def parse_wave(lines, device, ordinal, *, scheduled=False):
     if len(peaks) > 1 or any(value <= 0 for value in peaks):
         raise ValueError("invalid peak RSS receipt")
     elapsed = {int(q["ordinal"]): int(q["ns"]) for q in queries}
+    if (
+        len(elapsed) != len(queries)
+        or ordinal not in elapsed
+        or any(not 0 < ns <= wave_ns for ns in elapsed.values())
+    ):
+        raise ValueError("invalid query duration or ordinal in wave")
     response = elapsed.copy()
     if scheduled:
         arrivals = [
@@ -89,7 +102,6 @@ def parse_wave(lines, device, ordinal, *, scheduled=False):
         ]
         if (
             len(arrivals) != 8
-            or len(queries) != 8
             or set(elapsed) != set(range(8))
             or {int(a["ordinal"]) for a in arrivals} != set(elapsed)
         ):
@@ -102,13 +114,14 @@ def parse_wave(lines, device, ordinal, *, scheduled=False):
             if (
                 planned != OPENING_ARRIVALS_NS[i]
                 or actual < planned
+                or actual + elapsed[i] > wave_ns
                 or latency != actual - planned + elapsed[i]
             ):
                 raise ValueError("inconsistent scheduled response time")
             response[i] = latency
     return {
         "peak_rss_bytes": peaks[0] if peaks else None,
-        "wave_s": int(lines[0].split("ns=")[1]) / 1e9,
+        "wave_s": wave_ns / 1e9,
         "slowest_s": max(response.values()) / 1e9,
         "slowest_service_s": max(elapsed.values()) / 1e9,
         "same_caller_s": response[ordinal] / 1e9,

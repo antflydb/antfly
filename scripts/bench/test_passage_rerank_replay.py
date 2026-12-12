@@ -64,8 +64,27 @@ class ReplayCounterTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete I/O counters"):
                 list(waves(path, "8:0"))
 
+    def test_wave_duration_covers_every_request(self):
+        wave = ["WAVE warm=false ns=3", "BEFORE", "AFTER", "8:0 rios=1 rbytes=4096"]
+        for invalid in ([], ["NOT_A_WAVE ns=3", *wave[1:], "QUERY ordinal=0 ns=2"]):
+            with self.assertRaisesRegex(ValueError, "wave summary"):
+                parse_wave(invalid, "8:0", 0)
+        for queries in (
+            ["QUERY ordinal=0 ns=4"],
+            ["QUERY ordinal=0 ns=0"],
+            ["QUERY ordinal=0 ns=2", "QUERY ordinal=0 ns=2"],
+        ):
+            with self.subTest(queries=queries), self.assertRaises(ValueError):
+                parse_wave(wave + queries, "8:0", 0)
+
     def test_scheduled_latency_includes_dispatch_delay(self):
-        wave = ["WAVE warm=false ns=100", "BEFORE", "AFTER", "8:0 rios=0 rbytes=0"]
+        duration = OPENING_ARRIVALS_NS[-1] + 9
+        wave = [
+            f"WAVE warm=false ns={duration}",
+            "BEFORE",
+            "AFTER",
+            "8:0 rios=0 rbytes=0",
+        ]
         for i, planned in enumerate(OPENING_ARRIVALS_NS):
             wave.extend(
                 [
@@ -77,6 +96,7 @@ class ReplayCounterTest(unittest.TestCase):
         self.assertEqual(result["slowest_s"], 9e-9)
         self.assertEqual(result["slowest_service_s"], 2e-9)
         for bad in [
+            [f"WAVE warm=false ns={duration - 1}", *wave[1:]],
             wave[:-1],
             wave[:-1] + [wave[-1].replace("response_ns=9", "response_ns=2")],
         ]:
