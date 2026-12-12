@@ -3143,7 +3143,7 @@ def _replication_backends(**options):
 both_replication_backends = _replication_backends()
 
 
-@both_replication_backends
+@_replication_backends(protect_primary=True)
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3157,7 +3157,7 @@ def test_three_by_three_explicitly_enables_online_merge(
     _exercise_online_document_merge(three_by_three_backup_cluster)
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024)
+@_replication_backends(automatic_split_bytes=32 * 1024, protect_primary=True)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3204,6 +3204,21 @@ def test_three_by_three_automatically_splits_oversized_shard(
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
+        if cluster.backend == "quepaxa":
+            sentinels = [
+                rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
+            ]
+            for node, volume in enumerate(cluster.data_volumes, start=4):
+                for group in split[1]:
+                    group_root = volume / f"data-{node}-replicas" / f"group-{group}"
+                    primary = group_root / "table-db"
+                    assert (group_root / "table-directory-key.enrolled").is_file()
+                    assert (primary / "directory.key").is_file()
+                    assert (primary / "change_journal" / "directory.key").is_file()
+                    for path in primary.rglob("*"):
+                        if path.is_file():
+                            contents = path.read_bytes()
+                            assert all(term not in contents for term in sentinels), path
         for index in range(2):
             cluster.restart_crashed_node(metadata=False, index=index)
 

@@ -34684,6 +34684,7 @@ pub const DataServer = struct {
     }
 
     fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: *@import("quepaxa_shards.zig").Host.Replica, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (err) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,
@@ -40754,6 +40755,8 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         const source_admit: antfly.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = bound } } };
         try std.testing.expect(onlineMergeRaftBatchRequiresArtifactBarrier(source_admit));
         var server: DataServer = undefined;
+        server.quepaxa_shards = null;
+        server.write_source.catalog = antfly.public_api.table_catalog.emptyCatalogSource();
         try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, server.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             2,

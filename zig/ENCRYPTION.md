@@ -96,6 +96,18 @@ the private search term. The term was absent from every file scanned.
 Every data endpoint returned the search hit after all three data voters
 restarted. This covers the default full-text index on a fresh enrollment.
 
+The stripped macOS arm64 CLI `270cf83c0d66` passed automatic split and
+online merge on Raft and with QuePaxa journal, projection,
+snapshot-transfer, and table keyrings enabled. Raft resolves both shard
+routes before probing whether they support the context-audience decoder.
+The QuePaxa split drill found primary and change-journal
+key envelopes for both ranges on all three voters, and scanned the
+retained primary files for two sampled payloads. Neither payload appeared
+in those files. Two cold-restarted voters recovered all 96 documents
+across the split. The online merge released the source range and returned
+the original documents from the remaining ranges.
+[Topology drills](e2e/antfly/test_backup_restore.py)
+
 The stripped macOS arm64 CLI `5e5f0a1abf0f` passed the portable mixed
 restore with encrypted QuePaxa journals, catalog and data projections,
 snapshot transfer, and table primaries. The drill recovered both tables

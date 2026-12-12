@@ -411,7 +411,10 @@ const Adapter = struct {
         }
         const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
         const context = try self.catalog.vtable.context(self.catalog.ptr, arena.allocator(), state, request);
-        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (state.needsReceiver()) state.scope.fence.peer_group_id else null, request);
+        // Raft probes both decoder capabilities before admitting context
+        // audiences, even when observation reads only the donor.
+        const needs_receiver_route = state.needsReceiver() or (state.phase == .admit and context.authority == .raft);
+        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (needs_receiver_route) state.scope.fence.peer_group_id else null, request);
         return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
     }
     fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
