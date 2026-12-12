@@ -22,9 +22,9 @@
 //! a fenced promotion is handed off to the primary role.
 
 const std = @import("std");
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 
 var test_path_counter: u64 = 0;
 

@@ -141,7 +141,16 @@ pub fn validateManifestBinding(manifest: Manifest, request: Request, namespace: 
 /// Return the already-fenced owner proof only after validating this cut's
 /// complete physical manifest. Legacy cuts deliberately return null.
 pub fn validateWithSourceProof(a: A, io: std.Io, root: []const u8, request: Request, namespace: Namespace, cancellation: Cancellation) !?[32]u8 {
-    try request.validate(nowMs());
+    return validateRetainedWithSourceProof(a, io, root, request, namespace, request.expires_ms, cancellation);
+}
+
+/// Validate a physical generation that an alias keeps readable until
+/// `retained_until_ms`, possibly past the generation's own expiry. The binding
+/// still names the generation's original request.
+pub fn validateRetainedWithSourceProof(a: A, io: std.Io, root: []const u8, request: Request, namespace: Namespace, retained_until_ms: u64, cancellation: Cancellation) !?[32]u8 {
+    var horizon = request;
+    horizon.expires_ms = @max(request.expires_ms, retained_until_ms);
+    try horizon.validate(nowMs());
     const path = try std.fmt.allocPrint(a, "{s}/query-cut.json", .{root});
     defer a.free(path);
     const bytes = backup.readFileAlloc(a, io, path, backup.max_manifest_bytes) catch |err| switch (err) {

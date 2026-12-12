@@ -63,7 +63,7 @@ fn testTopologyHotStandbyControls(comptime replicated: bool, comptime split: boo
     const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
     const std = @import("std");
     const db = @import("antfly_local_sources").storage_db_mod;
-    const ha = @import("../storage/hot_standby/primary.zig");
+    const ha = @import("../replication/hot_standby/primary.zig");
     const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -132,4 +132,4 @@ fn testTopologyHotStandbyControls(comptime replicated: bool, comptime split: boo
     if (!replicated) try target.batch(.{ .writes = &.{.{ .key = "resumed", .value = "{}" }} });
 }
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
-const hot_standby_write_gate_adapter = @import("../storage/hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");

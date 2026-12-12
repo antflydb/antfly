@@ -22,16 +22,9 @@ const indexes_api = @import("../api/indexes.zig");
 const tables_api = @import("../api/tables.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const managed_embedder = @import("antfly_local_sources").inference_managed_embedder;
-const metadata_authority = @import("authority.zig");
 const metadata_table_manager = @import("table_manager.zig");
 const topology_protocol = @import("topology_protocol.zig");
-
-fn afterAdmission(err: anyerror) anyerror {
-    // Once mutation admission begins, a local failure cannot prove that none
-    // of its effects committed. Fail closed so callers never blindly replay.
-    std.log.warn("metadata topology mutation outcome became ambiguous after admission err={s}", .{@errorName(err)});
-    return error.MetadataMutationOutcomeUnknown;
-}
+const transition_commit = @import("transition_commit.zig");
 
 pub fn lockTableCatalogMutation(svc: anytype, table_name: []const u8) void {
     const Service = @TypeOf(svc.*);
@@ -182,30 +175,20 @@ pub fn create(
         alloc.free(ranges);
     }
 
-    // Everything through this call is provably pre-admission. In particular,
-    // preserve NotLeader so the routing owner can safely rediscover the leader.
-    try request.ensureActive();
-    const receipt = svc.proposeTransitionCommandWithReceipt(.{
+    _ = transition_commit.apply(svc, request, .{
         .apply_table_topology = .{ .create = .{
             .expected_transition_generation = transition_generation,
             .table = table,
             .ranges = ranges,
         } },
     }) catch |err| {
-        if (metadata_authority.isMutationNotAdmittedError(err)) return error.NotLeader;
         if (err == error.MetadataTopologyCommandTooLarge) return error.CreateTableRequestTooLarge;
         return err;
-    };
-    svc.waitForTransitionAppliedWithContext(receipt, request) catch |err| {
-        // This topology mutation is one atomic proposal. An applied entry
-        // with a different term proves that none of this command took effect.
-        if (err == error.MetadataProposalSuperseded) return error.MetadataMutationNotApplied;
-        return afterAdmission(err);
     };
 
     svc.verifyTableCreateProjection(alloc, table, ranges) catch |err| switch (err) {
         error.TableAlreadyExists => return err,
-        else => return afterAdmission(err),
+        else => return transition_commit.outcomeUnknown(err),
     };
     unlockTableCatalogMutation(svc, table_name);
     catalog_locked = false;
@@ -281,26 +264,16 @@ pub fn restore(
         return;
     }
 
-    try request.ensureActive();
-    const receipt = svc.proposeTransitionCommandWithReceipt(.{
+    _ = try transition_commit.apply(svc, request, .{
         .apply_table_topology = .{ .create = .{
             .expected_transition_generation = admission.expected_transition_generation,
             .table = table,
             .ranges = destination_ranges,
         } },
-    }) catch |err| {
-        if (metadata_authority.isMutationNotAdmittedError(err)) return error.NotLeader;
-        return err;
-    };
-    svc.waitForTransitionAppliedWithContext(receipt, request) catch |err| {
-        // This topology mutation is one atomic proposal. An applied entry
-        // with a different term proves that none of this command took effect.
-        if (err == error.MetadataProposalSuperseded) return error.MetadataMutationNotApplied;
-        return afterAdmission(err);
-    };
+    });
     svc.verifyTableCreateProjection(alloc, table, destination_ranges) catch |err| switch (err) {
         error.TableAlreadyExists => return err,
-        else => return afterAdmission(err),
+        else => return transition_commit.outcomeUnknown(err),
     };
     unlockTableCatalogMutation(svc, table.name);
     catalog_locked = false;
@@ -326,28 +299,18 @@ pub fn drop(
     var admission = try svc.captureTableDropAdmission(alloc, table_name);
     defer admission.deinit(alloc);
 
-    try request.ensureActive();
-    const receipt = svc.proposeTransitionCommandWithReceipt(.{
+    _ = try transition_commit.apply(svc, request, .{
         .apply_table_topology = .{ .drop = .{
             .table_id = admission.table_id,
             .expected_name = admission.expected_name,
             .expected_transition_generation = admission.expected_transition_generation,
             .range_contract = .{ .membership = admission.range_membership },
         } },
-    }) catch |err| {
-        if (metadata_authority.isMutationNotAdmittedError(err)) return error.NotLeader;
-        return err;
-    };
-    svc.waitForTransitionAppliedWithContext(receipt, request) catch |err| {
-        // This topology mutation is one atomic proposal. An applied entry
-        // with a different term proves that none of this command took effect.
-        if (err == error.MetadataProposalSuperseded) return error.MetadataMutationNotApplied;
-        return afterAdmission(err);
-    };
+    });
 
     svc.verifyTableDropProjection(alloc, admission.table_id) catch |err| switch (err) {
         error.TableTransitionActive => return err,
-        else => return afterAdmission(err),
+        else => return transition_commit.outcomeUnknown(err),
     };
     unlockTableCatalogMutation(svc, table_name);
     catalog_locked = false;

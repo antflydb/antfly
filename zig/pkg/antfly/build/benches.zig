@@ -26,6 +26,7 @@ const std = @import("std");
 const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
 
 pub const AddBenchmarksOptions = struct {
+    quepaxa: *std.Build.Module,
     vopr: *std.Build.Module,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
@@ -72,6 +73,27 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     }));
     b.step("sql-role-default-bench", "Benchmark maximum-sized role settings validation and no-op comparison").dependOn(&b.addRunArtifact(role_default_bench).step);
+    const shard_comparison = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/shard_comparison.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quepaxa_mod = options.quepaxa;
+    const quepaxa_tests = b.addRunArtifact(b.addTest(.{ .root_module = quepaxa_mod }));
+    b.step("quepaxa-test", "Run QuePaxa protocol contracts").dependOn(&quepaxa_tests.step);
+    shard_comparison.addImport("quepaxa", quepaxa_mod);
+    shard_comparison.addImport("raft_engine", raft_engine_mod);
+    shard_comparison.addImport("vopr", options.vopr);
+    const shard_comparison_tests = b.addTest(.{
+        .root_module = shard_comparison,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_shard_comparison = b.addRunArtifact(shard_comparison_tests);
+    run_shard_comparison.stdio = .inherit;
+    run_shard_comparison.step.dependOn(&quepaxa_tests.step);
+    b.step("shard-consensus-bench", "Compare Raft and QuePaxa under deterministic shard faults")
+        .dependOn(&run_shard_comparison.step);
+
     // Native lake probes use the product source graph so generated options,
     // SDK inputs and platform dependencies are rebuilt after cache collection.
     const lake_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
@@ -276,6 +298,131 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
     const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
+    const quepaxa_wal_test = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
+    quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
+    const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
+        .root_module = quepaxa_wal_test,
+        .filters = &.{"QuePaxa "},
+    }));
+    b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
+
+    const quepaxa_http = b.step("quepaxa-http-test", "Verify QuePaxa shard and metadata replication over peer HTTP");
+    inline for (.{
+        .{ "quepaxa-shard-http-test", "http_replication_test.zig", "Verify shard recovery and quorum reads" },
+        .{ "quepaxa-metadata-http-test", "metadata_replication_test.zig", "Verify metadata job handoff through cold recovery" },
+    }) |suite| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("bench/consensus/" ++ suite[1]),
+            .target = target,
+            .optimize = optimize,
+        });
+        module.addImport("antfly", antfly_mod);
+        module.addImport("raft_engine", raft_engine_mod);
+        module.addImport("quepaxa", quepaxa_mod);
+        if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        b.step(suite[0], suite[2]).dependOn(&run.step);
+        quepaxa_http.dependOn(&run.step);
+    }
+
+    const replica_process = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/replica_process.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    replica_process.addImport("antfly", antfly_mod);
+    replica_process.addImport("raft_engine", raft_engine_mod);
+    replica_process.addImport("quepaxa", quepaxa_mod);
+    options.antfly_imports.build_info.link(replica_process);
+    const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
+    const crash_test = b.addSystemCommand(&.{"python3"});
+    crash_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
+    crash_test.addArtifactArg(replica_exe);
+    crash_test.setCwd(b.path("."));
+    crash_test.has_side_effects = true;
+    b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
+
+    const local_batch_recovery = b.addSystemCommand(&.{"python3"});
+    local_batch_recovery.addFileArg(b.path("bench/consensus/local_batch_recovery.py"));
+    local_batch_recovery.addArtifactArg(replica_exe);
+    local_batch_recovery.addPassthruArgs();
+    local_batch_recovery.setCwd(b.path("."));
+    local_batch_recovery.has_side_effects = true;
+    b.step("quepaxa-local-batch-recovery-test", "Recover a chosen write cohort after losing all proposer replies").dependOn(&local_batch_recovery.step);
+
+    const raft_replica_module = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/raft_replica_process.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    raft_replica_module.addImport("antfly", antfly_mod);
+    raft_replica_module.addImport("raft_engine", raft_engine_mod);
+    raft_replica_module.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
+    options.antfly_imports.build_info.link(raft_replica_module);
+    const raft_replica = b.addExecutable(.{ .name = "raft-bench-replica", .root_module = raft_replica_module });
+    b.step("shard-consensus-raft-fixture", "Build the durable Raft process fixture").dependOn(&raft_replica.step);
+    const write_receipts = b.addSystemCommand(&.{"python3"});
+    write_receipts.addFileArg(b.path("bench/consensus/write_receipts.py"));
+    write_receipts.addArtifactArg(raft_replica);
+    write_receipts.addArtifactArg(replica_exe);
+    write_receipts.setCwd(b.path("."));
+    write_receipts.has_side_effects = true;
+    b.step("shard-consensus-write-receipts-test", "Qualify group write guarantees across quorum loss and cold recovery").dependOn(&write_receipts.step);
+    const cold_handoff = b.addSystemCommand(&.{"python3"});
+    cold_handoff.addFileArg(b.path("bench/consensus/raft_handoff.py"));
+    cold_handoff.addArtifactArg(raft_replica);
+    cold_handoff.addArtifactArg(replica_exe);
+    cold_handoff.addPassthruArgs();
+    cold_handoff.setCwd(b.path("."));
+    cold_handoff.has_side_effects = true;
+    const handoff_step = b.step("quepaxa-raft-handoff-test", "Seal a durable Raft shard and cold-start QuePaxa from its verified snapshot");
+    handoff_step.dependOn(&cold_handoff.step);
+    const receipt_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/replication/handoff.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    receipt_module.addImport("quepaxa", quepaxa_mod);
+    receipt_module.addImport("raft_engine", raft_engine_mod);
+    const receipt_tests = b.addTest(.{ .root_module = receipt_module });
+    handoff_step.dependOn(&b.addRunArtifact(receipt_tests).step);
+    const source_tests = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/handoff_fixture.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    source_tests.addImport("antfly", antfly_mod);
+    source_tests.addImport("quepaxa", quepaxa_mod);
+    source_tests.addImport("raft_engine", raft_engine_mod);
+    const source_storage_tests = b.addRunArtifact(b.addTest(.{ .root_module = source_tests }));
+    handoff_step.dependOn(&source_storage_tests.step);
+    b.step("quepaxa-raft-handoff-storage-test", "Verify cold handoff storage fences and staging").dependOn(&source_storage_tests.step);
+
+    const durable_comparison = b.addSystemCommand(&.{"python3"});
+    durable_comparison.addFileArg(b.path("bench/consensus/durable_comparison.py"));
+    durable_comparison.addArtifactArg(raft_replica);
+    durable_comparison.addArtifactArg(replica_exe);
+    durable_comparison.addPassthruArgs();
+    durable_comparison.setCwd(b.path("."));
+    durable_comparison.has_side_effects = true;
+    b.step("shard-consensus-durable-bench", "Compare Raft and QuePaxa writes across durable voting processes").dependOn(&durable_comparison.step);
+
+    const native_row_comparison = b.addSystemCommand(&.{"python3"});
+    native_row_comparison.addFileArg(b.path("bench/consensus/native_row_comparison.py"));
+    native_row_comparison.addArtifactArg(replica_exe);
+    native_row_comparison.addArg("--raft");
+    native_row_comparison.addArtifactArg(raft_replica);
+    native_row_comparison.addArgs(&.{ "--require-paired-wal", "--require-follower-wal" });
+    native_row_comparison.addPassthruArgs();
+    native_row_comparison.setCwd(b.path("."));
+    native_row_comparison.has_side_effects = true;
+    b.step("shard-consensus-native-row-bench", "Compare durable native inserts and updates").dependOn(&native_row_comparison.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,

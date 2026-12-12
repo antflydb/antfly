@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const replicated_write = @import("replicated_write.zig");
 pub const provider_registry = @import("antfly_local_sources").common_provider_registry;
 pub const listener_security = @import("listener_security.zig");
 pub const config = @import("antfly_local_sources").common_config;

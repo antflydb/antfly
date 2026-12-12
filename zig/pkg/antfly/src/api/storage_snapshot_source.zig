@@ -28,6 +28,7 @@ pub const PrepareRequest = struct {
     /// from the same unpublished checkpoint extraction before publication.
     projection_store: ?*anyopaque = null,
     expected_applied_index: u64 = 0,
+    import_origin: ?[32]u8 = null,
     path: []const u8,
     table_name: []const u8,
     group_id: u64,

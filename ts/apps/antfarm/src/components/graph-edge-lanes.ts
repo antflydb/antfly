@@ -1,15 +1,22 @@
-import type { GraphValue } from "@antfly/sdk";
-
-type Edge = Extract<GraphValue, { type: "relationship" }>;
 export const graphIdentity = (value: { table: string; key: string }) =>
   JSON.stringify([value.table, value.key]);
 
-/** Stable encounter-order lanes shared by both graph views. */
-export function graphEdgeLanes(edges: readonly Edge[]) {
+/** Where one edge is drawn among the edges between the same two nodes. */
+export interface EdgeLane {
+  source: string;
+  target: string;
+  /** 1 or -1: which way the pair runs, so edges in both directions curve apart. */
+  direction: number;
+  /** Its place among the edges between the same two nodes, from 0, in the order they came. */
+  lane: number;
+  /** How many edges join the same two nodes. */
+  count: number;
+}
+
+/** Lanes in the order the edges came, so a drawing keeps its curves when edges are added. */
+export function edgeLanes(edges: ReadonlyArray<{ source: string; target: string }>): EdgeLane[] {
   const buckets = new Map<string, number[]>();
-  const lanes = edges.map((edge, index) => {
-    const source = graphIdentity(edge.value.source);
-    const target = graphIdentity(edge.value.target);
+  const lanes = edges.map(({ source, target }, index) => {
     const direction = source < target ? 1 : -1;
     const pair = JSON.stringify(direction === 1 ? [source, target] : [target, source]);
     let bucket = buckets.get(pair);

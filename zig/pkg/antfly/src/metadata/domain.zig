@@ -43,8 +43,10 @@ pub const transition_actions = @import("transition_actions.zig");
 pub const transition_controller = @import("transition_controller.zig");
 pub const transition_driver = @import("transition_driver.zig");
 
-pub const RaftApplyStore = storage.RaftApplyStore;
-pub const RaftApplyStoreConfig = storage.RaftApplyStoreConfig;
+pub const ApplyStore = storage.ApplyStore;
+pub const RaftApplyStore = ApplyStore;
+pub const ApplyStoreConfig = storage.ApplyStoreConfig;
+pub const RaftApplyStoreConfig = ApplyStoreConfig;
 pub const AppliedMetadataCheckpoint = storage.AppliedMetadataCheckpoint;
 pub const TransitionCommand = storage.TransitionCommand;
 pub const encodeTransitionCommand = storage.encodeTransitionCommand;

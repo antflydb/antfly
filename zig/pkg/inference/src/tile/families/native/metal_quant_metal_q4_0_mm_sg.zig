@@ -24,6 +24,19 @@ const program_0 =
     \\
 ;
 
+const aligned_tail =
+    \\           ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg_aligned_tail) "\n"
+    \\           "#ifdef ANTFLY_Q4_PREFILL_F32_KV\n"
+    \\           "    if (p.rows == 870u && p.in_dim == 2816u && p.out_dim == 2048u) {\n"
+    \\           "        antfly_q4_0_matrix_aligned_impl<1u, false, false, float>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+    \\           "        return;\n"
+    \\           "    }\n"
+    \\           "#endif\n"
+    \\           "    antfly_q4_0_matrix_aligned_impl<1u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+    \\           "}\n"
+    \\
+;
+
 pub const source_0 =
     \\           ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg) "\n"
     \\           "    antfly_quant_linear_mm_sg<antfly_block_q4_0, 18u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
@@ -39,4 +52,4 @@ const grouped_projection = @import("std").mem.cutPrefix(
 
 const directory = @import("std").mem.cutPrefix(u8, @embedFile("metal/grouped_route_directory.metal"), @import("../../source_boundary.zig").apache_header).?;
 
-pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_aligned_tail", .literal_0 = "1u" }), program.render(program_0, .{ .name = "q4_0_f32_dense_projection_64x64", .literal_0 = "3u" }), program.metal(grouped_projection), program.metal(directory) });
+pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), aligned_tail, program.render(program_0, .{ .name = "q4_0_f32_dense_projection_64x64", .literal_0 = "3u" }), program.metal(grouped_projection), program.metal(directory) });

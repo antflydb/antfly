@@ -19,7 +19,7 @@ const std = @import("std");
 const lsm = @import("antfly_local_sources").storage_lsm_backend;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const record_mod = @import("antfly_local_sources").storage_db_replication_record;
-pub const replay_floor = @import("replay_floor.zig");
+pub const replay_floor = @import("../../replication/hot_standby/replay_floor.zig");
 const ns: @import("antfly_local_sources").storage_backend_types.Namespace = .{ .name = "restore-terminal" };
 const meta_ns: @import("antfly_local_sources").storage_backend_types.Namespace = .{ .name = "restore-terminal-meta" };
 pub const directory = "restore-terminal-ledger";

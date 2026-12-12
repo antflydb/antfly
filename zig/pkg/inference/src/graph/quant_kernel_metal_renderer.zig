@@ -1380,10 +1380,11 @@ test "metal renderer renders the decode-1x paged attention kernel self-contained
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (qi >= p.q_len || h >= p.num_heads || p.format != 3u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simd_sum(acc) * scale"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - scratch_begin]) * p.v_row_stride]), 0.0f, weight == 0.0f)"));
     // NT/NSG parametrized to the schedule (256 threads -> 8 simdgroups).
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = shmem + p.kv_tokens + NT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials = scores + scratch_keys"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = partials + NT"));
     // No matmul artefacts leak into the attention kernel.
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "weight_q4_0"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "out_dim"));
@@ -1402,7 +1403,8 @@ test "metal renderer parametrizes the decode-1x attention NSG from the thread co
     defer allocator.free(source);
     // 128 threads -> 4 simdgroups, partials array sized to NT.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 128u>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = shmem + p.kv_tokens + NT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials = scores + scratch_keys"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = partials + NT"));
 }
 
 test "metal renderer rejects invalid attention schedules" {

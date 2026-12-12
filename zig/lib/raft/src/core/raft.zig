@@ -51,6 +51,8 @@ pub const ProposalAdmission = struct {
     ptr: *anyopaque,
     check: *const fn (*anyopaque, Context) anyerror!void,
 
+    pub const Origin = enum { local, forwarded };
+
     pub const Context = struct {
         group_id: types.GroupId,
         conf_state: types.ConfState,
@@ -59,6 +61,10 @@ pub const ProposalAdmission = struct {
         first_index: types.Index,
         retained_entries: []const types.Entry,
         proposed_entries: []const types.Entry,
+        origin: Origin = .forwarded,
+        /// Set only for an identified local proposal. Forwarding must never
+        /// silently discard the identity used by the admission check.
+        request_id: ?u128 = null,
     };
 };
 
@@ -431,7 +437,7 @@ pub const Raft = struct {
         if (self.lead_transferee != null) return;
         if (msg.entries.len == 0) return;
 
-        try self.checkProposalAdmission(msg.entries);
+        try self.checkProposalAdmission(msg.entries, .forwarded, null);
 
         for (msg.entries) |entry| {
             switch (entry.entry_type) {
@@ -493,8 +499,18 @@ pub const Raft = struct {
             try self.forwardProposal(self.cfg.id, leader, &.{forwarded});
             return;
         }
+        return self.proposeLocalWithReceipt(data, null, accepted_index);
+    }
+
+    pub fn proposeIdentifiedWithReceipt(self: *Raft, request_id: u128, data: []const u8, accepted_index: *?types.Index) !void {
+        accepted_index.* = null;
+        if (self.soft_state.role != .leader) return error.NotLeader;
+        return self.proposeLocalWithReceipt(data, request_id, accepted_index);
+    }
+
+    fn proposeLocalWithReceipt(self: *Raft, data: []const u8, request_id: ?u128, accepted_index: *?types.Index) !void {
         if (self.lead_transferee != null) return error.LeaderTransferInProgress;
-        accepted_index.* = try self.appendLocalEntryOfType(.normal, data);
+        accepted_index.* = try self.appendLocalEntryOfType(.normal, data, request_id);
         self.trace(.replicate, null);
         _ = self.maybeCommit();
         try self.bcastAppend();
@@ -544,7 +560,7 @@ pub const Raft = struct {
             };
         }
 
-        try self.checkProposalAdmission(entries);
+        try self.checkProposalAdmission(entries, .local, null);
         if (!self.increaseUncommittedSizeEntries(entries)) return error.ProposalDropped;
         const last_index = self.log.appendOwnedEntries(entries) catch |err| {
             self.reduceUncommittedSizeEntries(entries);
@@ -648,7 +664,7 @@ pub const Raft = struct {
         const encoded = try conf_change.encode(self.alloc);
         defer self.alloc.free(encoded);
 
-        self.pending_conf_index = try self.appendLocalEntryOfType(.conf_change, encoded);
+        self.pending_conf_index = try self.appendLocalEntryOfType(.conf_change, encoded, null);
         const changes = [_]types.ConfChangeSingle{.{
             .change_type = conf_change.change_type,
             .node_id = conf_change.node_id,
@@ -680,7 +696,7 @@ pub const Raft = struct {
         const encoded = try conf_change.encode(self.alloc);
         defer self.alloc.free(encoded);
 
-        self.pending_conf_index = try self.appendLocalEntryOfType(.conf_change_v2, encoded);
+        self.pending_conf_index = try self.appendLocalEntryOfType(.conf_change_v2, encoded, null);
         self.traceConfChange(.change_conf, conf_change.changes, conf_change.transition);
         _ = self.maybeCommit();
         try self.bcastAppend();
@@ -1632,17 +1648,17 @@ pub const Raft = struct {
     }
 
     fn appendLocalEntry(self: *Raft, data: []const u8) !types.Index {
-        return try self.appendLocalEntryOfType(.normal, data);
+        return try self.appendLocalEntryOfType(.normal, data, null);
     }
 
-    fn appendLocalEntryOfType(self: *Raft, entry_type: types.EntryType, data: []const u8) !types.Index {
+    fn appendLocalEntryOfType(self: *Raft, entry_type: types.EntryType, data: []const u8, request_id: ?u128) !types.Index {
         const self_idx = try self.localAppendPeerIndex();
-        try self.checkProposalAdmission(&.{.{ .entry_type = entry_type, .data = @constCast(data) }});
+        try self.checkProposalAdmission(&.{.{ .entry_type = entry_type, .data = @constCast(data) }}, .local, request_id);
         if (!self.increaseUncommittedSizeEntry(entry_type, data)) return error.ProposalDropped;
         return try self.appendLocalEntryOfTypeUnchecked(self_idx, entry_type, data);
     }
 
-    fn checkProposalAdmission(self: *const Raft, entries: []const types.Entry) !void {
+    fn checkProposalAdmission(self: *const Raft, entries: []const types.Entry, origin: ProposalAdmission.Origin, request_id: ?u128) !void {
         const admission = self.cfg.proposal_admission orelse return;
         try admission.check(admission.ptr, .{
             .group_id = self.cfg.group_id,
@@ -1652,6 +1668,8 @@ pub const Raft = struct {
             .first_index = self.log.firstIndex(),
             .retained_entries = self.log.entriesFrom(self.log.firstIndex()),
             .proposed_entries = entries,
+            .origin = origin,
+            .request_id = request_id,
         });
     }
 
@@ -1830,7 +1848,7 @@ pub const Raft = struct {
         const encoded = try leave.encode(self.alloc);
         defer self.alloc.free(encoded);
 
-        self.pending_conf_index = self.appendLocalEntryOfType(.conf_change_v2, encoded) catch |err| switch (err) {
+        self.pending_conf_index = self.appendLocalEntryOfType(.conf_change_v2, encoded, null) catch |err| switch (err) {
             error.MembershipChangeFenced => return,
             else => return err,
         };
