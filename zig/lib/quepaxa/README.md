@@ -164,7 +164,10 @@ the previous generation. A restart with the original WAL still selected also
 clears stages left by crashes before publication. During compaction, recorder
 scans begin after the last durable decision or inherited-prefix activation.
 The compactor still verifies the rewritten history and preserves unresolved
-votes and their payloads.
+votes and their payloads. It can use an authenticated native image exported
+while a voter is serving. Offline publication verifies the image against the
+local applied prefix and keeps commands and receipts committed after capture
+in the replacement WAL.
 
 ## Peer transport and application
 

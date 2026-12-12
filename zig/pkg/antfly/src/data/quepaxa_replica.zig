@@ -230,6 +230,16 @@ pub fn Replica(comptime voters: usize) type {
         /// Rewrite an offline voter while holding the root lock. Reopen the
         /// voter through normal startup even if publication returns an error.
         pub fn compactOffline(host: *table.TableHost, options: Options) !void {
+            return compactOfflineWithImage(host, options, null);
+        }
+
+        /// Use an image exported from a serving voter. The final WAL can
+        /// include decisions made after capture, along with outstanding votes.
+        pub fn compactOfflineFromSnapshot(host: *table.TableHost, options: Options, image: []const u8) !void {
+            return compactOfflineWithImage(host, options, image);
+        }
+
+        fn compactOfflineWithImage(host: *table.TableHost, options: Options, image: ?[]const u8) !void {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
             if (options.mode != .recover or options.projection.no_sync)
                 return error.DurableCompactionRequired;
@@ -241,9 +251,17 @@ pub fn Replica(comptime voters: usize) type {
             const cut: qp.membership.Anchor = .{ .index = self.log.committed, .hash = self.log.prefix_hash };
             const applied = try self.checkpoint.appliedIndex(self.log.config.group);
             if (applied == 0) return error.ApplicationSnapshotUnavailable;
-            const pin = try self.checkpoint.pinNativeSnapshot(a, &self.log, applied, staged_snapshot_limit);
-            defer pin.deinit();
-            const anchor: qp.membership.Anchor = .{ .index = pin.cut.index, .hash = pin.cut.prefix };
+            const key = self.peer.config.key;
+            const pin = if (image == null)
+                try self.checkpoint.pinNativeSnapshot(a, &self.log, applied, staged_snapshot_limit)
+            else
+                null;
+            defer if (pin) |snapshot| snapshot.deinit();
+            const snapshot_cut = if (pin) |snapshot|
+                snapshot.cut
+            else
+                (try Checkpoint.checkedNativeSnapshot(&self.log, image.?, key, staged_snapshot_limit, applied)).cut;
+            const anchor: qp.membership.Anchor = .{ .index = snapshot_cut.index, .hash = snapshot_cut.prefix };
             const generation = if (self.checkpoint.dir.handle == root.handle)
                 try voter_wal.Generation.stage(io, root, cut, anchor)
             else
@@ -252,11 +270,13 @@ pub fn Replica(comptime voters: usize) type {
             errdefer if (!publishing) root.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
-            const key = self.peer.config.key;
             {
                 const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
                 defer file.close(io);
-                try pin.writeFile(io, file, key, staged_snapshot_limit);
+                if (image) |encoded|
+                    try file.writeStreamingAll(io, encoded)
+                else
+                    try pin.?.writeFile(io, file, key, staged_snapshot_limit);
                 try file.sync(io);
             }
             const path = try generation.walPath(a, options.root);
