@@ -3793,6 +3793,19 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     "chacha20_poly1305_runs"
                 ] == len(list((archived / "runs").glob("*.tbl")))
 
+                if storage_mode == "document":
+                    captured_text = archived.parent / "indexes" / "full_text_index_v0"
+                    segments = list((captured_text / "segments").glob("*.seg"))
+                    assert segments
+                    catalog_files = sum(
+                        int((captured_text / directory / "manifest.bin").is_file())
+                        + len(list((captured_text / directory / "runs").glob("*.tbl")))
+                        for directory in ("index", "wal")
+                    )
+                    assert sum(primary["projection_ciphers"].values()) == (
+                        len(segments) + catalog_files
+                    ), inspection
+
                 inventory = cluster.root / "native-primary-retention.json"
                 inventory.write_text(
                     json.dumps(

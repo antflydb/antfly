@@ -2652,6 +2652,8 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("digest_mismatch", 2, "unverified", "digest_mismatch"),
         ("incomplete_scan", 2, "unverified", "incomplete_scan"),
         ("cipher_run", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_projection", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_invalid_projection", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_complete", 0, "verified_other_key", None),
         ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_missing_run", 2, "unverified", "archive_cipher_unverified"),
@@ -2708,6 +2710,15 @@ def test_native_primary_archive_checks_inner_keys(
             primary_ring.write_text('{"changed":true}')
         protection = {
             "envelope_cipher": "aes256-gcm",
+            "projection_ciphers": {
+                "aes256_gcm_artifacts": 2,
+                "chacha20_poly1305_artifacts": int(
+                    receipt_change == "cipher_projection"
+                ),
+                "xchacha20_poly1305_artifacts": 0
+                if receipt_change != "cipher_invalid_projection"
+                else -1,
+            },
             "checkpoint_ciphers": {
                 "manifest_cipher": "aes256-gcm",
                 "aes256_gcm_runs": 1,
@@ -2778,9 +2789,13 @@ def test_native_primary_archive_checks_inner_keys(
     assert copy.get("reason") == reason
     assert len(calls) == 1
     if cipher_audit:
-        assert copy["cipher_scope_complete"] is (receipt_change == "cipher_complete")
+        assert copy["cipher_scope_complete"] is (
+            receipt_change in ("cipher_complete", "cipher_projection")
+        )
         assert copy["matched_archive_ciphers"] == (
-            ["chacha20-poly1305"] if receipt_change == "cipher_run" else []
+            ["chacha20-poly1305"]
+            if receipt_change in ("cipher_run", "cipher_projection")
+            else []
         )
     if status == "requires_key":
         assert copy["wrapping_key_id"] == "outer"

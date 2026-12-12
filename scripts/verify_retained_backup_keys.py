@@ -36,6 +36,11 @@ RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
     "chacha20_poly1305_runs": "chacha20-poly1305",
 }
+PROJECTION_CIPHERS = {
+    "aes256_gcm_artifacts": "aes256-gcm",
+    "chacha20_poly1305_artifacts": "chacha20-poly1305",
+    "xchacha20_poly1305_artifacts": "xchacha20-poly1305",
+}
 WAL_CIPHERS = {
     "aes256_gcm_records": "aes256-gcm",
     "xchacha20_poly1305_records": "xchacha20-poly1305",
@@ -1615,6 +1620,20 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                     complete = False
                 elif count:
                     ciphers.add(suite)
+            if "projection_ciphers" in primary:
+                projection = primary["projection_ciphers"]
+                if (
+                    not isinstance(projection, dict)
+                    or projection.keys() != PROJECTION_CIPHERS.keys()
+                ):
+                    complete = False
+                    continue
+                for field, suite in PROJECTION_CIPHERS.items():
+                    count = projection[field]
+                    if type(count) is not int or count < 0:
+                        complete = False
+                    elif count:
+                        ciphers.add(suite)
         cipher_coverage = {
             "cipher_scope_complete": complete,
             "native_unclassified_artifacts": unclassified,
@@ -1638,7 +1657,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
         **result,
         **cipher_coverage,
         "scope": (
-            "archive_and_native_primary_wrapping_keys_and_ciphers"
+            "archive_and_native_wrapping_keys_and_classified_ciphers"
             if wants_cipher
             else "archive_and_native_primary_wrapping_keys"
         ),

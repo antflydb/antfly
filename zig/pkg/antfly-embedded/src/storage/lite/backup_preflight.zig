@@ -108,6 +108,7 @@ pub const NativePrimaryProtection = struct {
     envelope_sha256: Digest,
     envelope_cipher: []const u8,
     checkpoint_ciphers: @import("../db/managed_primary_transfer.zig").CipherInventory,
+    projection_ciphers: @import("../db/native_backup.zig").ProjectionCiphers,
 };
 
 pub const ArchiveProtection = struct {

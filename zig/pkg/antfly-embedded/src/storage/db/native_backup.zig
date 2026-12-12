@@ -1353,6 +1353,164 @@ fn findProjectionIndex(projections: []const Projection, name: []const u8) ?usize
     return null;
 }
 
+pub const ProjectionCiphers = struct {
+    aes256_gcm_artifacts: u64 = 0,
+    chacha20_poly1305_artifacts: u64 = 0,
+    xchacha20_poly1305_artifacts: u64 = 0,
+
+    pub fn total(self: ProjectionCiphers) u64 {
+        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts;
+    }
+
+    fn addRun(self: *ProjectionCiphers, suite: @import("../lsm_backend/run_cipher.zig").Suite) void {
+        switch (suite) {
+            .aes_256_gcm => self.aes256_gcm_artifacts += 1,
+            .chacha20_poly1305 => self.chacha20_poly1305_artifacts += 1,
+        }
+    }
+
+    fn addCheckpoint(self: *ProjectionCiphers, checkpoint: @import("managed_primary_transfer.zig").CipherInventory) void {
+        self.aes256_gcm_artifacts += checkpoint.aes256_gcm_runs;
+        self.chacha20_poly1305_artifacts += checkpoint.chacha20_poly1305_runs;
+        if (std.mem.eql(u8, checkpoint.manifest_cipher, "aes256-gcm")) {
+            self.aes256_gcm_artifacts += 1;
+        } else {
+            self.xchacha20_poly1305_artifacts += 1;
+        }
+    }
+};
+
+const ProjectionArtifactPath = struct {
+    rest: []const u8,
+    projection: Projection,
+
+    fn parse(artifact: Artifact, projections: []const Projection) ?ProjectionArtifactPath {
+        if (artifact.role != .projection) return null;
+        const idx = findProjectionIndex(projections, artifact.projection_name) orelse return null;
+        const projection = projections[idx];
+        if (projection.artifact_state != .complete) return null;
+        if (!std.mem.startsWith(u8, artifact.path, "indexes/")) return null;
+        const suffix = artifact.path["indexes/".len..];
+        if (suffix.len <= projection.name.len or !std.mem.startsWith(u8, suffix, projection.name) or
+            suffix[projection.name.len] != '/') return null;
+        return .{ .rest = suffix[projection.name.len + 1 ..], .projection = projection };
+    }
+
+    fn checkpointScope(self: ProjectionArtifactPath) ?@import("../lsm_backend/wal_cipher.zig").IndexLsmScope {
+        if (std.mem.eql(u8, self.projection.kind, "full_text")) {
+            if (std.mem.eql(u8, self.rest, "index/manifest.bin")) return .text_catalog;
+            if (std.mem.eql(u8, self.rest, "wal/manifest.bin")) return .text_wal;
+        }
+        if (!std.mem.eql(u8, self.rest, "manifest.bin")) return null;
+        if (std.mem.eql(u8, self.projection.kind, "sparse_vector")) return .sparse;
+        if (std.mem.eql(u8, self.projection.kind, "dense_vector")) return .hbc_compatibility;
+        return null;
+    }
+};
+
+fn numberedArtifact(path: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
+    if (path.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, path, prefix) or
+        !std.mem.endsWith(u8, path, suffix)) return null;
+    const digits = path[prefix.len .. path.len - suffix.len];
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return std.fmt.parseUnsigned(u64, digits, 10) catch null;
+}
+
+const ArtifactCipher = @import("../lsm_backend/run_cipher.zig");
+const DirectoryProtection = @import("../lsm_backend/wal_cipher.zig").Protection;
+
+fn inspectArtifactRun(io: Io, root: std.Io.Dir, artifact: Artifact, key: *const ArtifactCipher.Protection, id: u64) !ArtifactCipher.Suite {
+    const file = try root.openFile(io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+    var input = file.reader(io, &.{});
+    const source = @import("../../segment_source.zig").Source.borrowedFileReader(&input, stat.size);
+    var reader = try ArtifactCipher.Reader.open(source, key, id);
+    defer reader.deinit();
+    return reader.suite;
+}
+
+fn inspectVectorBlock(io: Io, root: std.Io.Dir, artifact: Artifact, parent: *const DirectoryProtection, prefix: []const u8) !?ArtifactCipher.Suite {
+    if (!std.mem.startsWith(u8, artifact.path, prefix)) return null;
+    const name = artifact.path[prefix.len..];
+    const separator = std.mem.indexOfScalar(u8, name, '-') orelse return null;
+    const generation = numberedArtifact(name[0..separator], "", "") orelse return null;
+    const shard_id = std.math.cast(u32, numberedArtifact(name[separator + 1 ..], "", ".afvb") orelse return null) orelse return null;
+    var scope = @import("../protected_vector_block.zig").shardScope(parent, shard_id);
+    defer scope.deinit();
+    const key = if (scope.runs) |*protection| protection else return error.InvalidNativeBackupManifest;
+    return try inspectArtifactRun(io, root, artifact, key, generation);
+}
+
+/// The caller has verified the shard tree against the bundled table manifest.
+/// Use enrolled, per-index scopes to identify the actual archived cipher;
+/// unsupported formats stay outside the classified artifact count.
+pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u8, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
+    const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer directory.close(io);
+    var result: ProjectionCiphers = .{};
+    for (snapshot.artifacts) |artifact| {
+        try ensureActive(cancellation);
+        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_blocks)) {
+            if (try inspectVectorBlock(io, directory, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
+            continue;
+        }
+        if (artifact.role == .primary and std.mem.startsWith(u8, artifact.path, "source-vectors/block-")) {
+            if (parent.deriveSourceVectors()) |derived| {
+                var scope = derived;
+                defer scope.deinit();
+                if (try inspectVectorBlock(io, directory, artifact, &scope, "source-vectors/block-")) |suite| result.addRun(suite);
+            }
+            continue;
+        }
+        const path = ProjectionArtifactPath.parse(artifact, snapshot.projections) orelse continue;
+        if (path.checkpointScope()) |scope| {
+            if (!parent.index_format.includes(scope.minimumIndexFormat())) continue;
+            var key = try scope.deriveEnrolled(parent, path.projection.name);
+            defer key.deinit();
+            const relative = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+            const absolute = try std.fs.path.join(alloc, &.{ root, relative });
+            defer alloc.free(absolute);
+            try ensureActive(cancellation);
+            result.addCheckpoint(try @import("managed_primary_transfer.zig").inspectMountedCiphers(
+                alloc,
+                io,
+                absolute,
+                &key,
+                cancellation,
+            ));
+            continue;
+        }
+        const index_name = path.projection.name;
+        if (std.mem.eql(u8, path.projection.kind, "full_text") and parent.index_format.includes(.text)) {
+            const id = numberedArtifact(path.rest, "segments/", ".seg") orelse continue;
+            const text = @import("../protected_text_segment.zig");
+            var scope = text.directoryMainScope(parent, index_name);
+            defer scope.deinit();
+            var key = text.directorySegmentProtection(&scope);
+            defer key.deinit();
+            result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
+        } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
+            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name) and parent.index_format.includes(.leann)) {
+                var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
+                defer key.deinit();
+                // Standalone and replicated graph writers bind IDs 0 and 1.
+                result.addRun(inspectArtifactRun(io, directory, artifact, &key, 0) catch |err| switch (err) {
+                    error.AuthenticationFailed => try inspectArtifactRun(io, directory, artifact, &key, 1),
+                    else => return err,
+                });
+            } else if (parent.index_format.includes(.posting_segments)) {
+                const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
+                var key = @import("../protected_posting_segment.zig").Scope.init(parent, index_name).derive();
+                defer key.deinit();
+                result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
+            }
+        }
+    }
+    return result;
+}
+
 fn validateCompleteInventory(
     alloc: Allocator,
     io: Io,

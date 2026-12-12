@@ -448,6 +448,7 @@ fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: pref
 pub const InspectionCatalogs = struct {
     native_primary_owner: ?[]const u8 = null,
     native_group_id: ?u64 = null,
+    native_snapshot: ?struct { root: []const u8, manifest: *const native_backup.Manifest } = null,
     indexes_json: []const u8 = "",
     replication_sources_json: []const u8 = "",
 };
@@ -518,7 +519,9 @@ pub const StoreInspection = struct {
         }
         const primary = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, native_backup.primary_lsm_directory_name }, 0);
         defer a.free(primary);
-        try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, catalogs);
+        var native_catalogs = catalogs;
+        native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value() };
+        try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, native_catalogs);
     }
 
     fn inspectNativePrimary(self: *StoreInspection, path: [:0]const u8, declared_version: ?u32, catalogs: InspectionCatalogs) !void {
@@ -573,17 +576,22 @@ pub const StoreInspection = struct {
             // The read mount has authenticated these exact envelope bytes.
             const envelope = backend.backend.directory_key_envelope orelse return error.NativeCheckpointKeyInvalid;
             const view = try @import("../../common/secret_record.zig").decode(envelope);
+            const protection = backend.backend.options.wal_protection orelse return error.NativeCheckpointKeyInvalid;
             const ciphers = try @import("../db/managed_primary_transfer.zig").inspectMountedCiphers(
                 a,
                 io,
                 path,
-                backend.backend.options.wal_protection orelse return error.NativeCheckpointKeyInvalid,
+                protection,
                 self.options.cancellation,
             );
+            const projection_ciphers: native_backup.ProjectionCiphers = if (catalogs.native_snapshot) |snapshot|
+                try native_backup.inspectMountedProjectionCiphers(a, io, snapshot.root, snapshot.manifest, protection, self.options.cancellation)
+            else
+                .{};
             if (self.report.native_cipher_unclassified_artifacts) |*remaining| {
                 // The native shard manifest, envelope, and sealed LSM manifest
                 // accompany the run files just counted from the mounted cut.
-                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + 3;
+                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + projection_ciphers.total() + 3;
                 remaining.* = std.math.sub(u64, remaining.*, classified) catch return error.InvalidNativeBackupManifest;
             }
             const key_id = try a.dupe(u8, view.key_id);
@@ -597,6 +605,7 @@ pub const StoreInspection = struct {
                     .xchacha20_poly1305 => "xchacha20-poly1305",
                 },
                 .checkpoint_ciphers = ciphers,
+                .projection_ciphers = projection_ciphers,
             });
         }
     }
@@ -2379,14 +2388,16 @@ test "backup preflight requires the trusted owner and key for a managed native p
     defer a.free(snapshot);
     {
         var primary = @import("../db/config.zig").primary_lsm_options_default;
-        primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = owner, .wal_cipher = .aes256_gcm };
+        primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = owner, .index_format = .text, .wal_cipher = .aes256_gcm };
         var db = try db_mod.DB.open(a, source_path, .{
             .primary_backend = .{ .lsm = primary },
             .start_index_workers = false,
             .start_optional_runtimes = false,
         });
         defer db.close();
+        try db.addIndex(.{ .name = "fixture_text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
         try db.batch(.{ .writes = &.{.{ .key = "one", .value = "{\"title\":\"protected\"}" }} });
+        try db.runUntilIdle();
         _ = try db.snapshotNative("managed");
     }
 
@@ -2418,6 +2429,9 @@ test "backup preflight requires the trusted owner and key for a managed native p
     try std.testing.expectEqualStrings("aes256-gcm", receipt.checkpoint_ciphers.manifest_cipher);
     try std.testing.expect(receipt.checkpoint_ciphers.aes256_gcm_runs > 0);
     try std.testing.expectEqual(@as(usize, 0), receipt.checkpoint_ciphers.chacha20_poly1305_runs);
+    // Two sealed LSM manifests and at least one immutable text segment.
+    try std.testing.expect(receipt.projection_ciphers.aes256_gcm_artifacts >= 3);
+    try std.testing.expectEqual(receipt.projection_ciphers.total(), receipt.projection_ciphers.aes256_gcm_artifacts);
     try std.testing.expectEqual(@as(u64, 1), report.shards);
     try std.testing.expectEqual(@as(u64, 1), report.documents);
 }

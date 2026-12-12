@@ -129,9 +129,13 @@ restore verification before the recovered table serves traffic.
 A complete scan with the native-primary arguments reports
 `source.native_primary_protection`, which lists each authenticated shard's
 `group_id`, `wrapping_key_id`, and `envelope_sha256`, along with its
-envelope and manifest ciphers and the number of runs per cipher. Antfly
-authenticates each run footer under its mounted directory key after
-verifying the shard tree against the table bundle. For AFE input it also
+envelope and manifest ciphers, the number of runs per cipher, and
+`projection_ciphers` counts for classified artifacts. Coverage includes
+enrolled text catalog and WAL checkpoints, text segments, sparse and
+dense compatibility LSM checkpoints, LEANN graphs, posting segments,
+and exact and source vector blocks. Antfly verifies the shard tree against
+the table bundle, then authenticates the file formats under their mounted
+directory and index scopes. For AFE input it also
 reports `source.archive_protection`, including the wrapping key, archive
 cipher, stream ID, and SHA-256 and size of the exact ciphertext. The existing
 `source.sha256` still identifies the inner source. Incomplete scans return
@@ -215,9 +219,9 @@ inspection checks the archive and every recorded primary. A match on either
 layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
 This entry covers wrapping keys for the archive and native primaries.
 For `--retiring-archive-cipher`, the audit also checks the archive payload,
-primary envelopes, each primary manifest, and each retained primary run.
-A listed cipher found in those components blocks retirement even when a
-projection or another artifact remains unclassified. If the checked
+primary envelopes, each primary manifest and run, and the classified
+projection and vector artifacts. A listed cipher found in any of those
+components blocks retirement even when other artifacts remain unclassified. If the checked
 components use none of the listed ciphers and some artifacts remain
 unclassified, the copy is unverified. The report includes
 `cipher_scope_complete` and `native_unclassified_artifacts`. Inventory
