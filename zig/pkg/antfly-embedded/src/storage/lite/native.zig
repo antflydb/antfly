@@ -5545,6 +5545,7 @@ pub const SnapshotKeyOptions = struct {
 pub const GenerationKey = struct {
     cipher: redo_log.FileCipher,
     envelope: []u8,
+    page_size: u32 = default_page_size,
 
     fn writeHeader(self: *const GenerationKey, io: std.Io, file: std.Io.File, header: Header) !void {
         var encoded: [header_size]u8 = undefined;
@@ -5565,6 +5566,7 @@ pub const CreateOptions = struct {
     file_cipher: ?FileCipherSuite = null,
     /// Use the live target's key when creating an exclusive restore generation.
     generation_key: ?*const GenerationKey = null,
+    page_size: u32 = default_page_size,
     indexed_reclamation: bool = false,
     versioned_text_required: bool = false,
     exclusive: bool = false,
@@ -5575,6 +5577,10 @@ pub const CreateOptions = struct {
     writer_lock_marker: []const u8 = "",
     /// See `OpenOptions.full_fsync`.
     full_fsync: bool = false,
+
+    pub fn effectivePageSize(self: CreateOptions) u32 {
+        return @max(self.page_size, if (self.generation_key) |key| key.page_size else 0);
+    }
 };
 
 pub const Header = struct {
@@ -6415,7 +6421,7 @@ const PageWriteBatch = struct {
     }
 
     fn appendPage(self: *PageWriteBatch, page_id: u64, kind: PageKind, payload: []const u8) !void {
-        if (payload.len > self.file.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.file.requirePagePayloadCapacity(payload.len);
         const page = try self.reserve(page_id);
         encodePage(page, kind, payload);
     }
@@ -7235,6 +7241,9 @@ pub const MergedCursor = struct {
 const debug_commit_span_tracking = std.debug.runtime_safety;
 
 pub const NativeFile = struct {
+    /// Read by the portable publisher when sizing a disposable generation.
+    /// The runtime store can live across a compilation boundary.
+    page_payload_overflow: std.atomic.Value(bool) = .init(false),
     // Owned by this handle. Its address stays stable when NativeFile moves.
     page_cipher: ?*redo_log.FileCipher = null,
 
@@ -7829,7 +7838,7 @@ pub const NativeFile = struct {
         const key = self.page_cipher orelse return null;
         var raw: [header_size]u8 = undefined;
         const envelope = try allocator.dupe(u8, try self.readMountedEnvelope(key, &raw));
-        return .{ .cipher = key.*, .envelope = envelope };
+        return .{ .cipher = key.*, .envelope = envelope, .page_size = self.header.page_size };
     }
 
     fn writeDiskHeaderTo(self: *NativeFile, destination: std.Io.File, next: Header) !void {
@@ -8191,7 +8200,11 @@ pub const NativeFile = struct {
     /// no prior sizing precedent exists in this codebase to inherit, so
     /// this is a deliberately modest default, not a measured optimum.
     pub const default_redo_log_capacity_bytes: u64 = 512 * 1024;
-    pub const default_redo_frontier_reservation_bytes: u64 = redo_frontier_page_count * default_page_size;
+    pub const default_redo_frontier_reservation_bytes: u64 = redoFrontierReservationForPageSize(default_page_size);
+
+    pub fn redoFrontierReservationForPageSize(page_size: u64) u64 {
+        return redo_frontier_page_count * page_size;
+    }
 
     /// §9.7a/§9.7f: the redo-log capacity reservation a given configured
     /// `reclamation.max_storage_bytes` implies (`0` meaning unbounded).
@@ -8211,9 +8224,13 @@ pub const NativeFile = struct {
     /// Use one budget share for the complete pair of extents and its
     /// frontier. Keep the unbudgeted extent size for throughput.
     pub fn segmentedRedoCapacityForBudget(max_storage_bytes: u64) u64 {
+        return segmentedRedoCapacityForPageSize(max_storage_bytes, default_page_size);
+    }
+
+    pub fn segmentedRedoCapacityForPageSize(max_storage_bytes: u64, page_size: u64) u64 {
         if (max_storage_bytes == 0) return default_redo_log_capacity_bytes;
         const share = redoLogCapacityForBudget(max_storage_bytes);
-        return @max(default_page_size, (share -| default_redo_frontier_reservation_bytes) / (2 * default_page_size) * default_page_size);
+        return @max(page_size, (share -| redoFrontierReservationForPageSize(page_size)) / (2 * page_size) * page_size);
     }
 
     /// §9.7f: the floor below which `docstore.Store.createWithOptions`
@@ -11450,6 +11467,8 @@ pub const NativeFile = struct {
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
     ) !NativeFile {
+        const page_size = opts.effectivePageSize();
+        if (!validPageSize(page_size)) return error.InvalidNativePageSize;
         if (opts.generation_key != null and (!opts.exclusive or opts.file_key_provider != null)) return error.InvalidArgument;
         if (opts.file_cipher) |suite| {
             if (opts.generation_key) |generation| {
@@ -11505,7 +11524,7 @@ pub const NativeFile = struct {
         }
 
         var encoded: [header_size]u8 = undefined;
-        var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required };
+        var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required, .page_size = page_size };
         const cipher = if (opts.file_key_provider != null or opts.generation_key != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
         if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.createWithSuite(io, write_suite.?);
@@ -11560,8 +11579,8 @@ pub const NativeFile = struct {
         // Slot 1 reads back as structurally invalid (an all-zero page fails
         // decodePagePayload's magic check) until something actually
         // publishes to it.
-        try file.setLength(io, reserved_header_pages * @as(u64, default_page_size));
-        try writeSlotPageTo(cipher, file, io, default_page_size, 0, initialized_header.checkpoints[0]);
+        try file.setLength(io, reserved_header_pages * @as(u64, page_size));
+        try writeSlotPageTo(cipher, file, io, page_size, 0, initialized_header.checkpoints[0]);
         if (opts.indexed_reclamation) {
             // Finish every fallible initialization step on the private inode.
             var staged = NativeFile{ .allocator = allocator, .page_cipher = cipher, .io_impl = undefined, .borrowed_io = io, .path = owned_path, .file = file, .header = initialized_header, .read_only = false, .no_sync = opts.no_sync, .page_cache_enabled = .init(false) };
@@ -14869,8 +14888,12 @@ pub const NativeFile = struct {
 
     /// Creation is admitted before opening/truncating/renaming any artifact.
     pub fn minimumOwnerStorageBytes(indexed: bool) u64 {
-        if (!indexed) return default_page_size;
-        return (3 + allocator_v4.retirementReservePages(default_page_size - page_header_size, 3, 0)) * default_page_size;
+        return minimumOwnerStorageBytesForPageSize(indexed, default_page_size);
+    }
+
+    pub fn minimumOwnerStorageBytesForPageSize(indexed: bool, page_size: u32) u64 {
+        if (!indexed) return page_size;
+        return (3 + allocator_v4.retirementReservePages(page_size - page_header_size, 3, 0)) * page_size;
     }
 
     pub const AllocatorStats = struct {
@@ -15879,13 +15902,13 @@ pub const NativeFile = struct {
         if (self.read_only) return error.ReadOnly;
         if (key.len > catalog_key_len_mask or len > std.math.maxInt(u32)) return error.RecordTooLarge;
         const fixed_len = 16 + key.len;
-        if (fixed_len > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len);
         var buffer: [65536]u8 = undefined;
         if (len <= self.maxPagePayloadBytes() - fixed_len) {
             try readExactAt(source, self.runtimeIo(), buffer[0..len], 0);
             return try self.putIndexCatalogRecordWithOptions(key, buffer[0..len], options);
         }
-        if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len + 8);
         const previous = self.activeCheckpoint();
         const roots = try self.readCatalogRoots(previous.index_catalog_root_page, previous);
         var local_pages: PageAllocator = undefined;
@@ -16385,7 +16408,7 @@ pub const NativeFile = struct {
         const len = try std.math.add(usize, old_len, suffix.len);
         if (len > std.math.maxInt(u32)) return error.RecordTooLarge;
         const fixed_len = 16 + key.len;
-        if (fixed_len > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len);
         if (len <= self.maxPagePayloadBytes() - fixed_len) {
             const value = try self.allocator.alloc(u8, len);
             defer self.allocator.free(value);
@@ -16397,7 +16420,7 @@ pub const NativeFile = struct {
             @memcpy(value[old_len..], suffix);
             return self.putCatalogBatchForRoot(root, &.{.{ .key = key, .value = value }}, .{});
         }
-        if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len + 8);
         // Own the base entry before any staging spill can release its bytes.
         // Its slot also owns the key borrowed by the append-state map.
         try self.stageMutation(if (root == .metadata) .metadata else .index, .{
@@ -20103,7 +20126,7 @@ pub const NativeFile = struct {
     fn vacuumRedoExtentCapacity(self: *const NativeFile, budget: u64) u64 {
         const capacity = self.header.redo_log_capacity;
         if (budget == 0) return capacity;
-        const target = if (self.no_sync) redoLogCapacityForBudget(budget) else segmentedRedoCapacityForBudget(budget);
+        const target = if (self.no_sync) redoLogCapacityForBudget(budget) else segmentedRedoCapacityForPageSize(budget, self.header.page_size);
         return @min(capacity, target);
     }
 
@@ -20678,8 +20701,8 @@ pub const NativeFile = struct {
             // Keep the source geometry for ordinary migrations. A record near
             // the plaintext limit may need a wider page once it carries a tag.
             // Retry only in the private image, still holding the same read view.
-            if (err == error.PageTooLarge and self.page_cipher == null and rotated_key != null and page_size < max_native_page_size) {
-                break :retry self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, page_size * 2);
+            if (err == error.PageTooLarge and self.page_cipher == null and rotated_key != null) {
+                if (nextPageSize(page_size)) |wider| break :retry self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, wider);
             }
             break :retry err;
         };
@@ -20706,23 +20729,29 @@ pub const NativeFile = struct {
         return @as(usize, @intCast(self.header.page_size)) - page_header_size - reserved;
     }
 
+    fn requirePagePayloadCapacity(self: *NativeFile, payload_size: usize) !void {
+        if (payload_size <= self.maxPagePayloadBytes()) return;
+        self.page_payload_overflow.store(true, .release);
+        return error.PageTooLarge;
+    }
+
     pub fn maxValuePagePayloadBytes(self: *const NativeFile) usize {
         return self.maxPagePayloadBytes() - value_page_header_size;
     }
 
-    fn validateCatalogMutation(self: *const NativeFile, mutation: CatalogMutation) !void {
+    fn validateCatalogMutation(self: *NativeFile, mutation: CatalogMutation) !void {
         if (mutation.key.len > catalog_key_len_mask or mutation.value.len > std.math.maxInt(u32)) return error.RecordTooLarge;
         const fixed_len = 16 + mutation.key.len;
-        if (fixed_len > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len);
         if (mutation.external_value_root_page != 0) {
             if (self.transaction_header == null or mutation.is_delete or mutation.value.len != 0 or mutation.external_value_len == 0 or mutation.external_value_len > std.math.maxInt(u32) or mutation.external_value_root_page >= self.activeCheckpoint().page_count) return error.InvalidNativeValueChain;
-            if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+            try self.requirePagePayloadCapacity(fixed_len + 8);
             return;
         }
         if (mutation.is_delete) return;
         if (mutation.value.len <= self.maxPagePayloadBytes() - fixed_len) return;
         if (value_page_header_size > self.maxPagePayloadBytes()) return error.InvalidNativePageLength;
-        if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len + 8);
     }
 
     fn catalogEntryFitsInline(self: *const NativeFile, key: []const u8, value: []const u8) bool {
@@ -20752,19 +20781,19 @@ pub const NativeFile = struct {
         return try allocator.dupe(u8, entry.value[start..][0..len]);
     }
 
-    fn validateDocumentMutation(self: *const NativeFile, mutation: DocumentMutation) !void {
+    fn validateDocumentMutation(self: *NativeFile, mutation: DocumentMutation) !void {
         if (mutation.key.len > std.math.maxInt(u32) or mutation.value.len > std.math.maxInt(u32)) return error.RecordTooLarge;
         const fixed_len = documentHeaderSize(self.header.indexed_reclamation, mutation.key) + mutation.key.len;
-        if (fixed_len > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len);
         if (mutation.external_value_root_page != 0) {
             if (self.transaction_header == null or mutation.is_delete or mutation.value.len != 0 or mutation.external_value_len == 0 or mutation.external_value_len > std.math.maxInt(u32) or mutation.external_value_root_page >= self.activeCheckpoint().page_count) return error.InvalidNativeValueChain;
-            if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+            try self.requirePagePayloadCapacity(fixed_len + 8);
             return;
         }
         if (mutation.is_delete) return;
         if (mutation.value.len <= self.maxPagePayloadBytes() - fixed_len) return;
         if (value_page_header_size > self.maxPagePayloadBytes()) return error.InvalidNativePageLength;
-        if (fixed_len + 8 > self.maxPagePayloadBytes()) return error.PageTooLarge;
+        try self.requirePagePayloadCapacity(fixed_len + 8);
     }
 
     fn documentEntryFitsInline(self: *const NativeFile, key: []const u8, value: []const u8) bool {
@@ -26787,7 +26816,7 @@ pub fn replacementGenerationKey(allocator: Allocator, io: std.Io, path: []const 
     defer opened.cipher.deinit();
     const end = try ProtectedHeader.payloadStart(&raw);
     const envelope = try allocator.dupe(u8, raw[ProtectedHeader.envelope_at..end]);
-    return .{ .cipher = opened.cipher, .envelope = envelope };
+    return .{ .cipher = opened.cipher, .envelope = envelope, .page_size = opened.header.page_size };
 }
 
 pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
@@ -28211,8 +28240,12 @@ fn headerChecksum(raw: []const u8) u32 {
     return crc.final();
 }
 
-fn validPageSize(page_size: u32) bool {
+pub fn validPageSize(page_size: u32) bool {
     return page_size >= 4096 and page_size <= max_native_page_size and std.math.isPowerOfTwo(page_size);
+}
+
+pub fn nextPageSize(page_size: u32) ?u32 {
+    return if (page_size < max_native_page_size) page_size * 2 else null;
 }
 
 fn issueForDecodeError(err: anyerror) []const u8 {

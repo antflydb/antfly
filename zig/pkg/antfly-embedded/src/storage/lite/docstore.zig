@@ -3113,6 +3113,7 @@ pub const OpenOptions = struct {
 
 pub const CreateOptions = struct {
     generation_key: ?*const native.GenerationKey = null,
+    page_size: u32 = native.default_page_size,
     file_key_provider: ?native.FileKeyProvider = null,
     file_cipher: ?native.FileCipherSuite = null,
     externally_locked: bool = false,
@@ -3966,6 +3967,7 @@ pub const Store = struct {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.CreateOptions{
             .generation_key = opts.generation_key,
+            .page_size = opts.page_size,
             .file_key_provider = opts.file_key_provider,
             .file_cipher = opts.file_cipher,
             .versioned_text_required = opts.require_versioned_text,
@@ -4010,13 +4012,15 @@ pub const Store = struct {
         // of the budget, floored at 64 KiB so there is still a usable log
         // -- rather than the flat default; an unbounded (`0`) budget, the
         // common/production case, keeps the full default untouched.
-        const redo_log_capacity_bytes = if (opts.no_sync)
+        const page_size = native_opts.effectivePageSize();
+        if (!native.validPageSize(page_size)) return error.InvalidNativePageSize;
+        const redo_log_capacity_bytes = std.mem.alignForward(u64, if (opts.no_sync)
             native.NativeFile.redoLogCapacityForBudget(opts.reclamation.max_storage_bytes)
         else
-            native.NativeFile.segmentedRedoCapacityForBudget(opts.reclamation.max_storage_bytes);
-        const frontier_bytes = if (opts.no_sync) 0 else native.NativeFile.default_redo_frontier_reservation_bytes;
+            native.NativeFile.segmentedRedoCapacityForPageSize(opts.reclamation.max_storage_bytes, page_size), page_size);
+        const frontier_bytes = if (opts.no_sync) 0 else native.NativeFile.redoFrontierReservationForPageSize(page_size);
         const redo_reservation = if (use_redo_log) redo_log_capacity_bytes *| @as(u64, if (opts.no_sync) 1 else 2) +| frontier_bytes else 0;
-        const minimum = native.NativeFile.minimumOwnerStorageBytes(opts.reclamation.page_reuse) +| redo_reservation;
+        const minimum = native.NativeFile.minimumOwnerStorageBytesForPageSize(opts.reclamation.page_reuse, page_size) +| redo_reservation;
         if (opts.reclamation.max_storage_bytes != 0 and minimum > opts.reclamation.max_storage_bytes) return error.LiteStorageBudgetExceeded;
         const available = if (opts.reclamation.capacity_probe) |probe|
             try probe.available(probe.context, path)

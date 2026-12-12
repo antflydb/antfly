@@ -268,6 +268,100 @@ def test_lite_encrypt_preserves_legacy_wide_keys(tmp_path):
     cli("check", snapshot, key=destination_key)
 
 
+@pytest.mark.parametrize("archive_format", ["afb", "afe"])
+def test_lite_portable_restore_widens_for_legacy_document_id(tmp_path, archive_format):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "legacy.aflite"
+    target = tmp_path / "recovered.aflite"
+    archive = tmp_path / f"retained.{archive_format}"
+    batch = tmp_path / "batch.json"
+    destination_key = keyring(tmp_path / "destination.json", "destination")
+    document_id = "k" * 4030
+    expected = {"body": "migratedcanary" + secrets.token_hex(24)}
+    batch.write_text(json.dumps({"inserts": {document_id: expected}}))
+
+    def cli(*args, key=None, check=True):
+        return lite_cli(binary, tmp_path, *args, key=key, check=check)
+
+    cli("init", source)
+    cli("batch", source, "--file", batch)
+    assert json.loads(cli("status", source).stdout)["storage"]["page_size"] == 4096
+    archive_flags = ()
+    if archive_format == "afe":
+        recovery_key = keyring(tmp_path / "archive.json", "archive")
+        archive_flags = ("--keyring", recovery_key, "--cipher", "aes256-gcm")
+    cli("backup", source, "--out", archive, *archive_flags)
+    source.unlink()
+    batch.unlink()
+
+    if archive_format == "afe":
+        wrong_key = keyring(tmp_path / "wrong.json", "archive")
+        refused = cli(
+            "restore",
+            archive,
+            "--out",
+            target,
+            "--keyring",
+            wrong_key,
+            key=destination_key,
+            check=False,
+        )
+        assert refused.returncode != 0 and not target.exists()
+        assert not list(tmp_path.glob(".antfly-lite-restore-*"))
+
+    restored = cli(
+        "restore",
+        archive,
+        "--out",
+        target,
+        *archive_flags,
+        key=destination_key,
+        check=False,
+    )
+    assert restored.returncode == 0, restored.stderr.decode(errors="replace")
+    if archive_format == "afe":
+        before = hashlib.sha256(target.read_bytes()).digest()
+        refused = cli(
+            "restore",
+            archive,
+            "--out",
+            target,
+            "--replace",
+            "--keyring",
+            wrong_key,
+            key=destination_key,
+            check=False,
+        )
+        assert refused.returncode != 0
+        assert hashlib.sha256(target.read_bytes()).digest() == before
+    archive.unlink()
+    assert not list(tmp_path.glob(".antfly-lite-restore-*"))
+    assert cli("status", target, check=False).returncode != 0
+    assert (
+        json.loads(cli("status", target, key=destination_key).stdout)["storage"][
+            "page_size"
+        ]
+        == 8192
+    )
+    cli("check", target, key=destination_key)
+    recovered = json.loads(
+        cli(
+            "lookup", target, "--key", document_id, "--readonly", key=destination_key
+        ).stdout
+    )
+    assert recovered["_id"] == document_id
+    assert recovered["_source"] == expected
+    query = tmp_path / "query.json"
+    query.write_text(json.dumps({"full_text_search": {"query": expected["body"]}}))
+    ranked = json.loads(
+        cli("query", target, "--file", query, key=destination_key).stdout
+    )
+    assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
+    raw = target.read_bytes()
+    assert document_id.encode() not in raw
+    assert expected["body"].encode() not in raw
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))

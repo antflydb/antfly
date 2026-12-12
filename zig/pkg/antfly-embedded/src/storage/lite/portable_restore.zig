@@ -216,6 +216,7 @@ pub fn importStagedIntoLiteDb(
         break :staged try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
             .exclusive = true,
             .generation_key = if (protection) |*key| key else null,
+            .page_size = lite_backend.native_docstore.?.file.header.page_size,
             .reclamation = workspace.options,
             .no_sync = lite_backend.native_docstore.?.file.no_sync,
             .writer_lock_marker = portable_generation_lease_magic,

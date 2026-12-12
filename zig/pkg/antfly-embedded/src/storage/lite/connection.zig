@@ -32,6 +32,7 @@ pub const Connection = struct {
         file_key_provider: ?backend.native.FileKeyProvider = null,
         /// Select a cipher on creation and require it on open.
         file_cipher: ?backend.native.FileCipherSuite = null,
+        page_size: u32 = backend.native.default_page_size,
         create_default_full_text_index: bool = true,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
@@ -99,6 +100,7 @@ pub const Connection = struct {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
             .file_key_provider = if (generation_key == null) opts.file_key_provider else null,
             .generation_key = generation_key,
+            .page_size = opts.page_size,
             .file_cipher = opts.file_cipher,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,

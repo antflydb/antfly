@@ -2301,10 +2301,20 @@ document ID by widening the file from 4 KiB to 8 KiB pages. The previous
 package `d97451129e97` opened and updated the converted file. Both
 packages recovered the update from a subsequent physical snapshot.
 Native tests covered maximum-length catalog keys and external values
-across the change in page size. The AFE export succeeded for the wide-key
-fixture. Restoring that archive to an encrypted Lite file failed before
-publication. Retain a physical encrypted snapshot for databases with these
-keys until portable restore is qualified.
+across the change in page size.
+
+The stripped macOS arm64 CLI `09bfc57390b3` recovered the 4,030-byte
+document ID from both AFB and AFE into encrypted 8 KiB Lite files. Offline
+`lite restore` and `lite import` rebuild a fresh encrypted staging
+generation at the next supported page size when a write exceeds capacity.
+Each attempt rechecks the retained source. The CLI publishes after import
+and index finalization succeed. The AFE drill verified that a wrong
+archive key leaves an existing destination intact. A separate drill
+exported an already-widened Lite file to AFE, removed the source file and
+writer key, and imported into an existing empty encrypted Lite file under
+an independent destination key. Point lookup and ranked search passed
+after removing the archive and its key. Adaptive sizing of SDK streaming
+imports still needs qualification.
 [Wide-key recovery drill](e2e/antfly/test_encrypted_volume_recovery.py)
 
 ### Use independent Lite database and backup keys

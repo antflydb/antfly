@@ -786,28 +786,55 @@ fn publishRestoreFromSourceFileLocked(
         try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
     }
 
-    const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
-    defer staged.deinit(allocator, io);
+    var page_size = if (target_key) |key| key.page_size else antfly.lite.native.default_page_size;
+    while (true) {
+        const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
+        defer staged.deinit(allocator, io);
 
-    {
-        var lite = try LiteDb.createGeneration(allocator, staged.path, true, .{ .file_key_provider = protection.file_key, .file_cipher = protection.cipher }, if (target_key) |*key| key else null);
-        defer lite.close();
-        if (protection.archive_keyring) |key_path| {
-            try lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity());
-            try lite_restore_staging.finalizeRestoredLiteDb(allocator, &lite.db);
-        } else try lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
-            allocator,
-            &lite.db,
-            io,
-            source_file,
-            source_stat.size,
-        );
+        {
+            var lite = try LiteDb.createGeneration(allocator, staged.path, true, .{
+                .file_key_provider = protection.file_key,
+                .file_cipher = protection.cipher,
+                .page_size = page_size,
+            }, if (target_key) |*key| key else null);
+            defer lite.close();
+
+            const restored = if (protection.archive_keyring) |key_path| encrypted: {
+                lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity()) catch |err| break :encrypted err;
+                break :encrypted lite_restore_staging.finalizeRestoredLiteDb(allocator, &lite.db);
+            } else lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
+                allocator,
+                &lite.db,
+                io,
+                source_file,
+                source_stat.size,
+            );
+            const failure: ?anyerror = if (restored) |_| null else |err| err;
+            // An index can report its failure through runtime status rather
+            // than fail the primary import. Capacity still gates publication.
+            const page_error = if (failure) |err| err == error.PageTooLarge else false;
+            if (page_error or lite.backend.native_docstore.?.file.page_payload_overflow.load(.acquire)) {
+                page_size = antfly.lite.native.nextPageSize(page_size) orelse return failure orelse error.PageTooLarge;
+                try checkRestoreSourceUnchanged(io, source_file, source_stat);
+                continue;
+            }
+            if (failure) |err| return err;
+        }
+
+        try checkRestoreSourceUnchanged(io, source_file, source_stat);
+        try renameFilePath(io, staged.path, out_path);
+        try confirmRestorePublicationDurability(io, out_path);
+        writeJsonLine(io, json);
+        return;
     }
+}
 
-    try renameFilePath(io, staged.path, out_path);
-    try confirmRestorePublicationDurability(io, out_path);
-
-    writeJsonLine(io, json);
+fn checkRestoreSourceUnchanged(io: std.Io, file: std.Io.File, original: std.Io.File.Stat) !void {
+    const current = try file.stat(io);
+    if (current.size != original.size or
+        !std.meta.eql(current.mtime, original.mtime) or
+        !std.meta.eql(current.ctime, original.ctime))
+        return error.SourceFileChanged;
 }
 
 fn confirmRestorePublicationDurability(io: std.Io, path: []const u8) !void {
