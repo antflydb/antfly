@@ -76434,7 +76434,14 @@ fn finishDerivedCatchUpSessionAsync(
             ctx.index_manager.abortDenseStreamingReplaySessionByName(index_ref.name);
         }
         catch_up_tracked = false;
-        const lifecycle_completed = try finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name);
+        const lifecycle_completed = finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name) catch |err| {
+            if (!@import("derived/catch_up_policy.zig").isRecoverableCoverageReadError(err)) return err;
+            // The failed replay session has already been rolled back. A
+            // transient read in projection finalization cannot make that
+            // cleanup fail or stop the next replay attempt.
+            scheduleNativeProjectionMaintenance(ctx);
+            return .{};
+        };
         if (lifecycle_completed) DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
         return .{};
     }
@@ -137559,6 +137566,49 @@ test "db empty inline dense generation finalizes without scanning primary docume
     try std.testing.expectEqual(@as(u64, 4), checkpoint.generation);
 }
 
+test "db pending producer replay releases the dense session after a transient abort finalization read failure" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const config: types.IndexConfig = .{
+        .name = "dense_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3}",
+    };
+    try db.addIndex(config);
+    try db.core.saveProjectionCheckpoint(config.name, .{
+        .applied_sequence = 0,
+        .status = .rebuilding,
+        .generation = 7,
+        .config_hash = types.indexConfigHash(config),
+    });
+
+    const Fault = struct {
+        fn fail(_: *AsyncContext) !void {
+            test_dense_target_after_coverage_capture = null;
+            return error.InputOutput;
+        }
+    };
+    const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = config.name, .kind = .dense_vector };
+    const token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    test_dense_target_after_coverage_capture = Fault.fail;
+    defer test_dense_target_after_coverage_capture = null;
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, token, 0, false);
+    try std.testing.expect(test_dense_target_after_coverage_capture == null);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+
+    const next_token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    try std.testing.expect(next_token.value > token.value);
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, next_token, 0, false);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+}
+
 test "db dense target coverage reads one immutable primary commit epoch" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -161823,6 +161873,9 @@ test "source vector migration converts legacy ANN generations in both modes" {
                     defer result.deinit();
                     try std.testing.expectEqualStrings("a", result.hits[0].id);
                     if (state.value.phase == .complete) break;
+                    // Reclamation runs primary GC, which backs off in real
+                    // time after a deferred attempt; let that pacing elapse.
+                    if (state.value.phase == .reclaiming) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
                     if (state.value.phase == .ready) try source.publishVectorMigration(request.job_id) else try source.advanceVectorMigration(request.job_id);
                 } else return error.VectorMigrationDidNotFinish;
             }
@@ -178765,7 +178818,10 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
     const packet = try scratch.alloc(u8, try decoder.calcSizeForSlice(encoded));
     try decoder.decode(packet, encoded);
     const recovered = try Source.decode(scratch, packet);
-    try std.testing.expectEqualDeep(source, recovered);
+    // Unbound changes carry no field-effect mode; the packet round-trips exactly.
+    try std.testing.expectEqualDeep(source.changes, recovered.changes);
+    try std.testing.expectEqual(source.digest, recovered.digest);
+    try std.testing.expectEqualSlices(u8, packet, try recovered.encode(scratch));
     const source_vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, 1, source_id, producer_versions, replacements);
     try std.testing.expectError(error.InvalidBatchRequest, db.resolveExternalTransaction(.{
         .txn_id = source_id,

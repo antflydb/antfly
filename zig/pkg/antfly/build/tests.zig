@@ -9982,6 +9982,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // it does not raise Antfly's runtime memory budget.
         .max_rss = 12 * 1024 * 1024 * 1024,
     });
+    // Debug keeps a separate stack slot for every inline field branch, so
+    // std.json over the batch replication payload needs more than the default
+    // 8 MiB main thread. Match the 32 MiB Debug stack of the antfly binary.
+    if (optimize == .debug) unit_storage_db_core_tests.stack_size = 32 * 1024 * 1024;
     unit_storage_db_core_tests.step.dependOn(&unit_storage_shard_audit.step);
     @import("../../../build_support/antfly/test_support.zig").addOwnerTestRuns(b, db_test_step, &.{
         .{ .artifact = unit_storage_support_tests, .filters = &.{"storage.db."} },
