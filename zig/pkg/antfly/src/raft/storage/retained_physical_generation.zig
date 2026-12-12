@@ -24,6 +24,7 @@ const record = local.common_secret_record;
 const directory_key = local.common_directory_key;
 const lsm_wal = local.storage_lsm_backend_wal;
 const manifest_set = local.storage_lsm_backend_manifest_set;
+const run_cipher = local.storage_lsm_backend_run_cipher;
 const A = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -80,6 +81,7 @@ pub const OrdinaryInput = struct {
     max_bytes: u64,
     audit_wal_ciphers: bool = false,
     audit_manifest_ciphers: bool = false,
+    audit_run_ciphers: bool = false,
 };
 
 pub const Input = struct {
@@ -91,6 +93,7 @@ pub const Input = struct {
     max_bytes: u64,
     audit_wal_ciphers: bool = false,
     audit_manifest_ciphers: bool = false,
+    audit_run_ciphers: bool = false,
 };
 
 pub const PrimaryInput = struct {
@@ -155,6 +158,11 @@ const WalCipherEvidence = struct {
     segments: usize = 0,
     aes256_gcm_records: u64 = 0,
     xchacha20_poly1305_records: u64 = 0,
+};
+
+const RunCipherEvidence = struct {
+    aes256_gcm_files: usize = 0,
+    chacha20_poly1305_files: usize = 0,
 };
 
 const ManifestCipherEvidence = struct {
@@ -229,6 +237,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
         .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
+        .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
     try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
@@ -261,6 +270,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .files = scan.members.items.len,
         .wal_ciphers = scan.wal_ciphers,
         .manifest_ciphers = scan.manifest_ciphers,
+        .run_ciphers = scan.run_ciphers,
     }, .{});
 }
 
@@ -299,9 +309,10 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
         .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
+        .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
-    const inspect_members = input.audit_wal_ciphers or input.audit_manifest_ciphers;
+    const inspect_members = input.audit_wal_ciphers or input.audit_manifest_ciphers or input.audit_run_ciphers;
     if (inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     // Walk these paths relative to the retained node directory. Anything
     // under the scoped trees that lacks a known format fails the scan.
@@ -320,6 +331,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .files = scan.members.items.len,
         .wal_ciphers = scan.wal_ciphers,
         .manifest_ciphers = scan.manifest_ciphers,
+        .run_ciphers = scan.run_ciphers,
     }, .{});
 }
 
@@ -360,10 +372,13 @@ const Scan = struct {
     visited: usize = 0,
     wal_ciphers: ?WalCipherEvidence = null,
     manifest_ciphers: ?ManifestCipherEvidence = null,
+    run_ciphers: ?RunCipherEvidence = null,
+    run_buffer: ?[]u8 = null,
     owner_keys: [3]?lsm_wal.Protection = @splat(null),
     manifest_owners: [3]ManifestOwner = @splat(.{}),
 
     fn deinit(self: *Scan) void {
+        if (self.run_buffer) |buffer| self.scratch.free(buffer);
         for (&self.owner_keys) |*owner| if (owner.*) |*key| {
             key.deinit();
         };
@@ -437,7 +452,8 @@ const Scan = struct {
         var material = try directory_key.open(self.a, managed, encoded);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
-        if (self.wal_ciphers != null or self.manifest_ciphers != null) owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
+        if (self.wal_ciphers != null or self.manifest_ciphers != null or self.run_ciphers != null)
+            owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
         try self.wrappers.append(self.a, .{ .role = role, .wrapping_key_id = (try record.decode(encoded)).key_id, .path = member });
     }
 
@@ -509,6 +525,7 @@ const Scan = struct {
         const cut = self.expected_snapshots.fetchRemove(path);
         var wal_member: ?WalMember = null;
         var manifest_member: ?ManifestMember = null;
+        var run_member: ?RunMember = null;
         if (cut == null and !std.mem.eql(u8, path, Paths.primary)) {
             for (self.paths.owners(), 0..) |base, owner| {
                 if (childOf(path, base)) |child| {
@@ -518,6 +535,7 @@ const Scan = struct {
                     if (self.manifest_ciphers != null and std.mem.eql(u8, child, "manifest.bin")) return;
                     wal_member = try WalMember.parse(child, owner);
                     manifest_member = ManifestMember.parse(child, owner);
+                    if (self.run_ciphers != null) run_member = try RunMember.parse(child, owner);
                     if (wal_member != null or manifest_member != null or knownLsmFile(child)) break;
                     return error.UnsupportedSnapshotFormat;
                 }
@@ -533,10 +551,27 @@ const Scan = struct {
             try self.auditWal(file, stat.size, wal_member.?)
         else if (manifest_member != null and self.manifest_ciphers != null)
             try self.auditLsmManifest(file, stat.size, manifest_member.?)
+        else if (run_member) |run|
+            try self.auditRun(file, stat.size, run)
         else
             try hashFile(self.io, file, stat.size);
         if (!sameVersion(stat, try file.stat(self.io))) return error.SourceFileChanged;
         try self.members.append(self.a, .{ .path = path, .stat = stat, .sha256 = sha });
+    }
+
+    fn auditRun(self: *Scan, file: std.Io.File, size: u64, member: RunMember) ![32]u8 {
+        const owner = if (self.owner_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
+        const protection = if (owner.runs) |*key| key else return error.InvalidManagedApplyIdentity;
+        var input = file.reader(self.io, &.{});
+        const source = local.segment_source.Source.borrowedFileReader(&input, size);
+        if (self.run_buffer == null) self.run_buffer = try self.scratch.alloc(u8, run_cipher.batch_bytes);
+        const evidence = try run_cipher.Reader.verifyCiphertext(source, protection, member.id, self.run_buffer.?);
+        const counts = &self.run_ciphers.?;
+        switch (evidence.suite) {
+            .aes_256_gcm => counts.aes256_gcm_files += 1,
+            .chacha20_poly1305 => counts.chacha20_poly1305_files += 1,
+        }
+        return evidence.sha256;
     }
 
     fn auditWal(self: *Scan, file: std.Io.File, size: u64, member: WalMember) ![32]u8 {
@@ -704,6 +739,19 @@ const WalMember = struct {
     }
 };
 
+const RunMember = struct {
+    owner: usize,
+    id: u64,
+
+    fn parse(path: []const u8, owner: usize) !?RunMember {
+        const name = childOf(path, "runs") orelse return null;
+        if (!numbered(name, ".tbl")) return null;
+        const id = std.fmt.parseInt(u64, name[0 .. name.len - ".tbl".len], 10) catch return error.UnsupportedSnapshotFormat;
+        if (id == 0) return error.UnsupportedSnapshotFormat;
+        return .{ .owner = owner, .id = id };
+    }
+};
+
 fn validateSnapshotPath(a: A, path: []const u8, cut: CutIdentity) !void {
     if (std.mem.startsWith(u8, path, snap_prefix ++ "retained/")) {
         const name = path[(snap_prefix ++ "retained/").len..];
@@ -847,6 +895,61 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
     replay_wire[replay_wire.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
+
+    const run_dir = "node-4/raft-log/state-wal/runs";
+    try tmp.dir.createDirPath(io, run_dir);
+    var run_key = wal_key.runs.?;
+    defer run_key.deinit();
+    for ([_]run_cipher.Suite{ .aes_256_gcm, .chacha20_poly1305 }, 1..) |suite, id| {
+        run_key.write_suite = suite;
+        const name = try std.fmt.allocPrint(a, "{d}.tbl", .{id});
+        defer a.free(name);
+        const staged = try std.fs.path.join(a, &.{ memory_root, name });
+        defer a.free(staged);
+        var output = try storage.beginAtomicWrite(a, staged);
+        {
+            errdefer output.abort();
+            var writer: run_cipher.Writer = undefined;
+            try writer.init(&output, &run_key, id);
+            defer writer.deinit();
+            var sink = writer.sink();
+            const content: [8192]u8 = @splat(0xa5);
+            try sink.appendSlice(&content);
+            try writer.finish();
+        }
+        try output.finish();
+        const wire = try storage.readFileAlloc(a, staged, 16 * 1024);
+        defer a.free(wire);
+        const path = try std.fs.path.join(a, &.{ run_dir, name });
+        defer a.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = wire });
+    }
+    const RunReport = struct { sha256: []const u8, run_ciphers: ?RunCipherEvidence };
+    const pinned_runs = try verifyOrdinary(a, io, input);
+    defer a.free(pinned_runs);
+    const parsed_pinned_runs = try std.json.parseFromSlice(RunReport, a, pinned_runs, .{ .ignore_unknown_fields = true });
+    defer parsed_pinned_runs.deinit();
+    audit_input.audit_run_ciphers = true;
+    const run_report = try verifyOrdinary(a, io, audit_input);
+    defer a.free(run_report);
+    const parsed_runs = try std.json.parseFromSlice(RunReport, a, run_report, .{ .ignore_unknown_fields = true });
+    defer parsed_runs.deinit();
+    try std.testing.expectEqualStrings(parsed_pinned_runs.value.sha256, parsed_runs.value.sha256);
+    try std.testing.expect(parsed_pinned_runs.value.run_ciphers == null);
+    try std.testing.expectEqual(RunCipherEvidence{
+        .aes256_gcm_files = 1,
+        .chacha20_poly1305_files = 1,
+    }, parsed_runs.value.run_ciphers.?);
+    const run_wire = try storage.readFileAlloc(a, memory_root ++ "/1.tbl", 16 * 1024);
+    defer a.free(run_wire);
+    run_wire[0] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = run_dir ++ "/1.tbl", .data = run_wire });
+    try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
+    run_wire[0] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = run_dir ++ "/1.tbl", .data = run_wire });
+    try tmp.dir.writeFile(io, .{ .sub_path = run_dir ++ "/3.tbl", .data = run_wire });
+    try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
+    try tmp.dir.deleteFile(io, run_dir ++ "/3.tbl");
 
     const manifest = local.storage_lsm_manifest;
     const checkpoint_bytes = try manifest.encodeJournalFrameAlloc(a, 5, true, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });

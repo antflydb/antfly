@@ -3968,6 +3968,12 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
             path.suffix == ".checkpoint" for path in manifests
         )
 
+    def assert_retained_runs(audited, runs):
+        ciphers = audited["run_ciphers"]
+        assert ciphers["aes256_gcm_files"] + ciphers["chacha20_poly1305_files"] == len(
+            runs
+        )
+
     selected = verify(
         "verify-raft-cohort-selection",
         selection,
@@ -4060,10 +4066,27 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         *command,
         "--audit-wal-ciphers",
         "--audit-manifest-ciphers",
+        "--audit-run-ciphers",
         descriptor=descriptor,
     )
     assert_retained_wal(physical_audit, physical, generation.rglob("*.log"))
     assert_retained_manifests(physical_audit, physical, generation.rglob("manifest-*"))
+    physical_runs = list(generation.rglob("runs/*.tbl"))
+    assert physical_runs, "the installed checkpoint must retain a sorted run"
+    assert_retained_runs(physical_audit, physical_runs)
+    retained_run = physical_runs[0]
+    with retained_run.open("r+b") as stream:
+        first_byte = stream.read(1)
+        stream.seek(0)
+        stream.write(bytes([first_byte[0] ^ 1]))
+    try:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            verify(*command, "--audit-run-ciphers", descriptor=descriptor)
+        assert b"AuthenticationFailed" in failure.value.stderr
+    finally:
+        with retained_run.open("r+b") as stream:
+            stream.write(first_byte)
+
     manifest_path = next(
         generation.rglob("manifest-*.journal"),
         generation / "raft-log/state-wal/manifest.bin",
@@ -4139,6 +4162,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         *ordinary_command,
         "--audit-wal-ciphers",
         "--audit-manifest-ciphers",
+        "--audit-run-ciphers",
         descriptor=ordinary_descriptor,
     )
     assert_retained_wal(
@@ -4159,6 +4183,12 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
             for manifest in (replica / tree).rglob("manifest-*")
         ),
     )
+    ordinary_runs = [
+        run
+        for tree in ("raft-log", "managed-apply")
+        for run in (replica / tree).rglob("runs/*.tbl")
+    ]
+    assert_retained_runs(ordinary_audit, ordinary_runs)
 
     inventory = cluster.root / "rotation-key-audit.json"
     inventory.write_text(

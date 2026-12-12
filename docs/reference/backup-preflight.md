@@ -486,6 +486,13 @@ digest and counted under `unverified_checkpoints`. To authenticate that
 checkpoint separately, use `verify-directory-manifest` with its trusted
 sequence from the retention inventory.
 
+Pass `--audit-run-ciphers` to authenticate the footer and every protected
+page of each retained sorted run in the three owners' `runs/` directories.
+The verifier binds each immutable file to its owning directory key and
+the run ID in its filename. The `run_ciphers` report counts files by their
+authenticated AES-256-GCM or ChaCha20-Poly1305 cipher. The generation
+digest and wrapping-key list are the same with or without this option.
+
 For an ordinary managed replica, account for both locations beneath the
 store's replica root. Consensus, apply data and local snapshots are under
 `group-GROUP/node-NODE/`. The original protected primary is under

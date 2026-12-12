@@ -3744,6 +3744,15 @@ sequence remain pinned by the generation digest and appear in the
 `unverified_checkpoints` count.
 [Retained generation verification](../docs/reference/backup-preflight.md)
 
+The stripped macOS arm64 CLI `027c7abfd818` passed the six-process
+rotation drill in 48.05 seconds with the sorted-run cipher audit
+enabled alongside the WAL and manifest audits. The stopped replica
+and installed generation matched their independently pinned digests
+and run inventories. Changing a ciphertext byte in an installed run
+failed authentication. The stripped native test also authenticated
+both AES-256-GCM and ChaCha20-Poly1305 runs and rejected a valid
+ciphertext file moved to a different run ID.
+
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation

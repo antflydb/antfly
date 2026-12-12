@@ -744,6 +744,7 @@ pub const storage_lsm_backend_obsolete_ledger = @import("storage/lsm_backend/obs
 pub const storage_lsm_backend_output_cleanup = @import("storage/lsm_backend/output_cleanup.zig");
 pub const storage_lsm_backend_physical_usage_test = @import("storage/lsm_backend/physical_usage_test.zig");
 pub const storage_lsm_backend_repository = @import("storage/lsm_backend/repository.zig");
+pub const storage_lsm_backend_run_cipher = @import("storage/lsm_backend/run_cipher.zig");
 pub const storage_lsm_backend_run_directory = @import("storage/lsm_backend/run_directory.zig");
 pub const storage_lsm_backend_run_store = @import("storage/lsm_backend/run_store.zig");
 pub const storage_lsm_backend_runtime = @import("storage/lsm_backend/runtime.zig");
