@@ -102,6 +102,11 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 - A page under a table reads the table from its address with `useTablePage`, and an
   `index` in its address is its own. There is no "selected table" kept outside the
   address.
+- What belongs to one person and is kept in the browser (a draft, an eval set, the
+  record of a graph write) is read and written through `draftStore()` in
+  `src/lib/drafts.ts`, under `draftKey` or `keptKey`, never through `localStorage`
+  directly. It is the browser's storage only when Antfarm knows who is signed in, and
+  this page's memory otherwise.
 - Eval sets are kept in this browser's storage, behind query hooks, and are the noun to
   copy from for state that belongs to the browser and for a workbench whose rows arrive
   one request at a time: `src/lib/eval-sets.ts`, `src/hooks/use-eval-sets.ts`,

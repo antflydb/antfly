@@ -713,8 +713,9 @@ them.
 
 ### Eval sets (`T/evals`, List)
 
-Eval sets are kept in this browser and belong to no table, so the same sets are listed
-under every table. The page says so in its description. An evaluation runs against the
+Eval sets are kept in this browser for the person using it, and belong to no table, so
+the same sets are listed under every table. The page says so in its description. When
+Antfarm does not know who is signed in, the sets last as long as the page (section 7). An evaluation runs against the
 table the page is under.
 
 - **Columns:** Name, Items, Created. All three sort.
@@ -1277,6 +1278,16 @@ All of it is kept in this browser. It is reached from the account menu.
   same query hooks. Graph query keeps the record of its last write there. Preferences are
   kept by the providers that apply them: the theme, the density, the default generator and
   the API addresses.
+- **What belongs to one person.** The drafts of the workbenches, the eval sets and the
+  record of a graph write are kept for one server and one person (`src/lib/drafts.ts`).
+  They are kept in `localStorage` only when Antfarm knows who that is: a person signed in
+  through Antfarm, or the one person of a server that asks nobody to sign in. With
+  `authMode: "external"`, which does not say who is signed in, they last as long as the
+  page and are neither read from nor written to `localStorage`, and what earlier versions
+  kept there for every account is removed when the console starts. A person's drafts are
+  removed when they sign out or another account signs in; their eval sets stay. The
+  runtime profile and the preferences describe the server and the browser, not a person,
+  and are kept for everyone who uses the browser.
 - **Sign-in.** Where Antfarm handles sign-in, a request made with `apiRequest` carries the
   signed-in person's `Authorization` header and none of the browser's own credentials. A
   server with sign-in on answers a refusal with a Basic challenge, and without this the
