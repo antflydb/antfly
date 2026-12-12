@@ -52227,17 +52227,21 @@ pub const DB = struct {
         defer scratch.deinit();
         var bytes: usize = 0;
         while (try reader.next()) |raw| {
-            var entry = raw;
-            if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
-                // Embedded namespace IDs carry constraint ownership, but
-                // the archive has no server metadata admission proof.
-                if (try context_dependency_store.unbindRestoredServerAudienceKeyAlloc(scratch.allocator(), entry.key, entry.value)) |rebound|
-                    entry.key = rebound;
+            // Older archives included build progress without the corresponding
+            // index records. Rebuild from the restored primary rows.
+            if (!std.mem.startsWith(u8, raw.key, relational_index_jobs.progress_prefix)) {
+                var entry = raw;
+                if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
+                    // Embedded namespace IDs carry constraint ownership, but
+                    // the archive has no server metadata admission proof.
+                    if (try context_dependency_store.unbindRestoredServerAudienceKeyAlloc(scratch.allocator(), entry.key, entry.value)) |rebound|
+                        entry.key = rebound;
+                }
+                try entries.append(alloc, entry);
             }
-            try entries.append(alloc, entry);
-            bytes += entry.key.len + entry.value.len;
+            bytes += raw.key.len + raw.value.len;
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
-                try stageEmbeddedImageBatch(store, reader, entries.items);
+                if (entries.items.len != 0) try stageEmbeddedImageBatch(store, reader, entries.items);
                 entries.clearRetainingCapacity();
                 _ = scratch.reset(.retain_capacity);
                 if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();

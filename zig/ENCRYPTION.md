@@ -4809,6 +4809,17 @@ and handle the old volumes, snapshots and backups under their retention policy.
 Continue to encrypt the volumes containing index types, history, generated
 artifacts and scratch outside the paths described above.
 
+Embedded plaintext-to-encrypted migration has been tested with relational
+equality and full-text lookup, unique constraint enforcement, sparse ranking,
+and exact/HBC vector search after cold reopen. The tests inspect the new
+directory for source row markers and use separate archive and destination
+keys. A logical restore rebuilds relational secondary indexes before
+publishing the destination. It discards relational index progress from
+older archive writers because that progress describes entries in the source
+store. AFB and AFE archives from the previous writer were cold-restored
+into both protected directory and encrypted Lite destinations and retained
+equality lookup and uniqueness enforcement.
+
 The physical backup qualification compared the installed full-text segment
 with the captured ciphertext before opening the restored database. After the
 source was deleted, the recovery owner served the original term using the

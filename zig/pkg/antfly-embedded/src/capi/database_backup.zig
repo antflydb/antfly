@@ -27,6 +27,7 @@ const magic = "ANTFLYDBAFB\x00\x01";
 const managed_magic = "ANTFLYDBAFB\x00\x02";
 const catalog_mod = @import("../storage/lite/embedded_catalog.zig");
 const protected = @import("protected_tables.zig");
+const relational_index_jobs = @import("../storage/db/relational/indexes/jobs.zig");
 const max_tables = 4096;
 const max_policy_bytes = 512 * 1024;
 const max_policies_bytes = 16 * 1024 * 1024;
@@ -36,10 +37,11 @@ fn imageKey(key: []const u8) bool {
     // Keep the engine's portable primary boundary. Source index checkpoints,
     // inventory certificates, producer leases, and applied watermarks describe
     // the old backend and must be rebuilt against the destination's replay cut.
+    // Accept legacy relational progress entries so older archives still parse.
     return portable.isPortableStoreKey(key) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:relational_integrity") or
         std.mem.eql(u8, key, "\x00\x00__metadata__:relational_check_progress") or
-        std.mem.startsWith(u8, key, "\x00\x00__metadata__:relational_index_progress:") or
+        std.mem.startsWith(u8, key, relational_index_jobs.progress_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:document_revision_v2:") or
         std.mem.startsWith(u8, key, "\x00\x00__columnar__:");
 }
@@ -146,7 +148,7 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
         defer cursor.close();
         var entry = try cursor.seekAtOrAfter("");
         while (entry) |kv| : (entry = try cursor.next()) {
-            if (!imageKey(kv.key)) continue;
+            if (!imageKey(kv.key) or std.mem.startsWith(u8, kv.key, relational_index_jobs.progress_prefix)) continue;
             const keys = @import("../storage/internal_keys.zig");
             const unpublished = for (jobs.value) |job| {
                 if (keys.matchesGraphEdgeIndexName(kv.key, job.name) or
@@ -519,6 +521,17 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
         .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
     }
     try lite_restore.finalizeRestoredLiteDb(alloc, db);
+    if (db.core.relational_indexes.acquire()) |snapshot| {
+        var pinned = snapshot;
+        defer pinned.deinit();
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const owner = try relational_index_jobs.ownership(&read);
+        for (pinned.plan.boundIndexes()) |index| {
+            if ((try relational_index_jobs.statusWithOwnership(&read, index, owner)).state != .ready)
+                return error.RelationalIndexNotReady;
+        }
+    }
 }
 
 fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys) !void {

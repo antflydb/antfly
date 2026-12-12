@@ -363,11 +363,11 @@ def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_pat
         assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]
 
 
-@pytest.mark.parametrize("protected", [False, True], ids=["unprotected-control", "directory-keyring"])
-def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp_path, protected):
+@pytest.mark.parametrize("mode", ["unprotected-control", "directory-keyring", "plaintext-migration"])
+def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp_path, mode):
     root = tmp_path / "db"
     options = {"storage": af.Storage.DIRECTORY}
-    if protected:
+    if mode == "directory-keyring":
         options.update(directory_owner="directory-index-test", directory_keyring=write_ring(tmp_path / "keyring"))
     code = "code" + secrets.token_hex(25)
     summary = "summary" + secrets.token_hex(25)
@@ -377,11 +377,24 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
         db.sql("CREATE INDEX by_code ON entries(code) INCLUDE (summary)")
         db.sql("CREATE UNIQUE INDEX unique_code ON entries(code)")
         assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
-    with af.open(root, **options) as db:
+        if mode == "plaintext-migration":
+            archive = tmp_path / "backup.afe"
+            archive_key = write_ring(tmp_path / "archive.json")
+            db.backup_to_file(archive, keyring=archive_key)
+    if mode == "plaintext-migration":
+        assert any(summary.encode() in path.read_bytes() for path in root.rglob("*.seg"))
+        root = tmp_path / "encrypted"
+        options.update(directory_owner="recovery", directory_keyring=write_ring(tmp_path / "recovery.json"))
+        with af.open(root, **options) as db:
+            db.import_encrypted_file(archive, keyring=archive_key)
+        with pytest.raises(af.errors.AntflyError):
+            af.open(root, storage=af.Storage.DIRECTORY, directory_owner="recovery", directory_keyring=archive_key)
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
         with db.open_table("entries") as table:
             result = table.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
             assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
         assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+    with af.open(root, **options) as db:
         with pytest.raises(SQLStateError) as duplicate:
             db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'{code}','other')")
         assert duplicate.value.sqlstate == "23505"
@@ -394,10 +407,10 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
             data = path.read_bytes()
             if any(marker in data for marker in markers):
                 exposed[path.relative_to(root)] = [marker in data for marker in markers]
-    if protected:
-        assert not exposed, exposed
-    else:
+    if mode == "unprotected-control":
         assert any(exposed.get(path.relative_to(root)) == [True, True] for path in segments)
+    else:
+        assert not exposed, exposed
 
 
 def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):

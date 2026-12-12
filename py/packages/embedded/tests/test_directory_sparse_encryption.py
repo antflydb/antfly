@@ -22,14 +22,21 @@ from test_file_encryption import write_ring
 import antfly_embedded as af
 
 
-@pytest.mark.parametrize("protected", [False, True], ids=["ordinary-control", "enrolled-directory"])
-def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path, protected):
+@pytest.mark.parametrize(
+    ("source_protected", "target_protected"),
+    [
+        pytest.param(False, False, id="ordinary-control"),
+        pytest.param(True, True, id="enrolled-directory"),
+        pytest.param(False, True, id="plaintext-migration"),
+    ],
+)
+def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path, source_protected, target_protected):
     marker = "record-" + secrets.token_hex(24)
     source, target = tmp_path / "src", tmp_path / "dst"
     archive = tmp_path / "backup.afe"
     archive_ring = write_ring(tmp_path / "archive.json")
 
-    def options(name):
+    def options(name, protected):
         opts = {"storage": af.Storage.DIRECTORY}
         if protected:
             ring = tmp_path / f"{name}.json"
@@ -44,7 +51,7 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
         )
         return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
 
-    def check(directory):
+    def check(directory, protected):
         # Include journal and manifest sidecars as well as sealed sorted runs.
         files = [p for p in directory.rglob("*") if p.is_file()]
         exposed = [str(p.relative_to(directory)) for p in files if marker.encode() in p.read_bytes()]
@@ -53,8 +60,8 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
         else:
             assert any("terms" in path for path in exposed), exposed
 
-    src = options("source")
-    dst = options("target")
+    src = options("source", source_protected)
+    dst = options("target", target_protected)
     with af.open(source, **src) as root:
         root.create_table("reports", {})
         with root.open_table("reports") as table:
@@ -80,16 +87,17 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
             table.run_until_idle()
             assert search(table) == [marker, "runner-up"]
         root.backup_to_file(archive, keyring=archive_ring)
-    check(source)
+    check(source, source_protected)
     assert marker.encode() not in archive.read_bytes()
     with af.open(source, **src) as root, root.open_table("reports") as table:
         assert search(table) == [marker, "runner-up"]
     with af.open(target, **dst) as root:
         root.import_encrypted_file(archive, keyring=archive_ring)
-    if protected:
+    if source_protected:
         (tmp_path / "source.json").unlink()
+    if target_protected:
         with pytest.raises(af.errors.AntflyError):
             af.open(target, storage=af.Storage.DIRECTORY, directory_keyring=archive_ring, directory_owner="target")
     with af.open(target, **dst) as root, root.open_table("reports") as table:
         assert search(table) == [marker, "runner-up"]
-    check(target)
+    check(target, target_protected)

@@ -29,15 +29,24 @@ from test_file_encryption import write_ring
 import antfly_embedded as af
 
 
-@pytest.mark.parametrize("protected", [False, True], ids=["ordinary-control", "enrolled-directory"])
-def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_native, tmp_path, protected):
+@pytest.mark.parametrize(
+    ("source_protected", "target_protected"),
+    [
+        pytest.param(False, False, id="ordinary-control"),
+        pytest.param(True, True, id="enrolled-directory"),
+        pytest.param(False, True, id="plaintext-migration"),
+    ],
+)
+def test_exact_vector_wal_and_manifest_recover_across_directory_owners(
+    require_native, tmp_path, source_protected, target_protected
+):
     marker = "vector-patient-" + secrets.token_hex(24)
     base_marker = "immutable-base-" + secrets.token_hex(24)
     recovery_marker = "recovery-" + secrets.token_hex(24)
     archive = tmp_path / "snapshot.afe"
     archive_key = write_ring(tmp_path / "archive.json")
 
-    def mount(name):
+    def mount(name, protected):
         opts = {"storage": af.Storage.DIRECTORY}
         if protected:
             opts.update(directory_owner=name, directory_keyring=write_ring(tmp_path / f"{name}.json"))
@@ -55,7 +64,7 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         result = table.search({"embeddings": {"profiles": vector(i)}, "indexes": ["profiles"], "limit": 1})
         assert result["responses"][0]["hits"]["hits"][0]["_id"] == key
 
-    def inspect(directory, key, i):
+    def inspect(directory, key, i, protected):
         roots = [p for p in directory.rglob("vector-blocks") if (p / "CURRENT").is_file()]
         assert len(roots) == 1
         root = roots[0]
@@ -94,7 +103,7 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
                 )
 
     source, target = tmp_path / "src", tmp_path / "dst"
-    src, dst = mount("source"), mount("recovery")
+    src, dst = mount("source", source_protected), mount("recovery", target_protected)
     with af.open(source, **src) as db:
         db.create_table("reports", {})
         with db.open_table("reports") as table:
@@ -110,19 +119,19 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
             add(table, base_marker, 1)
             add(table, marker, 2)
             search(table, marker, 2)
-            inspect(source, marker, 2)
+            inspect(source, marker, 2, source_protected)
         db.backup_to_file(archive, keyring=archive_key)
     with af.open(source, **src) as db, db.open_table("reports") as table:
         search(table, marker, 2)
     with af.open(target, **dst) as db:
         db.import_encrypted_file(archive, keyring=archive_key)
-    if protected:
+    if source_protected:
         (tmp_path / "source.json").unlink()
     with af.open(target, **dst) as db, db.open_table("reports") as table:
         search(table, marker, 2)
         add(table, recovery_marker, 3)
         search(table, recovery_marker, 3)
-        inspect(target, recovery_marker, 3)
+        inspect(target, recovery_marker, 3, target_protected)
 
 
 def test_large_encrypted_vector_blocks_cold_search_and_restore(require_native, tmp_path):
