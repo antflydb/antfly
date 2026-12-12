@@ -883,3 +883,197 @@ class AwsEncryptionTest(unittest.TestCase):
                     status, message = run(invalid, **options)
                     self.assertEqual(status, 1, message)
                     self.assertIn(error, message)
+
+            object_key = "vault/café%25.afe"
+            current_key = "arn:aws:kms:us-west-2:123456789012:key/current"
+            historical_key = "arn:aws:kms:us-west-2:123456789012:key/historical"
+            entries = {
+                version: {
+                    "object_key": object_key,
+                    "version_id": version,
+                    "size_bytes": len(retained),
+                    "sha256": digest,
+                    "kms_key_arn": key,
+                }
+                for version, key in (("v/1+", historical_key), ("v2", current_key))
+            }
+            listing = {
+                "Versions": [
+                    {
+                        "Key": object_key,
+                        "VersionId": version,
+                        "IsLatest": False,
+                        "Size": len(retained),
+                        "ETag": f'"etag-{version}"',
+                    }
+                    for version in entries
+                ],
+                "DeleteMarkers": [
+                    {"Key": object_key, "VersionId": "delete-3", "IsLatest": True}
+                ],
+            }
+            inventory = root / "inventory.json"
+            argv = [
+                "--region",
+                "us-west-2",
+                "--profile",
+                "audit",
+                "s3-retirement",
+                "--bucket",
+                "backups",
+                "--bucket-owner",
+                "123456789012",
+                "--prefix",
+                "vault/",
+                "--bucket-key-arn",
+                current_key,
+                "--inventory",
+                str(inventory),
+                "--recovery-role-id",
+                role_id,
+                "--antfly",
+                str(cli),
+                "--archive-keyring",
+                str(archive_keyring),
+                "--scratch-dir",
+                str(scratch),
+            ]
+
+            def retire(
+                *options,
+                copies=tuple(entries.values()),
+                initial=listing,
+                final=listing,
+                old_bytes=retained,
+                final_identity=identity,
+            ):
+                inventory.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "bucket": "backups",
+                            "bucket_owner": "123456789012",
+                            "prefix": "vault/",
+                            "copies": copies,
+                        }
+                    )
+                )
+                lists = iter((initial, final))
+                identities = iter((identity, final_identity))
+                downloads = []
+
+                def fake_aws(
+                    region, profile, service, operation, *arguments, timeout=90
+                ):
+                    self.assertEqual(region, "us-west-2")
+                    if operation == "get-caller-identity":
+                        self.assertIsNone(profile)
+                        return next(identities)
+                    self.assertEqual(service, "s3api")
+                    self.assertIn("123456789012", arguments)
+                    if operation == "get-bucket-encryption":
+                        self.assertEqual(profile, "audit")
+                        return {
+                            "ServerSideEncryptionConfiguration": {
+                                "Rules": [
+                                    {
+                                        "ApplyServerSideEncryptionByDefault": {
+                                            "SSEAlgorithm": "aws:kms",
+                                            "KMSMasterKeyID": current_key,
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    if operation == "get-bucket-versioning":
+                        self.assertEqual(profile, "audit")
+                        return {"Status": "Enabled"}
+                    if operation == "list-object-versions":
+                        self.assertEqual(profile, "audit")
+                        self.assertEqual(arguments[-2:], ("--prefix", "vault/"))
+                        for flag in ("--no-paginate", "--delimiter", "--max-items"):
+                            self.assertNotIn(flag, arguments)
+                        return next(lists)
+
+                    self.assertIsNone(profile)
+                    self.assertEqual(
+                        arguments[arguments.index("--key") + 1], object_key
+                    )
+                    version = arguments[arguments.index("--version-id") + 1]
+                    etag = f'"etag-{version}"'
+                    transfer = {
+                        "ContentLength": len(retained),
+                        "VersionId": version,
+                        "ETag": etag,
+                        "ServerSideEncryption": "aws:kms",
+                        "SSEKMSKeyId": entries[version]["kms_key_arn"],
+                    }
+                    if operation == "get-object":
+                        self.assertEqual(
+                            arguments[arguments.index("--if-match") + 1], etag
+                        )
+                        self.assertNotIn("--range", arguments)
+                        target = Path(arguments[-1])
+                        self.assertFalse(target.exists())
+                        self.assertEqual(target.parent.parent, scratch.resolve())
+                        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+                        target.write_bytes(old_bytes if version == "v/1+" else retained)
+                        downloads.append(version)
+                    else:
+                        self.assertEqual(operation, "head-object")
+                    return transfer
+
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch("builtins.print") as output,
+                ):
+                    status = main([*argv, *options])
+                self.assertEqual(list(scratch.iterdir()), [])
+                message = output.call_args.args[0]
+                self.assertNotIn(marker, message)
+                return status, json.loads(message), downloads
+
+            status, report, downloads = retire("--retiring-key", historical_key)
+            self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
+            self.assertEqual(downloads, ["v/1+", "v2"])
+            self.assertEqual(report["delete_marker_count"], 1)
+            self.assertEqual(
+                report["copies"][0]["required_retiring_keys"], [historical_key]
+            )
+            self.assertEqual(report["copies"][1]["required_retiring_keys"], [])
+            status, report, _ = retire("--retiring-key", "archive")
+            self.assertEqual(status, 1)
+            self.assertTrue(
+                all(
+                    copy["required_retiring_keys"] == ["archive"]
+                    for copy in report["copies"]
+                )
+            )
+            status, report, _ = retire("--retiring-archive-cipher", "aes256-gcm")
+            self.assertEqual(status, 1)
+            self.assertTrue(
+                all(copy["uses_retiring_archive_cipher"] for copy in report["copies"])
+            )
+            status, report, _ = retire(
+                "--retiring-archive-cipher", "xchacha20-poly1305"
+            )
+            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+            empty = {"Versions": [], "DeleteMarkers": []}
+            status, report, _ = retire(
+                "--retiring-key", current_key, copies=(), initial=empty, final=empty
+            )
+            self.assertEqual(status, 1)
+            self.assertTrue(report["bucket_default_uses_retiring_key"])
+            self.assertEqual(report["copies"], [])
+
+            for options in (
+                {"copies": (entries["v2"],)},
+                {"final": {**listing, "DeleteMarkers": []}},
+                {"initial": {**listing, "NextToken": "truncated"}},
+                {"initial": {**listing, "Versions": listing["Versions"] * 2}},
+                {"old_bytes": damaged},
+                {"final_identity": {**identity, "UserId": f"{role_id}:other-session"}},
+            ):
+                with self.subTest(options=tuple(options)):
+                    status, report, _ = retire("--retiring-key", "unused", **options)
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))

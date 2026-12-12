@@ -333,6 +333,15 @@ smoke test also replaced a Lite database between operations on an open
 connection and verified that new writes survived a reopen.
 [Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py) · [Go C ABI smoke test](../go/pkg/embedded/lite_cgo_test.go)
 
+For dedicated AFE prefixes, the S3 retirement audit reconciles a trusted
+backup inventory against every data version, including versions behind
+delete markers. It reads each pinned archive under the recovery role
+and verifies the authenticated wrapping key and payload cipher. It also
+checks the provider's per-version SSE-KMS key and bucket default. Run it
+for each retained S3 replica and reconcile those results with the live
+store, EBS, and native repository inventories.
+[S3 retirement audit runbook](../docs/reference/s3-storage.md#auditing-portable-backup-versions-before-key-retirement)
+
 The stripped macOS arm64 CLI `7ab67bf089f5` passed both Lite cipher and
 restore cases after adopting the shared staging code. The same binary
 passed both scratchless standalone server recovery cases in 7.26 seconds

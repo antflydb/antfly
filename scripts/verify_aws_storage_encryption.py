@@ -27,6 +27,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from verify_retained_backup_keys import ARCHIVE_CIPHERS, unique_fields
+
 
 class VerificationError(Exception):
     pass
@@ -188,6 +190,23 @@ def verify_restored_volume(
     }
 
 
+S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
+KMS_KEY_ARN = re.compile(r"arn:[^:]+:kms:[^:]+:[0-9]{12}:key/[^/\s]+")
+
+
+def verify_bucket_key(audit, scope, bucket_key):
+    defaults = audit("s3api", "get-bucket-encryption", *scope)
+    rules = defaults["ServerSideEncryptionConfiguration"]["Rules"]
+    if len(rules) != 1:
+        raise VerificationError("expected one bucket encryption rule")
+    default = rules[0]["ApplyServerSideEncryptionByDefault"]
+    if (
+        default["SSEAlgorithm"] not in S3_KMS_ALGORITHMS
+        or default.get("KMSMasterKeyID") != bucket_key
+    ):
+        raise VerificationError("unexpected bucket default KMS key or algorithm")
+
+
 def verify_object(
     audit,
     recover,
@@ -201,25 +220,25 @@ def verify_object(
     download=None,
 ):
     scope = ["--bucket", bucket, "--expected-bucket-owner", owner]
-    defaults = audit("s3api", "get-bucket-encryption", *scope)
-    rules = defaults["ServerSideEncryptionConfiguration"]["Rules"]
-    algorithms = {"aws:kms", "aws:kms:dsse"}
-    if len(rules) != 1:
-        raise VerificationError("expected one bucket encryption rule")
-    default = rules[0]["ApplyServerSideEncryptionByDefault"]
-    if (
-        default["SSEAlgorithm"] not in algorithms
-        or default.get("KMSMasterKeyID") != bucket_key
-    ):
-        raise VerificationError("unexpected bucket default KMS key or algorithm")
+    verify_bucket_key(audit, scope, bucket_key)
+    return read_s3_version(
+        recover, scope, key, version, object_key, download=download
+    ) | {"bucket": bucket, "bucket_owner": owner, "bucket_key_arn": bucket_key}
+
+
+def read_s3_version(
+    recover, scope, key, version, object_key, *, download=None, listing_etag=None
+):
     obj = [*scope, "--key", key]
     if version:
         obj.extend(["--version-id", version])
     head = recover("s3api", "head-object", *obj)
+    if listing_etag is not None and head["ETag"] != listing_etag:
+        raise VerificationError("S3 object ETag differs from the version listing")
     if head["ContentLength"] < 1:
         raise VerificationError("select a nonempty object to verify decrypt access")
     if (
-        head.get("ServerSideEncryption") not in algorithms
+        head.get("ServerSideEncryption") not in S3_KMS_ALGORITHMS
         or head.get("SSEKMSKeyId") != object_key
     ):
         raise VerificationError("unexpected object KMS key or algorithm")
@@ -258,30 +277,15 @@ def verify_object(
     ):
         raise VerificationError("object changed or recovery read failed verification")
     return {
-        "bucket": bucket,
-        "bucket_owner": owner,
         "object_key": key,
         "version": pinned,
         "etag": head["ETag"],
-        "bucket_key_arn": bucket_key,
         "object_key_arn": object_key,
         "verified_recovery_bytes": size,
     }
 
 
-def verify_s3_recovery(
-    audit,
-    recover,
-    bucket,
-    owner,
-    key,
-    version,
-    bucket_key,
-    object_key,
-    *,
-    role_id=None,
-    download=None,
-):
+def recovery_identity(recover, role_id):
     identity = recover("sts", "get-caller-identity")
     if role_id is not None:
         principal_id, _, session = identity["UserId"].partition(":")
@@ -298,6 +302,31 @@ def verify_s3_recovery(
             raise VerificationError(
                 "recovery credentials do not match the expected IAM role"
             )
+    return identity
+
+
+def confirm_recovery_identity(recover, identity):
+    confirmed = recover("sts", "get-caller-identity")
+    if any(
+        confirmed[field] != identity[field] for field in ("Arn", "Account", "UserId")
+    ):
+        raise VerificationError("recovery identity changed during verification")
+
+
+def verify_s3_recovery(
+    audit,
+    recover,
+    bucket,
+    owner,
+    key,
+    version,
+    bucket_key,
+    object_key,
+    *,
+    role_id=None,
+    download=None,
+):
+    identity = recovery_identity(recover, role_id)
 
     report = verify_object(
         audit,
@@ -312,14 +341,56 @@ def verify_s3_recovery(
     )
     report["recovery_principal"] = identity["Arn"]
     if role_id is not None:
-        confirmed = recover("sts", "get-caller-identity")
-        if any(
-            confirmed[field] != identity[field]
-            for field in ("Arn", "Account", "UserId")
-        ):
-            raise VerificationError("recovery identity changed during verification")
+        confirm_recovery_identity(recover, identity)
         report["recovery_role_id"] = role_id
     return report
+
+
+def recovery_cli(args, work):
+    cli = Path(args.antfly).resolve()
+
+    def antfly(*command):
+        return subprocess.run(
+            [str(cli), *map(str, command)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            cwd=work,
+            env={
+                **os.environ,
+                "TMPDIR": str(work),
+                "TMP": str(work),
+                "TEMP": str(work),
+            },
+            timeout=args.timeout_seconds,
+            check=False,
+        )
+
+    return antfly
+
+
+def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
+    verified = antfly(
+        "backup",
+        "verify",
+        "--input",
+        archive,
+        "--keyring",
+        archive_keyring,
+        "--max-input-bytes",
+        size,
+    )
+    if verified.returncode:
+        raise VerificationError("Antfly could not authenticate the retained archive")
+    protection = json.loads(verified.stdout)
+    if (
+        protection["format"] != "afe"
+        or protection["size_bytes"] != size
+        or protection["sha256"] != digest
+    ):
+        raise VerificationError(
+            "authenticated archive differs from the retained inventory"
+        )
+    return protection
 
 
 def verify_s3_lite_restore(audit, recover, args):
@@ -331,7 +402,6 @@ def verify_s3_lite_restore(audit, recover, args):
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise VerificationError("expected lowercase SHA-256 digests")
 
-    cli = Path(args.antfly).resolve()
     archive_keyring = Path(args.archive_keyring).resolve()
     file_keyring = Path(args.file_keyring).resolve()
     with tempfile.TemporaryDirectory(
@@ -353,45 +423,10 @@ def verify_s3_lite_restore(audit, recover, args):
             download=(archive, args.archive_size),
         )
 
-        def antfly(*command):
-            return subprocess.run(
-                [str(cli), *map(str, command)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                cwd=work,
-                env={
-                    **os.environ,
-                    "TMPDIR": directory,
-                    "TMP": directory,
-                    "TEMP": directory,
-                },
-                timeout=args.timeout_seconds,
-                check=False,
-            )
-
-        verified = antfly(
-            "backup",
-            "verify",
-            "--input",
-            archive,
-            "--keyring",
-            archive_keyring,
-            "--max-input-bytes",
-            args.archive_size,
+        antfly = recovery_cli(args, work)
+        protection = verify_recovery_archive(
+            antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
-        if verified.returncode:
-            raise VerificationError(
-                "Antfly could not authenticate the retained archive"
-            )
-        protection = json.loads(verified.stdout)
-        if (
-            protection["format"] != "afe"
-            or protection["size_bytes"] != args.archive_size
-            or protection["sha256"] != args.archive_sha256
-        ):
-            raise VerificationError(
-                "authenticated archive differs from the retained inventory"
-            )
         lite = ("lite", "--file-keyring", file_keyring)
         restored = antfly(
             *lite,
@@ -435,6 +470,195 @@ def verify_s3_lite_restore(audit, recover, args):
             "file_key_required": True,
         }
         return report
+
+
+def s3_version_ref(prefix, key, version):
+    if not isinstance(key, str) or not key.startswith(prefix) or "\0" in key:
+        raise VerificationError("invalid object key in S3 retirement scope")
+    if not isinstance(version, str) or version in ("", "null") or "\0" in version:
+        raise VerificationError("expected a non-null S3 version ID")
+    return key, version
+
+
+def s3_retirement_inventory(args):
+    inventory = json.loads(
+        Path(args.inventory).read_text(encoding="utf-8"),
+        object_pairs_hook=unique_fields,
+    )
+    if not isinstance(inventory, dict) or (
+        set(inventory) != {"version", "bucket", "bucket_owner", "prefix", "copies"}
+        or type(inventory["version"]) is not int
+        or inventory["version"] != 1
+        or (inventory["bucket"], inventory["bucket_owner"], inventory["prefix"])
+        != (args.bucket, args.bucket_owner, args.prefix)
+        or not isinstance(inventory["copies"], list)
+    ):
+        raise VerificationError("expected a version 1 inventory for the exact S3 scope")
+    copies = {}
+    for copy in inventory["copies"]:
+        if not isinstance(copy, dict) or set(copy) != {
+            "object_key",
+            "version_id",
+            "size_bytes",
+            "sha256",
+            "kms_key_arn",
+        }:
+            raise VerificationError("invalid S3 retirement inventory entry")
+        ref = s3_version_ref(args.prefix, copy["object_key"], copy["version_id"])
+        if (
+            ref in copies
+            or type(copy["size_bytes"]) is not int
+            or copy["size_bytes"] <= 0
+            or not isinstance(copy["sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", copy["sha256"])
+            or not isinstance(copy["kms_key_arn"], str)
+            or not KMS_KEY_ARN.fullmatch(copy["kms_key_arn"])
+        ):
+            raise VerificationError(
+                "invalid or duplicate S3 retirement inventory entry"
+            )
+        copies[ref] = copy
+    return copies
+
+
+def list_s3_retirement_versions(audit, scope, prefix):
+    # Leave AWS CLI pagination enabled. A limiting --max-items or a delimiter
+    # would make a historical copy disappear from the result.
+    listing = audit("s3api", "list-object-versions", *scope, "--prefix", prefix)
+    if not isinstance(listing, dict) or any(
+        listing.get(field)
+        for field in (
+            "NextToken",
+            "NextKeyMarker",
+            "NextVersionIdMarker",
+            "IsTruncated",
+            "CommonPrefixes",
+        )
+    ):
+        raise VerificationError("incomplete S3 version listing")
+    versions = {}
+    markers = {}
+    for field, entries in (("Versions", versions), ("DeleteMarkers", markers)):
+        rows = listing.get(field, [])
+        if not isinstance(rows, list):
+            raise VerificationError("invalid S3 version listing")
+        for row in rows:
+            ref = s3_version_ref(prefix, row["Key"], row["VersionId"])
+            if ref in versions or ref in markers or type(row["IsLatest"]) is not bool:
+                raise VerificationError("invalid or duplicate S3 version listing entry")
+            entry = (row["IsLatest"],)
+            if field == "Versions":
+                size, etag = row["Size"], row["ETag"]
+                if (
+                    type(size) is not int
+                    or size <= 0
+                    or not isinstance(etag, str)
+                    or not etag
+                ):
+                    raise VerificationError("invalid S3 version size or ETag")
+                entry += size, etag
+            entries[ref] = entry
+    return versions, markers
+
+
+def verify_s3_retirement(audit, recover, args):
+    if not args.prefix.endswith("/") or args.timeout_seconds <= 0:
+        raise VerificationError(
+            "expected a dedicated S3 prefix ending in / and a positive timeout"
+        )
+    if (
+        not (args.retiring_key or args.retiring_archive_cipher)
+        or "" in args.retiring_key
+    ):
+        raise VerificationError("specify a key or archive cipher to retire")
+    if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
+        raise VerificationError("specify the immutable default bucket KMS key ARN")
+    copies = s3_retirement_inventory(args)
+    scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
+    keyring = Path(args.archive_keyring).resolve(strict=True)
+    retiring_keys = set(args.retiring_key)
+
+    def snapshot():
+        verify_bucket_key(audit, scope, args.bucket_key_arn)
+        versioning = audit("s3api", "get-bucket-versioning", *scope)
+        if not isinstance(versioning, dict) or versioning.get("Status") != "Enabled":
+            raise VerificationError("S3 bucket versioning must be enabled")
+        return list_s3_retirement_versions(audit, scope, args.prefix)
+
+    versions, markers = snapshot()
+    if versions.keys() != copies.keys():
+        raise VerificationError(
+            f"S3 inventory coverage differs from listing "
+            f"({len(versions.keys() - copies.keys())} missing, "
+            f"{len(copies.keys() - versions.keys())} absent from S3)"
+        )
+    identity = recovery_identity(recover, args.recovery_role_id)
+    default_in_use = args.bucket_key_arn in retiring_keys
+    in_use = default_in_use
+    results = []
+    with tempfile.TemporaryDirectory(
+        prefix="antfly-s3-retirement-", dir=Path(args.scratch_dir).resolve()
+    ) as directory:
+        work = Path(directory)
+        archive = work / "retained.afe"
+        antfly = recovery_cli(args, work)
+        for (key, version), (_, size, etag) in sorted(versions.items()):
+            copy = copies[key, version]
+            if size != copy["size_bytes"]:
+                raise VerificationError(
+                    "listed archive size differs from the inventory"
+                )
+            read_s3_version(
+                recover,
+                scope,
+                key,
+                version,
+                copy["kms_key_arn"],
+                download=(archive, size),
+                listing_etag=etag,
+            )
+            protection = verify_recovery_archive(
+                antfly, archive, keyring, size, copy["sha256"]
+            )
+            archive.unlink()
+            wrapping_key = protection["wrapping_key_id"]
+            cipher = protection["cipher"]
+            if (
+                not isinstance(wrapping_key, str)
+                or not wrapping_key
+                or cipher not in ARCHIVE_CIPHERS
+            ):
+                raise VerificationError("unrecognized authenticated archive protection")
+            required_keys = sorted(retiring_keys & {wrapping_key, copy["kms_key_arn"]})
+            uses_cipher = cipher in args.retiring_archive_cipher
+            in_use |= bool(required_keys) or uses_cipher
+            results.append(
+                {
+                    **copy,
+                    "wrapping_key_id": wrapping_key,
+                    "cipher": cipher,
+                    "required_retiring_keys": required_keys,
+                    "uses_retiring_archive_cipher": uses_cipher,
+                }
+            )
+
+    if snapshot() != (versions, markers):
+        raise VerificationError("S3 version listing changed during verification")
+    confirm_recovery_identity(recover, identity)
+    return {
+        "status": "retirement_dependency" if in_use else "verified_clear",
+        "bucket": args.bucket,
+        "bucket_owner": args.bucket_owner,
+        "prefix": args.prefix,
+        "bucket_key_arn": args.bucket_key_arn,
+        "bucket_default_uses_retiring_key": default_in_use,
+        "recovery_principal": identity["Arn"],
+        "recovery_role_id": args.recovery_role_id,
+        "delete_marker_count": len(markers),
+        "retiring_keys": sorted(retiring_keys),
+        "retiring_archive_ciphers": sorted(set(args.retiring_archive_cipher)),
+        "copies": results,
+    }
 
 
 def verify_cloudtrail_tls(event, label, tls_policy):
@@ -719,6 +943,30 @@ def main(argv=None):
         s3_restore.add_argument("--" + flag, required=True)
     s3_restore.add_argument("--archive-size", required=True, type=int)
     s3_restore.add_argument("--timeout-seconds", type=int, default=900)
+    retirement = modes.add_parser(
+        "s3-retirement",
+        help="audit every retained AFE version in a dedicated S3 prefix for retirement dependencies",
+    )
+    for flag in (
+        "bucket",
+        "bucket-owner",
+        "prefix",
+        "bucket-key-arn",
+        "inventory",
+        "recovery-role-id",
+        "antfly",
+        "archive-keyring",
+        "scratch-dir",
+    ):
+        retirement.add_argument("--" + flag, required=True)
+    retirement.add_argument("--retiring-key", action="append", default=[])
+    retirement.add_argument(
+        "--retiring-archive-cipher",
+        choices=ARCHIVE_CIPHERS,
+        action="append",
+        default=[],
+    )
+    retirement.add_argument("--timeout-seconds", type=int, default=900)
     kms_tls = modes.add_parser(
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
     )
@@ -758,7 +1006,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     def audit(*operation):
-        return aws(args.region, args.profile, *operation)
+        timeout = args.timeout_seconds if args.mode == "s3-retirement" else 90
+        return aws(args.region, args.profile, *operation, timeout=timeout)
 
     try:
         if args.mode == "ebs":
@@ -773,12 +1022,17 @@ def main(argv=None):
                 args.snapshot_owner,
                 args.snapshot_key_arn,
             )
-        elif args.mode == "s3-restore":
+        elif args.mode in ("s3-restore", "s3-retirement"):
 
             def recover(*operation):
                 return aws(args.region, None, *operation, timeout=args.timeout_seconds)
 
-            report = verify_s3_lite_restore(audit, recover, args)
+            verify = (
+                verify_s3_retirement
+                if args.mode == "s3-retirement"
+                else verify_s3_lite_restore
+            )
+            report = verify(audit, recover, args)
         elif args.mode == "kms-tls":
             report = verify_kms_tls(
                 audit,
@@ -824,14 +1078,20 @@ def main(argv=None):
     except (
         VerificationError,
         KeyError,
+        TypeError,
         ValueError,
         OSError,
         subprocess.TimeoutExpired,
     ) as error:
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
+        if args.mode == "s3-retirement":
+            print(json.dumps({"status": "unverified"}))
+            return 2
         return 1
     print(json.dumps(report, sort_keys=True))
-    return 0
+    return int(
+        args.mode == "s3-retirement" and report["status"] == "retirement_dependency"
+    )
 
 
 if __name__ == "__main__":
