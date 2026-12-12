@@ -1191,7 +1191,9 @@ def exercise_routed_table(binary, directory):
         )
         b.kill()
         a.kill()
-        c.check(increment, "error QuorumUnavailable")
+        # Admission retries a missing quorum until the routing budget expires.
+        # After quorum returns, verify that the increment never reached the log.
+        c.check(increment, "error CatalogRoutingSnapshotTimeout")
         start(b)
         state(c, 9, 7)
         c.check(increment.replace('"write"', '"full_index"'), "ok")
