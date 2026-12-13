@@ -4205,3 +4205,37 @@ preserve the new write. In the negative control, bypassing the async
 truncation guard lost the previously acknowledged entry. Forced, dense and
 mixed checkpoints retain their original admission. Main uses a different
 progress commit protocol and has no equivalent sidecar handoff.
+
+### Bounded retained-index trial on 72b8ff4c4d
+
+The v0.3.x Linux ReleaseFast executable had SHA-256
+`b561b77ee18d1ea8a0f993a4b9dd774ff1caa0f6f790352754aa7b938bfca493`.
+The four matched VM trials used the existing index, 32 batches of 32
+supplied vectors and two scheduled active reads per second. Only the
+outer two trials enabled tracing. The fresh 4-bit DB comparison above
+uses a separate fixture. Times below are seconds from the last
+acknowledgement for replacement milestones and from restart for the
+first correct document.
+
+| Trial | Rows/s | Write p95 / max ms | Scheduled reads | Read p95 / p99 ms | Targeted / caught up / rank one s | Restart s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 154 | 319 / 704 | 69 | 152 / 154 | 26.37 / 27.33 / 28.09 | 1.35 |
+| Defaults 1 | 163 | 666 / 713 | 18 | 146 / 146 | 2.53 / 3.11 / 2.71 | 1.39 |
+| Defaults 2 | 205 | 342 / 774 | 14 | 140 / 140 | 1.95 / 2.02 / 2.01 | 1.27 |
+| Trace 3 | 259 | 169 / 174 | 12 | 144 / 144 | 0.80 / 1.36 / 2.09 | 1.35 |
+
+Every trial reached sequence 9110 from 9078 in the same process. All
+113 scheduled reads succeeded with zero skips or scope failures. Across
+both tenants and consistency modes, all 1,032 post-readiness checks
+passed. The first two trials missed the two-second targeted visibility
+gate. Trace 0 also missed ten-second catch-up and rank one. Defaults 1
+exceeded 500 ms write p95. Keep full qualification pending.
+
+Generation 69 in trace 0 spent 59.006 s in the worker after admission
+(161 ms thread CPU, 9.6 ms reader staging). Its queue and admission
+together took under 34 microseconds. Installation took 34 ms. The other
+three builds took 40–89 ms. The worker timer covers construction and
+staging. It does not distinguish I/O from pacing or other waits, or
+establish that publication delayed visibility. The longest measured
+primary append-and-sync in trace 0 was 531 ms. Defaults 1 has no
+per-batch phase trace to attribute its write tail.
