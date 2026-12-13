@@ -156,10 +156,9 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
         readers = [
             _changefeed_state_reader(admin) for admin in cluster.metadata_admin_urls
         ]
-        # Allow routing to converge before renewing while the second worker
-        # expires the short lease independently.
-        feeds = [
-            _changefeed_call(
+
+        def admit_feed(kind, lease_seconds):
+            return _changefeed_call(
                 client,
                 "POST",
                 origin + "/changefeeds",
@@ -170,9 +169,29 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
                     "lease_seconds": lease_seconds,
                 },
             ).json()
-            for kind, lease_seconds in (("expire", 36), ("renew", 90))
-        ]
-        expires, renews = feeds
+
+        renews = admit_feed("renew", 90)
+        feed_path = f"/changefeeds/{renews['id']}"
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            client,
+            table,
+            inserts={"before_handoff": {"count": 0}},
+        )
+        first = _next_feed_page(cluster, client, origin + feed_path, renews["cursor"])
+        (event,) = first.json()["events"]
+        assert event["key"]["value"] == "before_handoff", event
+        cursor = first.headers["Antfly-Changefeed-Cursor"]
+        assert cursor != renews["cursor"], first.text
+        _changefeed_call(
+            client, "POST", origin + feed_path + "/ack", json={"cursor": cursor}
+        )
+        acknowledged = list(bytes.fromhex(cursor))
+
+        # Set up the short lease after advancing the durable cursor so
+        # readiness and the initial delivery do not consume the expiry window.
+        expires = admit_feed("expire", 36)
+        feeds = (expires, renews)
         assert expires["id"] != renews["id"]
         owner = wait_until(
             lambda: _changefeed_expiry_worker(cluster),
@@ -182,10 +201,10 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
         assert owner is not None, cluster.debug_logs()
         before = [readers[owner](feed["id"]) for feed in feeds]
         assert all(state.get("phase") == "streaming" for state in before), before
+        assert before[1]["acknowledged_cursor"] == acknowledged, before[1]
         assert time.time() < min(feed["expires_at"] for feed in feeds) - 5
 
         renewed_until = renews["expires_at"] + 120
-        feed_path = f"/changefeeds/{renews['id']}"
 
         def leases_at(voter):
             try:
@@ -198,6 +217,7 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
             assert renewed["epoch"] == before[1]["epoch"], renewed
             assert renewed["phase"] == "streaming", renewed
             assert renewed["expires_at"] == renewed_until, renewed
+            assert renewed["acknowledged_cursor"] == acknowledged, renewed
             assert all(
                 root["renewed_through"] == renewed_until for root in renewed["roots"]
             ), renewed
@@ -303,19 +323,14 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
             offline_metadata=offline,
         )
 
-        def next_events():
-            page = _changefeed_call(
-                client,
-                "GET",
-                cluster.data_api_urls[1] + feed_path + "/events",
-                params={"after": renews["cursor"]},
-            )
-            return page.json()["events"]
-
-        events = wait_until(next_events, timeout_s=30, interval_s=0.2)
-        assert events is not None, cluster.debug_logs()
-        assert [event["operation"] for event in events] == ["insert"], events
-        assert events[0]["after"]["count"] == 1, events
+        recovered_url = cluster.data_api_urls[1] + feed_path
+        progress = _changefeed_call(client, "GET", recovered_url).json()
+        assert progress["acknowledged_cursor"] == cursor, progress
+        next_page = _next_feed_page(cluster, client, recovered_url, cursor)
+        (event,) = next_page.json()["events"]
+        assert event["operation"] == "insert", event
+        assert event["key"]["value"] == "after_handoff", event
+        assert event["after"]["count"] == 1, event
 
 
 def _changefeed_state_reader(admin):
@@ -412,7 +427,7 @@ def _cross_shard_feed(cluster, client):
     return table, documents, created
 
 
-def _completion_feed_page(client, url, cursor):
+def _feed_page(client, url, cursor):
     return _changefeed_call(
         client,
         "GET",
@@ -421,9 +436,9 @@ def _completion_feed_page(client, url, cursor):
     )
 
 
-def _next_completion_page(cluster, client, url, cursor):
+def _next_feed_page(cluster, client, url, cursor):
     reply = wait_until(
-        lambda: _completion_feed_page(client, url, cursor),
+        lambda: _feed_page(client, url, cursor),
         timeout_s=45,
         ready_when=lambda reply: bool(reply.json()["events"]),
     )
@@ -449,11 +464,11 @@ def _assert_completion_transaction(
         _changefeed_call(client, "POST", f"{url}/ack", json={"cursor": cursor})
         if transaction["complete"]:
             break
-        reply = _next_completion_page(cluster, client, url, cursor)
+        reply = _next_feed_page(cluster, client, url, cursor)
     else:
         pytest.fail(cluster.debug_logs())
     assert seen == documents
-    tail = _completion_feed_page(client, url, cursor)
+    tail = _feed_page(client, url, cursor)
     assert tail.json()["events"] == [], tail.text
 
 
@@ -475,11 +490,11 @@ def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
 
         cursor = created["cursor"]
         suffix = f"/changefeeds/{created['id']}"
-        page = _next_completion_page(cluster, client, origin + suffix, cursor)
+        page = _next_feed_page(cluster, client, origin + suffix, cursor)
         _restart_data_voters(cluster)
 
         url = cluster.data_api_urls[1] + suffix
-        replay = _completion_feed_page(client, url, cursor)
+        replay = _feed_page(client, url, cursor)
         assert replay.content == page.content
         assert (
             replay.headers["Antfly-Changefeed-Cursor"]
@@ -604,7 +619,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
             cluster.restart_crashed_node(metadata=False, index=index)
         url = f"{cluster.data_api_urls[survivors[0]]}/changefeeds/{created['id']}"
         cursor = created["cursor"]
-        page = _next_completion_page(cluster, client, url, cursor)
+        page = _next_feed_page(cluster, client, url, cursor)
         _assert_completion_transaction(
             cluster,
             client,
