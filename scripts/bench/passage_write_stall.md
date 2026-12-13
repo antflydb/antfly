@@ -3703,3 +3703,69 @@ be attributed to disabling redirects. After first success, 1,032 checks
 over at least 12 seconds per trial returned the expected contents for
 owned keys and 404 for foreign and absent keys in default and stale
 modes. These runs did not reproduce the historical startup failures.
+
+### Applied sequence admission and startup handoff
+
+On `a285d026c7`, 54 of 128 batches waited at least 100 ms for table
+apply. Every one overlapped a shared applied-sequence flush for over 90%
+of that wait. Join `antfly_stall_apply` queued and acquired events by
+lock and operation ID, then intersect the monotonic intervals with
+`antfly_stall_reader` on the same lock. This measures admission, only
+one part of the HTTP request.
+
+The optional flush now admits all pending names together. After a
+contended publication longer than 100 ms it leaves writers one
+publication duration of headroom, capped at one second. Busy retries
+cannot extend the admission deadline. Forced flushes bypass this delay.
+For a batch containing only full-text updates, a catalog pin allows
+private LSM WAL checkpoint preparation outside table apply. Publication
+checks the portable activation gate, manager, write-plan generation,
+artifact root and configuration hashes after regaining apply. The
+checkpoint file, seal and status writes still run under admission.
+The `text_stage_and_reentry_ns` field includes waiting to regain apply.
+It overlaps `effects_ns`. Neither should be added to total elapsed time.
+
+Run the coalescer unit tests directly and use `zig build antfly-cold-split-test`
+for the DB tests. The pinned text preparation case acknowledges a
+`sync_level=write` batch inside the preparation hook. An injected
+generation change must reject publication. The intermediate split
+binary `186575bf08` saw two admission waits over 100 ms across 128
+batches. One waited 617 ms behind a different exclusive storage operation.
+
+On the admission-only revision `c44d1b4aaf` the second trial returned
+HTTP 503 before the first batch. Following a deferred child fence,
+the next startup inspection reached runtime status, released its lease
+and entered owner close. At the final point failure the request logged
+3,671 closing encounters, zero saturated slots and zero transient
+primary retries. Close had started over seven seconds earlier. This
+identifies the failing stage for that start. It cannot retrospectively
+attribute failures lacking per-request traces.
+
+The owner now offers a successful staged retry one idle handoff slot per
+source. The next idle inspection can retire it. Foreground admission
+still validates identity and restore fences. The owner regression
+`startup reconciliation keeps an admitted busy owner` exercises the
+handoff and the old close path.
+
+The final v0.3.x binary `5b4dce45c6` had SHA-256
+`9241a13b210e9e51a2544ce9557a894ba586278fdc1ee59a69ba910bee3d606a`.
+Each bounded trial acknowledged 1,024 rows in 32 batches. Six of 128
+admission waits exceeded 100 ms, one with over 90% overlap with an
+applied-sequence flush. A 1,007 ms checkpoint spent 972 ms on staging
+and reentry and 35 ms on publication. Other operations still held
+apply for up to 489 ms of checkpoint file work alone.
+
+| Sharing | Split vectors | Rows/s | Write p95 / max ms | Scheduled reads | Read p95 ms | Targeted / caught up / rank one s | Restart document s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disabled | 1,169 | 194 | 554 / 557 | 14/14 | 154 | 1.427 / 1.813 / 1.476 | 1.720 |
+| Enabled | 1,166 | 194 | 295 / 386 | 15/15 | 149 | 1.663 / 2.330 / 1.933 | 1.728 |
+| Enabled | 1,334 | 201 | 297 / 349 | 14/14 | 145 | 1.710 / 1.941 / 2.045 | 1.749 |
+| Disabled | 1,334 | 179 | 326 / 392 | 17/17 | 154 | 2.225 / 2.518 / 3.027 | 1.543 |
+
+Read p99 and max equal p95 in each small window. No scheduled read
+failed or was skipped. All 1,056 post-readiness checks passed. These
+runs observed retries but no explicit `startup_handoff` trace. Only
+the last two matched the frozen split vector count. The first trial
+missed the 500 ms write p95 gate and the last missed the two-second
+targeted visibility gate. These observations support a lock contention
+diagnosis, not a controlled estimate of a speedup or full qualification.
