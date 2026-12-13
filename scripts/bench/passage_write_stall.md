@@ -4899,3 +4899,23 @@ broad request spent 864 ms mapping 454,569 ordinals and 63 ms in HBC.
 The next spent 639 ms mapping 454,665 ordinals. The local contiguous
 scan result does not establish a gain on these filters. This retry
 did not reproduce the long HBC interval.
+
+### Projected dense snapshots
+
+The projected control on v0.3.x selected exact_native_filter under
+normal admission. The revised two-tenant fixture requires the snapshot
+route for ordinary requested fields. Pause after capture and acquire
+exclusive apply access before releasing the query. Publish a successor,
+change the physical primary row, then remove it while leaving its
+posting and identity intact. A new reader must see the update and then
+no hit. The other tenant must still read its own projection. The old
+reader must return its original row. Run `zig build antfly-cold-split-test`
+from `zig/` to exercise both the existing score-only cases and projection.
+
+This still reads primary storage. It retains the query's primary
+transaction and schema view across scoring, reuses batched projection,
+and releases apply admission before scoring. The owner and catalog stay
+pinned. Missing primary rows are dropped before postprocessing. Special
+fields, TTL, unsupported request forms and incomplete generation coverage
+retain the synchronized path. In particular, this does not prove that a
+replacement behind the source tip can detach its cold query.

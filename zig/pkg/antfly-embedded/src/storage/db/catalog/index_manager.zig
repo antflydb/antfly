@@ -54315,6 +54315,11 @@ test "dense scoped snapshot keeps two tenant rankings across physical publicatio
 }
 
 fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: bool) !void {
+    try testDenseSnapshotProjection(native_only, with_authority, with_scope, false);
+    if (with_scope) try testDenseSnapshotProjection(native_only, with_authority, with_scope, true);
+}
+
+fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, projected: bool) !void {
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
     if (IndexManager.denseVectorBlockPreferredEncoding() != .float32) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -54451,10 +54456,16 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
         // Exercise the production scoped default with the broad experiment off.
         resources.dense_query_snapshot = false;
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
+        if (projected) {
+            scoped.include_stored = true;
+            scoped.include_all_fields = false;
+            scoped.fields = &.{"tenant"};
+        }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();
         try std.testing.expectEqualStrings(expected_route, allowed.profiled.profile.search_route);
         try std.testing.expectEqual(@as(u32, 1), allowed.profiled.result.total_hits);
+        if (projected) try std.testing.expectEqualStrings("{\"tenant\":\"alpha\"}", allowed.profiled.result.hits[0].stored_data.?);
         if (!native_only and !with_authority) {
             const Held = struct {
                 db: *DB,
@@ -54476,6 +54487,7 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                     try std.testing.expectEqualStrings("hbc_snapshot", page.profiled.profile.search_route);
                     try std.testing.expectEqual(@as(u32, 1), page.profiled.result.total_hits);
                     try std.testing.expectEqualStrings("doc:a", page.profiled.result.hits[0].id);
+                    if (h.req.include_stored) try std.testing.expectEqualStrings("{\"tenant\":\"alpha\"}", page.profiled.result.hits[0].stored_data.?);
                 }
                 fn run(h: *@This()) void {
                     h.outcome = h.read();
@@ -54503,7 +54515,34 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                     return error.ColdQueryHeldApply;
                 }
                 manager.installVectorBlockGeneration(successor);
-                db.core.unlockApply();
+                if (projected) {
+                    // Change just the physical primary row after capture. A
+                    // late read of the current store would expose the new value.
+                    {
+                        defer db.core.unlockApply();
+                        const key = try internal_keys.documentKeyAlloc(alloc, "doc:a");
+                        defer alloc.free(key);
+                        try primary.put(key, "{\"tenant\":\"changed\"}");
+                    }
+                    var fresh = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
+                    defer fresh.profiled.result.deinit();
+                    try std.testing.expectEqualStrings(expected_route, fresh.profiled.profile.search_route);
+                    try std.testing.expectEqual(@as(usize, 1), fresh.profiled.result.hits.len);
+                    try std.testing.expectEqualStrings("{\"tenant\":\"changed\"}", fresh.profiled.result.hits[0].stored_data.?);
+                    // Leave the posting and identity intact to exercise orphan
+                    // filtering without relying on a newer tombstone summary.
+                    {
+                        if (!db.core.tryLockApplyExclusive()) return error.ColdQueryHeldApply;
+                        defer db.core.unlockApply();
+                        const key = try internal_keys.documentKeyAlloc(alloc, "doc:a");
+                        defer alloc.free(key);
+                        try primary.delete(key);
+                    }
+                    var gone = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
+                    defer gone.profiled.result.deinit();
+                    try std.testing.expectEqualStrings(expected_route, gone.profiled.profile.search_route);
+                    try std.testing.expectEqual(@as(usize, 0), gone.profiled.result.hits.len);
+                } else db.core.unlockApply();
                 // One paused reader and one successor pin consume the two
                 // distinct generation slots. A third independent owner must
                 // wait for ordinary synchronized search, while another reader
@@ -54524,6 +54563,7 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                 try std.testing.expectEqualStrings(expected_route, second.profiled.profile.search_route);
                 try std.testing.expectEqual(@as(u32, 1), second.profiled.result.total_hits);
                 try std.testing.expectEqualStrings("doc:b", second.profiled.result.hits[0].id);
+                if (projected) try std.testing.expectEqualStrings("{\"tenant\":\"beta\"}", second.profiled.result.hits[0].stored_data.?);
             }
             try held.outcome;
         }
