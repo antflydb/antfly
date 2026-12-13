@@ -1690,6 +1690,7 @@ pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").Sta
         .system_catalog = Adapter.systemCatalog,
         .tracks_sql_submission = true,
         .supports_query_definitions = true,
+        .supports_sql_types = true,
         .admin_snapshot = Adapter.adminSnapshot,
         .control_snapshot = Adapter.adminSnapshot,
         .linearizable_snapshot = Adapter.optionalAdminSnapshot,

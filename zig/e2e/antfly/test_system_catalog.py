@@ -317,6 +317,81 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
         assert cluster.metadata_procs[0].poll() is not None
 
 
+@both_replication_backends
+def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, observer, _ = cluster.data_api_urls
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        sql(writer, "CREATE TYPE retirement_phase AS ENUM ('queued','done')")
+        for name, definition in (
+            (
+                "retirement_parent",
+                "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, "
+                "payload TEXT, seq BIGINT GENERATED ALWAYS AS IDENTITY",
+            ),
+            (
+                "retirement_child",
+                "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, payload TEXT",
+            ),
+        ):
+            created = sql(writer, f"CREATE TABLE {name} ({definition})")
+            cluster.table_ids[name] = int(created["ddl_receipt"]["table_id"])
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(name, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            if cluster.backend == "raft":
+                for group in sorted(topology[1]):
+                    cluster.wait_for_group_leader(group)
+            sql(
+                writer,
+                f"INSERT INTO {name}(id,phase,payload) VALUES (1,'queued','retained')",
+            )
+
+        def coordinator():
+            if cluster.backend == "quepaxa":
+                return cluster.quepaxa_metadata_work_owner_once()
+            leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+            return None if leader is None else leader - 1
+
+        owner = wait_until(
+            coordinator, timeout_s=45, ready_when=lambda index: index is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        result = sql(
+            cluster.metadata_public_urls[owner], "DROP TYPE retirement_phase CASCADE"
+        )
+        receipt = result["catalog_receipt"]
+        token = receipt["recovery_token"]
+        committed = _committed_sql_catalog_receipt(cluster, session, observer, token)
+        assert committed["name"] == "retirement_phase", committed
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, token)
+            == committed
+        )
+        for name, columns, row in (
+            ("retirement_parent", ["id", "payload", "seq"], ["1", "retained", "1"]),
+            ("retirement_child", ["id", "payload"], ["1", "retained"]),
+        ):
+            rows = sql(observer, f"SELECT * FROM {name}")
+            assert [column["name"] for column in rows["columns"]] == columns, rows
+            assert rows["rows"] == [row], rows
+        sql(observer, "INSERT INTO retirement_parent(id,payload) VALUES (2,'new')")
+        rows = sql(observer, "SELECT seq FROM retirement_parent ORDER BY seq")
+        assert rows["rows"] == [["1"], ["2"]], rows
+
+
 @_replication_backends(auth_enabled=True)
 def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
     three_by_three_backup_cluster,

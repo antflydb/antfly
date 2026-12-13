@@ -572,6 +572,10 @@ pub fn bindSequenceHandoffs(server: *@import("http_server.zig").ApiHttpServer, a
             continue;
         }
         const rewrite = &target.rewrite.?;
+        // Ordered type retirement checks the final reader requirements after
+        // dropping the retained schema and rebinding sequence defaults.
+        if (plan.type_retirement != null)
+            target.table.schema_reader_requirements = try schema.readerRequirementsForDefinitions(alloc, target.table.schema_json, target.table.read_schema_json);
         // Borrowed defaults need new attribute references even when no owned
         // counter moves. Seal the exact native-bound schema in that case too.
         if (std.mem.eql(u8, rewrite.target_schema, target.table.schema_json)) continue;

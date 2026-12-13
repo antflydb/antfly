@@ -19942,6 +19942,12 @@ pub const DataServer = struct {
         // before acknowledging completion, while all members can attest it.
         if (req.split_checkpoint) |checkpoint| if (checkpoint.kind == .destination_complete)
             return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
+        // A validated restore destination can become the public SQL route.
+        // Commit its transaction decoder floor while every voter is available
+        // so labelled BEGIN commands can run on a cold majority after cutover.
+        if (req.restore_staging) |staging| if (staging == .finish and
+            (staging.finish.phase == .validated or staging.finish.phase == .published))
+            return @import("../common/data_raft_protocol.zig").batch_nonhistory_producer_protocol_version;
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
