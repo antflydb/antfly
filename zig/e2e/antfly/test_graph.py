@@ -1536,6 +1536,23 @@ def test_identified_dag_receipt_survives_online_merge(
         response = withhold_batch_reply(
             session, base, table, increment(1), headers=headers
         )
+        if response.status_code == 202:
+            assert response.json()["status"] == "committed_pending", response.text
+
+            def completed():
+                retry = session.post(
+                    f"{base}/tables/{table}/batch",
+                    headers=headers,
+                    json=increment(1),
+                    timeout=10,
+                )
+                if retry.status_code == 202:
+                    assert retry.json()["status"] == "committed_pending", retry.text
+                    return None
+                return retry
+
+            response = wait_until(completed, timeout_s=60)
+            assert response is not None, cluster.debug_logs()
         assert response.status_code == 201, (response.text, cluster.debug_logs())
         receipt = response.json()
         assert receipt["status"] == "committed", receipt
