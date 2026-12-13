@@ -3437,8 +3437,16 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         // Pause an authorized mutation immediately after checking its prefix.
         // The handoff commits on a different proposer before the old send.
         const deferred_write = try antfly.metadata.encodeTransitionCommand(work, .{ .compare_and_set_job_state = .{ .key = "documents/delayed", .expected_hash = "", .value = "{\"owner\":\"alice\",\"state\":\"queued\"}" } });
+        cluster.stop(0);
         const successor = try b.claim(grant.generation);
         try std.testing.expectEqual(prefix + 1, successor.generation);
+        try std.testing.expectEqual(prefix, cluster.logs[0].committed);
+        // A missed announcement leaves the old worker's local cut looking
+        // current. A publication from that cut must lose the occupied slot.
+        const late_key = "documents/agents:research:delayed";
+        const late_row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+        try std.testing.expectError(error.NotLeader, first.workAuthority().publish(token, late_key, null, late_row));
+        try std.testing.expectEqual(null, try store.getJobState(work, group, late_key));
         var rng = std.Random.DefaultPrng.init(491);
         try std.testing.expectError(error.PrefixChanged, cluster.peers[0].submitAfter(prefix, 81, deferred_write, rng.random(), 128));
         const terminal: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "\"stale\"" };
@@ -3464,7 +3472,6 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expect(row.state == .running and row.result == null);
         try std.testing.expectEqual(grant.generation, row.lease_term);
     }
-    cluster.stop(0);
     try cluster.recover(0);
     {
         var store = try MetadataStore.init(a, .{ .root_dir = path_a });

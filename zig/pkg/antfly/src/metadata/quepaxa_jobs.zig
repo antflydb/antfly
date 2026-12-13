@@ -441,42 +441,85 @@ pub fn Group(comptime Peer: type) type {
             return self.compareExchange(key, expected, value, generation, null);
         }
 
+        const Exchange = union(enum) {
+            not_owner,
+            over_limit,
+            unchanged: bool,
+            write: storage.TransitionCommand,
+        };
+
+        fn planExchange(self: *Self, prefix: u64, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64, token: ?jobs.WorkToken) !Exchange {
+            const holder = self.requireLocal(prefix) catch |err| switch (err) {
+                error.NotLeader => return .not_owner,
+                else => return err,
+            };
+            if (holder.generation != generation) return .not_owner;
+            if (token) |grant| if (!std.meta.eql(try self.tokenFor(holder), grant)) return .not_owner;
+            const a = self.peer.alloc;
+            const group = self.peer.log.config.group;
+            const deletion = jobs.isDeletion(key, value);
+            const current = try self.store.getJobState(a, group, key);
+            defer if (current) |bytes| a.free(bytes);
+            if (current) |bytes| {
+                if (!deletion and std.mem.eql(u8, bytes, value)) return .{ .unchanged = true };
+                const hash = expected orelse return .{ .unchanged = false };
+                if (!std.mem.eql(u8, hash, &jobs.digest(bytes))) return .{ .unchanged = false };
+            } else {
+                if (deletion) return .{ .unchanged = expected != null };
+                if (expected != null) return .{ .unchanged = false };
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const state = try jobs.ownerState(scratch.allocator(), value);
+                if (jobs.active(state) and try self.store.getJobOwnerCount(a, group, state.owner) >= jobs.max_active_per_owner) return .over_limit;
+            }
+            return .{ .write = if (deletion)
+                .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+            else
+                .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } } };
+        }
+
+        fn finishExchange(self: *Self, prefix: u64, command: storage.TransitionCommand, key: []const u8, value: []const u8) !?bool {
+            if (!try self.append(prefix, command)) return null;
+            const a = self.peer.alloc;
+            const deletion = command == .remove_job_state_if_matches;
+            const result = try self.store.getJobState(a, self.peer.log.config.group, key) orelse return deletion;
+            defer a.free(result);
+            return !deletion and std.mem.eql(u8, result, value);
+        }
+
         fn compareExchange(self: *Self, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64, token: ?jobs.WorkToken) !bool {
             if (!std.mem.startsWith(u8, key, "documents/")) return error.InvalidDocumentCheckpoint;
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
-            const a = self.peer.alloc;
-            const group = self.peer.log.config.group;
-            const deletion = jobs.isDeletion(key, value);
+
+            if (token) |grant| {
+                const local: ?struct { prefix: u64, command: storage.TransitionCommand } = local: {
+                    try self.peer.mutex.lock(self.peer.io);
+                    defer self.peer.mutex.unlock(self.peer.io);
+                    if (self.peer.log.sealed != null) break :local null;
+                    const prefix = try self.appliedIndex(self.peer.log.config.group);
+                    if (prefix == 0 or prefix != self.peer.log.committed) break :local null;
+                    const plan = try self.planExchange(prefix, key, expected, value, generation, grant);
+                    // Validate local observations at commit by occupying the
+                    // exact next slot. A no-op or rejection needs a fresh read.
+                    if (plan == .write) break :local .{ .prefix = prefix, .command = plan.write };
+                    break :local null;
+                };
+                if (local) |candidate| {
+                    if (try self.finishExchange(candidate.prefix, candidate.command, key, value)) |result| return result;
+                }
+            }
+
             for (0..self.max_attempts) |_| {
                 const prefix = try self.readPrefix();
-                const holder = try self.requireLocal(prefix);
-                if (holder.generation != generation) return error.NotLeader;
-                if (token) |grant| if (!std.meta.eql(try self.tokenFor(holder), grant)) return error.NotLeader;
-                const current = try self.store.getJobState(a, group, key);
-                defer if (current) |v| a.free(v);
-                if (current) |v| {
-                    if (!deletion and std.mem.eql(u8, v, value)) return true;
-                    const hash = expected orelse return false;
-                    if (!std.mem.eql(u8, hash, &jobs.digest(v))) return false;
-                } else {
-                    if (deletion) return expected != null;
-                    if (expected != null) return false;
+                switch (try self.planExchange(prefix, key, expected, value, generation, token)) {
+                    .not_owner => return error.NotLeader,
+                    .over_limit => return error.TooManyActiveJobs,
+                    .unchanged => |result| return result,
+                    .write => |command| {
+                        if (try self.finishExchange(prefix, command, key, value)) |result| return result;
+                    },
                 }
-                if (current == null) {
-                    var scratch = std.heap.ArenaAllocator.init(a);
-                    defer scratch.deinit();
-                    const state = try jobs.ownerState(scratch.allocator(), value);
-                    if (jobs.active(state) and try self.store.getJobOwnerCount(a, group, state.owner) >= jobs.max_active_per_owner) return error.TooManyActiveJobs;
-                }
-                const command: storage.TransitionCommand = if (deletion)
-                    .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
-                else
-                    .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
-                if (!try self.append(prefix, command)) continue;
-                const result = try self.store.getJobState(a, group, key) orelse return deletion;
-                defer a.free(result);
-                return !deletion and std.mem.eql(u8, result, value);
             }
             return error.ProposalBudgetExhausted;
         }
