@@ -852,6 +852,18 @@ restored in 5.58 seconds for AFE and 5.30 seconds for AFB. Each verified all
 timed out after admission and reported the existing job as queued with zero
 published tables. The forced timeout remained a failed benchmark sample.
 
+The restore coordinator now uses the first import request to admit each
+nonempty owner. The owner commits admission before reading the archive and
+resumes subsequent requests from its durable cursor. This removes the
+separate admission request on each worker slice. QuePaxa starts its peer
+round budget after encoding the page, within the original caller deadline.
+Native portable and table-cohort tests assert zero separate nonempty
+admission requests. The stripped macOS arm64 Debug package `7b4ad1fcf736`
+passed 11 cases, including encrypted five-voter recovery, encrypted recovery
+after creating an index, and portable, native, and legacy-tree recovery
+through coordinator and data-owner crashes on Raft and QuePaxa. The same
+package recovered exact DAG receipts and lost metadata handoff replies.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
