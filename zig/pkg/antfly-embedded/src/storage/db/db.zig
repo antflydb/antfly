@@ -148341,6 +148341,31 @@ const PassagePrecision = struct {
         return overlap;
     }
 };
+// Benchmark only. The recovery peer stays paused while the native
+// generation is rebuilt. Require a fresh release signal after preparation
+// so a stale marker cannot silently turn an active trial into an idle one.
+fn waitForPassageWaveRelease(dir: std.Io.Dir, path: []const u8, timeout_ns: u64) !void {
+    const io = std.testing.io;
+    if (dir.access(io, path, .{})) |_| {
+        return error.StalePassageRelease;
+    } else |err| if (err != error.FileNotFound) return err;
+    const start = platform_time.monotonicNs();
+    if (timeout_ns != 0) std.debug.print("passage_wave_ready\n", .{});
+    while (platform_time.monotonicNs() -| start < timeout_ns) {
+        if (dir.access(io, path, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+        platform_time.sleepNs(5 * std.time.ns_per_ms);
+    }
+    return error.PassageReleaseTimeout;
+}
+
+test "filtered passage page projects top 100 only after a fresh wave release" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.PassageReleaseTimeout, waitForPassageWaveRelease(tmp.dir, "release", 0));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "release", .data = "" });
+    try std.testing.expectError(error.StalePassageRelease, waitForPassageWaveRelease(tmp.dir, "release", 0));
+}
+
 test "filtered passage page projects top 100 with bounded source reads" {
     const frozen = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_SHARD");
     const manifest = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_QUERIES");
@@ -148889,6 +148914,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
     if (page_checks) _ = page_counter.swap(0, .monotonic);
     const crc_hints = platform.env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS");
     if (crc_hints) _ = segment_mod.MappedSectionCrc.issued.swap(0, .monotonic);
+    if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_RELEASE_FILE")) |signal| {
+        if (!native or frozen == null) return error.RequiresReadOnlyFrozenLinuxFixture;
+        try waitForPassageWaveRelease(std.Io.Dir.cwd(), signal, 120 * std.time.ns_per_s);
+    }
     var cold_orders: [8][32]u8 = undefined;
     for (0..waves) |repetition| {
         var wave: Wave = .{ .cover = if (use_cover) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
