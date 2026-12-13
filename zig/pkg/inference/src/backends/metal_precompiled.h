@@ -41,9 +41,12 @@ typedef struct {
     const unsigned char *bytes;
     size_t length;
     size_t metallib_length;
+    uint8_t payload_digest[CC_SHA256_DIGEST_LENGTH];
 } antfly_metal_precompiled_library;
 
-#if __has_include("metal_artifacts/metal_artifacts.h")
+#if defined(ANTFLY_METAL_ARTIFACT_HEADER)
+#include ANTFLY_METAL_ARTIFACT_HEADER
+#elif defined(__has_embed) && __has_include("metal_artifacts/metal_artifacts.h") && !defined(ANTFLY_METAL_GENERATING_ARTIFACTS)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
 #include "metal_artifacts/metal_artifacts.h"
@@ -53,10 +56,10 @@ static const antfly_metal_precompiled_library antfly_metal_precompiled_libraries
 static const size_t antfly_metal_precompiled_library_count = 0;
 #endif
 
-static void antfly_metal_library_input_digest(NSString *source, MTLCompileOptions *options, uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+static void antfly_metal_library_input_digest(NSString *source, MTLCompileOptions *options, NSUInteger language, uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
     NSMutableString *header = [NSMutableString stringWithFormat:
         @"antfly-metal-library-input-v1\nlanguage=%lu\nmath=%ld\nfunctions=%ld\n",
-        (unsigned long)options.languageVersion, (long)options.mathMode, (long)options.mathFloatingPointFunctions];
+        (unsigned long)language, (long)options.mathMode, (long)options.mathFloatingPointFunctions];
     NSDictionary<NSString *, NSObject *> *macros = options.preprocessorMacros;
     for (NSString *key in [macros.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         [header appendFormat:@"macro %@=%@\n", key, macros[key]];
@@ -75,6 +78,9 @@ static BOOL antfly_metal_precompiled_env_enabled(const char *name, BOOL fallback
 
 // The decompressed metallib, or nil when the artifact is corrupt.
 static NSData *antfly_metal_precompiled_metallib(const antfly_metal_precompiled_library *entry) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(entry->bytes, (CC_LONG)entry->length, digest);
+    if (memcmp(digest, entry->payload_digest, sizeof(digest)) != 0) return nil;
     NSData *compressed = [NSData dataWithBytesNoCopy:(void *)entry->bytes length:entry->length freeWhenDone:NO];
     NSData *metallib = [compressed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZFSE error:NULL];
     return metallib.length == entry->metallib_length ? metallib : nil;
@@ -83,7 +89,7 @@ static NSData *antfly_metal_precompiled_metallib(const antfly_metal_precompiled_
 static const antfly_metal_precompiled_library *antfly_metal_find_precompiled_library(NSString *source, MTLCompileOptions *options) {
     if (antfly_metal_precompiled_library_count == 0 || source == nil || options == nil) return NULL;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    antfly_metal_library_input_digest(source, options, digest);
+    antfly_metal_library_input_digest(source, options, options.languageVersion, digest);
     for (size_t i = 0; i < antfly_metal_precompiled_library_count; ++i) {
         const antfly_metal_precompiled_library *entry = &antfly_metal_precompiled_libraries[i];
         if (memcmp(entry->input_digest, digest, sizeof(digest)) == 0) return entry;

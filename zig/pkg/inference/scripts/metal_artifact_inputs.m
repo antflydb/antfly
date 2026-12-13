@@ -36,7 +36,7 @@ static NSString *hex(const uint8_t *bytes, size_t length) {
 
 static NSString *digest_hex(NSArray *input) {
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    antfly_metal_library_input_digest(input[0], input[1], digest);
+    antfly_metal_library_input_digest(input[0], input[1], [input[2] unsignedIntegerValue], digest);
     return hex(digest, sizeof(digest));
 }
 
@@ -51,7 +51,7 @@ static BOOL write_text(NSString *text, NSString *path) {
 static BOOL environment_is_default(void) {
     for (char **entry = *_NSGetEnviron(); entry != NULL && *entry != NULL; ++entry) {
         if (strncmp(*entry, "ANTFLY_", 7) == 0 || strncmp(*entry, "TERMITE_", 8) == 0) {
-            fprintf(stderr, "metal-artifacts: unset %s; artifacts describe default inputs\n", *entry);
+            fprintf(stderr, "metal-artifacts: unset %.*s; artifacts describe default inputs\n", (int)strcspn(*entry, "="), *entry);
             return NO;
         }
     }
@@ -59,7 +59,8 @@ static BOOL environment_is_default(void) {
 }
 
 static int write_inputs(NSString *dir) {
-    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs();
+    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs(NO);
+    if (inputs.count != antfly_metal_fixed_library_count + 2) return fail(@"regeneration requires all language versions (macOS 26 or newer)");
     for (NSString *name in [inputs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSArray *input = inputs[name];
         NSArray<NSString *> *flags = antfly_metal_offline_compiler_flags(input[1]);
@@ -73,7 +74,7 @@ static int write_inputs(NSString *dir) {
 }
 
 static int pack(NSString *dir, NSString *artifacts, NSString *identity) {
-    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs();
+    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs(NO);
     NSArray<NSString *> *names = [inputs.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSMutableString *header = [NSMutableString stringWithFormat:
         @"// Copyright 2026 Antfly, Inc.\n"
@@ -102,12 +103,15 @@ static int pack(NSString *dir, NSString *artifacts, NSString *identity) {
         NSString *file = [name stringByAppendingString:@".metallib.lzfse"];
         if (![compressed writeToFile:[artifacts stringByAppendingPathComponent:file] options:NSDataWritingAtomic error:&error]) return fail(error.localizedDescription);
         uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        antfly_metal_library_input_digest(inputs[name][0], inputs[name][1], digest);
+        antfly_metal_library_input_digest(inputs[name][0], inputs[name][1], [inputs[name][2] unsignedIntegerValue], digest);
         NSMutableString *digest_bytes = [NSMutableString string];
         for (size_t i = 0; i < sizeof(digest); ++i) [digest_bytes appendFormat:@"%s0x%02x", i == 0 ? "" : ",", digest[i]];
+        CC_SHA256(compressed.bytes, (CC_LONG)compressed.length, digest);
+        NSMutableString *payload = [NSMutableString string];
+        for (size_t i = 0; i < sizeof(digest); ++i) [payload appendFormat:@"%s0x%02x", i == 0 ? "" : ",", digest[i]];
         [header appendFormat:@"static const unsigned char antfly_metal_artifact_%@[] = {\n#embed \"%@\"\n};\n", name, file];
-        [table appendFormat:@"    { \"%@\", { %@ }, antfly_metal_artifact_%@, sizeof(antfly_metal_artifact_%@), %lu },\n",
-            name, digest_bytes, name, name, (unsigned long)metallib.length];
+        [table appendFormat:@"    { \"%@\", { %@ }, antfly_metal_artifact_%@, sizeof(antfly_metal_artifact_%@), %lu, { %@ } },\n",
+            name, digest_bytes, name, name, (unsigned long)metallib.length, payload];
         printf("%-30s metallib=%9lu lzfse=%9lu\n", name.UTF8String, (unsigned long)metallib.length, (unsigned long)compressed.length);
     }
     [header appendFormat:@"\nstatic const antfly_metal_precompiled_library antfly_metal_precompiled_libraries[] = {\n%@};\n"
@@ -119,11 +123,51 @@ static NSSet<NSString *> *function_names(id<MTLLibrary> library) {
     return [NSSet setWithArray:library.functionNames];
 }
 
+// A cold runtime can race another runtime for the same catalog slot.
+// Exercise a failed first compile followed by contending retry callers
+// without requiring a GPU or depending on the OS compiler cache.
+@interface AntflyCatalogProbe : NSObject {
+@public
+    _Atomic(unsigned) attempts;
+}
+@end
+@implementation AntflyCatalogProbe
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+    return (id<MTLFunction>)self;
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error {
+    if (atomic_fetch_add(&attempts, 1) == 0) return nil;
+    [NSThread sleepForTimeInterval:0.005];
+    return (id<MTLComputePipelineState>)self;
+}
+@end
+
+static int check_catalog_retry(void) {
+    AntflyCatalogProbe *probe = [AntflyCatalogProbe new];
+    AntflyMetalPipelineStateCache *cache = [AntflyMetalPipelineStateCache new];
+    id<MTLComputePipelineState> (^prepare)(void) = ^{
+        return antfly_metal_make_catalog_pipeline(cache, (id<MTLDevice>)probe, (id<MTLLibrary>)probe,
+            antfly_metal_index_embed_absolute_position_pipeline);
+    };
+    if (prepare() != nil) return fail(@"unexpected success after injected failure");
+    __block _Atomic(unsigned) successes = 0;
+    dispatch_apply(32, DISPATCH_APPLY_AUTO, ^(size_t index) {
+        @autoreleasepool {
+            if (prepare() == (id<MTLComputePipelineState>)probe) atomic_fetch_add(&successes, 1);
+        }
+    });
+    if (atomic_load(&successes) != 32 || atomic_load(&probe->attempts) != 2)
+        return fail(@"catalog retry did not publish exactly one successful compile");
+    return 0;
+}
+
 // Freshness needs no Metal toolchain: every current input must have an
 // embedded artifact with its digest. On a device, each artifact must load and
 // export the functions of its source-compiled library.
 static int check(BOOL device_checks) {
-    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs();
+    NSDictionary<NSString *, NSArray *> *inputs = antfly_metal_precompiled_inputs(YES);
+    if (check_catalog_retry()) return 1;
+    if (inputs.count != antfly_metal_fixed_library_count + 2) return fail(@"incomplete offline input set");
     NSMutableSet<NSString *> *embedded = [NSMutableSet set];
     int failures = 0;
     for (size_t i = 0; i < antfly_metal_precompiled_library_count; ++i) {
@@ -136,13 +180,15 @@ static int check(BOOL device_checks) {
             ++failures;
             continue;
         }
-        if (antfly_metal_find_precompiled_library(input[0], input[1]) != entry) {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        antfly_metal_library_input_digest(input[0], input[1], [input[2] unsignedIntegerValue], digest);
+        if (memcmp(digest, entry->input_digest, sizeof(digest)) != 0 || [embedded count] != i + 1) {
             fprintf(stderr, "metal-artifacts: stale artifact %s: its input changed\n", entry->name);
             ++failures;
             continue;
         }
         if (antfly_metal_precompiled_metallib(entry) == nil) {
-            fprintf(stderr, "metal-artifacts: artifact %s does not decompress to its recorded length\n", entry->name);
+            fprintf(stderr, "metal-artifacts: artifact %s failed payload integrity check\n", entry->name);
             ++failures;
         }
     }
@@ -156,14 +202,23 @@ static int check(BOOL device_checks) {
         fprintf(stderr, "metal-artifacts: run scripts/regen-metal-artifacts.sh --write\n");
         return 1;
     }
+    antfly_metal_precompiled_library corrupt = antfly_metal_precompiled_libraries[0];
+    corrupt.payload_digest[0] ^= 1;
+    if (antfly_metal_precompiled_metallib(&corrupt) != nil) return fail(@"accepted mismatched payload digest");
+    NSArray *fast = inputs[@"shader_fast"];
+    if (antfly_metal_find_precompiled_library(fast[0], antfly_metal_shader_library_options(NO, NO)) != NULL)
+        return fail(@"non-Apple shader options selected an Apple artifact");
     printf("metal-artifacts: %zu artifacts match their runtime inputs\n", antfly_metal_precompiled_library_count);
     if (!device_checks) return 0;
 
+    inputs = antfly_metal_precompiled_inputs(NO);
+    if (inputs.count != embedded.count) return fail(@"full device check requires all language versions (macOS 26 or newer)");
     id<MTLDevice> device = antfly_metal_shared_device();
     if (device == nil) return fail(@"no Metal device");
     for (size_t i = 0; i < antfly_metal_precompiled_library_count; ++i) {
         const antfly_metal_precompiled_library *entry = &antfly_metal_precompiled_libraries[i];
         NSArray *input = inputs[@(entry->name)];
+        if (antfly_metal_find_precompiled_library(input[0], input[1]) != entry) return fail(@"runtime input differs from offline input");
         NSError *error = nil;
         id<MTLLibrary> precompiled = [device newLibraryWithData:dispatch_data_create(
             antfly_metal_precompiled_metallib(entry).bytes, entry->metallib_length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error];

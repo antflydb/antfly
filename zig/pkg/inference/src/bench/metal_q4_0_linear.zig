@@ -277,17 +277,14 @@ fn parseArgs(args: []const [:0]const u8) !Config {
 }
 
 fn isAppleSimdgroupDevice() bool {
-    return metal_runtime.antfly_metal_apple_simdgroup_device_default() != 0;
+    return metal_runtime.appleSimdgroupDeviceDefault();
 }
 
 // Mirrors the runtime's automatic Q4_0 MMV portfolio selection.
 fn expectedAutoQ4MmvVariant(cfg: Config) Q4MmvVariant {
     const aligned_projection = cfg.out_dim % 16 == 0 and
         (cfg.in_dim == 1536 or cfg.in_dim == 2560 or cfg.out_dim == 1536 or cfg.out_dim == 2560);
-    if (aligned_projection) return .nr4_nsg4;
-    const gemma4_ffn = (cfg.in_dim == 2560 and cfg.out_dim == 10240) or
-        (cfg.in_dim == 10240 and cfg.out_dim == 2560);
-    if (isAppleSimdgroupDevice() and gemma4_ffn) return .nr4_nsg2;
+    if (isAppleSimdgroupDevice() and aligned_projection) return .nr4_nsg4;
     return if (cfg.in_dim <= 4096 and cfg.out_dim <= 4096) .nr4_nsg2 else .nr8_nsg2;
 }
 

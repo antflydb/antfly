@@ -181,11 +181,12 @@ pub const Decoder = struct {
         // Serving uses the measured packed-expert and matrix schedules on every
         // Apple GPU; ANTFLY_METAL_DENSE_BF16_MATRIX and
         // ANTFLY_METAL_ROUTED_EXPERT_MMA roll them back.
+        const tuned = metal.appleSimdgroupDeviceDefault();
         for (&result.layers) |*layer| {
-            layer.experts.tuned_packed = true;
-            layer.attention.prefer_matrix = true;
+            layer.experts.tuned_packed = tuned;
+            layer.attention.prefer_matrix = tuned;
             for (&layer.controllers) |*slot| if (slot.*) |*controller| {
-                controller.prefer_matrix = true;
+                controller.prefer_matrix = tuned;
             };
         }
         var device: metal.MetalDeviceInfo = .{};

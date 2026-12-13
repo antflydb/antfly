@@ -438,9 +438,8 @@ as part of the layer rather than a frontend post-block multiply.
 
 ### Shader Libraries
 
-Each runtime Metal library ships precompiled. `scripts/regen-metal-artifacts.sh`
-compiles every library the runtime builds from a fixed source into a metallib:
-the shared shader library in its fast and precise forms, and the tiled
+`scripts/regen-metal-artifacts.sh` precompiles ten Metal libraries for Apple
+GPU family 7 and later. These include the shared shader library in its fast and precise forms, and the tiled
 projection, tensor program, gated delta, GLiDE, MPP gate, relative attention
 training and MTP head libraries. The metallibs are stored LZFSE-compressed in
 `src/backends/metal_artifacts/` and embedded with `#embed`. Compression favors
@@ -456,7 +455,9 @@ macros. Kernel edits, environment overrides that add macros and unset
 language versions miss, and the runtime compiles from source as before. Every
 precompiled site therefore pins its language version: the unset default
 follows the running OS (Metal 3.2 on macOS 15, 4.0 on 26, 4.1 on 27). The
-shared library pins 3.2, the release deployment target.
+shared library pins 3.2, the release deployment target. A second SHA-256
+checks the compressed payload before decompression. A damaged payload or a
+compiler without `#embed` support falls back to source compilation.
 
 Measured on an M4 Max with a cold OS shader cache:
 
@@ -473,6 +474,8 @@ The A4B qualification measured 2 s model loads after another engine ran and
 Runtime creation compiles the fast and precise libraries concurrently when it
 needs both. It also builds every catalog pipeline the runtime can bind
 concurrently before the ordered bindings read the per-library cache.
+Each library has one lock per catalog slot. Concurrent requests for the same
+slot share its first successful compilation. A failed slot remains retryable.
 
 Precompiled GPU binaries (`MTLBinaryArchive` from `metal-tt`) are not
 shipped. An archive covers one GPU architecture: the shared fast library for
@@ -542,17 +545,18 @@ scripts/regen-metal-artifacts.sh --write
 
 `--write` builds a tool that reads the runtime's own input builders, compiles
 each input with `xcrun metal` and `xcrun metallib`, compresses the results,
-writes `metal_artifacts/metal_artifacts.h`, and checks that each artifact
-loads and builds all of its pipelines. The tool refuses to run with any
-`ANTFLY_` variable set, because overrides change the inputs. The output is
-deterministic.
+and verifies each staged library before publishing the payloads and header.
+Unset `ANTFLY_` and `TERMITE_` variables first because overrides can change
+the inputs. Regeneration and the full device check require macOS 26 or later
+for Metal 4. The checker uses Zig CC when Clang lacks `#embed`.
 
 Two checks cover a missed regeneration. A stale artifact never loads, but the
 affected library then compiles from source on every cold start.
 
 - `zig build metal-artifacts-check` verifies that every artifact matches its
-  current input, then loads each one and builds its pipelines on this Mac.
-- `zig build metal-artifacts-inputs-check` verifies only the inputs and needs
+  current input, then loads each one and builds the pipelines that require no
+  function constants.
+- `zig build metal-artifacts-inputs-check` checks inputs and payload integrity with
   no GPU or Xcode. The Apple video workflow runs it on macOS 15 and 26.
 
 The Metal compiler is not part of the Command Line Tools. Install Xcode, then

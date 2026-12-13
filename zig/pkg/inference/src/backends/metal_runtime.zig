@@ -14503,7 +14503,7 @@ test "metal Q4_0 MMV portfolio is Apple SIMD-group eligible, observable, and clo
     }) |environment_name| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, environment_name));
     }
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL is_gemma4_ffn = runtime->apple_simdgroup_device"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const bool aligned_projection = runtime->apple_simdgroup_device"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q4_0_mmv_workload_variant_overrides[workload]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_ATTENTION"));

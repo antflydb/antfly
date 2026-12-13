@@ -40,14 +40,21 @@ fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pkg_dir="$(cd "$script_dir/.." && pwd)"
 artifact_dir="$pkg_dir/src/backends/metal_artifacts"
-work_dir="$pkg_dir/.zig-cache/metal-artifacts"
-rm -rf "$work_dir"
-mkdir -p "$work_dir/inputs"
+mkdir -p "$pkg_dir/.zig-cache"
+work_dir="$(mktemp -d "$pkg_dir/.zig-cache/metal-artifacts.XXXXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
+mkdir -p "$work_dir/inputs" "$work_dir/staged"
+
+# Older Apple Clang releases lack C23 #embed. Use the project's Zig
+# compiler on those hosts, including macOS 15 CI.
+cc=(clang)
+if ! printf '#ifndef __has_embed\n#error unsupported\n#endif\n' | clang -E -x objective-c - >/dev/null 2>&1; then
+  cc=(zig cc)
+fi
 
 # Artifacts describe the default inputs; the tool refuses ANTFLY_ overrides.
 build_tool() {
-  clang -O1 -fobjc-arc -w -I "$pkg_dir/src/backends" "$script_dir/metal_artifact_inputs.m" \
+  "${cc[@]}" "$@" -O1 -fobjc-arc -w -I "$pkg_dir/src/backends" "$script_dir/metal_artifact_inputs.m" \
     -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework Accelerate \
     -o "$work_dir/metal-artifact-inputs"
 }
@@ -70,9 +77,7 @@ compiler="$(xcrun -sdk macosx metal --version | head -n 1)"
 
 # Describe inputs with a tool built without the current artifacts, so a stale
 # or missing header cannot affect what is written.
-mkdir -p "$artifact_dir"
-rm -f "$artifact_dir"/metal_artifacts.h "$artifact_dir"/*.metallib.lzfse
-build_tool
+build_tool -DANTFLY_METAL_GENERATING_ARTIFACTS
 "$work_dir/metal-artifact-inputs" inputs "$work_dir/inputs" > "$work_dir/names"
 
 while read -r name; do
@@ -82,8 +87,14 @@ while read -r name; do
   xcrun -sdk macosx metallib "$work_dir/inputs/$name.air" -o "$work_dir/inputs/$name.metallib"
 done < "$work_dir/names"
 
-"$work_dir/metal-artifact-inputs" pack "$work_dir/inputs" "$artifact_dir" "$compiler"
+"$work_dir/metal-artifact-inputs" pack "$work_dir/inputs" "$work_dir/staged" "$compiler"
 
 # Verify the new artifacts with a tool that embeds them.
-build_tool
+build_tool "-DANTFLY_METAL_ARTIFACT_HEADER=\"$work_dir/staged/metal_artifacts.h\""
 "$work_dir/metal-artifact-inputs" check
+
+# Publish only verified outputs. Replace the manifest last so a reader
+# during publication rejects any mismatched payload and uses source.
+mkdir -p "$artifact_dir"
+mv "$work_dir/staged/"*.metallib.lzfse "$artifact_dir/"
+mv "$work_dir/staged/metal_artifacts.h" "$artifact_dir/"
