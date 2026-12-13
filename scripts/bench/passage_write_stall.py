@@ -72,6 +72,95 @@ def check_budgets(receipt, budgets):
     return failures
 
 
+def checkpoint_profile(lines):
+    """Summarize one server lifetime. Overlap is evidence, not attribution."""
+    events = {}
+    readers = {}
+    stages = {}
+    incomplete = staged = installed = checkpoints = 0
+    for line in lines:
+        if "antfly_stall_" not in line:
+            continue
+        # Concurrent stderr writers can splice two events together. Never
+        # combine the lock from one event with the timestamp of another.
+        if line.count("antfly_") > 1 and (
+            "antfly_stall_checkpoint " in line
+            or "antfly_stall_reader " in line
+            or ("antfly_stall_apply " in line and "operation=batch " in line)
+        ):
+            incomplete += 1
+            continue
+        fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+        try:
+            if "antfly_stall_checkpoint " in line:
+                times = {
+                    k: int(fields[k])
+                    for k in ("total_ns", "publish_ns", "file_ns", "status_ns")
+                }
+                if "stage_file_ns" in fields:
+                    times["stage_file_ns"] = int(fields["stage_file_ns"])
+                    if fields["installed"] not in ("true", "false"):
+                        raise ValueError
+                    staged += times["stage_file_ns"] > 0
+                    installed += fields["installed"] == "true"
+                checkpoints += 1
+                for name, value in times.items():
+                    stages.setdefault(name, []).append(value / 1e6)
+            elif "antfly_stall_reader " in line:
+                if fields["operation"] == "flushPendingAppliedSequencesLocked":
+                    interval = int(fields["start_ns"]), int(fields["end_ns"])
+                    if interval[0] >= interval[1]:
+                        raise ValueError
+                    readers.setdefault(fields["lock"], []).append(interval)
+            elif "antfly_stall_apply " in line and fields.get("operation") == "batch":
+                key = fields["lock"], fields["op"]
+                event = fields["event"]
+                if event in ("queued", "acquired"):
+                    pair = events.setdefault(key, {})
+                    if event in pair:
+                        raise ValueError
+                    pair[event] = int(fields["at_ns"])
+        except (KeyError, ValueError):
+            incomplete += 1
+
+    # Reader releases can be logged after a writer has acquired the lock.
+    # Merge overlapping holds before measuring the fraction of each wait.
+    merged = {}
+    for lock, intervals in readers.items():
+        spans = merged.setdefault(lock, [])
+        for start, end in sorted(intervals):
+            if spans and start <= spans[-1][1]:
+                spans[-1] = spans[-1][0], max(end, spans[-1][1])
+            else:
+                spans.append((start, end))
+    waits = []
+    slow = overlapping = 0
+    for (lock, _), pair in events.items():
+        if pair.keys() != {"queued", "acquired"} or pair["queued"] > pair["acquired"]:
+            incomplete += 1
+            continue
+        start, end = pair["queued"], pair["acquired"]
+        duration = end - start
+        waits.append(duration / 1e6)
+        if duration >= 100_000_000:
+            slow += 1
+            covered = sum(
+                max(0, min(end, b) - max(start, a)) for a, b in merged.get(lock, ())
+            )
+            overlapping += 10 * covered > 9 * duration
+    return {
+        "incomplete": incomplete,
+        "admissions": len(waits),
+        "wait_ms": summary(waits),
+        "waits_at_least_100ms": slow,
+        "slow_over_90pct_flush_overlap": overlapping,
+        "checkpoints": checkpoints,
+        "file_stage_attempts": staged,
+        "installed": installed,
+        "checkpoint_ms": {k[:-3]: summary(v) for k, v in stages.items()},
+    }
+
+
 def write_trace(path, batch):
     """Join holder releases using exclusive group ownership and log order."""
     pending_holders = {}
@@ -815,6 +904,10 @@ def run(args):
             and initial["root_node"] == final["root_node"]
         )
         server.stop()
+        # Lock IDs may be reused by the restarted process.
+        if (root / "server.log").is_file():
+            with (root / "server.log").open() as stream:
+                receipt["checkpoint_profile"] = checkpoint_profile(stream)
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
         last_batch = json.loads(build[-1].read_bytes())["inserts"]

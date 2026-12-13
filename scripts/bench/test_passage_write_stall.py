@@ -33,11 +33,36 @@ from passage_write_stall import (
     run,
     await_ack,
     check_budgets,
+    checkpoint_profile,
     probe_restart,
     prepare,
     verify_replacement,
     write_trace,
 )
+
+
+class CheckpointProfileTest(unittest.TestCase):
+    def test_monotonic_join_and_partial_logs(self):
+        profile = checkpoint_profile(
+            [
+                "antfly_stall_apply lock=1 op=2 operation=batch event=queued at_ns=0",
+                "antfly_stall_apply lock=1 op=2 operation=batch event=acquired at_ns=100000000",
+                "antfly_stall_apply lock=2 op=2 operation=batch event=queued at_ns=0",
+                "antfly_stall_apply lock=2 op=2 operation=batch event=acquired at_ns=100000000",
+                "antfly_stall_apply lock=3 op=2 operation=batch event=queued at_ns=1",
+                "antfly_stall_reader lock=1 operation=flushPendingAppliedSequencesLocked start_ns=0 end_ns=95000000",
+                "antfly_stall_reader lock=2 operation=flushPendingAppliedSequencesLocked start_ns=0 end_ns=60000000",
+                "antfly_stall_reader lock=2 operation=flushPendingAppliedSequencesLocked start_ns=10000000 end_ns=90000000",
+                "antfly_stall_checkpoint total_ns=123000000 publish_ns=3000000 file_ns=1000000 status_ns=1000000 stage_file_ns=120000000 installed=true",
+                "antfly_stall_checkpoint total_ns=broken",
+                "antfly_stall_apply lock=4 op=1 operation=batch event=queued antfly_stall_dense at_ns=1",
+            ]
+        )
+        self.assertEqual(profile["incomplete"], 3)
+        self.assertEqual(profile["waits_at_least_100ms"], 2)
+        self.assertEqual(profile["slow_over_90pct_flush_overlap"], 1)
+        self.assertEqual(profile["checkpoint_ms"]["stage_file"]["max"], 120)
+        self.assertEqual(profile["installed"], 1)
 
 
 class DistributionTest(unittest.TestCase):
