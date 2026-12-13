@@ -15,7 +15,6 @@
 
 """Run the standby document recovery workload against both distributed engines."""
 
-import pytest
 import requests
 import test_backup_restore as backups
 from helpers import wait_until
@@ -26,6 +25,7 @@ from replication_recovery_workload import (
     assert_recovery_index,
     assert_workload_state,
     create_recovery_index,
+    withhold_batch_reply,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -43,28 +43,13 @@ def _withhold_identified_reply(session, cluster, table, table_id):
         "sync_level": "write",
         "inserts": {"doc:first": {"title": "first intermediate"}},
     }
-    original_receipt = None
-
-    class ReplyLost(requests.ConnectionError):
-        pass
-
-    def withhold_committed_reply(response, **_kwargs):
-        nonlocal original_receipt
-        assert response.status_code == 201, (response.text, cluster.debug_logs())
-        original_receipt = response.json()
-        assert original_receipt["status"] == "committed", original_receipt
-        response.close()
-        raise ReplyLost("committed document batch reply withheld from caller")
-
-    with pytest.raises(ReplyLost):
-        session.post(
-            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
-            headers=headers,
-            json=identified_batch,
-            hooks={"response": withhold_committed_reply},
-            timeout=30,
-        )
-    return headers, identified_batch, original_receipt
+    response = withhold_batch_reply(
+        session, cluster.data_api_urls[0], table, identified_batch, headers=headers
+    )
+    assert response.status_code == 201, (response.text, cluster.debug_logs())
+    receipt = response.json()
+    assert receipt["status"] == "committed", receipt
+    return headers, identified_batch, receipt
 
 
 def _assert_identified_replay(session, cluster, voter, table, identified_reply):
@@ -126,10 +111,18 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
 
-        receipt = backups._batch_cluster_docs_when_writable(
-            cluster, session, table, inserts=UPDATED_ROWS, deletes=DELETED_KEYS
+        response = withhold_batch_reply(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            {
+                "sync_level": "write",
+                "inserts": UPDATED_ROWS,
+                "deletes": list(DELETED_KEYS),
+            },
         )
-        assert receipt is not None and receipt["status"] == "committed", receipt
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        assert response.json()["status"] == "committed", response.text
 
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)

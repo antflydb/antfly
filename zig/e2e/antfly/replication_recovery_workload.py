@@ -15,6 +15,7 @@
 
 """Public document mutations and recovery assertions shared by the replication fixtures."""
 
+import pytest
 import requests
 from conftest import lookup_key_path
 from helpers import wait_until
@@ -29,6 +30,37 @@ UPDATED_ROWS = {
 }
 DELETED_KEYS = ("doc:deleted",)
 RECOVERY_INDEX = "recovery_text"
+
+
+def withhold_batch_reply(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    batch: dict,
+    *,
+    headers: dict[str, str] | None = None,
+) -> requests.Response:
+    """Send the batch once and let only the test harness observe the response."""
+
+    class ReplyLost(requests.ConnectionError):
+        def __init__(self, response: requests.Response):
+            super().__init__("batch reply withheld from caller", response=response)
+
+    def withhold(response, **_kwargs):
+        # Buffer the response for the test oracle before losing the connection.
+        _ = response.content
+        response.close()
+        raise ReplyLost(response)
+
+    with pytest.raises(ReplyLost) as lost:
+        session.post(
+            f"{api_url}/tables/{table}/batch",
+            json=batch,
+            headers=headers,
+            hooks={"response": withhold},
+            timeout=30,
+        )
+    return lost.value.response
 
 
 def create_recovery_index(session: requests.Session, api_url: str, table: str) -> None:

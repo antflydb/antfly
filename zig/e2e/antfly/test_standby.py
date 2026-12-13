@@ -50,6 +50,7 @@ from replication_recovery_workload import (
     assert_recovery_index,
     assert_workload_state,
     create_recovery_index,
+    withhold_batch_reply,
 )
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
@@ -1889,9 +1890,17 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
             table_name,
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
-    applied_lsn, _ = _submit_recovery_batch(
-        ha_cluster, table_name, UPDATED_ROWS, deletes=DELETED_KEYS
-    )
+        response = withhold_batch_reply(
+            session,
+            f"{ha_cluster.primary.url}{DB_API_ROOT}",
+            table_name,
+            {
+                "sync_level": "write",
+                "inserts": UPDATED_ROWS,
+                "deletes": list(DELETED_KEYS),
+            },
+        )
+    applied_lsn, _ = _wait_for_batch_durability(ha_cluster, response)
 
     ha_cluster.standby.stop()
     # Keep the standby offline until the old primary has stopped so the
