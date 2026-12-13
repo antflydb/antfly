@@ -2983,6 +2983,15 @@ const ExperimentalPostingReadState = struct {
     /// interpret it still comes from the same immutable checkpoint. A delta
     /// to membership, posting flags, or the quantized payload forces the
     /// ordinary resolver path until the next flatten.
+    // Only the winning immutable directory can discharge acceleration debt.
+    // Resolve WAL and delta shadows exactly as a search would. This does not
+    // expose scores or members and never marks payloads as verified.
+    fn hasCurrentProjectedScan(self: *ExperimentalPostingReadState, id: u64) !bool {
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        const directory = try self.resolveLeafScanDirectory(id, &reason) orelse return false;
+        return directory.hasProjectedMembers(id);
+    }
+
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
         return self.leafScanViewDiagnosed(posting_id, &reason);
@@ -12173,9 +12182,16 @@ pub const HBCIndex = struct {
                 try scan.visit();
                 if (leaf.value_ptr.unfiltered == 0) continue;
                 pending_checked += 1;
-                const view = try generation.leafScanViewIfUnmodified(leaf.key_ptr.*);
-                if (view == null or (projection_source != null and projection_source.?.required and view.?.projections == null))
-                    try changed.put(alloc, leaf.key_ptr.*, {});
+                const id = leaf.key_ptr.*;
+                if (changed.contains(id)) continue;
+                if (try generation.leafScanEntryUnmodified(id)) {
+                    if (try root.hasCurrentProjectedScan(id)) continue;
+                    // Without a mandatory projection, a plain member row is
+                    // sufficient. Its membership requires opening the entry.
+                    if ((projection_source == null or !projection_source.?.required) and
+                        (try root.leafScanViewIfUnmodified(id)) != null) continue;
+                }
+                try changed.put(alloc, id, {});
             }
         }
         var scan_stats: ExperimentalPostingScanBuildStats = .{
@@ -13493,6 +13509,8 @@ pub const HBCIndex = struct {
                 var pending = root.leaf_scan_bytes.iterator();
                 while (pending.next()) |leaf| {
                     if (leaf.value_ptr.unfiltered == 0) continue;
+                    if ((generation.leafScanEntryUnmodified(leaf.key_ptr.*) catch return true) and
+                        (root.hasCurrentProjectedScan(leaf.key_ptr.*) catch return true)) continue;
                     if ((generation.rowView(leaf.key_ptr.*) catch return true) != null) continue;
                     var value = (root.resolveValueAlloc(self.alloc, leaf.key_ptr.*, .base) catch return true) orelse continue;
                     defer value.deinit(self.alloc);
@@ -13508,9 +13526,9 @@ pub const HBCIndex = struct {
 
     pub fn requestNativePostingAcceleration(self: *HBCIndex) !bool {
         if (!self.nativePostingBaseHasVectors()) return try self.requestInitialNativePostingBase();
-        if (!self.nativePostingAccelerationPending() or self.write_session_depth != 0 or self.experimental_posting_capture_enabled)
-            return false;
-        if (self.experimentalPostingCheckpointBuildPresent()) return false;
+        if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
+            self.experimentalPostingCheckpointBuildPresent()) return false;
+        if (!self.nativePostingAccelerationPending()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
         // The current base is already searchable. Let acceleration catch up
@@ -28573,7 +28591,32 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect(available_result.scan_build.written_rows > 0);
     try std.testing.expectEqual(@as(u64, 0), available_result.scan_build.deferred_projection);
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+    // An ordinary empty delta must discover that published projected rows
+    // are current without verifying their cold payloads. Actual reads still
+    // have to authenticate the entry before exposing its member IDs.
+    const pinned = idx.retainCurrentExperimentalPostingReadGeneration().?;
+    defer pinned.release();
+    const root = experimentalPostingRootState(pinned).?;
+    var blocks = root.delta_scan_blocks.iterator();
+    const entry = blocks.next() orelse return error.TestUnexpectedResult;
+    const leaf_id = entry.key_ptr.*;
+    const directory = &entry.value_ptr.directory;
+    try std.testing.expect(directory.needsVerificationAt(0));
+    try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .delta));
+    {
+        defer idx.discardExperimentalPostingCheckpointBuild();
+        const worker = idx.experimental_posting_checkpoint_build.?;
+        worker.awaitCompletion();
+        const result = worker.result orelse return error.TestUnexpectedResult;
+        try std.testing.expect(result.scan_build.pending_checked > 0);
+        try std.testing.expectEqual(@as(u64, 0), result.scan_build.written_rows);
+        try std.testing.expect(worker.staged == null);
+    }
+    try std.testing.expect(directory.needsVerificationAt(0));
     try std.testing.expect(!idx.nativePostingAccelerationPending());
+    try std.testing.expect(directory.needsVerificationAt(0));
+    try std.testing.expect((try pinned.leafScanViewIfUnmodified(leaf_id)).?.projections != null);
+    try std.testing.expect(!directory.needsVerificationAt(0));
 }
 
 test "posting WAL mutations provide read your writes without derived LSM persistence" {

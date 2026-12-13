@@ -347,7 +347,7 @@ pub const Writer = struct {
             set.quantized_dot_products.len != count or
             (set.centroid_dot_products.len != count and !omitted_l2_centroid_dots) or
             (member_id_bytes.len != 0 and member_id_bytes.len != member_bytes_expected) or
-            (projections.len != 0 and projections.len != count))
+            (projections.len != 0 and (projections.len != count or member_id_bytes.len == 0)))
         {
             return error.InvalidQuantizedDirectoryEntry;
         }
@@ -624,7 +624,7 @@ pub const StreamingWriter = struct {
             set.quantized_dot_products.len != count or
             (set.centroid_dot_products.len != count and !omitted_l2_centroid_dots) or
             (member_id_bytes.len != 0 and member_id_bytes.len != member_bytes_expected) or
-            (projections.len != 0 and projections.len != count))
+            (projections.len != 0 and (projections.len != count or member_id_bytes.len == 0)))
         {
             return error.InvalidQuantizedDirectoryEntry;
         }
@@ -1283,6 +1283,20 @@ pub const VerifiedReader = struct {
         return if (filtered) bytes.filtered else bytes.unfiltered;
     }
 
+    /// Maintenance hint only. A nonempty projection plane implies that the
+    /// writer included member IDs. Scan cost alone is ambiguous because
+    /// extended codes can contribute bytes even without members. Consumers
+    /// still authenticate the entry and projection rows on actual access.
+    pub fn hasProjectedMembers(self: *const VerifiedReader, posting_id: u64) !bool {
+        const index = self.resolveIndex(posting_id) orelse return false;
+        if (self.verification[index].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        const bytes = self.reader.projectionRange(index).len;
+        if (bytes == 0) return false;
+        if (self.scanBytesAt(index, false) == 0 or self.scanBytesAt(index, true) < bytes)
+            return error.InvalidQuantizedDirectory;
+        return true;
+    }
+
     /// Only authenticated compact-index bytes are consulted; no payload pages
     /// are faulted while reconstructing optional acceleration debt on restart.
     pub fn missingProjectionLeafAt(self: *const VerifiedReader, index: usize) ?u64 {
@@ -1818,6 +1832,7 @@ test "streaming quantized directory is byte-compatible with buffered writer" {
 
     var buffered = try Writer.init(alloc, 3, 2);
     defer buffered.deinit();
+    try std.testing.expectError(error.InvalidQuantizedDirectoryEntry, buffered.appendWithLeafPlanes(7, &set, &.{}, &projections));
     try buffered.appendWithLeafPlanes(7, &set, std.mem.sliceAsBytes(&member_ids), &projections);
     try buffered.append(11, &set);
     const expected = try buffered.build();
@@ -1827,6 +1842,7 @@ test "streaming quantized directory is byte-compatible with buffered writer" {
     defer sink.deinit();
     var streaming = try StreamingWriter.init(alloc, &sink, 3, 2);
     defer streaming.deinit();
+    try std.testing.expectError(error.InvalidQuantizedDirectoryEntry, streaming.appendWithLeafPlanes(&sink, 7, &set, &.{}, &projections));
     try streaming.appendWithLeafPlanes(&sink, 7, &set, std.mem.sliceAsBytes(&member_ids), &projections);
     try streaming.appendWithLeafPlanes(&sink, 11, &set, &.{}, &.{});
     const finish = try streaming.finish(&sink);
@@ -1875,6 +1891,14 @@ test "streaming quantized directory is byte-compatible with buffered writer" {
     var cold_owned = try cold.decodeOwnedEntry(alloc, 7, sink.out.items[@intCast(location.offset)..][0..location.len]);
     defer cold_owned.deinit();
     try std.testing.expectEqual(VerifiedReader.unknown, cold.verification[cold.resolveIndex(7).?].load(.acquire));
+    try std.testing.expect(try cold.hasProjectedMembers(7));
+    try std.testing.expect(!try cold.hasProjectedMembers(11));
+    try std.testing.expect(!try cold.hasProjectedMembers(99));
+    try std.testing.expect(cold.needsVerificationAt(0));
+    // A directory hint is never a successful payload check.
+    sink.out.items[@as(usize, @intCast(location.offset)) + 16] ^= 1;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, cold.get(7));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, cold.hasProjectedMembers(7));
 }
 
 test "quantized directory persists conservative fallback admission" {

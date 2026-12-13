@@ -4452,3 +4452,22 @@ Discovery includes selection of changed and previously pending leaves.
 Source begin measures the projection callback. Rebuild covers the row
 loop including retained rows, dirty skips and writes. All three are
 nested in delta append. The original receipts lack that breakdown.
+
+### Empty checkpoint control
+
+Run `zig build antfly-cold-split-test` and `zig build lib-vectorindex-test`
+from `zig/`. The native posting initial acceleration test publishes a
+projected row, pins the generation and forces an empty delta. Before the
+directory change the worker wrote zero rows but authenticated the cold
+posting body during pending-leaf discovery. The test now requires both
+the worker and the subsequent scheduler inspection to leave that entry
+unverified. A real leaf lookup must then verify it.
+
+The hint uses the checksummed projection range after resolving generation,
+WAL and delta shadows. An extended code column can contribute scan bytes
+even without member IDs, so scan byte count alone cannot prove membership.
+Both writers reject a projection plane without members. A known checksum
+failure still propagates, and the hint cannot certify a document's current
+presence or authorize a query. This control demonstrates avoided payload
+access for current projected entries. It does not identify which leaves
+were visited in the 80.53 s historical append.
