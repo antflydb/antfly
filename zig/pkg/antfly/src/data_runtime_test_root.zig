@@ -2633,6 +2633,15 @@ const QuePaxaWorkHandoff = struct {
         lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
         lagging.host.publish(group, .{ .three = lagging.replica }, null);
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &restored.name(), .{}));
+        const mounted_replica = Host.MountedReplica{ .three = lagging.replica };
+        // The durable snapshot cut survives reopening. Only the two applied
+        // suffix entries should count toward the next automatic compaction.
+        lagging.host.compaction_after_slots = 3;
+        try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, mounted_replica));
+        lagging.host.compaction_after_slots = 2;
+        try std.testing.expect(lagging.host.compactionNeedsReconciliation(group, mounted_replica));
+        lagging.host.compaction_after_slots = 0;
+        try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, mounted_replica));
         const suffix = (try lagging.replica.log.next(a, image_cut)) orelse return error.MissingConsensusRecord;
         defer suffix.content.deinit(a);
         try std.testing.expectEqual(image_cut + 1, suffix.slot.index);

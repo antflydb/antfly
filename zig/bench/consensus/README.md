@@ -923,6 +923,16 @@ and compaction publishes. After a cold restart of a data majority, the
 harness retries every client increment and checks both voters' counters and
 the original seeded documents.
 
+Use `--scheduled-mounted-compaction` to exercise automatic scheduling with
+an eight-slot threshold. The data voter defers while one peer is offline.
+It compacts under identified writes and strong reads after the peer returns,
+then builds a second generation after more applied writes. A cold majority
+checks the final counters, exact retry outcomes, and seeded documents.
+Two stripped loopback trials recovered 1,798 acknowledged traffic increments
+and 32 subsequent increments. The eight-client workloads recorded longest
+acknowledgment gaps of 213 and 121 ms during the first cutover observation
+window. Both trials completed the follow-up compaction automatically.
+
 Use `--concurrent-mounted-compaction` to request compaction on both the
 original target and the returning peer. Clients use the third voter during
 both cutovers. The two compacted voters then form a cold majority and must

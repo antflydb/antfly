@@ -1325,6 +1325,11 @@ pub fn Peer(comptime Log: type) type {
                 self.mutex.unlock(self.io);
             }
 
+            try self.checkMaintenanceQuorum();
+        }
+
+        /// A staging hint only. Cutover obtains a new proof after marking.
+        pub fn checkMaintenanceQuorum(self: *Self) !void {
             var others: [n - 1]u64 = undefined;
             var count: usize = 0;
             for (self.log.config.members) |node| {

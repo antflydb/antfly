@@ -345,6 +345,23 @@ pub fn Replica(comptime voters: usize) type {
             }
         };
 
+        pub fn needsWalCompaction(self: *Self, slots: u64) bool {
+            if (comptime !linked_storage) return false;
+            if (slots == 0) return false;
+            const projection = self.mount.apply.topology_apply_store orelse return false;
+            if (projection.no_sync or !projection.native_source_delegate) return false;
+            const io = self.peer.io;
+            if (!self.peer.mutex.tryLock()) return false;
+            defer self.peer.mutex.unlock(io);
+
+            if (self.log.sealed != null or self.log.raftReturnCut() != null) return false;
+            _ = self.log.readUpperBound() catch return false;
+            const applied = self.checkpoint.appliedIndex(self.log.config.group) catch return false;
+            const base = if (self.log.config.snapshot_base) |anchor| anchor.index else 0;
+            const compacted = if (self.log.compacted_snapshot) |anchor| anchor.index else 0;
+            return applied -| @max(base, compacted) >= slots;
+        }
+
         pub fn captureMountedCompaction(self: *Self) !*MountedCompaction {
             const image = try self.captureApplicationSnapshot(self.alloc, staged_snapshot_limit);
             defer self.alloc.free(image);

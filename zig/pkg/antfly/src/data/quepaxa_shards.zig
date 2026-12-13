@@ -87,6 +87,7 @@ pub const Host = struct {
             return self.members[0..self.count];
         }
     };
+    pub const default_compaction_slots: u64 = 4096;
     const follower_workers = 4;
 
     alloc: std.mem.Allocator,
@@ -110,9 +111,9 @@ pub const Host = struct {
     snapshot_tasks: std.Io.Group = .init,
 
     compaction_requested: ?u64 = null,
+    compaction_after_slots: u64 = 0,
     compaction: ?CompactionJob = null,
     compaction_tasks: std.Io.Group = .init,
-    compaction_retry_at: i96 = 0,
 
     const CompactionStage = union(enum) {
         three: *Replica.MountedCompaction,
@@ -128,21 +129,24 @@ pub const Host = struct {
     const CompactionJob = struct {
         group: u64,
         source: MountedReplica,
+        automatic: bool,
         ready: std.atomic.Value(bool) = .init(false),
         result: anyerror!?CompactionStage = null,
 
         fn prepare(self: *CompactionJob) void {
-            self.result = switch (self.source) {
-                .three => |opened| stage: {
-                    const prepared = opened.captureMountedCompaction() catch |err| break :stage err;
-                    break :stage .{ .three = prepared };
-                },
-                .five => |opened| stage: {
-                    const prepared = opened.captureMountedCompaction() catch |err| break :stage err;
-                    break :stage .{ .five = prepared };
-                },
-            };
+            self.result = self.stage();
             self.ready.store(true, .release);
+        }
+
+        fn stage(self: *CompactionJob) anyerror!?CompactionStage {
+            if (self.automatic) switch (self.source) {
+                inline else => |opened| try opened.peer.checkMaintenanceQuorum(),
+            };
+            const prepared: CompactionStage = switch (self.source) {
+                .three => |opened| .{ .three = try opened.captureMountedCompaction() },
+                .five => |opened| .{ .five = try opened.captureMountedCompaction() },
+            };
+            return prepared;
         }
     };
 
@@ -174,6 +178,7 @@ pub const Host = struct {
         generation: u64 = 0,
         missing_log_reported: bool = false,
         retained_merge: ?u64 = null,
+        compaction_retry_at: i96 = 0,
     };
 
     pub fn init(a: std.mem.Allocator, io: std.Io, key: [32]u8) !*Host {
@@ -471,46 +476,69 @@ pub const Host = struct {
         self.snapshot_repair = null;
     }
 
-    /// Reconciliation polls this slot. A live staging job keeps its source
-    /// mounted and can complete without an authoritative catalog fetch.
-    pub fn compactionNeedsReconciliation(self: *const Host, group: u64) bool {
-        if (self.compaction_requested != @as(?u64, group)) return false;
-        if (std.Io.Clock.now(.awake, self.io).nanoseconds < self.compaction_retry_at) return false;
-        return if (self.compaction) |*job| job.ready.load(.acquire) else true;
+    fn compactionRetryAt(self: *Host, group: u64) i96 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return if (self.groups.get(group)) |mount| mount.compaction_retry_at else 0;
     }
 
-    /// Stage while serving, then attempt publication under current
-    /// admission. A failed quorum probe leaves the source and stage intact.
+    fn deferCompaction(self: *Host, group: u64, automatic: bool) void {
+        // Retry independently per shard so a deferred candidate cannot keep
+        // other mounted shards from taking the one staging slot.
+        var draw: u16 = undefined;
+        self.io.random(std.mem.asBytes(&draw));
+        const delay_ms = @as(i96, if (automatic) 10_000 else 1_000) + draw % 1000;
+        const retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds +| (delay_ms * std.time.ns_per_ms);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.groups.getPtr(group)) |mount| mount.compaction_retry_at = retry_at;
+    }
+
+    /// Reconciliation owns the staging slot. Poll without waiting on a busy
+    /// application, and keep staging off the reconciliation and request paths.
+    pub fn compactionNeedsReconciliation(self: *Host, group: u64, mounted: MountedReplica) bool {
+        if (std.Io.Clock.now(.awake, self.io).nanoseconds < self.compactionRetryAt(group)) return false;
+        if (self.compaction) |*job|
+            return job.group == group and job.ready.load(.acquire);
+        if (self.compaction_requested == @as(?u64, group)) return true;
+        if (self.compaction_after_slots == 0 or self.snapshot_repair != null) return false;
+        return switch (mounted) {
+            inline else => |opened| opened.needsWalCompaction(self.compaction_after_slots),
+        };
+    }
+
+    /// Cut over under fresh placement admission. A deferred automatic
+    /// candidate releases the staging slot. An explicit request keeps its
+    /// staged WAL while a peer is temporarily unavailable.
     pub fn reconcileCompaction(self: *Host, group: u64, authority: replica.PlacementAuthority) !?i96 {
-        if (!self.compactionNeedsReconciliation(group)) return null;
-        errdefer {
-            // Concurrent candidates may all defer. Stagger their next probes.
-            var draw: u16 = undefined;
-            self.io.random(std.mem.asBytes(&draw));
-            const delay = std.time.ns_per_s + @as(i96, draw % 1000) * std.time.ns_per_ms;
-            self.compaction_retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds +| delay;
-        }
+        const mounted = self.mountedReplica(group) orelse return null;
+        if (!self.compactionNeedsReconciliation(group, mounted)) return null;
+        const automatic = self.compaction_requested != @as(?u64, group);
+        errdefer self.deferCompaction(group, automatic);
         if (self.compaction) |*job| {
             const staged = job.result catch |err| {
                 self.drainCompaction();
                 return err;
             } orelse unreachable;
             switch (staged) {
-                inline else => |stage| try self.admitMountedCompaction(stage, authority),
+                inline else => |stage| self.admitMountedCompaction(stage, authority) catch |err| {
+                    if (automatic) self.drainCompaction();
+                    return err;
+                },
             }
             // From here, ordinary startup settles an ambiguous publication
-            // and reopens the voter. Consume the request before detaching it.
+            // and reopens the voter. Consume the manual request before detach.
             job.result = null;
             self.drainCompaction();
-            self.compaction_requested = null;
+            if (!automatic) self.compaction_requested = null;
             const started = std.Io.Clock.now(.awake, self.io).nanoseconds;
             switch (staged) {
                 inline else => |stage| try self.cutoverMountedCompaction(stage),
             }
+            if (automatic) self.deferCompaction(group, true);
             return started;
         }
-        const mounted = self.mountedReplica(group) orelse return null;
-        self.compaction = .{ .group = group, .source = mounted };
+        self.compaction = .{ .group = group, .source = mounted, .automatic = automatic };
         errdefer self.compaction = null;
         try self.compaction_tasks.concurrent(self.io, CompactionJob.prepare, .{&self.compaction.?});
         return null;
@@ -623,7 +651,12 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group).?;
         std.debug.assert(entry.replica == null);
-        entry.* = .{ .replica = opened, .generation = self.next_mount_generation, .retained_merge = retained_merge };
+        entry.* = .{
+            .replica = opened,
+            .generation = self.next_mount_generation,
+            .retained_merge = retained_merge,
+            .compaction_retry_at = entry.compaction_retry_at,
+        };
         self.next_mount_generation += 1;
     }
 

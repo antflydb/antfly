@@ -189,15 +189,22 @@ copies the tail and current checkpoint, and durably selects the replacement
 generation. Normal startup verifies the generation before reopening the
 voter.
 
-Start a data server with `--quepaxa-data --quepaxa-compact-group ID` to
-request one compaction for its local voter in group `ID`. Before draining,
-it checks current placement admission, marks its intent, and probes for a
-quorum of other voters that can vote and have no drain pending. A candidate
-keeps serving while probing. If the probe falls short of quorum, the candidate
-clears its intent and retries the staged compaction after a jittered delay.
-The server logs the time from drain to reopen as `cutover_ms`. Remove the flag
-before the next restart if the request has completed. Periodic scheduling
-remains open.
+A QuePaxa data server schedules WAL compaction after 4,096 durably applied
+slots beyond the latest snapshot cut. A fresh voter starts at zero or its
+installed base. Reopening a compacted voter derives the next threshold from
+the selected snapshot, including any applied suffix the compaction retained.
+Set `--quepaxa-compact-after-slots N` to change the interval or set it to zero
+to disable automatic scheduling. `--quepaxa-compact-group ID` requests one
+compaction independently of the threshold.
+
+The server stages one rewrite at a time. Automatic candidates first probe
+the other voters before capturing a snapshot. Cutover checks current placement
+admission, marks the candidate, and obtains a fresh quorum from other voters
+with no drain pending. The candidate keeps serving while it probes. If the
+probe falls short, it clears its mark. An automatic compaction releases the
+staging slot and retries after a per-shard backoff. An explicit request can
+retain its staged WAL. Snapshot creation still uses the 256 MiB application
+image limit. The server logs the time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter
