@@ -4667,3 +4667,32 @@ backpressure budget shared across preparation retries. Commit and
 post-commit rejoin retain their existing fences. All 15 tests passed
 on each branch, plus ten repetitions of the held-reader test each.
 The on-device latency effect remains unmeasured.
+
+### Separating broad replacement filters from document presence
+
+For a diagnostic run only, pass `--profile-replacement` to
+`passage_lifecycle.py`. Active scheduled reads retain their original
+request. Replacement observations retain only selected nonnegative
+integer counters from the dense profile. Counters can overlap. Keep
+profiled runs separate from qualification.
+
+On the a7e80bc6af control, all 18 replacement calls across four trials
+returned counters. Each trial's slowest broad probe took 787–835 ms,
+including 60–67 ms in HBC. In two separate server traces with
+`ANTFLY_BENCH_QUERY_PROFILE=1` and `ANTFLY_BENCH_QUERY_PROFILE_EVERY=1`,
+mapping 454,569–454,665 eligible document ordinals into vector IDs took
+622–725 ms. That step precedes ranking and candidate presence checks.
+
+A further run with `ANTFLY_BENCH_METRICS=1` showed the ordinal cache
+growing from 896 to 454,665 entries around a write. The first broad
+constraint took 474 ms, followed by 6.1 ms for the next broad request.
+The eligible sets differed by 128 rows in cardinality. This observation
+does not identify why another request took 17.24 s or establish a hit
+rate. The standalone dense_cache_contention_bench.zig control checks
+all 454,665 mapped IDs over 11 warm passes. On the matched VM, median
+lookup took 2.25 ms at stride one and 2.48 ms at stride eight. It
+excludes cache construction, primary reads and server contention.
+
+A mapping proves neither current document presence nor access rights.
+Retain primary probes and member overrides in both arms. The frozen
+page-and-presence image remains a benchmark-only comparison.
