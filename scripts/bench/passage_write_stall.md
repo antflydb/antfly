@@ -4244,3 +4244,60 @@ reads in the paused cold wave and positive peer reads in the active cold
 wave. Record the peer's progress through equality separately. The fixture
 runs a warm wave before exit, so external time to resume or poll the peer
 includes that interval. Use the internal cold wave duration for serving.
+
+### Bounded progress and write timing on 8f382f5460
+
+The retained-index run used Linux arm64 ReleaseFast server SHA-256
+`0bfd659692e0128c9d15c50cbb61f1351acca90a9d7e26e15b19138696038fc0`.
+The four overlays and 32 × 32 write schedule follow the 72b8ff4c4d trial.
+Trace arms enabled both `ANTFLY_BENCH_WRITE_STALL_TRACE=1` and
+`ANTFLY_EXPERIMENT_CAPTURE_STAGES=1`. The two default arms had no
+experiment, benchmark or DB open profile flags. Each trial used the
+existing persisted codec. Replacement times start at last acknowledgement.
+
+| Trial | Rows/s | Write p95 / max ms | Scheduled reads | Read p95 / p99 ms | Targeted / equality / rank one s | Restart s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 160 | 517 / 917 | 17 | 154 / 154 | 0.89 / 1.29 / 2.22 | 1.45 |
+| Defaults 1 | 237 | 277 / 384 | 13 | 153 / 153 | 1.43 / 1.98 / 1.49 | 1.43 |
+| Defaults 2 | 145 | 578 / 672 | 20 | 141 / 149 | 2.67 / 3.25 / 2.81 | 1.49 |
+| Trace 3 | 198 | 231 / 520 | 14 | 147 / 147 | 0.66 / 1.38 / 2.17 | 1.49 |
+
+All four reached 9110 and returned the final vector at rank one before
+restart. All 64 scheduled reads and 1,056 post-readiness probes passed
+without errors, skips or tenant violations. Trace 0 and defaults 2 missed
+write p95. Defaults 2 also missed two-second targeted visibility.
+
+Generation 69 worker times in trial order were 311, 49, 42 and 58 ms.
+The first spent 277 ms finishing its delta. All four reported zero
+foreground pacing inside this build. These trials did not reproduce the
+historical 59-second worker or establish its cause. The held-query Zig
+test isolates the previously unbounded pacing path.
+
+In trace 0 the slowest write included a 738 ms LSM file sync. The p95
+batch included 312 and 41 ms syncs and 88 ms writing. The slowest write
+in trace 3 included 398 and 58 ms syncs. These are wall intervals between
+successive trace markers. Defaults 2 lacks per-phase attribution.
+
+### Cold standalone point reads during source-vector open
+
+The first 4-bit recovery comparison on server 8f382f5460 never reached
+dispatch. A previously acknowledged document timed out at 180 s, then
+returned correctly in 45 ms on retry. The fixture rejected this start.
+A separate diagnostic on the retained cold source measured 74.47 s opening
+2,688 source blocks, followed by 27.68 s loading indexes. The first default
+present-key request took 102.96 s, while the three other default/stale
+present/absent requests took 85.78 s. All four returned correct results.
+Status eventually reached 8560 from 8485 in the original process.
+
+The standalone owner now has a bounded executor for cold point opens even
+without a Raft apply loop. A matching primary can also be borrowed while
+private source-vector files open. Publication requires a matching durable
+catalog, namespace and root, with no active restore, hidden child or vector
+migration. Borrowers drain before the payload interface is installed.
+
+Run `zig build antfly-cold-split-test` for the primary-only and vector-store
+cases. The negative control failed because the reader was never published
+before source-vector installation. Run `zig build antfly-storage-owner-source-test
+"-Dstorage-owner-source-test-filter=query joins cold owner recovery"` for
+the initiating standalone lookup and subsequent scoped public reads while
+the opening task is paused. The fixture checks both consistency modes.
