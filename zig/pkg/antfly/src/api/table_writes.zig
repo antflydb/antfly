@@ -6094,7 +6094,11 @@ const LegacyTableWriteSource = struct {
     }
 };
 
-pub const RaftBatcher = struct {
+/// Data-plane batch admission shared by the replication engines. The request
+/// selects the completion level. A successful `.write` includes the applied
+/// command outcome. The legacy `.propose` level can acknowledge earlier,
+/// with an engine-specific guarantee, and callers cannot infer application.
+pub const ReplicatedBatcher = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -6118,8 +6122,8 @@ pub const RaftBatcher = struct {
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
         /// First-party public mutations must carry the immutable catalog
-        /// capability used to select this group. Implementations validate it
-        /// at the mutation leader immediately before Raft proposal.
+        /// capability used to select this group. The receiving adapter
+        /// validates the route before ordering the mutation.
         batch_group_routed_with_cancellation: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -6190,10 +6194,21 @@ pub const RaftBatcher = struct {
             db_mod.types.CancellationToken,
             u128,
         ) anyerror!void = null,
+        /// Deliver ordered transaction evidence to a participant, including
+        /// across disjoint voter sets. Unknown outcomes return to the caller
+        /// so it can reconcile against the same transaction.
+        batch_group_participant: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            metadata_api.CatalogRouteFence,
+            []const u8,
+            db_mod.types.BatchRequest,
+            db_mod.types.CancellationToken,
+        ) anyerror!void = null,
     };
 
     pub fn batchGroup(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6203,7 +6218,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6216,7 +6231,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupRoutedWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         fence: metadata_api.CatalogRouteFence,
         table_name: []const u8,
@@ -6230,7 +6245,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupIdentified(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         fence: metadata_api.CatalogRouteFence,
         table_name: []const u8,
@@ -6245,8 +6260,21 @@ pub const RaftBatcher = struct {
         });
     }
 
+    pub fn batchGroupParticipant(
+        self: ReplicatedBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !void {
+        const fn_ptr = self.vtable.batch_group_participant orelse return error.UnsupportedOperation;
+        try fence.validate();
+        return BoundaryAbi.call("batch_group_participant", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, fence, table_name, req, cancellation });
+    }
+
     pub fn batchGroupLocal(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6256,7 +6284,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupLocalWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6269,7 +6297,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupLocalWithPreDecisionContext(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6282,7 +6310,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroup(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6293,7 +6321,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupUntil(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6306,7 +6334,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupLocal(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6317,7 +6345,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupLocalUntil(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6329,6 +6357,8 @@ pub const RaftBatcher = struct {
         return BoundaryAbi.call("txn_status_group_local_until", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, deadline_ns });
     }
 };
+
+pub const RaftBatcher = ReplicatedBatcher;
 
 const ensurePreDecisionContextActive = @import("antfly_local_sources").api_local_table_writes.ensurePreDecisionContextActive;
 
@@ -7151,7 +7181,7 @@ pub const ProvisionedTableWriteSource = struct {
     } = null,
     local_change_hook: ?LocalChangeHook = null,
     local_index_repair_debt_hook: ?LocalIndexRepairDebtHook = null,
-    raft_batcher: ?RaftBatcher = null,
+    replicated_batcher: ?ReplicatedBatcher = null,
     completion_coordinator: ?@import("completion_admission.zig").Coordinator = null,
     /// Set only after startup proves this process is the non-Raft standalone
     /// data owner. A temporarily absent Raft callback is not that proof.
@@ -7950,8 +7980,8 @@ pub const ProvisionedTableWriteSource = struct {
         db.setQueryVisibilityHook(self.managedDerivedVisibilityHook(&owner_state.visibility_binding, table_name, group_id, db));
     }
 
-    pub fn withRaftBatcher(self: *ProvisionedTableWriteSource, batcher: ?RaftBatcher) *ProvisionedTableWriteSource {
-        self.raft_batcher = batcher;
+    pub fn withReplicatedBatcher(self: *ProvisionedTableWriteSource, batcher: ?ReplicatedBatcher) *ProvisionedTableWriteSource {
+        self.replicated_batcher = batcher;
         return self;
     }
 
@@ -8040,7 +8070,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (comptime control_only_storage_sources) {
             const backend_runtime = self.backend_runtime orelse return .{};
             if (backend_runtime.io() == null or !self.isOpen()) return .{};
-            const replicated = self.raft_batcher != null;
+            const replicated = self.replicated_batcher != null;
             return .{
                 .enabled = true,
                 .lease_owned = !replicated,
@@ -8107,21 +8137,21 @@ pub const ProvisionedTableWriteSource = struct {
     fn serverTransactionRecoveryConfig(self: *ProvisionedTableWriteSource) @import("../storage/server_transaction_recovery.zig").Config {
         const backend_runtime = self.backend_runtime orelse return .{};
         if (backend_runtime.io() == null or !self.isOpen()) return .{};
-        var config = ScheduledRecovery.config(self, self.raft_batcher != null);
+        var config = ScheduledRecovery.config(self, self.replicated_batcher != null);
         config.clock = backend_runtime.clock();
         return config;
     }
 
     const RecoveryRoute = struct {
         source: *ProvisionedTableWriteSource,
-        batcher: ?RaftBatcher,
+        batcher: ?ReplicatedBatcher,
         ownership: ?PromotionLeadershipSource,
     };
 
     /// A consensus host drives this bounded page with a batcher and ownership
     /// check scoped to its observed prefix. The shared source retains its normal
     /// lifecycle, caches and callbacks during dispatch.
-    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: RaftBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
+    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: ReplicatedBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
         if (!self.isOpen()) return error.Canceled;
         if (!ownership.isLocalLeader(group)) return error.NotLeader;
         var route = RecoveryRoute{ .source = self, .batcher = batcher, .ownership = ownership };
@@ -8141,7 +8171,7 @@ pub const ProvisionedTableWriteSource = struct {
             fn context(ptr: *anyopaque) RecoveryRoute {
                 const ctx: *Context = @ptrCast(@alignCast(ptr));
                 if (Context == RecoveryRoute) return ctx.*;
-                return .{ .source = ctx, .batcher = ctx.raft_batcher, .ownership = ctx.promotion_leadership_source };
+                return .{ .source = ctx, .batcher = ctx.replicated_batcher, .ownership = ctx.promotion_leadership_source };
             }
 
             fn config(ptr: *Context, replicated: bool) @import("../storage/server_transaction_recovery.zig").Config {
@@ -17247,7 +17277,7 @@ pub const ProvisionedTableWriteSource = struct {
     fn applyRestoreStagingBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, req: db_mod.types.BatchRequest, context: distributed_txn.PreDecisionContext) !void {
         const scope = req.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         if (comptime control_only_storage_sources) {
-            if (self.raft_batcher) |batcher| {
+            if (self.replicated_batcher) |batcher| {
                 return batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, context);
             }
             const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
@@ -17258,7 +17288,7 @@ pub const ProvisionedTableWriteSource = struct {
         defer lease.release(alloc);
         try lease.db.validateRestoreStagingScope(alloc, scope);
         if (lease.db.core.identity_namespace.shard_id != group_id) return error.RestoreStagingScopeChanged;
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, context);
         } else {
             // This is a primary admission, not replay. Preserve native HA
@@ -20714,8 +20744,8 @@ pub const ProvisionedTableWriteSource = struct {
             // Ordered and hot-standby control need their durable apply/mirror
             // path. Never silently mutate retention through a local handle.
             if (comptime control_only_storage_sources) return error.ChangefeedCapabilityUnsupported;
-            if (!self.owner.native_history_owner or self.owner.raft_batcher != null or
-                self.storage_owner.raft_batcher != null or self.storage_owner.replication_write_gate != null or
+            if (!self.owner.native_history_owner or self.owner.replicated_batcher != null or
+                self.storage_owner.replicated_batcher != null or self.storage_owner.replication_write_gate != null or
                 self.storage_owner.groupLocalWriteSource() != null or self.storage_owner.write_cache == null)
                 return error.ChangefeedCapabilityUnsupported;
         }
@@ -20804,7 +20834,7 @@ pub const ProvisionedTableWriteSource = struct {
             .ptr = self,
             .prepares_rows_atomically = if (self.groupLocalWriteSource()) |local| local.prepares_rows_atomically else !control_only_storage_sources and self.write_cache != null,
             .supports_transaction_producers = true,
-            .supports_sql_range_guards = if (self.raft_batcher) |batcher|
+            .supports_sql_range_guards = if (self.replicated_batcher) |batcher|
                 batcher.vtable.batch_group_routed_with_cancellation != null
             else
                 self.standalone_sql_range_guards and (self.groupLocalWriteSource() != null or self.write_cache != null),
@@ -22335,7 +22365,7 @@ pub const ProvisionedTableWriteSource = struct {
     fn activateRangeTracking(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
-        const batcher = self.raft_batcher;
+        const batcher = self.replicated_batcher;
         if (batcher) |owner| {
             if (owner.vtable.batch_group_routed_with_cancellation == null) return error.SqlRangeTrackingRequired;
         } else if (!self.standalone_sql_range_guards or (self.groupLocalWriteSource() == null and self.write_cache == null)) return error.SqlRangeTrackingRequired;
@@ -22384,13 +22414,13 @@ pub const ProvisionedTableWriteSource = struct {
         const control_group: ?u64 = if (req.online_source) |command| command.scope().fence.owner_group_id else if (req.relational_topology) |command| command.fence.owner_group_id else if (req.relational_generation_gc) |page| page.owner_group_id else null;
         if (control_group) |group_id| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
-            if (self.raft_batcher) |batcher| {
+            if (self.replicated_batcher) |batcher| {
                 try batcher.batchGroupWithCancellation(alloc, group_id, table_name, req, cancellation);
                 return {};
             }
             return try batchGroupLocal(self, alloc, group_id, table_name, req);
         }
-        if (self.raft_batcher == null) {
+        if (self.replicated_batcher == null) {
             if (self.local_write_owner) |owner| return try owner.batchWithVisibilityCancellation(alloc, table_name, req, cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -22459,7 +22489,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (expected_group) |id| {
             if (grouped.items.len != 1 or grouped.items[0].group_id != id) return error.TopologyChanged;
         }
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             var accepted_groups: usize = 0;
             for (grouped.items) |group| {
                 batcher.batchGroupRoutedWithCancellation(alloc, group.route_fence orelse return error.CatalogRouteFenceRequired, table_name, .{
@@ -22510,7 +22540,7 @@ pub const ProvisionedTableWriteSource = struct {
 
     fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
         const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
-        if ((!local_route and self.raft_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
+        if ((!local_route and self.replicated_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
             req.writes.len == 0 or req.sync_level != .write) return false;
         // Only the ordinary public write shape can overlap. New private
         // controls automatically fall back to serialized operation admission.
@@ -23271,8 +23301,8 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        if (self.raft_batcher != null)
-            return try self.commitSingleGroupTransactionViaRaftBatcher(alloc, tables, sync_level, cancellation);
+        if (self.replicated_batcher != null)
+            return try self.commitSingleGroupTransactionViaReplicatedBatcher(alloc, tables, sync_level, cancellation);
         // A forwarding facade does not own the activity fence for the local
         // writer. Leave it on the normal participant route until the hosted
         // path has an equivalent single-shard callback.
@@ -23372,7 +23402,7 @@ pub const ProvisionedTableWriteSource = struct {
         return .{ .committed = .{ .participant_count = 1 } };
     }
 
-    fn commitSingleGroupTransactionViaRaftBatcher(
+    fn commitSingleGroupTransactionViaReplicatedBatcher(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
@@ -23454,7 +23484,7 @@ pub const ProvisionedTableWriteSource = struct {
         else
             return .{ .committed = .{ .participant_count = 0 } };
 
-        const batcher = self.raft_batcher orelse return null;
+        const batcher = self.replicated_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
             .source_producer = table_req.source_producer,
             .seed_report = table_req.seed_report,
@@ -23501,7 +23531,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
@@ -23534,7 +23564,7 @@ pub const ProvisionedTableWriteSource = struct {
             const owner = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return try owner.replicatedBatchGroupLocal(alloc, group_id, table_name, req, metadata_prepared, entry);
         } else {
-            if (metadata_prepared or self.raft_batcher != null or
+            if (metadata_prepared or self.replicated_batcher != null or
                 (self.replication_write_gate != null and self.hot_standby_async_mirror == null) or
                 req.row_policy_publication == null or req.row_policy_install_bundle.len == 0 or
                 req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
@@ -24435,7 +24465,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, txn_id, begin_timestamp, topology_epoch, retain_terminal, participants, context);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, .{
                 .transaction = .{ .begin = .{
                     .ordinary_producer = context.source_producer == .ordinary,
@@ -24558,7 +24588,7 @@ pub const ProvisionedTableWriteSource = struct {
             const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse self.catalog.budget(null).nowNs() +| std.time.ns_per_s * 5;
             // A gated Raft writer prepares outside catalog admission. The
             // DataServer reacquires this exact route fence after inference.
-            if (req.commit_requires != .direct_enrichments or self.raft_batcher == null)
+            if (req.commit_requires != .direct_enrichments or self.replicated_batcher == null)
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -24578,7 +24608,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, txn_id, topology_epoch, req, context);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.asBatch(txn_id, topology_epoch), context);
             return {};
         }
@@ -24672,7 +24702,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnResolveGroupLocalWithRequest(alloc, group_id, table_name, request, cancellation);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             // Resolution is idempotent and may arrive through a stale hosted
             // route after leadership changes. Use the same leader-aware Raft
             // dispatcher as begin/prepare; the transaction ID and replicated
@@ -24833,7 +24863,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse
+        const batcher = self.replicated_batcher orelse
             return try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
         return try batcher.txnStatusGroup(alloc, group_id, table_name, txn_id);
     }
@@ -24848,7 +24878,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse {
+        const batcher = self.replicated_batcher orelse {
             const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
             if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
             return status;
@@ -24864,7 +24894,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse
+        const batcher = self.replicated_batcher orelse
             return try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
         return try batcher.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
     }
@@ -24879,7 +24909,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse {
+        const batcher = self.replicated_batcher orelse {
             const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
             if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
             return status;
@@ -24897,7 +24927,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocal(alloc, group_id, table_name, .{
                 .sync_level = .write,
                 .transaction = .{ .acknowledge = .{ .txn_id = txn_id, .participant = participant } },
@@ -35748,7 +35778,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
             fixture.allow_admin = false;
             fixture.stopped.store(false, .release);
-            _ = source.withRaftBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
+            _ = source.withReplicatedBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
             fixture.stopped.store(false, .release);
             var native_req = req;
@@ -35797,20 +35827,20 @@ fn consumerTests() type {
                 try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .none)) == null);
                 var routed_source = ProvisionedTableWriteSource.init("unused-native-fast-path", catalog.source());
                 defer routed_source.deinit();
-                _ = routed_source.withRaftBatcher(.{ .ptr = &effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{req}, .write, .none)) == null);
+                _ = routed_source.withReplicatedBatcher(.{ .ptr = &effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
+                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{req}, .write, .none)) == null);
                 var captured = req;
                 captured.sql_persistence = descriptor;
                 try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{captured}, .write, .none)) == null);
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{captured}, .write, .none)) == null);
+                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{captured}, .write, .none)) == null);
                 try std.testing.expectEqual(@as(usize, 0), effects.calls);
                 try std.testing.expect(catalog.calls >= 2);
             }
             var ordinary_effects: Effects = .{};
             var ordinary = ProvisionedTableWriteSource.init("unused-native-fast-path", ProvisionedWriteCoalesceTestCatalog.iface());
             defer ordinary.deinit();
-            _ = ordinary.withRaftBatcher(.{ .ptr = &ordinary_effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-            const result = (try ordinary.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            _ = ordinary.withReplicatedBatcher(.{ .ptr = &ordinary_effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
+            const result = (try ordinary.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .none)) orelse return error.TestUnexpectedResult;
             try std.testing.expect(result == .committed);
             try std.testing.expectEqual(@as(usize, 1), ordinary_effects.calls);
         }
@@ -35865,7 +35895,7 @@ fn consumerTests() type {
             var capture: Capture = .{};
             var source = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
             defer source.deinit();
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &capture,
                 .vtable = &.{
                     .batch_group = Capture.batchGroup,
@@ -35884,20 +35914,20 @@ fn consumerTests() type {
                     },
                 }},
             };
-            const graph = (try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{graph_request}, .write, .none)) orelse return error.TestUnexpectedResult;
+            const graph = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{graph_request}, .write, .none)) orelse return error.TestUnexpectedResult;
             try std.testing.expect(graph == .committed);
             try std.testing.expectEqual(@as(usize, 1), capture.calls);
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
 
             var protected = graph_request;
             protected.row_policy_principal_proof = "must-not-drop";
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             protected = graph_request;
             protected.schema_version = 1;
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             protected = graph_request;
             protected.restore_staging_plan_id = @splat(1);
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             var local = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
             defer local.deinit();
             const handoff: @import("antfly_local_sources").storage_document_revision_reservation.Handoff = .{ .scope = .{
@@ -35944,7 +35974,7 @@ fn consumerTests() type {
             try std.testing.expect(seeded == .committed);
             try std.testing.expectEqual(1, seed.reports);
 
-            const ordinary = (try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+            const ordinary = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .transforms = &.{.{
                     .key = "doc:a",
@@ -35956,7 +35986,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
             capture.expected_transforms = 0;
             for ([_]db_mod.types.CommitRequires{ .direct_enrichments, .none }) |requirement| {
-                _ = try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+                _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                     .table_name = "docs",
                     .commit_requires = requirement,
                     .writes = &.{.{ .key = "doc:a", .value = "{}" }},
@@ -35964,7 +35994,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(requirement, capture.requirement.?);
             }
             const before_empty = capture.calls;
-            _ = try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+            _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .commit_requires = .direct_enrichments,
             }}, .write, .none);
@@ -36047,7 +36077,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
             defer source.deinit();
             var batcher = Batcher{ .failures_remaining = 2 };
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &batcher,
                 .vtable = &.{
                     .batch_group = Batcher.batchGroup,
@@ -36709,7 +36739,7 @@ fn consumerTests() type {
                 .failed_group_id = 7002,
                 .failure = error.LeaderUnavailable,
             };
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &capture,
                 .vtable = &.{
                     .batch_group = Capture.batchGroup,
@@ -41098,7 +41128,7 @@ fn consumerTests() type {
                 var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
                 defer source.deinit();
                 var probe = Probe{ .source = &source, .cancel = cancel };
-                _ = source.withRaftBatcher(.{ .ptr = &probe, .vtable = &.{
+                _ = source.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{
                     .batch_group = Probe.batch,
                     .batch_group_local = Probe.batch,
                 } });
@@ -43205,13 +43235,13 @@ fn implementationTests() type {
             defer source.deinit();
             try std.testing.expect(!source.source().supports_sql_range_guards);
             try std.testing.expectError(error.SqlRangeTrackingRequired, source.source().activateRangeTracking(std.testing.allocator, "docs", .{}));
-            _ = source.withRaftBatcher(.{ .ptr = &capture, .vtable = &.{
+            _ = source.withReplicatedBatcher(.{ .ptr = &capture, .vtable = &.{
                 .batch_group = Capture.unexpected,
                 .batch_group_local = Capture.unexpected,
             } });
             try std.testing.expect(!source.source().supports_sql_range_guards);
             try std.testing.expectError(error.SqlRangeTrackingRequired, source.source().activateRangeTracking(std.testing.allocator, "docs", .{}));
-            _ = source.withRaftBatcher(.{ .ptr = &capture, .vtable = &.{
+            _ = source.withReplicatedBatcher(.{ .ptr = &capture, .vtable = &.{
                 .batch_group = Capture.unexpected,
                 .batch_group_routed_with_cancellation = Capture.routed,
                 .batch_group_local = Capture.unexpected,
@@ -43224,7 +43254,7 @@ fn implementationTests() type {
             // Lite has no data-Raft proposal. Its direct owner can still make
             // the same durable activation under the catalog/table cutover
             // admission, and only that source advertises guarded SQL.
-            _ = source.withRaftBatcher(null);
+            _ = source.withReplicatedBatcher(null);
             _ = source.withLocalWriteSource(.{ .ptr = &capture, .vtable = &.{ .batch = undefined, .batch_group_local = Capture.local } });
             try std.testing.expect(!source.source().supports_sql_range_guards);
             _ = source.withStandaloneSqlRangeGuards(true);
@@ -55278,7 +55308,7 @@ fn implementationTests() type {
             };
 
             var raft_capture = RaftCapture.State{};
-            _ = outer_source.withRaftBatcher(.{
+            _ = outer_source.withReplicatedBatcher(.{
                 .ptr = &raft_capture,
                 .vtable = &.{
                     .batch_group = RaftCapture.batchGroup,

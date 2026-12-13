@@ -1052,7 +1052,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectError(error.LsmRootWriterAlreadyOpen, app.raft.storage.WalReplicaState.init(a, second_layout, .{}));
         var recipient = app.public_api.ProvisionedTableWriteSource.initWithBackendRuntime(root, catalog, null);
         defer recipient.deinit();
-        _ = recipient.withRaftBatcher(table_host.batcher());
+        _ = recipient.withReplicatedBatcher(table_host.batcher());
         _ = bound.owner.withReadSafetyBarrier(table_host.readSafetyBarrier());
         var reads = app.public_api.ProvisionedTableReadSource.init(root, catalog, table_host.readSafetyBarrier());
         _ = reads.withLocalReadSource(bound.owner.readSource());
@@ -4804,9 +4804,9 @@ const QuePaxaWorkHandoff = struct {
         defer deinitReturnedDataServer(&server);
         var ingress = returnedDataServer(follower, catalog, &backend_runtime, cfg);
         defer deinitReturnedDataServer(&ingress);
-        _ = server.write_source.withRaftBatcher(server.localRaftBatcher());
+        _ = server.write_source.withReplicatedBatcher(server.replicatedBatcher());
         _ = server.read_source.withLocalReadSource(leader.owner.owner.readSource());
-        _ = ingress.write_source.withRaftBatcher(ingress.localRaftBatcher());
+        _ = ingress.write_source.withReplicatedBatcher(ingress.replicatedBatcher());
         _ = ingress.read_source.withLocalReadSource(follower.owner.owner.readSource());
         const CatalogStore = @import("storage/metadata_raft_apply_client.zig").RaftApplyStore;
         const HttpCatalog = struct {

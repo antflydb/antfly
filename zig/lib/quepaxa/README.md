@@ -772,8 +772,29 @@ It verifies both rows after recovery and checks that a subsequent cycle
 aborts the whole two-table transaction.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
+The data server exposes routed writes and participant delivery through
+`ReplicatedBatcher`. A `write` waits for the applied command outcome.
+Legacy `propose` callers receive the selected engine's earlier acknowledgement.
+Strong reads use `ReadSafetyBarrier`. Both engines select the internal
+`replicated` route kind. Catalog route encoding retains the historical
+`raft` tag where an explicit tag is needed.
+
+The native graph suite verifies that ordered abort discards a sealed upload.
+An unsealed upload survives reopen until its exact abort owner discards it.
+The retry stages the same bytes under a new upload identity and a delayed
+discard for the old upload leaves the new one available for publication.
+
+Incremental initial placement counts replicas assigned in earlier passes.
+The six-node hosted test observes two disjoint three-voter shards after
+creating a two-shard table. [Hosted placement test](../../e2e/antfly/test_backup_restore.py)
+
+Generated DAG writes across disjoint voter sets still need qualification.
+In the six-node trial, a dynamically added graph index could remain in
+activation with inconsistent targeted index observations. Declaring the
+index at table creation reached queryable status, and endpoint seed writes
+then timed out before the generated-publication fault could be exercised.
 Identified DAG writes and recovery through concurrent placement changes
-remain release gates.
+also remain release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

@@ -11168,7 +11168,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn openRelationalOwnerView(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, frozen: ?FrozenBinding) !table_read_source.RelationalReadView {
         try self.validateRoutedRead(alloc, fence, group, table);
-        if (fence.route.execution == .raft) try self.prepareRetainedScanRead(group, from, to, opts, consistency);
+        if (fence.route.execution == .replicated) try self.prepareRetainedScanRead(group, from, to, opts, consistency);
         var lease = try self.acquireWithControls(group, table, ReadControls.from(opts).withRoute(fence));
         errdefer lease.deinit();
         if (fence.route.execution == .native_local) {

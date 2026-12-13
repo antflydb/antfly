@@ -6422,7 +6422,7 @@ pub const ApiHttpServer = struct {
         try request.validate();
         const permit = request.permit();
         const namespace = fence.route.identity_namespace;
-        if (fence.route.execution != .raft or permit.owner_group_id != fence.route.group_id or
+        if (fence.route.execution != .replicated or permit.owner_group_id != fence.route.group_id or
             permit.semantic.metadata_group != fence.metadata_group_id or permit.topology_epoch != fence.topology_epoch or
             fence.metadata_incarnation == null or !std.mem.eql(u8, &permit.semantic.metadata_incarnation, &fence.metadata_incarnation.?) or
             !permit.namespace.eql(.{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }))

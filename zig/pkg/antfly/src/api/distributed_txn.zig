@@ -1670,7 +1670,7 @@ pub const ExternalPreparation = struct {
     pub fn bindHistory(self: *ExternalPreparation, a: std.mem.Allocator, coordinator: completion_admission.Coordinator, transaction_id: [16]u8, begin_timestamp: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         if (self.manifest.len == 0) return;
         if (self.history != null or self.publication_bindings != null) return error.InvalidTxnRequest;
-        for (self.manifest) |part| if (part.route.route.execution != .raft) return;
+        for (self.manifest) |part| if (part.route.route.execution != .replicated) return;
         const inputs = try a.alloc(completion_admission.Input, self.manifest.len);
         defer a.free(inputs);
         for (self.participants.items, inputs) |*part, *input| {
@@ -1700,7 +1700,7 @@ pub const ExternalPreparation = struct {
         for (bindings, self.manifest, self.participants.items, 0..) |candidate, *part, physical, index| {
             const binding = candidate orelse continue;
             try binding.roster.validate();
-            if (part.route.route.execution != .raft or binding.roster.relation.physical_table_id != part.route.table_id or
+            if (part.route.route.execution != .replicated or binding.roster.relation.physical_table_id != part.route.table_id or
                 part.schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
             const ns = part.route.route.identity_namespace;
             const digests = try hashing.digests(a, .{
@@ -2476,7 +2476,7 @@ pub fn executeMultiTableCommitWithOptions(
 const ParticipantRouting = struct {
     admin: ?table_catalog.TransactionRoutingSnapshot = null,
     compact: ?table_catalog.AuthoritativeTableRoutingSnapshot = null,
-    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .raft,
+    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .replicated,
     native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
     ranges: []const *const @import("../metadata/table_manager.zig").RangeRecord,
     topology_epoch: u64,
@@ -2553,7 +2553,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         defer routing.deinit(alloc);
         const topology_epoch = routing.topology_epoch;
         const captured_persistence = switch (routing.execution) {
-            .raft => null,
+            .replicated => null,
             .native_local => |value| @as(?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, value),
         };
         if (!std.meta.eql(table.sql_persistence, captured_persistence)) {
@@ -5070,7 +5070,7 @@ fn requirePublicationPrepare(a: std.mem.Allocator, req: TxnPrepareRequest) !void
     const owner = req.req.external_decision_owner orelse return error.InvalidTxnRequest;
     try route.validate();
     try demand.validate(a);
-    if (!owner.eql(demand.owner) or route.route.execution != .raft or route.native_participant != null or
+    if (!owner.eql(demand.owner) or route.route.execution != .replicated or route.native_participant != null or
         route.metadata_group_id != demand.reference.realm.group_id or
         !std.mem.eql(u8, &(route.metadata_incarnation orelse return error.InvalidTxnRequest), &demand.reference.realm.incarnation) or
         route.route.group_id != demand.owner_group_id or route.table_id != demand.roster.relation.physical_table_id or
@@ -10789,7 +10789,7 @@ fn qualifyNativeParticipantCapture(atomic: bool) !void {
     tables[0].sql_persistence = null;
     var logged = try ExternalPreparation.init(a, catalog.source(), &tables);
     defer logged.deinit(a);
-    try std.testing.expect(logged.manifest[0].route.route.execution == .raft);
+    try std.testing.expect(logged.manifest[0].route.route.execution == .replicated);
 }
 
 test "SQL relation lifetime lock refresh preserves exact row trigger authority and fresh owner signer with independent command digests" {

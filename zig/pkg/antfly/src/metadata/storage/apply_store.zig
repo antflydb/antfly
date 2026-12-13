@@ -11899,6 +11899,10 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
                 return .{ .index = 1 };
             }
 
+            pub fn enrollRaftRestorePlacementAt(_: *@This(), _: Cut) anyerror!bool {
+                return error.TestUnexpectedResult;
+            }
+
             pub fn proposeAfter(self: *@This(), cut: Cut, _: u128, transition: TransitionCommand) !u64 {
                 try std.testing.expectEqual(@as(u64, 1), cut.index);
                 try self.store.applyStandaloneCommand(self.peer.log.config.group, transition);
@@ -50420,7 +50424,7 @@ pub const ApplyStore = struct {
             const actual = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(binding);
             if (route.native_participant) |provided| if (!provided.eql(actual)) return error.SqlRelationOwnerChanged;
             checked.route.native_participant = actual;
-        } else if (route.route.execution != .raft or route.native_participant != null) return error.CatalogGenerationChanged;
+        } else if (route.route.execution != .replicated or route.native_participant != null) return error.CatalogGenerationChanged;
 
         phase = .binding;
         const binding = try system_catalog_storage.getBindingForStorage(a, txn, group, spec.table_name) orelse return error.CatalogGenerationChanged;
@@ -51034,7 +51038,7 @@ pub const ApplyStore = struct {
                 snapshot_boundary = try self.verifySubscriptionSnapshotTxn(txn, group, command);
                 subscription_update = try subscriptionApplyWrite(a, group, resource, next);
             }
-            for (command.input.participants) |participant| if (participant.route.route.execution != .raft or participant.sql_locks != null)
+            for (command.input.participants) |participant| if (participant.route.route.execution != .replicated or participant.sql_locks != null)
                 return error.InvalidCatalogMutation;
         }
         const admission_input: ?PreparedTransactions.AdmissionInput = switch (request.operation) {

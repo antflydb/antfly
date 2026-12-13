@@ -181,6 +181,18 @@ pub const PlacementPlanner = struct {
 
         var load_by_node = std.AutoHashMapUnmanaged(u64, usize).empty;
         defer load_by_node.deinit(self.alloc);
+        // Initial placement plans only pending ranges and publishes one at
+        // a time. Previously placed ranges still occupy these candidates.
+        // Planned ranges contribute their selected peers below.
+        if (current_intents.len != 0) {
+            var planned_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer planned_groups.deinit(self.alloc);
+            for (ranges.items) |range| try planned_groups.put(self.alloc, range.group_id, {});
+            for (current_intents) |intent| {
+                if (!planned_groups.contains(intent.record.group_id))
+                    try addPlacementLoad(self.alloc, &load_by_node, intent.record.local_node_id);
+            }
+        }
         var pair_by_nodes = std.AutoHashMapUnmanaged(u128, usize).empty;
         defer pair_by_nodes.deinit(self.alloc);
         var placement_load_by_node = std.AutoHashMapUnmanaged(u64, usize).empty;
@@ -286,11 +298,7 @@ pub const PlacementPlanner = struct {
             defer self.alloc.free(peers);
             var assigned_replica_ids = std.ArrayListUnmanaged(u64).empty;
             defer assigned_replica_ids.deinit(self.alloc);
-            for (peers) |node_id| {
-                const entry = try load_by_node.getOrPut(self.alloc, node_id);
-                if (!entry.found_existing) entry.value_ptr.* = 0;
-                entry.value_ptr.* += 1;
-            }
+            for (peers) |node_id| try addPlacementLoad(self.alloc, &load_by_node, node_id);
             for (peers, 0..) |left, i| {
                 for (peers[i + 1 ..]) |right| {
                     const entry = try pair_by_nodes.getOrPut(self.alloc, pairKey(left, right));
@@ -974,16 +982,18 @@ fn placementDomainConflictsAfterMove(
     return conflicts;
 }
 
+fn addPlacementLoad(alloc: std.mem.Allocator, loads: *std.AutoHashMapUnmanaged(u64, usize), node: u64) !void {
+    const entry = try loads.getOrPut(alloc, node);
+    if (!entry.found_existing) entry.value_ptr.* = 0;
+    entry.value_ptr.* += 1;
+}
+
 fn seedCurrentPlacementLoads(
     alloc: std.mem.Allocator,
     placement_load_by_node: *std.AutoHashMapUnmanaged(u64, usize),
     current_intents: []const raft_reconciler.PlacementIntent,
 ) !void {
-    for (current_intents) |intent| {
-        const entry = try placement_load_by_node.getOrPut(alloc, intent.record.local_node_id);
-        if (!entry.found_existing) entry.value_ptr.* = 0;
-        entry.value_ptr.* += 1;
-    }
+    for (current_intents) |intent| try addPlacementLoad(alloc, placement_load_by_node, intent.record.local_node_id);
 }
 
 fn updateProjectedPlacementLoads(
@@ -1002,9 +1012,7 @@ fn updateProjectedPlacementLoads(
     }
     for (selected_nodes) |node_id| {
         if (findCurrentIntent(current_intents, group_id, node_id) != null) continue;
-        const entry = try placement_load_by_node.getOrPut(alloc, node_id);
-        if (!entry.found_existing) entry.value_ptr.* = 0;
-        entry.value_ptr.* += 1;
+        try addPlacementLoad(alloc, placement_load_by_node, node_id);
     }
 }
 
@@ -1083,6 +1091,30 @@ test "placement planner spreads multiple ranges across candidate nodes" {
     try std.testing.expect(counts[0] > 0);
     try std.testing.expect(counts[1] > 0);
     try std.testing.expect(counts[2] > 0);
+}
+
+test "placement planner counts installed ranges outside a pending placement cut" {
+    const alloc = std.testing.allocator;
+    var manager = table_manager.TableManager.init(alloc);
+    defer manager.deinit();
+
+    try manager.upsertTable(.{ .table_id = 9, .name = "docs", .desired_replica_count = 3 });
+    try manager.upsertRange(.{ .group_id = 900, .table_id = 9, .start_key = "doc:m", .end_key = "doc:z" });
+
+    const installed = [_]raft_reconciler.PlacementIntent{
+        .{ .record = .{ .group_id = 899, .replica_id = 1, .local_node_id = 1 }, .peer_node_ids = &.{ 1, 2, 3 } },
+        .{ .record = .{ .group_id = 899, .replica_id = 2, .local_node_id = 2 }, .peer_node_ids = &.{ 1, 2, 3 } },
+        .{ .record = .{ .group_id = 899, .replica_id = 3, .local_node_id = 3 }, .peer_node_ids = &.{ 1, 2, 3 } },
+    };
+    const planner = PlacementPlanner.init(alloc);
+    const intents = try planner.planAllIntentsWithCurrent(&manager, &.{ 1, 2, 3, 4, 5, 6 }, &installed);
+    defer planner.freeIntents(alloc, intents);
+
+    try std.testing.expectEqual(@as(usize, 3), intents.len);
+    for (intents, [_]u64{ 4, 5, 6 }) |intent, node| {
+        try std.testing.expectEqual(@as(u64, 900), intent.record.group_id);
+        try std.testing.expectEqual(node, intent.record.local_node_id);
+    }
 }
 
 test "placement planner preserves valid current peers before moving replicas" {

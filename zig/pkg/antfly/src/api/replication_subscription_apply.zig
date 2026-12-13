@@ -333,7 +333,7 @@ fn coordinateRelationalEffects(server: *Server, a: A, members: []const wal_rows.
     const result = try a.alloc(wal_rows.WalMember, routed.manifest.len);
     for (result, routed.manifest, 0..) |*out, part, index| {
         const original = (grouped.getPtr(part.route.table_id) orelse return error.UnsupportedSqlExecution).member;
-        if (part.route.route.execution != .raft or !sameRoutingCut(cut, part.route) or
+        if (part.route.route.execution != .replicated or !sameRoutingCut(cut, part.route) or
             part.schema_version != original.group.participant.schema_version or
             !std.mem.eql(u8, part.table_name, original.group.participant.table_name)) return error.CatalogGenerationChanged;
         out.* = .{ .group = .{ .participant = part, .intent = routed.intentAt(index) }, .schema_digest = original.schema_digest, .policy_epoch = original.policy_epoch };

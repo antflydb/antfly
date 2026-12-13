@@ -78,8 +78,8 @@ export fn routed_batch_test_provider(out: *@import("api/internal_group_operation
     out.* = .{ .ptr = failure, .write_fn = Fixture.write };
 }
 
-export fn raft_batcher_test_provider(out: *@import("api/table_writes.zig").RaftBatcher, failure: *errors.Status) callconv(.c) void {
-    const Batcher = @import("api/table_writes.zig").RaftBatcher;
+export fn replicated_batcher_test_provider(out: *@import("api/table_writes.zig").ReplicatedBatcher, failure: *errors.Status) callconv(.c) void {
+    const Batcher = @import("api/table_writes.zig").ReplicatedBatcher;
     const Types = antfly_sources.selected_db.types;
     const Fixture = struct {
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: Types.BatchRequest) !void {
@@ -108,6 +108,7 @@ export fn raft_batcher_test_provider(out: *@import("api/table_writes.zig").RaftB
         .batch_group = Fixture.batch,
         .batch_group_with_cancellation = Fixture.batchCancel,
         .batch_group_routed_with_cancellation = Fixture.batchRouted,
+        .batch_group_participant = Fixture.batchRouted,
         .batch_group_local = Fixture.batch,
         .batch_group_local_with_cancellation = Fixture.batchCancel,
         .batch_group_local_with_pre_decision_context = Fixture.batchContext,

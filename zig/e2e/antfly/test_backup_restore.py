@@ -3224,6 +3224,39 @@ def _replication_backends(**options):
 both_replication_backends = _replication_backends()
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend(data_voters=6)], indirect=True
+)
+def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "initial_placement_spreads"
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
+
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(
+            table, shard_count=2, replica_count=3
+        ),
+        timeout_s=90,
+    ), cluster.debug_logs()
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+    groups = {
+        int(shard["group_id"])
+        for shard in snapshot["ranges"]
+        if int(shard["table_id"]) == cluster.table_ids[table]
+    }
+    rosters = {group: set() for group in groups}
+    for intent in snapshot["placement_intents"]:
+        record = intent["record"]
+        nodes = rosters.get(int(record["group_id"]))
+        if nodes is not None:
+            nodes.add(int(record["local_node_id"]))
+    assert sorted(map(len, rosters.values())) == [3, 3], rosters
+    assert set().union(*rosters.values()) == set(cluster.data_node_ids), rosters
+
+
 @both_replication_backends
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,

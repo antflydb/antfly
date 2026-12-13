@@ -34,7 +34,7 @@ const signing = @import("antfly_local_sources").storage_db_root_signing_identity
 const TableStorageSettings = @import("antfly_local_sources").common_table_storage.Settings;
 const placement = @import("../metadata/initial_placement.zig");
 const projection_wire = @import("../storage/data_raft_projection_wire.zig");
-const ReadSafetyBarrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
+const ReadSafetyBarrier = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier;
 const types = @import("antfly_local_sources").storage_db_types;
 const runtime = @import("runtime.zig");
 const KernelOwner = @import("../api/kernel_owner_source.zig").ProvisionedKernelOwnerSource;
@@ -338,7 +338,7 @@ pub const TableHost = struct {
     const Entry = struct {
         generation: u64,
         reads: ReadSafetyBarrier,
-        writes: writes.RaftBatcher,
+        writes: writes.ReplicatedBatcher,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!void,
         history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
@@ -736,7 +736,7 @@ pub const TableHost = struct {
         try entry.reads.waitReadSafeControlled(group, context, controls);
     }
 
-    pub fn batcher(self: *TableHost) writes.RaftBatcher {
+    pub fn batcher(self: *TableHost) writes.ReplicatedBatcher {
         return .{ .ptr = self, .vtable = &.{
             .batch_group = missingFence,
             .batch_group_local = missingFence,
@@ -764,7 +764,7 @@ pub const TableHost = struct {
             .catalog => |route| route,
             else => return error.InvalidBatchRequest,
         };
-        if (fence.route.group_id != group or fence.route.execution != .raft) return error.TopologyChanged;
+        if (fence.route.group_id != group or fence.route.execution != .replicated) return error.TopologyChanged;
         if (fence.protocol == metadata.CatalogRouteFence.decision_protocol and !request.internal_dag_source_resolution)
             return error.TopologyChanged;
         if (hop.remaining_ms == 0) return error.DeadlineExceeded;
@@ -1132,7 +1132,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        pub fn batcher(self: *@This()) writes.RaftBatcher {
+        pub fn batcher(self: *@This()) writes.ReplicatedBatcher {
             return .{ .ptr = self, .vtable = &.{
                 .batch_group = missingFence,
                 .batch_group_local = missingFence,
@@ -1290,7 +1290,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const snapshot = routing.snapshot.value;
             if (routing.table_id != self.binding.table_id or snapshot.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(snapshot.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation))) return error.TopologyChanged;
-            for (routing.ranges) |range| if (range.group_id == group and routing.execution == .raft) {
+            for (routing.ranges) |range| if (range.group_id == group and routing.execution == .replicated) {
                 if (comptime linked_storage) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var observed = try projection.observeSplitControl(self.peer.alloc, group);
@@ -1740,7 +1740,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             req.seed_report = null;
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const group = self.peer.log.config.group;
-            if (fence.route.execution != .raft or fence.route.group_id != group or fence.table_id != self.binding.table_id or
+            if (fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
@@ -1913,7 +1913,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
                 self.binding.fk_reservation != null) return error.ChangefeedCapabilityUnsupported;
             try fence.validate();
-            if (fence.route.execution != .raft or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
+            if (fence.route.execution != .replicated or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
                 fence.route.group_id != self.peer.log.config.group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -2339,7 +2339,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (self.binding.native_first or self.binding.restore_binding != null or self.binding.fk_reservation != null or !self.publicServing())
                 return error.UnsupportedTableCommand;
             if (record.source_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table) or
-                fence.route.group_id != group or fence.route.execution != .raft or fence.table_id != self.binding.table_id or
+                fence.route.group_id != group or fence.route.execution != .replicated or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)))
                 return error.TopologyChanged;
@@ -2467,7 +2467,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const table = self.binding.table;
             if (self.binding.native_first or self.binding.restore_binding != null or self.binding.fk_reservation != null or !self.publicServing())
                 return error.UnsupportedTableCommand;
-            if (record.source_group_id != group or fence.route.group_id != group or fence.route.execution != .raft or
+            if (record.source_group_id != group or fence.route.group_id != group or fence.route.execution != .replicated or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, record.table_contract.table_name, table)) return error.TopologyChanged;

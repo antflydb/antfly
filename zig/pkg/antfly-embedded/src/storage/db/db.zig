@@ -178559,7 +178559,7 @@ test "db DAG catalog activation installs remote field capture before projection 
     }}, .timestamp_ns = 100 }, .{ .term = 2, .index = 4 }, false));
 }
 
-test "db DAG staged publication resolves remote authority votes across reopen" {
+test "db DAG staged publication resolves remote authority votes and retries after abort across reopen" {
     const alloc = std.testing.allocator;
     const dag = @import("../../graph/dag_authority.zig");
     const effects = @import("dag_graph_effects.zig");
@@ -178588,7 +178588,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
     var authority = try DB.open(alloc, authority_dir.path(), authority_options);
     defer authority.close();
     try source.applyOrderedCommittedMutation(.{
-        .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } },
+        .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" }, .{ .key = "c", .value = "{}" } },
         .timestamp_ns = 100,
     }, .{ .term = 1, .index = 1 }, false);
 
@@ -178623,7 +178623,64 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
     var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     try source.applyOrderedCommittedMutation(.{ .artifact_publication = activation }, .{ .term = 1, .index = 3 }, false);
-    for ([_][]const u8{ "a", "b" }, [_][]const u8{ "b", "a" }, 0..) |from, to, attempt| {
+    const Abort = struct {
+        fn resolveAndDiscard(
+            source_db: *DB,
+            path: []const u8,
+            opts: OpenOptions,
+            authority_db: *DB,
+            upload: transport.DagCustody,
+            owner: transactions_mod.ExternalDecisionOwner,
+            sealed: bool,
+        ) !transport.Request {
+            const index = upload.created_index;
+            const transaction = upload.transactionId();
+            const resolve: types.ExternalTransactionResolution = .{
+                .txn_id = transaction,
+                .owner = owner,
+                .status = .aborted,
+                .commit_version = 300,
+                .ordered_receipt = .{ .term = 2, .index = index + 6 },
+            };
+            try authority_db.resolveExternalTransaction(resolve);
+            try source_db.resolveExternalTransaction(resolve);
+            source_db.close();
+            source_db.* = try DB.open(alloc, path, opts);
+            {
+                var read = try source_db.core.store.beginReadTxn();
+                defer read.abort();
+                try std.testing.expect((try transport.DagCustody.read(&read, transaction)) == null);
+                try std.testing.expectEqual(!sealed, try transport.isReady(&read, upload.namespace, upload.digest));
+                if (!sealed) {
+                    const hint = (try transport.nextRecovery(&read, upload.namespace, 0)).?;
+                    try std.testing.expectEqual(.finalize, hint.action);
+                    try std.testing.expectEqualDeep(upload, hint.custody());
+                }
+            }
+            const discard: transport.Request = .{
+                .action = .discard,
+                .namespace = upload.namespace,
+                .publication_digest = upload.digest,
+                .manifest_root = upload.root,
+                .created_index = index,
+                .aborted_owner = owner,
+            };
+            var wrong = discard;
+            wrong.aborted_owner.?.admission_digest[0] ^= 1;
+            try std.testing.expectError(error.ExternalTransactionDecisionChanged, source_db.applyOrderedCommittedMutation(.{ .artifact_publication_transport = wrong }, .{ .term = 2, .index = index + 7 }, false));
+            try source_db.applyOrderedCommittedMutation(.{ .artifact_publication_transport = discard }, .{ .term = 2, .index = index + 8 }, false);
+            source_db.close();
+            source_db.* = try DB.open(alloc, path, opts);
+            var read = try source_db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(!try transport.isReady(&read, upload.namespace, upload.digest));
+            return discard;
+        }
+    };
+    const Outcome = enum { accepted, cycle, unsealed_abort, stale_revision, retried };
+    var previous_discard: ?transport.Request = null;
+    for ([_][]const u8{ "a", "b", "c", "c", "c" }, [_][]const u8{ "b", "a", "a", "a", "a" }, [_]Outcome{ .accepted, .cycle, .unsealed_abort, .stale_revision, .retried }, 0..) |from, to, outcome, attempt| {
+        errdefer std.debug.print("DAG upload test failed during {s}\n", .{@tagName(outcome)});
         const index: u64 = 10 + 10 * attempt;
         const edge_key = try internal_keys.graphEdgeArtifactKeyWithSourceAlloc(a, from, "g", "links", to, from);
         const edge = try enrichment_artifact_codec.encodeGraphEdgeAlloc(a, null, generation, 1, 1, 1, "{}");
@@ -178664,6 +178721,12 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             try writer.commit();
         }
         const transaction = upload.transactionId();
+        if (previous_discard) |discard| {
+            try std.testing.expectEqual(discard.publication_digest, upload.digest);
+            try std.testing.expectEqual(discard.manifest_root, upload.root);
+            try std.testing.expect(discard.created_index != upload.created_index);
+            try std.testing.expect(!std.mem.eql(u8, &discard.aborted_owner.?.operation_id, &transaction));
+        }
         const preview = try effects.PreparedSource.decode(a, (try source.previewStagedDagPublication(a, .{ .namespace = upload.namespace, .publication_digest = upload.digest, .created_index = index, .manifest_root = upload.root, .max_packet_bytes = effects.PreparedSource.max_packet_bytes }, .{})).?);
         try std.testing.expectEqual(transaction, preview.transaction);
         try std.testing.expectEqual(authority_ns, preview.changes[0].authority_namespace.?);
@@ -178681,6 +178744,10 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             });
         }
         try source.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .timestamp_ns = 200, .external_decision_owner = owner, .dag_source_provisional = true }, .{ .term = 1, .index = index + 2 });
+        if (outcome == .unsealed_abort) {
+            previous_discard = try Abort.resolveAndDiscard(&source, source_dir.path(), options, &authority, upload, owner, false);
+            continue;
+        }
         try source.sealReplicatedDagPublicationSource(transaction, owner, 200, .{ .term = 1, .index = index + 3 }, .{ .upload = upload, .source_binding_digest = try preview.authorityBindingDigest() });
         source.close();
         source = try DB.open(alloc, source_dir.path(), options);
@@ -178694,10 +178761,34 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             break :stored (try effects.PreparedSource.load(a, &read, transaction, upload.namespace)).?;
         };
         const combined = try effects.mergePreparedSources(a, domain, transaction, &.{stored});
-        const vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, attempt, transaction, combined.versions, combined.replacements);
+        const revision: u64 = switch (outcome) {
+            .accepted, .stale_revision => 0,
+            .cycle, .retried => 1,
+            .unsealed_abort => unreachable,
+        };
+        const vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, revision, transaction, combined.versions, combined.replacements);
         const prepare: types.TransactionIntentRequest = .{ .timestamp_ns = 200, .external_decision_owner = owner, .dag_domains = &.{vote} };
         var resolution: types.ExternalTransactionResolution = .{ .txn_id = transaction, .owner = owner, .status = .committed, .commit_version = 300, .ordered_receipt = .{ .term = 2, .index = index + 6 } };
-        if (attempt == 0) {
+        if (previous_discard) |discard| {
+            // Delivery may still be replaying the old abort after the
+            // producer restages the same bytes and seals a new transaction.
+            try source.applyOrderedCommittedMutation(.{ .artifact_publication_transport = discard }, .{ .term = 2, .index = index + 4 }, false);
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try transport.isReady(&read, upload.namespace, upload.digest));
+            try std.testing.expectEqualDeep(upload, (try transport.DagCustody.read(&read, transaction)).?);
+        }
+        if (outcome == .stale_revision) {
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 2, .index = index + 4 }));
+            previous_discard = try Abort.resolveAndDiscard(&source, source_dir.path(), options, &authority, upload, owner, true);
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.NotFound, read.get(edge_key));
+            try std.testing.expect((try publication.readReceipt(&read, command, input)) == null);
+            try std.testing.expect((try publication.rejected(&read, command)) == null);
+            continue;
+        }
+        if (outcome != .cycle) {
             try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
             authority.close();
             authority = try DB.open(alloc, authority_dir.path(), authority_options);
@@ -178736,7 +178827,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         defer read.abort();
         try std.testing.expect((try transport.DagCustody.read(&read, transaction)) == null);
         try std.testing.expect(!try transport.isReady(&read, upload.namespace, upload.digest));
-        if (attempt == 0) {
+        if (outcome != .cycle) {
             try std.testing.expectEqualSlices(u8, edge, try read.get(edge_key));
             try std.testing.expect(try publication.ReceiptSet.init(command).alreadyPublished(&read));
         } else {

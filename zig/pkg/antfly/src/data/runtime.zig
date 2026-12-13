@@ -9616,7 +9616,7 @@ pub const DataServer = struct {
         self.read_source.resident_db = if (linked_storage) null else self.localResidentDbSource();
         self.write_source.setLocalChangeHook(self.localChangeHook());
         self.write_source.setLocalIndexRepairDebtHook(self.localIndexRepairDebtHook());
-        _ = self.write_source.withRaftBatcher(if (self.data_raft != null) self.localRaftBatcher() else null);
+        _ = self.write_source.withReplicatedBatcher(if (self.data_raft != null) self.replicatedBatcher() else null);
         self.write_source.completion_coordinator = if (linked_storage and self.data_raft != null) .{ .owners = self.historyOwnerPort(), .recovery = self.completionRecovery() } else null;
         _ = self.write_source.withStandaloneSqlRangeGuards(self.data_raft == null and api_server_cfg.deployment_mode == .standalone);
         _ = self.write_source.withNativeHistoryOwner(self.data_raft == null and api_server_cfg.deployment_mode == .standalone);
@@ -9624,7 +9624,7 @@ pub const DataServer = struct {
         _ = try self.write_source.withSourceAuthority(physical_authority);
         if (self.data_raft_apply) |apply_sm| _ = try apply_sm.write_source.withSourceAuthority(physical_authority);
         if (self.data_raft_apply) |apply_sm| {
-            _ = apply_sm.write_source.withRaftBatcher(if (self.data_raft != null) self.localRaftBatcher() else null);
+            _ = apply_sm.write_source.withReplicatedBatcher(if (self.data_raft != null) self.replicatedBatcher() else null);
             apply_sm.write_source.completion_coordinator = self.write_source.completion_coordinator;
         }
         const promotion_leadership = self.promotionLeadershipSource();
@@ -10237,7 +10237,7 @@ pub const DataServer = struct {
         budget.cancellation = cancellation;
         var snapshot = (try table_catalog.captureTableRouting(self.alloc, self.write_source.catalog, job.table_name.?, budget, true)) orelse return error.TopologyChanged;
         defer snapshot.deinit(self.alloc);
-        if (snapshot.execution != .raft or
+        if (snapshot.execution != .replicated or
             (snapshot.has_dag and !snapshot.coversKeyspace()))
             return error.UnsupportedTableCommand;
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
@@ -10443,7 +10443,7 @@ pub const DataServer = struct {
         var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, routes, table, deadline)) orelse return error.TopologyChanged;
         defer snapshot.deinit(a);
         if (!snapshot.has_dag) return false;
-        if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return error.GraphConstraintNotReady;
+        if (snapshot.execution != .replicated or !snapshot.coversKeyspace()) return error.GraphConstraintNotReady;
         const range = for (snapshot.ranges) |candidate| {
             if (candidate.group_id == group) break candidate;
         } else return error.TopologyChanged;
@@ -14012,14 +14012,15 @@ pub const DataServer = struct {
         };
     }
 
-    pub fn localRaftBatcher(self: *DataServer) antfly.public_api.table_writes.RaftBatcher {
+    pub fn replicatedBatcher(self: *DataServer) antfly.public_api.table_writes.ReplicatedBatcher {
         return .{
             .ptr = self,
             .vtable = &.{
                 .batch_group = localRaftBatchGroup,
                 .batch_group_with_cancellation = localRaftBatchGroupWithCancellation,
-                .batch_group_routed_with_cancellation = localRaftBatchGroupRoutedWithCancellation,
-                .batch_group_identified = localRaftBatchGroupIdentified,
+                .batch_group_routed_with_cancellation = batchGroupRoutedWithCancellation,
+                .batch_group_identified = batchGroupIdentified,
+                .batch_group_participant = batchGroupParticipant,
                 .batch_group_local = localRaftBatchGroupLocal,
                 .batch_group_local_with_cancellation = localRaftBatchGroupLocalWithCancellation,
                 .batch_group_local_with_pre_decision_context = localRaftBatchGroupLocalWithPreDecisionContext,
@@ -14047,7 +14048,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn dataReadSafetyBarrier(self: *DataServer) antfly.raft.ReadSafetyBarrier {
+    fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
             .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
@@ -14823,7 +14824,7 @@ pub const DataServer = struct {
             for (routing.ranges) |range| {
                 if (range.group_id != group) continue;
                 const route = routing.routeForRange(range);
-                if (route.execution != .raft or route.identity_namespace.table_id != identity.table_id or
+                if (route.execution != .replicated or route.identity_namespace.table_id != identity.table_id or
                     route.identity_namespace.shard_id != identity.shard_id or route.identity_namespace.range_id != identity.range_id) return error.OnlineSourceScopeChanged;
                 break;
             } else return error.OnlineSourceScopeChanged;
@@ -17537,7 +17538,7 @@ pub const DataServer = struct {
     };
 
     fn submitDagActivationBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, work: DagActivationWork) !void {
-        const token = work.token orelse return localRaftBatchGroupRoutedWithCancellation(self, alloc, fence, table, req, work.cancellation);
+        const token = work.token orelse return self.replicatedBatcher().batchGroupRoutedWithCancellation(alloc, fence, table, req, work.cancellation);
         if (fence.route.group_id != token.group)
             return self.submitRemoteDagSourceFence(alloc, table, fence, req, work.cancellation);
         const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
@@ -17617,7 +17618,7 @@ pub const DataServer = struct {
         budget.cancellation = context.cancellation;
         var cut = (try table_catalog.captureTableRouting(a, catalog, table, budget, true)) orelse return error.TopologyChanged;
         defer cut.deinit(a);
-        if (cut.execution != .raft or cut.ranges.len < 2 or !cut.coversKeyspace()) return error.TopologyChanged;
+        if (cut.execution != .replicated or cut.ranges.len < 2 or !cut.coversKeyspace()) return error.TopologyChanged;
         const authority = activationRouteForFence(cut.fenceForRoute(cut.routeForRange(cut.ranges[0])));
         const source = for (cut.ranges[1..]) |range| {
             const candidate = activationRouteForFence(cut.fenceForRoute(cut.routeForRange(range)));
@@ -17923,7 +17924,7 @@ pub const DataServer = struct {
         const Owner = @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare;
         if (source_groups.len == 0) return &.{};
         try cancellation.check();
-        if (!snapshot.coversKeyspace() or snapshot.execution != .raft) return error.GraphConstraintNotReady;
+        if (!snapshot.coversKeyspace() or snapshot.execution != .replicated) return error.GraphConstraintNotReady;
         const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
         if (source_groups.len > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
         var groups: std.AutoHashMapUnmanaged(u64, ?usize) = .empty;
@@ -18018,7 +18019,8 @@ pub const DataServer = struct {
         return archives;
     }
 
-    fn submitDagParticipantBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
+    fn batchGroupParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
         const group = fence.route.group_id;
         if (self.quepaxa_shards) |host| {
             // Transaction evidence can be obtained by an ingress or recovery
@@ -18038,7 +18040,7 @@ pub const DataServer = struct {
                 return;
             }
         }
-        try localRaftBatchGroupRoutedWithCancellation(self, alloc, fence, table, req, cancellation);
+        try batchGroupRoutedWithCancellation(self, alloc, fence, table, req, cancellation);
     }
 
     /// Order the source seal after its provisional intents are durable.
@@ -18074,7 +18076,7 @@ pub const DataServer = struct {
         try owner.validate();
         var admission = source_route.fence;
         if (cancellation.ptr != null) admission.admission_cancellation = cancellation;
-        try self.submitDagParticipantBatch(alloc, admission, table_name, .{
+        try self.replicatedBatcher().batchGroupParticipant(alloc, admission, table_name, .{
             .sync_level = .write,
             .transaction = .{ .prepare = .{
                 .txn_id = transaction,
@@ -18166,7 +18168,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
         route.admission_cancellation = budget.token();
-        try self.submitDagParticipantBatch(a, route, member.table_name, .{
+        try self.replicatedBatcher().batchGroupParticipant(a, route, member.table_name, .{
             .sync_level = .write,
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
@@ -18206,7 +18208,7 @@ pub const DataServer = struct {
                 .raft => {},
             }
         }
-        try self.submitDagParticipantBatch(a, route, member.table_name, discard, budget.token());
+        try self.replicatedBatcher().batchGroupParticipant(a, route, member.table_name, discard, budget.token());
     }
 
     fn discardDagUploadAtOwner(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, mounted: *@import("quepaxa_table.zig").TableHost, context: antfly.public_api.operation.RequestContext) !void {
@@ -18336,7 +18338,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, cancellation, 5_000);
         var admission = fence;
         admission.admission_cancellation = budget.token();
-        self.submitDagParticipantBatch(scratch, admission, table, .{
+        self.replicatedBatcher().batchGroupParticipant(scratch, admission, table, .{
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
                 .status = .committed,
@@ -18592,7 +18594,7 @@ pub const DataServer = struct {
             }, &remaining)) orelse continue;
             var snapshot = (try catalog_api.authoritativeTableRoutingSnapshot(a, catalog, table, budget.deadline_ns)) orelse return error.TopologyChanged;
             defer snapshot.deinit(a);
-            if (!snapshot.has_dag or snapshot.execution != .raft or !snapshot.coversKeyspace() or
+            if (!snapshot.has_dag or snapshot.execution != .replicated or !snapshot.coversKeyspace() or
                 snapshot.ranges[0].group_id != route.fence.route.group_id) return;
             const authority_route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[0])));
             if (!std.meta.eql(route, authority_route)) return error.TopologyChanged;
@@ -18920,7 +18922,7 @@ pub const DataServer = struct {
         return next;
     }
 
-    fn localRaftBatchGroupRoutedWithCancellation(
+    fn batchGroupRoutedWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         fence: antfly.metadata_api.CatalogRouteFence,
@@ -18952,7 +18954,7 @@ pub const DataServer = struct {
         });
     }
 
-    fn localRaftBatchGroupIdentified(
+    fn batchGroupIdentified(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         fence: antfly.metadata_api.CatalogRouteFence,
@@ -18962,7 +18964,7 @@ pub const DataServer = struct {
         id: u128,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (fence.route.execution != .raft) return error.IdentifiedBatchUnsupported;
+        if (fence.route.execution != .replicated) return error.IdentifiedBatchUnsupported;
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
             .mounted => |table_host| return table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
@@ -18993,7 +18995,7 @@ pub const DataServer = struct {
         id: u128,
         hop: ?antfly.public_api.internal_batch_forwarding.Context,
     ) !void {
-        if (fence.route.execution != .raft or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
+        if (fence.route.execution != .replicated or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
         const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
         const provider = raft.host.owned_wal_replica_provider;
         const group = fence.route.group_id;
@@ -19114,7 +19116,7 @@ pub const DataServer = struct {
         }
         if (context.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (fence.route.group_id != group_id) return error.TopologyChanged;
-            return localRaftBatchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, context.cancellation);
+            return batchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, context.cancellation);
         };
         if (self.quepaxa_shards) |host| {
             if (host.route(group_id) != .raft) {
@@ -19547,7 +19549,7 @@ pub const DataServer = struct {
         };
         if (write_route_fence) |fence| if (fence.route.execution == .native_local) {
             if (fence.route.group_id != group_id) return error.TopologyChanged;
-            try localRaftBatchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, cancellation_token);
+            try batchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, cancellation_token);
             return {};
         };
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation_token);
@@ -52718,7 +52720,7 @@ fn consumerTests() type {
             try std.testing.expect(server.data_raft_apply == null);
 
             try server.initApiServer();
-            try std.testing.expect(server.write_source.raft_batcher == null);
+            try std.testing.expect(server.write_source.replicated_batcher == null);
             try std.testing.expect(server.http_server.?.cfg.routed_raft_batch_writer == null);
         }
 
@@ -58426,7 +58428,7 @@ fn consumerTests() type {
                         defer fixture_alloc.free(fast_root);
                         var fast_source = antfly.public_api.table_writes.ProvisionedTableWriteSource.initWithBackendRuntime(fast_root, fixture_origin.write_source.catalog, fixture_origin.backend_runtime);
                         defer fast_source.deinit();
-                        _ = fast_source.withRaftBatcher(.{ .ptr = &fast, .vtable = &.{ .batch_group = Fast.unqualified, .batch_group_local = Fast.unqualified, .batch_group_routed_with_cancellation = Fast.routed } });
+                        _ = fast_source.withReplicatedBatcher(.{ .ptr = &fast, .vtable = &.{ .batch_group = Fast.unqualified, .batch_group_local = Fast.unqualified, .batch_group_routed_with_cancellation = Fast.routed } });
                         for ([_]@FieldType(antfly.db.types.BatchRequest, "source_producer"){ .ordinary, .legacy_cdc }) |producer| {
                             const fast_tables = [_]@import("../api/distributed_txn.zig").TableCommitRequest{.{ .source_producer = producer, .table_name = "docs", .writes = &.{.{ .key = if (producer == .ordinary) "producer-fast-ordinary" else "producer-fast-legacy", .value = "{}" }} }};
                             const outcome = (try fast_source.source().commitBatch(fixture_alloc, &fast_tables, .write)) orelse return error.TestUnexpectedResult;
