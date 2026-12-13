@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const raft_engine = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 const platform = @import("antfly_platform");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
@@ -2182,7 +2183,7 @@ pub const ApplyStore = struct {
             self.native = native_source;
         }
 
-        fn source(self: *@This()) raft_engine.runtime.storage_iface.SnapshotSource {
+        fn source(self: *@This()) checkpoint_storage.Pin {
             return .{
                 .ptr = self,
                 .vtable = &.{
@@ -2193,7 +2194,7 @@ pub const ApplyStore = struct {
             };
         }
 
-        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.runtime.storage_iface.SnapshotMaterialization {
+        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !checkpoint_storage.Materialization {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const materialized = try self.materializeFile(alloc);
             defer alloc.free(materialized.path);
@@ -2285,7 +2286,7 @@ pub const ApplyStore = struct {
             if (self.owner.managed_keys == null) if (self.native) |native| {
                 if (native.application_manifest) |get| manifest = try get(native.ptr, alloc, native_offset, size);
             };
-            if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
+            if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
             if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             return .{ .path = path, .size = size, .application_manifest = manifest };
         }
@@ -2312,13 +2313,13 @@ pub const ApplyStore = struct {
         }
     };
 
-    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?raft_engine.runtime.storage_iface.SnapshotSource {
+    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?checkpoint_storage.Pin {
         const self: *ApplyStore = @ptrCast(@alignCast(ptr));
         const prepared = (try self.prepareSnapshotHandle(group_id, applied_index)) orelse return null;
         return prepared.source();
     }
 
-    fn prepareSnapshotRetainingHistory(ptr: *anyopaque, group_id: u64, applied_index: u64) !?raft_engine.runtime.storage_iface.SnapshotSource {
+    fn prepareSnapshotRetainingHistory(ptr: *anyopaque, group_id: u64, applied_index: u64) !?checkpoint_storage.Pin {
         const self: *ApplyStore = @ptrCast(@alignCast(ptr));
         const prepared = (try self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain)) orelse return null;
         return prepared.source();
@@ -5395,8 +5396,8 @@ test "data raft apply store prepared snapshot retains its MVCC view across later
     try store.snapshotBuilder().applyBatch(.{ .group_id = 78, .commit_index = 3, .entries_bytes = second });
 
     const Worker = struct {
-        source: raft_engine.runtime.storage_iface.SnapshotSource,
-        snapshot: ?raft_engine.runtime.storage_iface.SnapshotMaterialization = null,
+        source: checkpoint_storage.Pin,
+        snapshot: ?checkpoint_storage.Materialization = null,
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {

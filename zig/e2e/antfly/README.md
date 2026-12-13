@@ -189,6 +189,16 @@ visible again.
 
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
 
+`test_replication_recovery.py` runs the same public document workload as
+`test_standby_streams_public_writes_restarts_and_rejects_writes`. The workload
+inserts two rows, confirms both are readable, then updates one row, deletes
+the other, and inserts a third. Raft and QuePaxa verify the changes and the
+original catalog identity on both surviving voters after cold metadata and
+data quorum restarts. Hot standby waits for remote apply and verifies the
+same state after a fenced promotion. A separate force-promotion case verifies
+that the applied prefix survives while a locally committed write awaiting
+remote acknowledgement stays absent.
+
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
 must land on the default branch before they affect PR runs; changes to the test

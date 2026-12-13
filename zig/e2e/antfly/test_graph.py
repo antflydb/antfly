@@ -1306,9 +1306,17 @@ def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_c
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [_quepaxa_backend(data_voters=6)], indirect=True
 )
-def test_hosted_generated_dag_publication_disjoint(three_by_three_backup_cluster):
+@pytest.mark.parametrize(
+    "create_with_index", [True, False], ids=["at-create", "after-placement"]
+)
+def test_hosted_generated_dag_publication_disjoint(
+    three_by_three_backup_cluster, create_with_index
+):
     _exercise_hosted_generated_dag_publication(
-        three_by_three_backup_cluster, 2, disjoint=True
+        three_by_three_backup_cluster,
+        2,
+        disjoint=True,
+        create_with_index=create_with_index,
     )
 
 
@@ -1358,7 +1366,9 @@ def _report_stopped_graph_voters(cluster, survivors):
     assert wait_until(stopped_in_catalog, timeout_s=30), cluster.debug_logs()
 
 
-def _exercise_hosted_generated_dag_publication(cluster, shard_count, *, disjoint=False):
+def _exercise_hosted_generated_dag_publication(
+    cluster, shard_count, *, disjoint=False, create_with_index=False
+):
     table = "generated_dag_publication"
     root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
     survivors = (1, 2)
@@ -1368,7 +1378,7 @@ def _exercise_hosted_generated_dag_publication(cluster, shard_count, *, disjoint
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         config = {"num_shards": shard_count}
-        if disjoint:
+        if create_with_index:
             config["indexes"] = {"taxonomy": _generated_dag_index_config()}
         _create_cluster_table_when_admitted(cluster, session, table, config)
         assert wait_until(
@@ -1411,20 +1421,27 @@ def _exercise_hosted_generated_dag_publication(cluster, shard_count, *, disjoint
                 )
         index = f"/tables/{table}/indexes/taxonomy"
         base = cluster.data_api_urls[0]
-        if not disjoint:
+        if not create_with_index:
             added = session.post(
                 f"{base}{index}", json=_generated_dag_index_config(), timeout=30
             )
             assert added.status_code == 201, (added.text, cluster.debug_logs())
 
+        last_index_response = None
+
         def ready():
+            nonlocal last_index_response
             response = session.get(f"{base}{index}", timeout=10)
+            last_index_response = (response.status_code, response.text)
             if response.status_code in (404, 503):
                 return None
             response.raise_for_status()
             return ready_index_status(response.json(), until="queryable")
 
-        assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+        assert wait_until(ready, timeout_s=120), (
+            last_index_response,
+            cluster.debug_logs(),
+        )
 
         def write(key, value):
             def attempt():

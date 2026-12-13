@@ -791,21 +791,20 @@ Incremental initial placement counts replicas assigned in earlier passes.
 The six-node hosted test observes two disjoint three-voter shards after
 creating a two-shard table. [Hosted placement test](../../e2e/antfly/test_backup_restore.py)
 
-The generated graph suite also runs on two disjoint three-voter QuePaxa
-shards. With the index declared at table creation, it rejects a generated
-cycle, accepts repaired output, and recovers traversal through both cold
-quorums with their surviving voters published in metadata. Local structural
-reconciliation uses the node's catalog placements.
-Mixed local and remote graph reads keep the local shard on its mounted
-quorum voter across query phases. [Hosted graph tests](../../e2e/antfly/test_graph.py)
+The generated graph suite runs on two disjoint three-voter QuePaxa shards
+with the index declared at table creation and with the index added after
+placement. Both cases reject a generated cycle, accept repaired output, and
+recover traversal through cold shard quorums with their surviving voters
+published in metadata. When the public create request enters a data server,
+the existing routed index coordinator sends the catalog-fenced target to
+each shard and waits for resident observations. Mixed local and remote graph
+reads keep the local shard on its mounted voter across query phases.
+[Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 Identified DAG writes, stale-authority retry across disjoint voter sets,
 and recovery through concurrent placement changes remain release gates.
 Routed reads after a cold restart can still time out while metadata
 advertises a stopped remote voter.
-Adding the graph index after placement also needs qualification. In the
-six-node run, the index stayed unqueryable through the readiness window
-while targeted runtime-status publication retried.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

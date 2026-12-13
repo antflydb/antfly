@@ -70,6 +70,7 @@ const sql_settings = @import("antfly_local_sources").system_catalog_settings;
 const sql_policies = @import("antfly_local_sources").system_catalog_policies;
 const builtin = @import("builtin");
 const raft_engine = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const group_ids = @import("antfly_local_sources").common_group_ids;
@@ -43222,7 +43223,7 @@ pub const ApplyStore = struct {
         group_id: u64,
         cancelled: std.atomic.Value(bool) = .init(false),
 
-        fn source(self: *@This()) raft_engine.runtime.storage_iface.SnapshotSource {
+        fn source(self: *@This()) checkpoint_storage.Pin {
             return .{
                 .ptr = self,
                 .vtable = &.{
@@ -43233,7 +43234,7 @@ pub const ApplyStore = struct {
             };
         }
 
-        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.runtime.storage_iface.SnapshotMaterialization {
+        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !checkpoint_storage.Materialization {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             return .{ .bytes = try self.owner.buildMetadataSnapshotTxn(alloc, &self.txn, self.group_id, &self.cancelled) };
@@ -43258,7 +43259,7 @@ pub const ApplyStore = struct {
         return try self.buildMetadataSnapshotTxn(alloc, &txn, group_id, null);
     }
 
-    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?raft_engine.runtime.storage_iface.SnapshotSource {
+    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?checkpoint_storage.Pin {
         const self: *ApplyStore = @ptrCast(@alignCast(ptr));
         var txn = try self.store.beginReadTxn();
         errdefer txn.abort();
