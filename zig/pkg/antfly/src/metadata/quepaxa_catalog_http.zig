@@ -444,7 +444,8 @@ fn AdapterFor(comptime Group: type) type {
                 try self.request.ensureActive();
                 // Graph registry admission may activate its own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version)
+                if (required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
+                    required_version != topology_protocol.graph_unadmitted_abort_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -474,7 +475,8 @@ fn AdapterFor(comptime Group: type) type {
                     Catalog.restore_topology_version
                 else
                     Catalog.table_topology_version;
-                const graph_receipt_admission = command == .apply_sql_prepared_transaction and required == Catalog.graph_receipt_topology_version;
+                const graph_receipt_admission = command == .apply_sql_prepared_transaction and
+                    (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 if ((required > limit and !graph_receipt_admission) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };

@@ -1697,6 +1697,7 @@ pub const Mutation = struct {
         /// Competes for the original admission nonce and canonical digest.
         /// The first durable representation wins; no new GID is reserved.
         cancel_admission: struct { original_actor: Actor, original: AdmissionInput },
+        reject_unadmitted_graph: struct { graph_request: GraphRequest, table_id: u64, decision_version: u64 },
         advance: struct { owner: Owner, expected_revision: u64, action: Action },
         replication_admit: struct {
             input: AdmissionInput,
@@ -1809,6 +1810,12 @@ pub const Mutation = struct {
                 if (self.actor.principal().kind != .bootstrap or std.mem.allEqual(u8, &receipt.txn_id, 0)) return error.Forbidden;
             },
             .admit => |request| try validateAdmission(self, request, self.actor),
+            .reject_unadmitted_graph => |request| {
+                try request.graph_request.validate();
+                if (self.standalone or self.native_admin or self.notification_control != null or
+                    self.actor.principal().kind == .public or request.table_id == 0 or request.decision_version == 0 or
+                    request.decision_version == std.math.maxInt(u64)) return error.InvalidCatalogMutation;
+            },
             .cancel_admission => |cancel| {
                 if (self.actor.principal().kind != .bootstrap or self.native_admin) return error.Forbidden;
                 try validateAdmission(self, cancel.original, cancel.original_actor);
@@ -1989,7 +1996,8 @@ pub const GraphReceipt = struct {
         if (self.principal.kind == .public or self.database_id == 0 or
             !std.mem.eql(u8, &self.owner.operation_id, &self.request.operationId()) or
             self.decision.version == 0 or self.decision.sync_level != .write or
-            self.participant_count == 0 or self.participant_count > max_participants or
+            self.participant_count > max_participants or
+            (self.participant_count == 0 and (self.decision.status != .aborted or self.decision.graph_cycle)) or
             (self.decision.status == .committed and self.decision.graph_cycle)) return error.InvalidCatalogRecord;
     }
 
@@ -2476,6 +2484,30 @@ fn planInternal(a: A, txn: anytype, group: u64, catalog_revision: u64, request: 
             try deletes.append(a, try receiptKey(a, group, ack.owner.operation_id));
             try deletes.append(a, try receiptNodeKey(a, group, receipt.session.owner_node_id, ack.owner.operation_id));
             return .{ .writes = writes.items, .deletes = deletes.items, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0 } };
+        },
+        .reject_unadmitted_graph => |rejection| {
+            const id = rejection.graph_request.operationId();
+            if (try readOperation(a, txn, group, id) != null) return error.ExternalTransactionDecisionChanged;
+            if (try readGraphReceipt(a, txn, group, id)) |prior| {
+                try prior.requireRequest(rejection.graph_request, request.actor.principal(), request.database_id);
+                return .{ .writes = &.{}, .deletes = &.{}, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0, .no_op = true } };
+            }
+            const receipt: GraphReceipt = .{
+                .owner = .{
+                    .metadata_incarnation = std.fmt.bytesToHex(request.incarnation, .lower),
+                    .operation_id = id,
+                    .admission_digest = rejection.graph_request.fingerprint,
+                    .expires_at_unix_ns = rejection.decision_version,
+                },
+                .request = rejection.graph_request,
+                .principal = request.actor.principal(),
+                .database_id = request.database_id,
+                .decision = .{ .status = .aborted, .version = rejection.decision_version },
+                .participant_count = 0,
+            };
+            try receipt.validate();
+            try writes.append(a, .{ .key = try graphReceiptKey(a, group, id), .value = try std.json.Stringify.valueAlloc(a, receipt, .{}) });
+            return .{ .writes = writes.items, .deletes = &.{}, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0 } };
         },
         .admit => |admission| blk: {
             if (admission.identity.kind == .named and try readGid(a, txn, group, admission.identity.gid) != null) return error.SqlPreparedTransactionAlreadyExists;
@@ -2992,6 +3024,9 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
             var txn = try store.beginWriteTxn();
             errdefer txn.abort();
             try (try plan(a, &txn, group, 1, admission)).apply(&txn);
+            var rejection = admission;
+            rejection.operation = .{ .reject_unadmitted_graph = .{ .graph_request = request, .table_id = 3, .decision_version = 30 } };
+            try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, rejection));
             const steps: []const Action = if (committed)
                 &.{ .prepare, .{ .commit = .{ .version = 30 } }, .{ .activate = 1 }, .{ .resolve = 1 } }
             else

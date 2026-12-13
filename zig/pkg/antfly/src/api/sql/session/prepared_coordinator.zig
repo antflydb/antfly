@@ -1290,6 +1290,7 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
             error.ExternalTransactionDecisionChanged => error.RequestConflict,
             else => err,
         };
+        if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
         return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
     }
     if (cut.records.len == 0) return null;
@@ -1306,6 +1307,7 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
         const refreshed = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
         if (refreshed.graph_receipt) |receipt| {
             try receipt.requireRequest(request, source.actor.principal(), source.database_id);
+            if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
             return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
         }
         return error.CommitDecisionUnknown;
@@ -1314,7 +1316,7 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
     return try identifiedGraphOutcome(recovered.decision.?, recovered.participants.len);
 }
 
-fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, request: registry.GraphRequest, context: local.api_operation.RequestContext) !@import("../../graph_request_claim.zig").Claim {
+fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, request: registry.GraphRequest, context: local.api_operation.RequestContext) !struct { outcome: @import("../../graph_request_claim.zig").Claim, table_id: u64 } {
     const catalog_mod = @import("../../table_catalog.zig");
     const router_mod = @import("../../table_router.zig");
     const catalog = server.catalogSource();
@@ -1332,14 +1334,52 @@ fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, ba
     });
     var destination = (try router_mod.resolveCapturedGroupRoute(a, catalog, router, fence, .any_active)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
     defer destination.deinit(a);
-    switch (destination) {
-        .local => return (server.cfg.graph_request_claim orelse return error.IdentifiedBatchUnsupported).claim(a, fence, table, batch, request.request_id, context),
-        .remote => |remote| {
+    const outcome = switch (destination) {
+        .local => try (server.cfg.graph_request_claim orelse return error.IdentifiedBatchUnsupported).claim(a, fence, table, batch, request.request_id, context),
+        .remote => |remote| claim: {
             var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
             _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-            return client.claimGraphRequest(remote.base_uri, fence, table, batch, request.request_id, context);
+            break :claim try client.claimGraphRequest(remote.base_uri, fence, table, batch, request.request_id, context);
         },
-    }
+    };
+    return .{ .outcome = outcome, .table_id = fence.table_id };
+}
+
+/// The catalog compares the exact shard and table under its writer and
+/// arbitrates the rejection against any concurrently admitted coordinator.
+fn rejectUnadmittedGraph(source: *Registry, a: A, table: []const u8, table_id: u64, request: registry.GraphRequest) !?distributed.CommitOutcome {
+    const catalog = source.server.catalogSource();
+    const deadline = catalog.deadlineFrom(.{ .deadline_ns = source.context.deadline_ns, .io = source.context.deadline_io });
+    var routing = (try @import("../../table_catalog.zig").authoritativeTableRoutingSnapshot(a, catalog, table, deadline)) orelse return null;
+    defer routing.deinit(a);
+    if (routing.table_id != table_id or routing.has_dag) return null;
+
+    const lookup: registry.Read = .{ .graph_request = request.operationId() };
+    var cut = try source.snapshot(a, lookup);
+    if (cut.graph_receipt != null or cut.records.len != 0) return resumeIdentifiedGraph(source, a, request, cut);
+    if (!std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, std.fmt.bytesToHex(cut.incarnation, .lower)))) return error.CatalogGenerationChanged;
+
+    var nonce: [16]u8 = undefined;
+    try source.server.embedding_provider_runtime.io.randomSecure(&nonce);
+    source.mutate(a, .{
+        .admission = .{ .nonce = nonce, .head = cut.head },
+        .incarnation = cut.incarnation,
+        .actor = source.actor,
+        .database_id = source.database_id,
+        .operation = .{ .reject_unadmitted_graph = .{
+            .graph_request = request,
+            .table_id = table_id,
+            .decision_version = try distributed.commitVersion(@import("antfly_platform").time.realtimeNs()),
+        } },
+    }) catch |err| switch (err) {
+        error.ExternalTransactionDecisionChanged, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown => {
+            cut = try source.snapshot(a, lookup);
+            if (cut.graph_receipt != null or cut.records.len != 0) return resumeIdentifiedGraph(source, a, request, cut);
+            return error.CommitDecisionUnknown;
+        },
+        else => return err,
+    };
+    return error.IdentifiedGraphIndexRemoved;
 }
 
 /// Commit an already authorized public mutation through the DAG authority.
@@ -1384,6 +1424,7 @@ pub fn commitGraphMutation(
     const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
     var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
     var id: [16]u8 = undefined;
+    var claimed_table: u64 = 0;
     const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
         if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
         var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
@@ -1402,20 +1443,26 @@ pub fn commitGraphMutation(
             error.RaftBatchWriteOutcomeUnknown => error.CommitDecisionUnknown,
             else => err,
         };
-        switch (claim) {
+        switch (claim.outcome) {
             .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
-            .graph_reserved => {},
+            .graph_reserved => claimed_table = claim.table_id,
         }
         break :identified request;
     } else unident: {
         try server.embedding_provider_runtime.io.randomSecure(&id);
         break :unident null;
     };
-    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context));
+    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context)) catch |err| {
+        if (identified) |request| if (try rejectUnadmittedGraph(&source, scratch, tables[0].table_name, claimed_table, request)) |outcome| return outcome;
+        return err;
+    };
     defer cohort.deinit(scratch);
     for (cohort.manifest) |part| {
         if (part.dag != null) break;
-    } else return null;
+    } else {
+        if (identified) |request| return rejectUnadmittedGraph(&source, scratch, tables[0].table_name, claimed_table, request);
+        return null;
+    }
 
     const lookup: registry.Read = if (identified != null) .{ .graph_request = id } else .{ .operation = id };
     const cut = try source.snapshot(scratch, lookup);
@@ -1456,7 +1503,11 @@ pub fn commitGraphMutation(
         const observed = source.snapshot(scratch, lookup) catch return error.CommitDecisionUnknown;
         if (identified) |request| {
             if (observed.graph_receipt != null) return try resumeIdentifiedGraph(&source, scratch, request, observed);
-            if (observed.records.len == 0) return err;
+            if (observed.records.len == 0) {
+                if (try rejectUnadmittedGraph(&source, scratch, tables[0].table_name, claimed_table, request)) |outcome| return outcome;
+                if (err == error.MetadataMutationOutcomeUnknown) return error.CommitDecisionUnknown;
+                return err;
+            }
             if (!(try observed.records[0].identity.owner(scratch)).eql(try identity.owner(scratch)))
                 return try resumeIdentifiedGraph(&source, scratch, request, observed);
         }

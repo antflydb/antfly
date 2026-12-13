@@ -43,7 +43,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
         restore_activation_decoder_version
     else switch (version) {
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version => topology_protocol.graph_request_receipt_version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version => version,
         else => null,
     };
 }
@@ -828,10 +828,19 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderVersion(decoder);
                 }
             }
-            if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphRequestReceipt(command.apply_sql_prepared_transaction)) {
-                if (prefix == null) return error.WrongCatalogCut;
-                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
-                if (!active.satisfies(self.topologyActivation(graph_receipt_topology_version))) return error.ApplicationDecoderUnavailable;
+            if (command == .apply_sql_prepared_transaction) {
+                const wire = @import("schema_reader_wire.zig");
+                const version: u16 = if (wire.requiresGraphUnadmittedAbort(command.apply_sql_prepared_transaction))
+                    topology_protocol.graph_unadmitted_abort_version
+                else if (wire.requiresGraphRequestReceipt(command.apply_sql_prepared_transaction))
+                    graph_receipt_topology_version
+                else
+                    0;
+                if (version != 0) {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                    if (!active.satisfies(self.topologyActivation(version))) return error.ApplicationDecoderUnavailable;
+                }
             }
             if (command == .apply_fk_initial_create) {
                 const header = try std.json.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });

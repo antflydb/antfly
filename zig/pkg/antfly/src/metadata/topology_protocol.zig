@@ -440,7 +440,9 @@ pub const quepaxa_graph_registry_version: u16 = 286;
 pub const quepaxa_unpublished_fk_cancel_version: u16 = 287;
 /// Binds public graph request identities and retains outcomes after handoff.
 pub const graph_request_receipt_version: u16 = 288;
-pub const current_version: u16 = graph_request_receipt_version;
+/// A retired DAG can reject a shard-reserved request before catalog admission.
+pub const graph_unadmitted_abort_version: u16 = 289;
+pub const current_version: u16 = graph_unadmitted_abort_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

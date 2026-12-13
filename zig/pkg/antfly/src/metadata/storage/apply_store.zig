@@ -50560,6 +50560,7 @@ pub const ApplyStore = struct {
                 for (admission.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, admission.identity.minimumDecoderVersion());
                 break :version admission.identity.minimumDecoderVersion();
             },
+            .reject_unadmitted_graph => topology_protocol.graph_unadmitted_abort_version,
             .cancel_admission => |cancel| version: {
                 for (cancel.original.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, cancel.original.identity.minimumDecoderVersion());
                 break :version cancel.original.identity.minimumDecoderVersion();
@@ -51218,6 +51219,16 @@ pub const ApplyStore = struct {
             if (subscription_update) |update|
                 planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{update} });
             return planned;
+        }
+        if (request.operation == .reject_unadmitted_graph) {
+            const proof = request.operation.reject_unadmitted_graph;
+            var key: [160]u8 = undefined;
+            const encoded_table = (try stagingGet(txn, try tableKeyForGroup(&key, group, proof.table_id))) orelse return error.CatalogGenerationChanged;
+            const table = try decodeTableRecord(a, encoded_table);
+            if (try metadata_table_manager.tableRoutingHasDag(a, table)) return error.CatalogGenerationChanged;
+            const encoded_range = (try stagingGet(txn, try rangeKeyForGroup(&key, group, proof.graph_request.shard_group))) orelse return error.CatalogGenerationChanged;
+            const range = try decodeRangeRecord(a, encoded_range);
+            if (range.table_id != proof.table_id) return error.CatalogGenerationChanged;
         }
         phase = .plan;
         const planned = try PreparedTransactions.planWithCatalogReservation(a, txn, group, meta.revision, request);
@@ -64826,9 +64837,14 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
-        if (std.mem.startsWith(u8, row.key, graph_receipt_prefix) or
-            (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
-                @import("../schema_reader_wire.zig").requiresGraphRequestReceipt(row.value)))
+        if (std.mem.startsWith(u8, row.key, graph_receipt_prefix)) {
+            const header = try std.json.parseFromSlice(struct { participant_count: ?u8 = null }, alloc, row.value, .{ .ignore_unknown_fields = true });
+            defer header.deinit();
+            const decoder = if (header.value.participant_count == 0) topology_protocol.graph_unadmitted_abort_version else topology_protocol.graph_request_receipt_version;
+            required_version = @max(required_version, decoder);
+        }
+        if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
+            @import("../schema_reader_wire.zig").requiresGraphRequestReceipt(row.value))
             required_version = @max(required_version, topology_protocol.graph_request_receipt_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
             required_version = @max(required_version, topology_protocol.sql_catalog_completion_version);
@@ -89557,6 +89573,67 @@ test "SQL prepared graph request snapshot requires the receipt decoder after han
     for (&rows) |*row| {
         try validateSchemaReaderSnapshotCut(a, group, @as(*const [1]docstore.OwnedKVPair, @ptrCast(row)), &values, null);
     }
+    var rejected = rows[1];
+    rejected.value = @constCast("{\"participant_count\":0}");
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &.{rejected}, &values, null));
+}
+
+test "SQL prepared graph request without admission is rejected only after index removal" {
+    const backing = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const P = ApplyStore.PreparedTransactions;
+    const group = 21;
+    const shard = 71;
+    const incarnation: [32]u8 = @splat('1');
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unadmitted-graph", .{tmp.sub_path});
+    const graph_request: P.GraphRequest = .{ .shard_group = shard, .request_id = 4, .fingerprint = @splat(7) };
+    var request: P.Mutation = .{
+        .admission = .{ .nonce = @splat(2), .head = 0 },
+        .incarnation = @splat(0x11),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .database_id = 1,
+        .operation = .{ .reject_unadmitted_graph = .{ .graph_request = graph_request, .table_id = 7, .decision_version = 100 } },
+    };
+    {
+        var store = try ApplyStore.init(backing, .{ .root_dir = path });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+        const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
+            .version = topology_protocol.graph_unadmitted_abort_version,
+            .incarnation = incarnation,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+        var table: metadata.TableRecord = .{
+            .table_id = 7,
+            .name = "docs",
+            .indexes_json = "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"parent\",\"field\":\"parents\",\"topology\":\"dag\"}]}}",
+        };
+        try store.applyStandaloneCommand(group, .{ .upsert_table = table });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = table.table_id, .group_id = shard, .start_key = "" } });
+        const rejected = try store.prepareSqlPreparedTransaction(a, group, request);
+        const outcome = try std.json.parseFromSliceLeaky(P.outcomes.Outcome, a, rejected, .{});
+        try std.testing.expectError(error.CatalogGenerationChanged, outcome.result());
+        table.indexes_json = "{}";
+        try store.applyStandaloneCommand(group, .{ .upsert_table = table });
+        request.admission.nonce = @splat(3);
+        const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+        try store.applyStandaloneCommand(group, .{ .apply_sql_prepared_transaction = bytes });
+    }
+    var cold = try ApplyStore.init(backing, .{ .root_dir = path });
+    defer cold.deinit();
+    const encoded = try cold.sqlPreparedRead(a, group, .{ .graph_request = graph_request.operationId() }, .{ .setting_admin = true });
+    const cut = try std.json.parseFromSliceLeaky(P.Snapshot, a, encoded, .{});
+    const receipt = cut.graph_receipt orelse return error.MissingGraphReceipt;
+    try receipt.requireRequest(graph_request, request.actor.principal(), request.database_id);
+    try std.testing.expectEqual(@as(u8, 0), receipt.participant_count);
+    try std.testing.expectEqual(.aborted, receipt.decision.status);
+    try std.testing.expectEqual(@as(usize, 0), cut.records.len);
 }
 
 test "SQL logical replication native catalog commits a disconnected subscription with its original journal outcome" {

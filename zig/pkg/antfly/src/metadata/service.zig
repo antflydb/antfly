@@ -4377,6 +4377,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_catalog_completion_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationAbortFence(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_abort_fence_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationDecisionJournal(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_slot_version;
+    if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphUnadmittedAbort(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_unadmitted_abort_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphRequestReceipt(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.graph_request_receipt_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationTerminal(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_terminal_version;
     if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresSqlPreparedPublicationCapture(command.apply_sql_prepared_transaction)) return metadata_topology_protocol.sql_publication_capture_version;
@@ -5041,6 +5042,7 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
             break :version @max(minimum, admission.identity.minimumDecoderVersion());
         },
         .cancel_admission => |canceled| @max(minimum, canceled.original.identity.minimumDecoderVersion()),
+        .reject_unadmitted_graph => metadata_topology_protocol.graph_unadmitted_abort_version,
         .advance => |advance| switch (advance.action) {
             .catalog_complete => metadata_topology_protocol.sql_catalog_completion_version,
             .history_published, .history_released => metadata_topology_protocol.sql_external_completion_version,

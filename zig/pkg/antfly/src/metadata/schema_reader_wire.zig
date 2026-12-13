@@ -146,6 +146,10 @@ pub fn requiresSqlPreparedCatalogAtomicAdmission(bytes: []const u8) bool {
     return requiresMarker(bytes, "admit") and requiresMarker(bytes, "catalog_participant");
 }
 
+pub fn requiresGraphUnadmittedAbort(bytes: []const u8) bool {
+    return requiresMarker(bytes, "reject_unadmitted_graph");
+}
+
 pub fn requiresGraphRequestReceipt(bytes: []const u8) bool {
     return requiresMarker(bytes, "graph_request");
 }

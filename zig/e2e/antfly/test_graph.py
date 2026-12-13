@@ -1250,6 +1250,85 @@ def test_identified_batch_replays_across_dag_index_activation(
         assert target.status_code == 200 and target.json() == {}, target.text
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_dag_reservation_rejects_after_index_removal(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "unadmitted_identified_dag"
+    path = f"/tables/{table}"
+    with requests.Session() as session:
+        cluster._enroll_store_roots()
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, (group,) = topology
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"source": {"counter": 0}}
+        )
+        base = cluster.data_api_urls[1]
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{group}:unadmitted-increment"}
+        batch = {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": "source",
+                    "operations": [{"op": "$inc", "path": "counter", "value": 1}],
+                }
+            ],
+        }
+
+        # A live majority can reserve the shard key. Activating the receipt
+        # decoder for the first graph admission requires every metadata voter.
+        offline = cluster.metadata_procs[0]
+        offline.kill()
+        offline.wait(timeout=10)
+        pending = session.post(
+            f"{base}{path}/batch", headers=headers, json=batch, timeout=30
+        )
+        assert pending.status_code in (409, 503), (pending.text, cluster.debug_logs())
+        if pending.status_code == 409:
+            assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
+            assert pending.json()["retryable"] is True, pending.text
+        cluster.restart_crashed_node(metadata=True, index=0)
+        deleted = session.delete(f"{base}{path}/indexes/taxonomy", timeout=30)
+        assert deleted.ok, (deleted.text, cluster.debug_logs())
+
+        def rejection(origin):
+            def attempt():
+                reply = session.post(
+                    f"{origin}{path}/batch", headers=headers, json=batch, timeout=20
+                )
+                if reply.status_code == 503:
+                    return None
+                assert reply.status_code == 409, (reply.text, cluster.debug_logs())
+                assert reply.json()["code"] == "graph_index_removed", reply.text
+                return reply.json()
+
+            result = wait_until(attempt, timeout_s=45)
+            assert result, cluster.debug_logs()
+            return result
+
+        original = rejection(base)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[2]
+        assert rejection(base) == original
+        response = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"counter": 0}, response.text
+
+
 def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
     # Commit distinct work owners while the table has no graph jobs.
     for voter, shard in enumerate(shards):
