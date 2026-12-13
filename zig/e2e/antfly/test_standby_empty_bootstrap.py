@@ -25,9 +25,11 @@ import requests
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
+    RECOVERY_SCHEMA,
     UPDATED_ROWS,
-    assert_strong_scan,
-    assert_workload_state,
+    assert_recovered_workload,
+    assert_recovery_index,
+    create_recovery_index,
 )
 from test_standby import (
     DB_API_ROOT,
@@ -53,12 +55,21 @@ pytestmark = pytest.mark.ha_standby
 def _bootstrap_seed(cluster: HACluster, *, seed_table: str | None = None) -> int:
     if seed_table is not None:
         cluster.primary.start()
-        cluster.primary.create_table(seed_table)
+        cluster.primary.create_table(seed_table, schema=RECOVERY_SCHEMA)
         seed_write = cluster.primary.submit_batch_response(
             seed_table, {"inserts": INITIAL_ROWS, "sync_level": "write"}
         )
         seed_write.raise_for_status()
         assert seed_write.json()["status"] == "committed", seed_write.text
+        with requests.Session() as session:
+            api_url = f"{cluster.primary.url}{DB_API_ROOT}"
+            create_recovery_index(session, api_url, seed_table)
+            assert_recovery_index(
+                session,
+                api_url,
+                seed_table,
+                expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
+            )
         cluster.primary.reset_ha_state()
 
     # Explicit zero identities select the whole-instance stream and engage
@@ -210,15 +221,7 @@ def test_populated_seed_recovers_catalog_and_rows_after_promotion(
     assert promotion["promotion"]["data_loss_possible"] is False
     with requests.Session() as session:
         api_url = f"{cluster.standby.url}{DB_API_ROOT}"
-        assert_workload_state(
-            session,
-            api_url,
-            table,
-            table_id,
-            rows=UPDATED_ROWS,
-            deleted_keys=DELETED_KEYS,
-        )
-        assert_strong_scan(session, api_url, table, UPDATED_ROWS)
+        assert_recovered_workload(session, api_url, table, table_id)
 
 
 def test_empty_seed_then_first_table_replication_and_fenced_promotion(

@@ -918,6 +918,16 @@ the same key. The document and index still reflect the later update.
 [Quorum recovery tests](../../e2e/antfly/test_replication_recovery.py) ·
 [Standby promotion tests](../../e2e/antfly/test_standby.py)
 
+The distributed backup tests update, insert, and delete indexed documents
+after capturing a three-shard backup. After a cold restart, Raft and QuePaxa
+restore the checkpoint's rows and full-text results on every gateway. A
+five-voter QuePaxa case applies the same assertions to an overwrite restore.
+The populated standby seed test verifies rows from the checkpoint before
+connecting upstream, then verifies the replayed rows and index after restart
+and fenced promotion.
+[Distributed backup tests](../../e2e/antfly/test_backup_restore.py) ·
+[Populated standby seed test](../../e2e/antfly/test_standby_empty_bootstrap.py)
+
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.
 It passes with Raft throughout, QuePaxa throughout, and QuePaxa metadata with

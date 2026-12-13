@@ -54,7 +54,12 @@ from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
-from replication_recovery_workload import assert_strong_scan, assert_workload_state
+from replication_recovery_workload import (
+    assert_recovery_index,
+    assert_strong_scan,
+    assert_workload_state,
+    create_recovery_index,
+)
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -3699,6 +3704,20 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     ), cluster.debug_logs()
 
+    verify_checkpoint_cut = cold_restart_after_backup or overwrite
+    checkpoint_hits = {
+        "alpha": ["0:backup"],
+        "middle": ["8:backup"],
+        "omega": ["z:backup"],
+        "tailupdate": [],
+        "tailinsert": [],
+    }
+    if verify_checkpoint_cut:
+        create_recovery_index(session, data_api_url, table_name)
+        assert_recovery_index(
+            session, data_api_url, table_name, expected=checkpoint_hits
+        )
+
     backup_tables = [table_name]
     sibling = f"a_damaged_backup_sibling_{time.time_ns()}"
     sibling_topology = None
@@ -3798,24 +3817,42 @@ def _three_by_three_cluster_backup_restore(
         int(shard["group_id"]) for shard in table_manifest["shards"]
     } == original_group_ids
 
-    if overwrite:
-        _seed_cluster_docs_when_writable(
-            cluster,
-            session,
-            table_name,
-            {key: {"title": "Changed after backup"} for key in source_docs},
+    inserted_after_cut = "z:post-checkpoint"
+    if verify_checkpoint_cut:
+        changes = {
+            "0:backup": {"title": "tailupdate"},
+            inserted_after_cut: {"title": "tailinsert"},
+        }
+        deleted_after_cut = ("8:backup",)
+        receipt = _batch_cluster_docs_when_writable(
+            cluster, session, table_name, inserts=changes, deletes=deleted_after_cut
         )
-        assert wait_until(
-            lambda: all(
-                (doc := _lookup_doc_from_url(session, data_api_url, table_name, key))
-                is not None
-                and doc.get("title") == "Changed after backup"
-                for key in source_docs
-            ),
-            timeout_s=30.0,
-            interval_s=0.5,
-        ), cluster.debug_logs()
-    else:
+        if receipt is not None:
+            assert receipt["status"] == "committed", receipt
+        live_rows = {**source_docs, **changes}
+        del live_rows["8:backup"]
+        assert_workload_state(
+            session,
+            data_api_url,
+            table_name,
+            original_table_id,
+            rows=live_rows,
+            deleted_keys=deleted_after_cut,
+        )
+        assert_recovery_index(
+            session,
+            data_api_url,
+            table_name,
+            expected={
+                **checkpoint_hits,
+                "alpha": [],
+                "middle": [],
+                "tailupdate": ["0:backup"],
+                "tailinsert": [inserted_after_cut],
+            },
+        )
+
+    if not overwrite:
         _delete_cluster_table_and_observe(
             cluster, session, table_name, original_table_id, original_group_ids
         )
@@ -4061,9 +4098,18 @@ def _three_by_three_cluster_backup_restore(
 
     for api_url in cluster.data_api_urls:
         assert_workload_state(
-            session, api_url, table_name, restored_table_id, rows=source_docs
+            session,
+            api_url,
+            table_name,
+            restored_table_id,
+            rows=source_docs,
+            deleted_keys=(inserted_after_cut,) if verify_checkpoint_cut else (),
         )
         assert_strong_scan(session, api_url, table_name, source_docs)
+        if verify_checkpoint_cut:
+            assert_recovery_index(
+                session, api_url, table_name, expected=checkpoint_hits
+            )
 
     assert wait_until(
         lambda: cluster.restore_progress_cleared(table_name) or None,
