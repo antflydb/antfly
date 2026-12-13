@@ -302,7 +302,13 @@ pub const identityPrefix = wire.identityPrefix;
 /// generation owned by the caller. No corpus-sized allocation or trusted path
 /// from the sender. On failure the caller discards the staged generation.
 pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, cancellation: Cancellation) !void {
-    return extractWithKeys(alloc, io, raw, root, expected, null, cancellation);
+    return extractWithKeys(alloc, io, raw, root, expected, null, false, cancellation);
+}
+
+/// Isolate the plaintext primary and frozen cut in the receiver's private
+/// preparation area so each can be sealed under its own local key.
+pub fn extractForEnrollment(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, cancellation: Cancellation) !void {
+    return extractWithKeys(alloc, io, raw, root, expected, null, true, cancellation);
 }
 
 pub const ManagedCutKeys = wire.ManagedCutKeys;
@@ -313,10 +319,10 @@ pub const ManagedCutKeys = wire.ManagedCutKeys;
 /// The caller supplies both authoritative key contexts and verifies DB state.
 pub fn extractManaged(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, activated_protocol: u16, keys: ManagedCutKeys, cancellation: Cancellation) !void {
     if (activated_protocol < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
-    return extractWithKeys(alloc, io, raw, root, expected, keys, cancellation);
+    return extractWithKeys(alloc, io, raw, root, expected, keys, true, cancellation);
 }
 
-fn extractWithKeys(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, keys: ?ManagedCutKeys, cancellation: Cancellation) !void {
+fn extractWithKeys(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, keys: ?ManagedCutKeys, separate_primary: bool, cancellation: Cancellation) !void {
     try cancellation.check();
     const actual = try identity(raw);
     if (!std.meta.eql(actual, expected)) return error.InvalidSnapshot;
@@ -327,9 +333,9 @@ fn extractWithKeys(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: 
     var overall = Sha.init(.{});
     var offset: usize = header_size + @as(usize, @intCast(std.mem.readInt(u64, raw[72..80], .little)));
     overall.update(raw[0..offset]);
-    const managed_primary = if (keys != null) try std.fs.path.join(alloc, &.{ root, core.primary_lsm_checkpoint_directory_name }) else null;
-    defer if (managed_primary) |path| alloc.free(path);
-    offset = try extractCheckpoint(alloc, io, raw, offset, count, managed_primary orelse root, if (keys) |provided| provided.primary else null, &overall, cancellation);
+    const primary = if (separate_primary) try std.fs.path.join(alloc, &.{ root, core.primary_lsm_checkpoint_directory_name }) else null;
+    defer if (primary) |path| alloc.free(path);
+    offset = try extractCheckpoint(alloc, io, raw, offset, count, primary orelse root, if (keys) |provided| provided.primary else null, &overall, cancellation);
     if (actual.frozen_base) |base| {
         if (raw.len - offset < 8 + 32) return error.InvalidSnapshot;
         const archive_count = std.mem.readInt(u64, raw[offset..][0..8], .little);
@@ -701,14 +707,18 @@ test "relational index system native Raft snapshot preserves exact typed primary
 }
 
 test "relational index system native Raft snapshot transfers the frozen archive under the staged primary" {
-    try exerciseFrozenTransfer(false);
+    try exerciseFrozenTransfer(.plaintext);
 }
 
 test "relational index system native Raft snapshot verifies and publishes a managed follower with its independent frozen history" {
-    try exerciseFrozenTransfer(true);
+    try exerciseFrozenTransfer(.managed);
 }
 
-fn exerciseFrozenTransfer(managed: bool) !void {
+test "relational index system native Raft snapshot enrolls a plaintext primary and frozen history under the recipient key" {
+    try exerciseFrozenTransfer(.enroll);
+}
+
+fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
     const local = @import("antfly_local_sources");
     const DB = local.storage_db_mod.DB;
     const a = std.testing.allocator;
@@ -741,16 +751,18 @@ fn exerciseFrozenTransfer(managed: bool) !void {
     var source_ring: local.common_secret_keyring.Keyring = undefined;
     var target_ring: local.common_secret_keyring.Keyring = undefined;
     var transfer: @import("native_snapshot_receiver.zig").Managed = undefined;
-    if (managed) {
+    if (mode != .plaintext) {
         source_ring = try fixture.keyring(temp.dir, "source-ring", 'a', scratch);
         target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
         transfer = .{
-            .source = .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } },
+            .source = if (mode == .managed) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
             .destination = .{ .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io }, .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io } },
             .activated_protocol = protocol.native_managed_snapshot_protocol_version,
         };
-        opts.primary_backend.lsm.directory_key = transfer.source.primary;
-        opts.frozen_directory_key = transfer.source.frozen;
+        if (transfer.source) |keys| {
+            opts.primary_backend.lsm.directory_key = keys.primary;
+            opts.frozen_directory_key = keys.frozen;
+        }
     }
     const population = local.storage_db_relational_population_contract;
     const stage = local.storage_db_restore_staging_contract;
@@ -791,7 +803,7 @@ fn exerciseFrozenTransfer(managed: bool) !void {
     const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
     {
         var archive_options = opts;
-        if (managed) archive_options.primary_backend.lsm.directory_key = transfer.source.frozen;
+        if (mode == .managed) archive_options.primary_backend.lsm.directory_key = transfer.source.?.frozen;
         var archive = try DB.open(a, archive_path, archive_options);
         defer archive.close();
         try archive.core.store.put(stage.key, try historical.encode(scratch));
@@ -819,7 +831,7 @@ fn exerciseFrozenTransfer(managed: bool) !void {
     try source.core.store.put("snapshot-transfer-fixture", "current");
     var capture = try adapter.captureSnapshot(&source, 22, 10);
     defer capture.deinit();
-    if (managed) capture.activated_protocol = transfer.activated_protocol;
+    if (mode != .plaintext) capture.activated_protocol = transfer.activated_protocol;
 
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
@@ -827,7 +839,7 @@ fn exerciseFrozenTransfer(managed: bool) !void {
     try std.testing.expectEqual(try capture.encodedSize(), output.written().len);
     try std.testing.expectEqualDeep(receipt.identity, try identity(output.written()));
     var read_opts: local.storage_db_mod.OpenOptions = .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns };
-    if (managed) {
+    if (mode != .plaintext) {
         const receiver = @import("native_snapshot_receiver.zig");
         var preparation = try receiver.beginPreparation(a, io, target_path, transfer);
         defer preparation.deinit();
@@ -840,11 +852,11 @@ fn exerciseFrozenTransfer(managed: bool) !void {
             defer rejected.deinit();
             try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &rejected, transfer, .none));
         }
-        {
+        if (mode == .managed) {
             var rejected = try preparation.beginStaging();
             defer rejected.deinit();
             var wrong = transfer;
-            wrong.source.frozen.?.provider = target_ring.provider();
+            wrong.source.?.frozen.?.provider = target_ring.provider();
             try std.testing.expectError(error.CorruptInput, receiver.prepare(a, io, output.written(), expected, &preparation, &rejected, wrong, .none));
         }
         var staged = try preparation.beginStaging();
@@ -855,7 +867,7 @@ fn exerciseFrozenTransfer(managed: bool) !void {
         invalid = expected;
         invalid.namespace[0] ^= 1;
         try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
-        try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
+        if (mode == .managed) try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
         {
             var verified = try receiver.prepare(a, io, output.written(), expected, &preparation, &staged, transfer, .none);
             defer verified.close();
@@ -888,7 +900,7 @@ fn exerciseFrozenTransfer(managed: bool) !void {
         defer a.free(value);
         try std.testing.expectEqualStrings("historical", value);
     }
-    if (managed) {
+    if (mode != .plaintext) {
         try std.testing.expectError(error.LsmDirectoryKeyRequired, @import("native_snapshot_receiver.zig").beginPreparation(a, io, target_path, null));
         var old = read_opts;
         old.primary_backend.lsm.directory_key.?.provider = source_ring.provider();

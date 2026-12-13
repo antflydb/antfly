@@ -94,7 +94,7 @@ fn openRunDirectory(io: std.Io, source: Dir, expected: usize, cancellation: Canc
     return .{ .dir = inputs, .stat = initial };
 }
 
-fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const manifest.BorrowedManifest, old: *const cipher.Protection, fresh: *const cipher.Protection, cancellation: Cancellation) !void {
+fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const manifest.BorrowedManifest, old: ?*const cipher.Protection, fresh: *const cipher.Protection, cancellation: Cancellation) !void {
     try target.createDir(io, "runs", .default_dir);
     const opened = (try openRunDirectory(io, source, parsed.runs.len, cancellation)) orelse return;
     const inputs = opened.dir;
@@ -108,6 +108,7 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
     // ciphertext input batched and memory bounded even on filesystems without mmap.
     const read_buffer = try a.alloc(u8, cipher.batch_blocks * cipher.block_len);
     defer a.free(read_buffer);
+    defer if (old == null) std.crypto.secureZero(u8, read_buffer);
     for (parsed.runs) |run| {
         try cancellation.check();
         if (run.id == 0 or run.id >= parsed.next_run_id) return error.InvalidNativeCheckpoint;
@@ -120,14 +121,49 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
         if (stat.kind != .file or stat.size == 0) return error.InvalidNativeCheckpoint;
         try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
         var file_reader = input.reader(io, read_buffer);
-        var reader = try cipher.Reader.open(@import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size), old, run.id);
-        defer reader.deinit();
+        const input_source = @import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size);
         const file = try outputs.createFile(io, name, .{ .exclusive = true });
         defer file.close(io);
         var dest = file.writer(io, &.{});
-        try writer.reencrypt(&reader, &dest.interface, fresh, run.id, cancellation);
+        if (old) |key| {
+            var reader = try cipher.Reader.open(input_source, key, run.id);
+            defer reader.deinit();
+            try writer.reencrypt(&reader, &dest.interface, fresh, run.id, cancellation);
+        } else try writer.encryptPlaintext(input_source, &dest.interface, fresh, run.id, cancellation);
         try dest.end();
     }
+}
+
+fn loadPlainManifest(a: Allocator, io: std.Io, source: Dir) !manifest.BorrowedManifest {
+    if (source.statFile(io, keys.basename, .{ .follow_symlinks = false })) |_| {
+        return error.InvalidNativeCheckpoint;
+    } else |err| if (err != error.FileNotFound) return err;
+    const raw = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
+    errdefer {
+        std.crypto.secureZero(u8, raw);
+        a.free(raw);
+    }
+    if (!std.mem.startsWith(u8, raw, manifest.magic)) return error.InvalidNativeCheckpoint;
+    return manifest.decodeBorrowedOwnedAlloc(a, raw);
+}
+
+fn encodeEnrolledManifest(a: Allocator, parsed: manifest.BorrowedManifest, scope: *const wal.Protection) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const runs = try temp.alloc(manifest.RunMeta, parsed.runs.len);
+    for (parsed.runs, runs) |run, *out| {
+        out.* = manifest.borrowedRunMeta(run);
+        out.size_bytes = try cipher.physicalSize(run.size_bytes);
+        try repository.validateManifestRunSize(out.size_bytes);
+        // The sealed input inventory is addressed by ID. Do not carry any
+        // donor path into the recipient's newly encoded manifest.
+        out.path = try std.fmt.allocPrint(temp, "runs/{d}.tbl", .{run.id});
+    }
+    const raw = try manifest.encodeAlloc(a, .{ .next_run_id = parsed.next_run_id, .runs = runs });
+    defer a.free(raw);
+    defer std.crypto.secureZero(u8, raw);
+    return checkpoint.seal(a, scope, raw);
 }
 
 pub const CipherInventory = struct {
@@ -386,30 +422,35 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
 
 /// Populate an empty private directory. Its enclosing generation owner must
 /// discard it on failure and seal both the current and frozen cuts together.
-pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
+/// A missing source key selects enrollment of a verified plaintext cut.
+pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: ?keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
     try cancellation.check();
-    if (std.mem.eql(u8, source_key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
+    if (source_key) |key| if (std.mem.eql(u8, key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
     const managed_directory = @import("../lsm_backend/managed_directory.zig");
     var entries = output.iterate();
     if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
     try checkSourceLayout(io, source);
-    const envelope = try readControl(a, io, source, keys.basename, keys.max_envelope_bytes);
-    defer a.free(envelope);
-    var current = try keys.open(a, source_key, envelope);
-    defer current.deinit();
-    var old = wal.Protection.initForManaged(io, &current);
-    defer old.deinit();
-    var parsed = try loadManifest(a, io, source, &old);
+    var current = if (source_key) |key| current: {
+        const envelope = try readControl(a, io, source, keys.basename, keys.max_envelope_bytes);
+        defer a.free(envelope);
+        break :current try keys.open(a, key, envelope);
+    } else null;
+    defer if (current) |*material| material.deinit();
+    var old = if (current) |*material| wal.Protection.initForManaged(io, material) else null;
+    defer if (old) |*protection| protection.deinit();
+    var parsed = if (old) |*protection| try loadManifest(a, io, source, protection) else try loadPlainManifest(a, io, source);
     defer {
         std.crypto.secureZero(u8, parsed.raw);
         parsed.deinit(a);
     }
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
 
-    var next = try managed_directory.createMaterial(destination_key, current.required_wal_cipher);
+    var next = try managed_directory.createMaterial(destination_key, if (current) |material| material.required_wal_cipher else null);
     defer next.deinit();
     const suite = try managed_directory.writeSuite(destination_key, next.required_wal_cipher);
-    if (std.crypto.timing_safe.eql([32]u8, next.key, current.key) or std.mem.eql(u8, &next.store_id, &current.store_id)) return error.InvalidNativeCheckpointDestination;
+    if (current) |*material| {
+        if (std.crypto.timing_safe.eql([32]u8, next.key, material.key) or std.mem.eql(u8, &next.store_id, &material.store_id)) return error.InvalidNativeCheckpointDestination;
+    }
     const wrapped = try next.wrap(a, destination_key.io, destination_key);
     defer a.free(wrapped);
     var verified = try keys.open(a, destination_key, wrapped);
@@ -418,10 +459,10 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
     var fresh = wal.Protection.initForManaged(destination_key.io, &verified);
     defer fresh.deinit();
     fresh.setWriteSuite(suite);
-    const sealed = try checkpoint.seal(a, &fresh, parsed.raw);
+    const sealed = if (old != null) try checkpoint.seal(a, &fresh, parsed.raw) else try encodeEnrolledManifest(a, parsed, &fresh);
     defer a.free(sealed);
 
-    try copyRuns(a, io, source, output, &parsed, &old.runs.?, &fresh.runs.?, cancellation);
+    try copyRuns(a, io, source, output, &parsed, if (old) |*protection| &protection.runs.? else null, &fresh.runs.?, cancellation);
     try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
     try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
     try cancellation.check();

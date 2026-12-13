@@ -25,7 +25,9 @@ const Cancellation = local.storage_db_types.CancellationToken;
 const Dir = std.Io.Dir;
 
 pub const Managed = struct {
-    source: wire.ManagedCutKeys,
+    /// Set to null only for a plaintext native image inside an authenticated
+    /// transfer. The recipient still requires a managed destination.
+    source: ?wire.ManagedCutKeys,
     destination: wire.ManagedCutKeys,
     /// Durable capability confirmed for this group by the receiving host.
     activated_protocol: u16,
@@ -56,7 +58,7 @@ pub const Receipt = struct {
     root_generation: u64,
 };
 
-fn rewriteCut(alloc: std.mem.Allocator, io: std.Io, src: []const u8, src_key: local.storage_lsm_backend.DirectoryKey, dst: []const u8, dst_key: local.storage_lsm_backend.DirectoryKey, cancellation: Cancellation) !void {
+fn rewriteCut(alloc: std.mem.Allocator, io: std.Io, src: []const u8, src_key: ?local.storage_lsm_backend.DirectoryKey, dst: []const u8, dst_key: local.storage_lsm_backend.DirectoryKey, cancellation: Cancellation) !void {
     const source = try Dir.cwd().openDir(io, src, .{ .iterate = true, .follow_symlinks = false });
     defer source.close(io);
     const target = try Dir.cwd().openDir(io, dst, .{ .iterate = true, .follow_symlinks = false });
@@ -66,12 +68,15 @@ fn rewriteCut(alloc: std.mem.Allocator, io: std.Io, src: []const u8, src_key: lo
 
 fn materialize(alloc: std.mem.Allocator, io: std.Io, native: []const u8, identity: wire.Identity, preparation: *lifecycle.PreparationTransition, stage: *const lifecycle.StagedGeneration, managed: Managed, cancellation: Cancellation) !void {
     if ((managed.destination.frozen != null) != (identity.frozen_base != null)) return error.InvalidSnapshot;
+    if (managed.activated_protocol < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
     var received = try preparation.beginStaging();
     defer received.deinit();
-    try wire.extractManaged(alloc, io, native, received.path(), identity, managed.activated_protocol, managed.source, cancellation);
+    if (managed.source) |keys| {
+        try wire.extractManaged(alloc, io, native, received.path(), identity, managed.activated_protocol, keys, cancellation);
+    } else try wire.extractForEnrollment(alloc, io, native, received.path(), identity, cancellation);
     const current = try std.fs.path.join(alloc, &.{ received.path(), local.storage_db_core.primary_lsm_checkpoint_directory_name });
     defer alloc.free(current);
-    try rewriteCut(alloc, io, current, managed.source.primary, stage.path(), managed.destination.primary, cancellation);
+    try rewriteCut(alloc, io, current, if (managed.source) |keys| keys.primary else null, stage.path(), managed.destination.primary, cancellation);
     if (identity.frozen_base) |binding| {
         const frozen = local.storage_db_relational_frozen_contract;
         const src = try frozen.installedPathAlloc(alloc, received.path(), binding.scope);
@@ -79,7 +84,7 @@ fn materialize(alloc: std.mem.Allocator, io: std.Io, native: []const u8, identit
         const dst = try frozen.installedPathAlloc(alloc, stage.path(), binding.scope);
         defer alloc.free(dst);
         try Dir.cwd().createDir(io, dst, .default_dir);
-        try rewriteCut(alloc, io, src, managed.source.frozen.?, dst, managed.destination.frozen.?, cancellation);
+        try rewriteCut(alloc, io, src, if (managed.source) |keys| keys.frozen.? else null, dst, managed.destination.frozen.?, cancellation);
     }
 }
 

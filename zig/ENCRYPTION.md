@@ -4722,6 +4722,13 @@ native primary must be transferable under the shared authority. The
 recipient must publish the table and change journal under its own directory
 keys before admitting the new voter.
 
+When enrolling a verified plaintext native checkpoint, the storage receiver
+stages the primary and frozen history in separate private directories on the
+encrypted volume. It streams the immutable runs into encrypted files and
+seals a new manifest with their stored sizes and the recipient's key. This
+preserves the original table records and frozen history without replaying
+them as new user writes.
+
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.

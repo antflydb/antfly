@@ -159,16 +159,35 @@ pub const Writer = struct {
     /// Re-encrypt authenticated logical SST pages directly in the ciphertext
     /// assembly buffer. The caller publishes the containing staged directory.
     pub fn reencrypt(self: *Writer, source: *const Reader, destination: *std.Io.Writer, protection: *const Protection, id: u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        try self.encryptRun(source, source.length, source.prefix, destination, protection, id, cancellation);
+    }
+
+    /// The caller has verified the immutable plaintext checkpoint inventory.
+    pub fn encryptPlaintext(self: *Writer, source: Source, destination: *std.Io.Writer, protection: *const Protection, id: u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        const length = source.len();
+        if (length < table.header_len + table.footer_len) return error.InvalidTableFile;
+        var prefix: [prefix_len]u8 = undefined;
+        try source.readInto(0, &prefix);
+        var cursor: usize = 0;
+        _ = try table.decodeHeader(&prefix, &cursor);
+        var footer: [table.footer_len]u8 = undefined;
+        try source.readInto(length - footer.len, &footer);
+        _ = try table.decodeFooterBytes(&footer);
+        try self.encryptRun(source, length, prefix, destination, protection, id, cancellation);
+    }
+
+    fn encryptRun(self: *Writer, source: anytype, length: u64, prefix: [prefix_len]u8, destination: *std.Io.Writer, protection: *const Protection, id: u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
         try self.initTo(.{ .staged = destination }, protection, id);
         defer self.deinit();
-        self.length = std.math.cast(usize, source.length) orelse return error.FileTooBig;
-        self.prefix = source.prefix;
+        self.length = std.math.cast(usize, length) orelse return error.FileTooBig;
+        self.prefix = prefix;
         var offset: usize = @min(prefix_len, self.length);
         while (offset < self.length) {
             if (self.ready == 0) try cancellation.check();
             const n = @min(block_len, self.length - offset);
-            try source.readInto(offset, self.buffer[self.ready..][0..n]);
+            // Include a partially populated page in error cleanup.
             self.used = n;
+            try source.readInto(offset, self.buffer[self.ready..][0..n]);
             try self.sealPage();
             offset += n;
         }
