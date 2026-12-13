@@ -7419,16 +7419,51 @@ pub fn runFromIterator(
     try validateEffectiveStandaloneStorage(cli, storage_engine, lite_path, if (loaded_config) |*cfg| cfg else null);
     if (loaded_config) |*cfg| cfg.deployment_mode = .standalone;
 
-    const data_dir = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
-    defer alloc.free(data_dir);
-    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
-    // Validate and freeze the HA role before any startup helper can mutate a
-    // primary-local sidecar that is not part of the continuous HA WAL.
+    const volume_root = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    defer alloc.free(volume_root);
+    // Validate the role and the seed before opening the catalog and replicas.
+    // An activated checkpoint's replay position applies only to its live image.
     try validateHotStandbyRole(cli);
+    try validateHotStandbyPathsUnderRoot(cli, volume_root);
+    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
+    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
+        if (comptime control_only_storage_sources) {
+            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
+            defer alloc.free(request_json);
+            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
+                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+                return err;
+            };
+        }
+        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
+            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+            return err;
+        };
+    } else null;
+    const live_generation_root = if (hot_standby_startup_expectation) |expectation|
+        try std.fs.path.join(alloc, &.{
+            expectation.target_root,
+            @import("../storage/hot_standby/seed_activation_contract.zig").live_generations_dir_name,
+            expectation.expected.generation,
+        })
+    else
+        null;
+    defer if (live_generation_root) |root| alloc.free(root);
+    const data_dir = live_generation_root orelse volume_root;
+    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
     const hot_standby_role_requested = hotStandbyPrimaryRequested(cli) or hotStandbyStandbyRequested(cli);
     const hot_standby_mutation_guard_enabled = hotStandbyContinuousMutationGuardEnabled(cli);
 
-    const resolved = try resolvePaths(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    var storage_cli = cli;
+    if (live_generation_root) |root| {
+        storage_cli.data_dir = root;
+        storage_cli.replica_root_dir = null;
+        storage_cli.replica_catalog_path = null;
+        storage_cli.snapshot_root_dir = null;
+        storage_cli.extension_package_store_dir = try std.fs.path.join(alloc, &.{ root, "extensions" });
+    }
+    defer if (live_generation_root != null) alloc.free(storage_cli.extension_package_store_dir.?);
+    const resolved = try resolvePaths(alloc, storage_cli, if (loaded_config) |*cfg| cfg else null);
     defer resolved.deinit(alloc);
 
     try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
@@ -8029,22 +8064,6 @@ pub fn runFromIterator(
         std.log.info("standalone synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, synced_extension_packages });
     }
 
-    try validateHotStandbyPathsUnderRoot(cli, data_dir);
-    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
-    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
-        if (comptime control_only_storage_sources) {
-            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
-            defer alloc.free(request_json);
-            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
-                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-                return err;
-            };
-        }
-        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
-            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-            return err;
-        };
-    } else null;
     // A reseed may rotate a persisted Lease fence only after the complete,
     // immutable activation chain on this exact target volume has validated.
     // A generic checkpoint or caller-selected startup generation never reaches

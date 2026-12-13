@@ -51,7 +51,7 @@ const validation = @import("validation.zig");
 pub const legacy_format_version: u16 = 1;
 pub const format_version: u16 = 2;
 pub const generations_dir_name = "generations";
-pub const live_generations_dir_name = "live-generations";
+pub const live_generations_dir_name = contract.live_generations_dir_name;
 pub const active_receipt_name = "ACTIVE.json";
 pub const generation_receipt_name = ".antfly-ha-active-generation.json";
 
@@ -1056,6 +1056,8 @@ pub fn validateActivatedGeneration(alloc: Allocator, expectation: StartupExpecta
         return receipt.checkpoint_lsn;
     }
 
+    if (expectation.materialized_receipt_sha256 != null or expectation.materialized_aggregate_sha256 != null)
+        return error.ActiveGenerationConflict;
     const generation_relative_path = try std.fs.path.join(alloc, &.{ generations_dir_name, expectation.expected.generation });
     defer alloc.free(generation_relative_path);
     if (receipt.format_version != legacy_format_version or

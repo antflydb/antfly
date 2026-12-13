@@ -22066,6 +22066,14 @@ pub const ApplyStore = struct {
         return out;
     }
 
+    pub fn captureServingPolicyInstallSnapshots(self: *ApplyStore, arena: std.mem.Allocator, group_id: u64) ![]const sql_policies.InstallSnapshot {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var state = try system_catalog_storage.loadState(arena, &txn, group_id);
+        defer state.deinit();
+        return try exportPolicyInstallSnapshotsTxn(arena, &txn, group_id, state.value.policy_publications);
+    }
+
     fn exportPolicyInstallSnapshotsTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, publications: []const sql_policies.Publication) ![]const sql_policies.InstallSnapshot {
         var snapshots: std.ArrayList(sql_policies.InstallSnapshot) = .empty;
         for (publications) |publication| {

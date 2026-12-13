@@ -21,11 +21,20 @@ import json
 from pathlib import Path
 
 import pytest
+import requests
+from replication_recovery_workload import (
+    DELETED_KEYS,
+    INITIAL_ROWS,
+    UPDATED_ROWS,
+    assert_strong_scan,
+    assert_workload_state,
+)
 from test_standby import (
     DB_API_ROOT,
     HACluster,
     _primary_lsn,
     _promotion_fence_request,
+    _submit_recovery_batch,
     _wait_for_standby_applied,
     _wait_for_standby_lookup,
     _write_and_wait_for_standby_durability,
@@ -41,7 +50,17 @@ ha_cluster = standby_cluster_fixture
 pytestmark = pytest.mark.ha_standby
 
 
-def _bootstrap_empty(cluster: HACluster) -> None:
+def _bootstrap_seed(cluster: HACluster, *, seed_table: str | None = None) -> int:
+    if seed_table is not None:
+        cluster.primary.start()
+        cluster.primary.create_table(seed_table)
+        seed_write = cluster.primary.submit_batch_response(
+            seed_table, {"inserts": INITIAL_ROWS, "sync_level": "write"}
+        )
+        seed_write.raise_for_status()
+        assert seed_write.json()["status"] == "committed", seed_write.text
+        cluster.primary.reset_ha_state()
+
     # Explicit zero identities select the whole-instance stream and engage
     # the continuous mutation guard. The fixture also enables RemoteApply
     # with one required standby and a blocking failure policy.
@@ -67,22 +86,28 @@ def _bootstrap_empty(cluster: HACluster) -> None:
     ]
     cluster.primary.start()
     binding = {
-        "topology_id": "empty-cloud-instance",
+        "topology_id": "seeded-cloud-instance",
         "topology_generation": 1,
         "node_id": cluster.standby.node_id,
         "target_pvc_name": "standby-data",
         "target_pvc_uid": "standby-data-incarnation-1",
     }
-    generation = "empty-seed-1"
+    generation = "seed-1"
     capture = cluster.primary.admin_post(
         "/base-backups/capture",
         {"slot_name": "standby-a", "generation": generation, **binding},
     )
     topology = json.loads((Path(capture["content_root"]) / "TOPOLOGY.json").read_text())
     assert topology["catalog"]["epoch"] > 0
-    assert topology["catalog"]["tables"] == []
-    assert topology["catalog"]["ranges"] == []
-    assert topology["replicas"] == []
+    if seed_table is None:
+        assert topology["catalog"]["tables"] == []
+        assert topology["catalog"]["ranges"] == []
+        assert topology["replicas"] == []
+    else:
+        (table,) = topology["catalog"]["tables"]
+        (shard,) = topology["catalog"]["ranges"]
+        assert int(shard["table_id"]) == int(table["table_id"])
+        assert len(topology["replicas"]) == 1
 
     activated, target = cluster.materialize_captured_seed(
         capture, generation, "standby-a", binding
@@ -131,15 +156,18 @@ def _bootstrap_empty(cluster: HACluster) -> None:
             )
         },
     )
-    cluster.standby.start()
+    stream_enabled = seed_table is None
+    cluster.standby.start(enable_replication=stream_enabled)
+    checkpoint_lsn = int(activated["checkpoint_lsn"])
     _wait_for_standby_applied(
-        cluster, _primary_lsn(cluster), require_live_replication=True
+        cluster, checkpoint_lsn, require_live_replication=stream_enabled
     )
+    return checkpoint_lsn
 
 
 def test_empty_seed_artifact_bootstrap_and_restart(ha_cluster: HACluster):
     cluster = ha_cluster
-    _bootstrap_empty(cluster)
+    _bootstrap_seed(cluster)
     cluster.standby.restart()
     snapshot = _wait_for_standby_applied(
         cluster, _primary_lsn(cluster), require_live_replication=True
@@ -147,12 +175,58 @@ def test_empty_seed_artifact_bootstrap_and_restart(ha_cluster: HACluster):
     assert snapshot["last_error"] in (None, "")
 
 
+def test_populated_seed_recovers_catalog_and_rows_after_promotion(
+    ha_cluster: HACluster,
+):
+    cluster = ha_cluster
+    table = "checkpoint_documents"
+    checkpoint_lsn = _bootstrap_seed(cluster, seed_table=table)
+    source = cluster.primary._request(
+        "GET", f"{cluster.primary.url}{DB_API_ROOT}/tables/{table}", timeout=10
+    )
+    source.raise_for_status()
+    table_id = int(source.json()["table_id"])
+    # The standby has never connected upstream. These rows came from the seed.
+    for key, row in INITIAL_ROWS.items():
+        assert _wait_for_standby_lookup(cluster, table, key) == row
+
+    cluster.standby.restart()
+    _wait_for_standby_applied(
+        cluster, _primary_lsn(cluster), require_live_replication=True
+    )
+    applied_lsn, _ = _submit_recovery_batch(
+        cluster, table, UPDATED_ROWS, deletes=DELETED_KEYS
+    )
+    assert applied_lsn > checkpoint_lsn
+    fence = _promotion_fence_request(cluster, applied_lsn)
+    cluster.primary.admin_post("/fence", fence)
+    cluster.primary.stop()
+    cluster.standby.restart()
+    replay = _wait_for_standby_applied(cluster, applied_lsn)
+    assert replay["received_lsn"] == replay["applied_lsn"] == applied_lsn
+
+    cluster.standby.admin_post("/fence", fence)
+    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
+    assert promotion["promotion"]["data_loss_possible"] is False
+    with requests.Session() as session:
+        api_url = f"{cluster.standby.url}{DB_API_ROOT}"
+        assert_workload_state(
+            session,
+            api_url,
+            table,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
+        assert_strong_scan(session, api_url, table, UPDATED_ROWS)
+
+
 def test_empty_seed_then_first_table_replication_and_fenced_promotion(
     ha_cluster: HACluster,
 ):
     # Table catalog and document effects must survive the same stream.
     cluster = ha_cluster
-    _bootstrap_empty(cluster)
+    _bootstrap_seed(cluster)
     cluster.primary.create_table("first_table")
     cluster.primary.batch_write(
         "first_table", {"first": {"title": "created after empty bootstrap"}}
@@ -204,7 +278,7 @@ def test_catalog_remote_apply_outage_recovers_without_primary_restart(
     ha_cluster: HACluster,
 ):
     cluster = ha_cluster
-    _bootstrap_empty(cluster)
+    _bootstrap_seed(cluster)
     primary_pid = cluster.primary.proc.pid
     cluster.standby.stop()
     response = cluster.primary._request(
@@ -275,7 +349,7 @@ def test_catalog_remote_apply_outage_recovers_without_primary_restart(
 
 def test_catalog_authority_survives_crash_and_obsolete_json(ha_cluster: HACluster):
     cluster = ha_cluster
-    _bootstrap_empty(cluster)
+    _bootstrap_seed(cluster)
     authority = cluster.primary.catalog_path.parent / "local-state"
     assert authority.is_dir()
     cluster.primary.create_table("replay_table")
