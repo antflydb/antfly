@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 from passage_lifecycle import (
     LifecycleProbes,
+    _wait_until,
     bounded_supplied_batches,
     observe,
     qualify,
@@ -37,6 +38,19 @@ def response(*docs):
 
 
 class ProbeTest(unittest.TestCase):
+    @patch("passage_lifecycle.select")
+    @patch("passage_lifecycle.time.monotonic", side_effect=[1, 1.4, 1.5])
+    def test_arrival_rechecks_early_wake_and_honors_stop(self, now, select):
+        stop = Mock()
+        stop.is_set.return_value = False
+        timer = Mock()
+        self.assertFalse(_wait_until(stop, 1.5, timer))
+        self.assertEqual(timer.control.call_count, 2)
+        self.assertEqual(select.kevent.call_args_list[0].kwargs["data"], 500_000_000)
+        stop.is_set.return_value = True
+        self.assertTrue(_wait_until(stop, 2, timer))
+        self.assertEqual(timer.control.call_count, 2)
+
     def test_bounded_workload_binds_row_identity_to_supplied_coordinates(self):
         template = dict(row, vec=[0.0] * 8)
         args = dict(batch_count=2, batch_size=3)

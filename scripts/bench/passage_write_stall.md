@@ -4554,3 +4554,46 @@ refreshing dirty postings while the replacement needed to advance
 to 8560. Matching source sequences do not establish duplicate work.
 Measure checkpoint frequency separately from useful leaf repairs
 before changing how they are batched.
+
+### Bounded cleanup and scheduled HTTP dispatch on a545b70ddd
+
+ReleaseFast Linux arm64 server SHA-256
+`15ea2ad6d97b84d1210b734a9f217d23283e69a726245ec8caf95cc3a124e938`.
+The contended cleanup control timed out on the previous release head
+and passed ten consecutive runs on each patched branch. In the first
+four overlays both traces showed queued scheduled collection, with a
+maximum observed wait of 3.04 ms or less in the interval from ten
+seconds before final acknowledgement through the end of the trace.
+No 44 s wait recurred. The 2 ms lock deadline allows scheduler overshoot.
+
+Both default runs in that series missed one scheduled arrival each.
+The coordinator recorded scheduler_late 2.33 and 26.67 ms after the
+respective due times at shutdown. Ordinary 500 ms Event.wait calls
+in an independent macOS control woke up to 149 ms late. Use a Darwin
+one-shot kqueue timer with minimal coalescing for the scheduled client.
+Keep the same monotonic deadlines, concurrency limit and skip accounting.
+Earlier receipts remain failures. The client change affects latency
+from scheduled arrival, so keep the two series separate.
+
+Client SHA-256
+`e6ac5b76818041bf458b95bc00b27b7c8d4e34ebf2bdbf87112133ffdd6d4436`.
+Each fresh overlay acknowledged 1,024 rows. All 58 scheduled arrivals
+during replacement succeeded with zero skips and no scope violations.
+Maximum measured dispatch lag across the four runs was 3.50 ms.
+Times below are seconds except write p95 in milliseconds.
+
+| Arm | Rows/s | Write p95 ms | Targeted | Equality | Broad rank one | Restart document |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 250 | 177 | 1.714 | 1.904 | 2.705 | 1.055 |
+| Defaults 1 | 262 | 245 | 0.634 | 0.703 | 2.129 | 1.153 |
+| Defaults 2 | 231 | 324 | 0.633 | 1.988 | 2.135 | 1.038 |
+| Trace 3 | 288 | 164 | 5.207 | 5.661 | 6.521 | 0.888 |
+
+Trace 3 failed the 2 s targeted visibility gate. The replacement group
+reported other_owner_leases at 0.730, 1.742, 2.748, 3.753 and 5.043 s
+after the last acknowledgement. Sampling showed 9078, 9104 and finally
+9110 applied against 9110 targeted. No scheduled source GC queue event
+appeared during the gap. The trace identifies contention at promotion
+but does not attribute the leases to individual readers. All runs
+converged before restart. These bounded trials do not measure the
+scheduled cold DB wave.
