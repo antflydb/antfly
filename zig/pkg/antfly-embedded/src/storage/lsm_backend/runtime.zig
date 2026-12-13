@@ -2852,10 +2852,35 @@ const RunBatchIndexState = struct {
 
 const RunBatchIndexHandles = struct {
     allocator: Allocator,
+    // A transient sorted batch may read hundreds of adjacent keys without
+    // admitting blocks to the shared cache. Keep at most one decoded block
+    // for the batch and leave isolated lookups on the direct prefix path.
+    local_run: ?*const Run = null,
+    local_block_index: usize = 0,
+    local_block: ?*SharedBytes = null,
+
     items: std.ArrayListUnmanaged(RunBatchIndexState) = .empty,
     by_run: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
+    fn repeatLocalBlock(self: *@This(), backend: anytype, run: *Run, index: *const lsm_table_file.TableIndex, block_index: usize, backend_locked: bool) !?*SharedBytes {
+        if (self.local_run != run or self.local_block_index != block_index) {
+            if (self.local_block) |old| old.release();
+            self.local_block = null;
+            self.local_run = run;
+            self.local_block_index = block_index;
+            return null;
+        }
+        if (self.local_block == null) {
+            self.local_block = loadLocalBlockLease(backend, run, index, index.blockWindow(block_index), backend_locked, false) catch |err| switch (err) {
+                error.ResourceBudgetExceeded => return null,
+                else => return err,
+            };
+        }
+        return self.local_block;
+    }
+
     pub fn deinit(self: *@This()) void {
+        if (self.local_block) |block| block.release();
         for (self.items.items) |*item| item.deinit();
         self.items.deinit(self.allocator);
         self.by_run.deinit(self.allocator);
@@ -3217,7 +3242,7 @@ fn readManyCurrentSortedPointByRunLocked(
                         continue;
                     }
                     break :blk located.entry.value;
-                } else getFromRunWithLocalIndex(backend, run, held_blocks, held_values, allocator, namespace, keys[key_index], true) catch |err| switch (err) {
+                } else getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, allocator, namespace, keys[key_index], true, &batch_indexes) catch |err| switch (err) {
                     error.NotFound => {
                         resolved[key_index] = true;
                         result.misses += 1;
@@ -6352,7 +6377,7 @@ fn readPointRunCandidate(
         };
         return located.entry.value;
     }
-    if (try getFromRunWithLocalIndex(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked)) |value| {
+    if (try getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, batch_run_indexes)) |value| {
         read_hint.* = null;
         return value;
     }
@@ -6956,6 +6981,7 @@ fn prepareAsyncPointBlockRead(
     }
 
     backend.recordSharedBlockCacheMiss();
+    @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
     var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
@@ -7655,7 +7681,7 @@ fn getFromRunIndices(
                 };
                 return located.entry.value;
             }
-            if (try getFromRunWithLocalIndex(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked)) |value| {
+            if (try getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, batch_run_indexes)) |value| {
                 read_hint.* = null;
                 return value;
             }
@@ -7818,7 +7844,14 @@ fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []co
 
 fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []const u8, absolute_offset: u64, len: usize) ![]u8 {
     const start_ns = backend.readStatsNowNs();
-    const loaded = if (@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc")) backend.readRunRangeAlloc(allocator, path, absolute_offset, len) else backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len);
+    @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
+    const ranges = @import("../projection_ranges.zig");
+    const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
+        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported)
+        ranges.read(backend, allocator, path, absolute_offset, len)
+    else
+        backend.readRunRangeAlloc(allocator, path, absolute_offset, len);
     const elapsed_ns = backend.readStatsElapsedNs(start_ns);
     if (loaded) |bytes| backend.recordTableBlockLoad(bytes.len, elapsed_ns) else |_| backend.recordTableBlockLoad(len, elapsed_ns);
     return try loaded;
@@ -8225,6 +8258,7 @@ fn findExactEntryInCachedBlocksWithLifetime(
     lifetime: PointResultLifetime,
 ) !?BlockLocatedEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -8280,6 +8314,7 @@ fn findExactEntryInBatchBlocks(
     key: []const u8,
 ) !?LocatedTableEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -8975,8 +9010,42 @@ fn getFromRunWithLocalIndex(
     key: []const u8,
     backend_locked: bool,
 ) !?[]const u8 {
+    return getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, null);
+}
+
+fn getFromRunWithLocalIndexForBatch(
+    backend: anytype,
+    run: *Run,
+    held_blocks: ?*std.ArrayListUnmanaged(BlockPin),
+    held_values: *PointResultValues,
+    value_allocator: Allocator,
+    namespace: backend_types.Namespace,
+    key: []const u8,
+    backend_locked: bool,
+    batch: ?*RunBatchIndexHandles,
+) !?[]const u8 {
     const index = try indexForRunNoCacheMaybeLocked(backend, run, backend_locked);
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
+    if (comptime @hasField(@TypeOf(backend.*), "local_reader")) {
+        if (batch != null and (!namespace.retainDataBlocks() or !localBlockCacheEnabled(backend))) {
+            const bi = index.findBlockIndex(namespace.name, key) orelse return null;
+            const meta = index.blocks[bi];
+            if (!meta.mayContainKeyByBounds(namespace.name, key)) return null;
+            if (!meta.maybeContains(namespace.name, key)) {
+                backend.recordBloomNegative();
+                return null;
+            }
+            const compression = index.blockWindow(bi).compression;
+            if (compression == .prefix or compression == .prefix_snappy) {
+                if (try batch.?.repeatLocalBlock(backend, run, index, bi, backend_locked)) |block| {
+                    const found = try lsm_table_file.findExactEntryInBlock(index, block.bytes, bi, namespace.name, key) orelse return null;
+                    if (found.entry.tombstone) return error.NotFound;
+                    return try copyPointValue(backend, value_allocator, held_values, found.entry.value);
+                }
+            }
+        }
+    }
     const loaded = try findExactEntryWithLocalIndexBlockMetaMaybeLockedWithOutput(backend, run, index, namespace, key, backend_locked, .{ .allocator = value_allocator, .held = held_values }) orelse return null;
     var transferred = false;
     defer if (!transferred) loaded.deinit(backend.allocator);

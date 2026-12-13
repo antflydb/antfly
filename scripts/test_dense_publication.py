@@ -19,6 +19,21 @@ from summarize_dense_publication import summarize_lines
 
 
 class PublicationTest(unittest.TestCase):
+    def test_deferred_scan_is_visible_without_double_counting_append(self):
+        groups = summarize_lines(
+            [
+                "dense checkpoint delta scan generation=69 sequence=9078 "
+                "written_rows=0 discovery_ns=7000000 source_begin_ns=0 rebuild_ns=1000000",
+                "dense checkpoint worker generation=69 sequence=9078 delta_append_ns=9000000",
+            ]
+        )["groups"]
+        scan = groups["delta_scan"]["timings"]
+        self.assertEqual(scan["discovery_ns"]["max_ms"], 7)
+        self.assertEqual(scan["rebuild_ns"]["sum_ms"], 1)
+        self.assertEqual(scan["source_begin_ns"]["measured_count"], 1)
+        self.assertEqual(groups["worker"]["timings"]["delta_append_ns"]["sum_ms"], 9)
+        self.assertNotIn("discovery_ns", groups["worker"]["timings"])
+
     def test_collection_and_capture_finish_remain_separate(self):
         result = summarize_lines(
             [
@@ -48,6 +63,22 @@ class PublicationTest(unittest.TestCase):
             0.00015,
         )
         self.assertTrue(any("overlap each other" in note for note in result["notes"]))
+
+    def test_worker_pause_is_nested_in_delta_construction(self):
+        result = summarize_lines(
+            [
+                "dense checkpoint worker generation=69 sequence=9078 kind=delta "
+                "build_wall_ns=60000000 readers_stage_ns=1000000 success=true "
+                "build_pause_ns=50000000 delta_open_ns=1000000 "
+                "delta_append_ns=56000000 delta_finish_ns=2000000",
+                "dense checkpoint worker generation=68 build_wall_ns=1000000",
+            ]
+        )
+        timings = result["groups"]["worker"]["timings"]
+        self.assertEqual(timings["build_wall_ns"]["sum_ms"], 61)
+        self.assertEqual(timings["build_pause_ns"]["sum_ms"], 50)
+        self.assertEqual(timings["build_pause_ns"]["missing_count"], 1)
+        self.assertEqual(timings["delta_append_ns"]["sum_ms"], 56)
 
     def test_nested_timers_and_unknown_cpu_are_not_combined(self):
         result = summarize_lines(

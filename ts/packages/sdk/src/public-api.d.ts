@@ -18874,7 +18874,7 @@ export interface components {
             mem_only?: boolean;
             /**
              * @description RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
-             *     HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+             *     HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
              *     candidates, which improves recall and reduces exact reranking at the cost of index size
              *     (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
              *     of vectors.
@@ -20548,7 +20548,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21013,7 +21026,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21263,7 +21289,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21453,7 +21492,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;

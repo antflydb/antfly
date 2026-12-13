@@ -119,6 +119,9 @@ const CheckpointFileLock = struct {
     path: []u8,
     mutex: std.atomic.Mutex = .unlocked,
     refs: usize = 0,
+    // Scratch ownership never blocks a publisher or a projection snapshot.
+    preparing: std.atomic.Mutex = .unlocked,
+    revision: u64 = 0,
 };
 
 const CheckpointWriteGuard = struct {
@@ -133,6 +136,7 @@ const CheckpointWriteGuard = struct {
 fn acquireCheckpointFileLock(path: []const u8) !CheckpointWriteGuard {
     const lock = try retainCheckpointFileLock(path);
     lockAtomicMutex(&lock.mutex);
+    lock.revision +%= 1;
     return .{ .lock = lock };
 }
 
@@ -1086,6 +1090,83 @@ fn saveAppliedSequencesCheckpoint(alloc: Allocator, io: std.Io, path: []const u8
     return saveAppliedSequencesCheckpointWithStorage(null, alloc, io, path, store, updates);
 }
 
+fn mergeApplied(alloc: Allocator, checkpoint: *CheckpointMap, updates: []const AppliedSequenceUpdate) !bool {
+    var revoke = false;
+    for (updates) |update| {
+        const previous = checkpoint.map.get(update.index_name);
+        try checkpoint.putMaxSequenceUpdate(alloc, update);
+        revoke = revoke or invalidatesCompletion(previous, checkpoint.map.get(update.index_name).?);
+    }
+    return revoke;
+}
+
+// A speculative sidecar owns a scratch name, never the publication mutex.
+// All live sidecar mutations enter acquireCheckpointFileLock, including
+// resets. Retaining the registry entry prevents revision ABA across reentry.
+pub const PreparedCheckpoint = struct {
+    lock: *CheckpointFileLock,
+    revision: u64,
+    scratch: ScratchCheckpoint,
+    revoke: bool,
+
+    pub fn deinit(self: *@This()) void {
+        self.scratch.deinit();
+        self.lock.preparing.unlock();
+        releaseCheckpointFileLock(self.lock);
+        self.* = undefined;
+    }
+
+    // Call only after revalidating the catalog and sealing physical effects.
+    // A racing publisher requires a fresh merge, even for an unrelated index.
+    pub fn publish(self: *@This(), store: anytype) !bool {
+        return self.publishWithSyncHandoff(store, {});
+    }
+
+    /// Publication stays serialized until the parent sync completes. The
+    /// handoff may release outer admission after rename, but must never
+    /// reacquire it while this file mutex is held.
+    pub fn publishWithSyncHandoff(self: *@This(), store: anytype, handoff: anytype) !bool {
+        lockAtomicMutex(&self.lock.mutex);
+        defer self.lock.mutex.unlock();
+        if (self.revision != self.lock.revision) return false;
+        self.lock.revision +%= 1;
+        if (self.revoke) try revokeCompletion(self.scratch.alloc, store);
+        if (@TypeOf(handoff) != void) handoff.beforeRename();
+        try self.scratch.publish(self.lock.path, handoff);
+        return true;
+    }
+};
+
+pub fn prepareCheckpoint(storage: ?Storage, alloc: Allocator, io: std.Io, path: []const u8, updates: []const AppliedSequenceUpdate) !?PreparedCheckpoint {
+    const lock = try retainCheckpointFileLock(path);
+    if (!lock.preparing.tryLock()) {
+        releaseCheckpointFileLock(lock);
+        return null;
+    }
+    errdefer {
+        lock.preparing.unlock();
+        releaseCheckpointFileLock(lock);
+    }
+    lockAtomicMutex(&lock.mutex);
+    const revision = lock.revision;
+    lock.mutex.unlock();
+
+    // The live file is replaced atomically. Any write racing this read
+    // invalidates the candidate before it can be installed.
+    var checkpoint = loadCheckpointWithStorage(storage, alloc, io, path) catch |err| switch (err) {
+        error.FileNotFound => CheckpointMap{},
+        else => return err,
+    };
+    defer checkpoint.deinit(alloc);
+    const revoke = try mergeApplied(alloc, &checkpoint, updates);
+    return .{
+        .lock = lock,
+        .revision = revision,
+        .revoke = revoke,
+        .scratch = try ScratchCheckpoint.write(storage, alloc, io, path, &checkpoint, true),
+    };
+}
+
 fn saveAppliedSequencesCheckpointWithStorage(storage: ?Storage, alloc: Allocator, io: std.Io, path: []const u8, store: anytype, updates: []const AppliedSequenceUpdate) !void {
     var guard = try acquireCheckpointFileLock(path);
     defer guard.release();
@@ -1096,12 +1177,7 @@ fn saveAppliedSequencesCheckpointWithStorage(storage: ?Storage, alloc: Allocator
     };
     defer checkpoint.deinit(alloc);
 
-    var revoke = false;
-    for (updates) |update| {
-        const previous = checkpoint.map.get(update.index_name);
-        try checkpoint.putMaxSequenceUpdate(alloc, update);
-        revoke = revoke or invalidatesCompletion(previous, checkpoint.map.get(update.index_name).?);
-    }
+    const revoke = try mergeApplied(alloc, &checkpoint, updates);
     if (revoke) try revokeCompletion(alloc, store);
     try writeCheckpointAtomicallyWithStorage(storage, alloc, io, path, &checkpoint);
 }
@@ -1333,41 +1409,95 @@ fn writeCheckpointAtomically(alloc: Allocator, io: std.Io, path: []const u8, che
 }
 
 fn writeCheckpointAtomicallyWithStorage(storage: ?Storage, alloc: Allocator, io: std.Io, path: []const u8, checkpoint: *const CheckpointMap) !void {
-    const encoded = try encodeCheckpoint(alloc, checkpoint);
-    defer alloc.free(encoded);
+    var scratch = try ScratchCheckpoint.write(storage, alloc, io, path, checkpoint, false);
+    defer scratch.deinit();
+    try scratch.publish(path, {});
+}
 
-    if (storage) |files| {
-        if (std.fs.path.dirname(path)) |parent| try files.createDirPath(parent);
-        const staging = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
-        defer alloc.free(staging);
-        try files.writeFileAbsolute(staging, encoded);
-        errdefer files.deleteFileAbsolute(staging) catch {};
-        try files.syncFileContentsAbsolute(staging);
-        try files.renameAbsolute(staging, path);
-        try files.syncParentAbsolute(path);
-        return;
+const ScratchCheckpoint = struct {
+    alloc: Allocator,
+    io: std.Io,
+    storage: ?Storage,
+    name: []u8,
+    renamed: bool = false,
+
+    fn write(storage: ?Storage, alloc: Allocator, io: std.Io, path: []const u8, checkpoint: *const CheckpointMap, preparing: bool) !@This() {
+        const encoded = try encodeCheckpoint(alloc, checkpoint);
+        defer alloc.free(encoded);
+        if (std.fs.path.dirname(path)) |parent| {
+            if (storage) |files| try files.createDirPath(parent) else try fs_paths.createDirPathPortable(io, parent);
+        }
+        const name = if (preparing)
+            try std.fmt.allocPrint(alloc, "{s}.tmp-prepare", .{path})
+        else if (storage != null)
+            try std.fmt.allocPrint(alloc, "{s}.tmp", .{path})
+        else
+            try std.fmt.allocPrint(alloc, "{s}.tmp-{d}", .{ path, platform_time.monotonicNs() });
+        var result: @This() = .{ .alloc = alloc, .io = io, .storage = storage, .name = name };
+        errdefer result.deinit();
+        if (storage) |files| {
+            try files.writeFileAbsolute(name, encoded);
+            try files.syncFileContentsAbsolute(name);
+        } else {
+            var file = try fs_paths.createFilePortable(io, name, .{ .truncate = true });
+            defer file.close(io);
+            var buf: [4096]u8 = undefined;
+            var writer = file.writer(io, &buf);
+            try writer.interface.writeAll(encoded);
+            try writer.end();
+            try file.sync(io);
+        }
+        return result;
     }
-    if (std.fs.path.dirname(path)) |parent| {
-        try fs_paths.createDirPathPortable(io, parent);
+
+    fn publish(self: *@This(), path: []const u8, handoff: anytype) !void {
+        if (self.storage) |files|
+            try files.renameAbsolute(self.name, path)
+        else
+            try std.Io.Dir.rename(std.Io.Dir.cwd(), self.name, std.Io.Dir.cwd(), path, self.io);
+        self.renamed = true;
+        if (@TypeOf(handoff) != void) try handoff.beforeSync();
+        if (self.storage) |files|
+            try files.syncParentAbsolute(path)
+        else
+            try fs_paths.syncDirPortable(self.io, std.fs.path.dirname(path) orelse ".");
     }
 
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{d}", .{ path, platform_time.monotonicNs() });
-    defer alloc.free(tmp_path);
+    fn deinit(self: *@This()) void {
+        if (!self.renamed) {
+            if (self.storage) |files| {
+                files.deleteFileAbsolute(self.name) catch {};
+            } else {
+                std.Io.Dir.cwd().deleteFile(self.io, self.name) catch {};
+            }
+        }
+        self.alloc.free(self.name);
+    }
+};
 
+test "db apply fences wait through their borrowed runtime and reject stale prepared sidecars" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/checkpoint", .{tmp.sub_path});
+    const updates = [_]AppliedSequenceUpdate{.{ .index_name = "text", .sequence = 8 }};
     {
-        var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
-        defer file.close(io);
-        var buf: [4096]u8 = undefined;
-        var writer = file.writer(io, &buf);
-        try writer.interface.writeAll(encoded);
-        try writer.end();
-        try file.sync(io);
+        var staged = (try prepareCheckpoint(null, alloc, io, path, &updates)).?;
+        defer staged.deinit();
+        try std.testing.expectError(error.FileNotFound, loadCheckpoint(alloc, io, path));
+        try std.testing.expect(try prepareCheckpoint(null, alloc, io, path, &updates) == null);
+        try saveAppliedSequencesCheckpoint(alloc, io, path, null, &.{.{ .index_name = "other", .sequence = 11 }});
+        try std.testing.expect(!try staged.publish(null));
     }
-    std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io) catch |err| {
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-        return err;
-    };
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+    var staged = (try prepareCheckpoint(null, alloc, io, path, &updates)).?;
+    defer staged.deinit();
+    try std.testing.expect(try staged.publish(null));
+    var current = try loadCheckpoint(alloc, io, path);
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(11, current.map.get("other").?.applied_sequence);
+    try std.testing.expectEqual(8, current.map.get("text").?.applied_sequence);
 }
 
 test "projection metadata preserves lifecycle without a sidecar (#1207)" {
