@@ -6545,13 +6545,11 @@ remains a deployment gate.
 [Encrypted-volume cluster recovery](e2e/antfly/test_encrypted_volume_recovery.py)
 [Storage verification runbook](../docs/reference/s3-storage.md)
 
-Upgrades from upstream preserve data Raft protocol 80 for split
-finalization acknowledgments. Context and artifact gates in the
-integrated branch begin at protocol 98. Builds of the earlier encryption
-draft assigned different meanings to protocol 80 and advertised versions
-through 97. For a cluster already running those draft gates, use a
-verified backup and restore into a fresh group. Retaining its existing
-Raft history requires a separate migration.
+Upgrades preserve upstream data Raft protocols 80 through 82 for split
+finalization acknowledgments, cancellation, and destination apply results.
+Context and artifact gates begin at protocol 98. Versions 83 through 97
+are reserved for advertisements from draft builds. Draft encryption
+protocols are unsupported as migration sources.
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
 2. **Portable backups.** Copy an encrypted backup outside its original storage account. Restore it with the authorized recovery key. Repeat with a missing key, a wrong key, modified chunks and a truncated archive. Each failure must leave the target unpublished.
