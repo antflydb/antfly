@@ -37449,6 +37449,8 @@ pub const DB = struct {
         defer if (fence) |*value| value.deinit(preparation_alloc);
         var prepared: ?proof_batch.PreparedAdoption = null;
         defer if (prepared) |*value| value.deinit(preparation_alloc);
+        var frontier: ?adoption.Frontier = null;
+        var authority: ?publication.Authority = null;
         prepare: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
@@ -37457,32 +37459,21 @@ pub const DB = struct {
                 return err;
             };
             if (fence) |*current| {
-                if (try publication.authority(&read)) |active| {
+                authority = try publication.authority(&read);
+                if (authority) |active| {
+                    const progress = current.progress.value;
+                    if (progress.phase == .tail and progress.tail_offset == 0 and progress.assembly == null)
+                        frontier = try adoption.Frontier.read(&read, progress, active);
                     if (try adoption.Receipt.read(&read, command, active) != null) break :prepare;
                 }
-                var plan = proof_batch.ReceiverProducerPlan.initForMerge(preparation_alloc, &read, current.progress.value) catch |err| switch (err) {
-                    error.ArtifactCatalogDrift => null,
+                prepared = adoption.prepare(preparation_alloc, &read, current, command) catch |err| switch (err) {
+                    error.ArtifactAdoptionUnsupported, error.ArtifactCatalogDrift => null,
                     error.OutOfMemory => {
                         if (preparation_budget) |*budget| if (budget.denied()) return error.ResourceBudgetExceeded;
                         return err;
                     },
                     else => return err,
                 };
-                defer if (plan) |*value| value.deinit();
-                if (plan) |*mapping| {
-                    var receiver_namespace: [24]u8 = undefined;
-                    var donor_namespace: [24]u8 = undefined;
-                    doc_identity.encodeNamespace(&receiver_namespace, current.progress.value.receiver_namespace);
-                    doc_identity.encodeNamespace(&donor_namespace, current.progress.value.source.namespace);
-                    prepared = proof_batch.prepareAdoption(preparation_alloc, &read, receiver_namespace, try current.donorRange(), command.source_pin, donor_namespace, command.proof_digest, mapping) catch |err| switch (err) {
-                        error.ArtifactAdoptionUnsupported, error.ArtifactCatalogDrift => null,
-                        error.OutOfMemory => {
-                            if (preparation_budget) |*budget| if (budget.denied()) return error.ResourceBudgetExceeded;
-                            return err;
-                        },
-                        else => return err,
-                    };
-                }
             }
         }
 
@@ -37518,6 +37509,9 @@ pub const DB = struct {
                 }
             }
         };
+        if (frontier) |observed| {
+            if (try fence.?.matchesStored(&txn)) try observed.advance(&txn, command, authority.?);
+        }
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_buf);
         try txn.put(marker.key, marker.value);

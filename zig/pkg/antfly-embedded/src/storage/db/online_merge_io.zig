@@ -90,6 +90,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
         .rewrite_tail => |page| rewriteTailJson(db, alloc, request.scope, page.after, page.offset, page.max_bytes, cancellation),
         .snapshot, .integrity => |value| @import("online_merge_snapshot.zig").executeJson(db, alloc, request.scope, value.receipt, value.certificate, cancellation),
         .cleanup, .checkpoint => @import("online_merge_receiver.zig").executeJson(db, alloc, request, cancellation),
+        .proof_adoption => @import("online_merge_receiver.zig").proofAdoptionJson(db, alloc, request, cancellation),
         .artifact => |operation| @import("source_artifact_transfer.zig").executeJson(db, alloc, operation, cancellation),
         .revoke => std.json.Stringify.valueAlloc(alloc, wire.Prepared{ .scope = request.scope, .request = .{ .relational_topology = .{ .fence = request.scope.fence, .action = .abort_transition } } }, .{}),
         .publication => blk: {

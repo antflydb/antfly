@@ -216,8 +216,20 @@ fn validatePreparedFields(request: types.BatchRequest, comptime allowed: []const
     merge_write.validateFields(request, allowed) catch return error.OnlineMergeReceiptMismatch;
 }
 
+fn readyForProofAdoption(state: online.State, receipt: page.Progress) bool {
+    return state.phase == .final_tail and receipt.phase == .tail and receipt.provenance_pending and
+        receipt.tail_sequence == state.final_sequence and receipt.tail_offset == 0 and receipt.assembly == null;
+}
+
 fn validatePrepared(state: online.State, operation_kind: @FieldType(io_contract.Request, "operation"), result: io_contract.Prepared) !void {
     if (!std.meta.eql(result.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
+    if (operation_kind == .proof_adoption) {
+        const receipt = operation_kind.proof_adoption;
+        if (!readyForProofAdoption(state, receipt) or !receipt.source.eql(try state.sourceIdentity()))
+            return error.OnlineMergeReceiptMismatch;
+        const request = result.request orelse return error.OnlineMergeProvenanceAdoptionRequired;
+        return merge_write.validateProofAdoption(request, state) catch error.OnlineMergeReceiptMismatch;
+    }
     const request = result.request orelse return;
     // Reject unrelated controls, including future fields by default.
     if (request.merge_checkpoint != null) {
@@ -658,7 +670,10 @@ const Adapter = struct {
                         try self.prepared(owned, state, .{ .integrity = .{ .receipt = receipt, .certificate = state.certificate.? } })
                     else
                         try self.prepared(owned, state, .{ .snapshot = .{ .receipt = receipt, .certificate = state.certificate.? } }),
-                    .tail => try self.prepared(owned, state, .{ .tail = receipt }),
+                    .tail => if (readyForProofAdoption(state, receipt))
+                        try self.prepared(owned, state, .{ .proof_adoption = receipt })
+                    else
+                        try self.prepared(owned, state, .{ .tail = receipt }),
                     .complete => {},
                 }
             },
@@ -912,6 +927,35 @@ test "metadata transition driver online constructs every native checkpoint witho
         error.OnlineMergeProvenanceAdoptionRequired,
         validatePrepared(needs_adoption, .{ .tail = tail_receipt }, .{ .scope = needs_adoption.scope, .request = finish }),
     );
+    needs_adoption.phase = .final_tail;
+    needs_adoption.final_sequence = tail_receipt.tail_sequence;
+    needs_adoption.final_applied_index = finish.merge_page.?.tail.?.finish.applied_index;
+    needs_adoption.final_cut_digest = finish.merge_page.?.tail.?.finish.cut_digest;
+    const adopt_request: io_contract.Request = .{ .scope = needs_adoption.scope, .operation = .{ .proof_adoption = tail_receipt } };
+    try adopt_request.validate();
+    try std.testing.expectEqual(needs_adoption.scope.fence.peer_group_id, adopt_request.ownerGroup());
+    const adoption: io_contract.Prepared = .{
+        .scope = adopt_request.scope,
+        .request = .{ .merge_proof_adoption = .{
+            .transition_id = adopt_request.scope.fence.transition_id,
+            .attempt = adopt_request.scope.copy_attempt,
+            .source_pin = tail_receipt.source.pin_digest,
+            .proof_digest = @splat(11),
+            .record_digest = @splat(12),
+        } },
+    };
+    try validatePrepared(needs_adoption, adopt_request.operation, adoption);
+    try merge_write.validate(adoption.request.?, needs_adoption, adopt_request.ownerGroup());
+    try std.testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validate(adoption.request.?, needs_adoption, needs_adoption.scope.fence.owner_group_id));
+    try std.testing.expectError(error.OnlineMergeProvenanceAdoptionRequired, validatePrepared(needs_adoption, adopt_request.operation, .{ .scope = needs_adoption.scope }));
+    var stale_adoption = adoption;
+    stale_adoption.request.?.merge_proof_adoption.?.source_pin = @splat(13);
+    try std.testing.expectError(error.OnlineMergeReceiptMismatch, validatePrepared(needs_adoption, adopt_request.operation, stale_adoption));
+    stale_adoption = adoption;
+    stale_adoption.request.?.deletes = &.{"unexpected"};
+    try std.testing.expectError(error.OnlineMergeReceiptMismatch, validatePrepared(needs_adoption, adopt_request.operation, stale_adoption));
+    needs_adoption.final_sequence += 1;
+    try std.testing.expectError(error.OnlineMergeReceiptMismatch, validatePrepared(needs_adoption, adopt_request.operation, adoption));
     for ([_]types.BatchRequest{
         .{ .merge_source_transition = .{ .kind = .rollback, .transition_id = state.scope.fence.transition_id, .receiver_group_id = state.scope.fence.peer_group_id } },
         .{ .relational_topology = .{ .fence = state.scope.fence, .action = .abort_transition } },

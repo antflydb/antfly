@@ -1005,6 +1005,7 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         .receiver_namespace = receiver_namespace,
         .attempt = .{ .donor_term = 3, .sequence = 1 },
         .source = .{ .namespace = donor_namespace, .pin_digest = @splat(9), .applied_index = 5, .retention = .{ .epoch = 1, .after_sequence = 0 }, .artifact_catalog = donor_binding, .provenance_required = true },
+        .phase = .tail,
         .provenance_pending = true,
     };
     const progress_raw = try pages.encode(alloc, progress);
@@ -1052,12 +1053,38 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         try txn.put(source_catalog.key, source_raw);
         try txn.put(&imported_key, imported);
         try txn.put(&witness_key, &record_digest);
+        try txn.put(&proof_batch.witnessKey(donor_bytes, @splat(8), @splat(1)), &record_digest);
         try txn.commit();
     }
     const adoption = @import("antfly_local_sources").storage_db_merge_proof_adoption;
     const command: adoption.Command = .{ .transition_id = progress.transition_id, .attempt = progress.attempt, .source_pin = progress.source.pin_digest, .proof_digest = donor_proof.publication_digest, .record_digest = record_digest };
     const authority: publication.Authority = .{ .namespace = receiver_bytes, .epoch = receiver_binding.epoch, .catalog_digest = receiver_binding.digest };
-    try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = command }, .{ .term = 4, .index = 7 });
+    const merge_io = @import("antfly_local_sources").storage_db_online_merge_io;
+    const wire = @import("antfly_local_sources").storage_db_online_merge_io_contract;
+    const request: wire.Request = .{
+        .scope = .{
+            .fence = .{
+                .transition_id = progress.transition_id,
+                .attempt = 1,
+                .admission_epoch = 1,
+                .owner_group_id = progress.donor_group_id,
+                .peer_group_id = progress.receiver_group_id,
+                .role = .merge_source,
+                .namespace = donor_namespace,
+                .catalog_digest = donor_binding.digest,
+            },
+            .receiver_namespace = receiver_namespace,
+            .consumer_epoch = progress.source.retention.?.epoch,
+            .copy_attempt = progress.attempt,
+        },
+        .operation = .{ .proof_adoption = progress },
+    };
+    const pending_json = try merge_io.executeJson(&db, alloc, request, .none);
+    defer alloc.free(pending_json);
+    const pending = try std.json.parseFromSlice(wire.Prepared, alloc, pending_json, .{});
+    defer pending.deinit();
+    try std.testing.expectEqualDeep(command, pending.value.request.?.merge_proof_adoption.?);
+    try server_test_adapter.applyOrdered(&db, pending.value.request.?, .{ .term = 4, .index = 7 });
     const receipt = receipt: {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
@@ -1079,6 +1106,14 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     db_open = false;
     db = try DB.open(alloc, std.mem.span(path), options);
     db_open = true;
+    const exhausted_json = try merge_io.executeJson(&db, alloc, request, .none);
+    defer alloc.free(exhausted_json);
+    const exhausted = try std.json.parseFromSlice(wire.Prepared, alloc, exhausted_json, .{});
+    defer exhausted.deinit();
+    try std.testing.expect(exhausted.value.request == null);
+    var stale_request = request;
+    stale_request.operation.proof_adoption.sequence += 1;
+    try std.testing.expectError(error.MergeCopyFenced, merge_io.executeJson(&db, alloc, stale_request, .none));
     // Resend after losing the first reply and reopening the replica. The
     // ordered watermark advances, while the original adoption stays stable.
     try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = command }, .{ .term = 5, .index = 9 });

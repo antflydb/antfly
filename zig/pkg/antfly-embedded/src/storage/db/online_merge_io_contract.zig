@@ -43,6 +43,7 @@ pub const Request = struct {
         snapshot: SnapshotRequest,
         integrity: SnapshotRequest,
         cleanup: pages.Progress,
+        proof_adoption: pages.Progress,
         checkpoint: @import("types.zig").MergeReplicationCheckpoint,
         publication: void,
         revoke: void,
@@ -54,7 +55,7 @@ pub const Request = struct {
         return switch (self.operation) {
             .admission, .artifact_catalog, .status => |side| if (side == .donor) self.scope.fence.owner_group_id else self.scope.fence.peer_group_id,
             .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog => self.scope.fence.owner_group_id,
-            .cleanup, .checkpoint => self.scope.fence.peer_group_id,
+            .cleanup, .checkpoint, .proof_adoption => self.scope.fence.peer_group_id,
         };
     }
     pub fn validate(self: Request) !void {
@@ -91,15 +92,17 @@ pub const Request = struct {
                 (checkpoint.kind != .accept and !std.meta.eql(checkpoint.copy_attempt, self.scope.copy_attempt)) or checkpoint.allow_doc_identity_reassignment or checkpoint.receiver_identity_reassignment_namespace != null) return error.MergeCopyFenced;
             for ([_][]const u8{ checkpoint.receiver_base_start, checkpoint.receiver_base_end, checkpoint.merged_start, checkpoint.merged_end }) |bound| if (bound.len > pages.max_cursor_bytes) return error.InvalidMergePage;
         }
-        if (self.operation == .tail or self.operation == .snapshot or self.operation == .integrity or self.operation == .cleanup) {
+        if (self.operation == .tail or self.operation == .snapshot or self.operation == .integrity or self.operation == .cleanup or self.operation == .proof_adoption) {
             const receipt = switch (self.operation) {
-                .tail => |value| value,
+                .tail, .cleanup, .proof_adoption => |value| value,
                 .snapshot, .integrity => |value| value.receipt,
-                .cleanup => |value| value,
                 else => unreachable,
             };
             try validateReceiptScope(self.scope, receipt);
             if (self.operation == .tail and (receipt.phase != .tail or receipt.cursor.len != 0)) return error.InvalidMergePage;
+            if (self.operation == .proof_adoption and
+                (receipt.phase != .tail or receipt.tail_offset != 0 or receipt.assembly != null or !receipt.provenance_pending))
+                return error.InvalidMergePage;
             if (self.operation == .cleanup and ((receipt.phase != .cleanup and receipt.phase != .cleanup_integrity) or receipt.assembly != null)) return error.InvalidMergePage;
             if (self.operation == .snapshot or self.operation == .integrity) {
                 const certificate = if (self.operation == .snapshot) self.operation.snapshot.certificate else self.operation.integrity.certificate;
