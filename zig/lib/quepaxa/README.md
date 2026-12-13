@@ -723,6 +723,13 @@ original outcome and leaves the later update intact. Changing the payload
 conflicts, and the retired donor's shard-scoped key fails on the new route.
 [Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
 
+The graph-index retirement case reaches the final tail after reclaiming the
+retired artifacts and copying the donor's catalog. The receiver still needs
+to finish adopting transferred producer provenance before the merge can
+publish cutover. The driver checks the receiver receipt before proposing final
+tail completion. Recovery of the original DAG write receipt after donor
+retirement remains open.
+
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
 reconfiguration histories, snapshot compaction, rolling restarts of the
