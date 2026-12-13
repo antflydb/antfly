@@ -4976,6 +4976,21 @@ def test_three_by_three_restore_recovers_after_coordinator_crash(
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_quepaxa_restore_resumes_after_same_generation_quorum_loss(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster,
+        interrupt_metadata_quorum=True,
+        verify_protection=True,
+    )
+
+
 @both_replication_backends
 def test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_selection(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
@@ -5016,6 +5031,7 @@ def _three_by_three_cluster_backup_restore(
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
+    interrupt_metadata_quorum: bool = False,
     overwrite: bool = False,
     verify_protection: bool = False,
 ) -> None:
@@ -5291,6 +5307,31 @@ def _three_by_three_cluster_backup_restore(
             assert job["phase"] not in ("succeeded", "failed", "cancelled"), job
             return job if job["attempt_id"] > 0 else None
 
+        def interrupt_quorum(owner_index):
+            log = cluster.metadata_log_paths[owner_index]
+            assignment = (
+                f"QuePaxa metadata work assigned node={owner_index + 1} generation="
+            )
+            prior = log.read_text()
+            generation = prior.rsplit(assignment, 1)[1].splitlines()[0]
+            suspended = f"QuePaxa metadata work suspended generation={generation}"
+            paused_followers = []
+            try:
+                for index, proc in enumerate(cluster.metadata_procs):
+                    if index != owner_index:
+                        proc.send_signal(signal.SIGSTOP)
+                        paused_followers.append(proc)
+                assert wait_until(
+                    lambda: suspended in log.read_text()[len(prior) :], timeout_s=30
+                ), cluster.debug_logs()
+            finally:
+                for proc in paused_followers:
+                    proc.send_signal(signal.SIGCONT)
+            assert wait_until(
+                lambda: f"{assignment}{generation}\n" in log.read_text()[len(prior) :],
+                timeout_s=45,
+            ), cluster.debug_logs()
+
         def recovered_restore() -> dict | None:
             cluster.assert_processes_alive(offline_metadata=offline_metadata)
             for index, api_url in enumerate(cluster.metadata_public_urls):
@@ -5300,11 +5341,11 @@ def _three_by_three_cluster_backup_restore(
                     return job
             return None
 
-        # Pause the data endpoints before admission so the worker cannot
-        # complete the restore before the test kills the metadata owner.
+        # Pause data delivery before admission so the worker stays in flight
+        # until the test interrupts metadata ownership.
         paused = []
         try:
-            if crash_coordinator:
+            if crash_coordinator or interrupt_metadata_quorum:
                 for proc in cluster.data_procs:
                     proc.send_signal(signal.SIGSTOP)
                     paused.append(proc)
@@ -5325,6 +5366,20 @@ def _three_by_three_cluster_backup_restore(
                 assert anonymous.status_code in (401, 403), anonymous.text
             job_id = _check_response(restore_response).get("job_id")
             assert isinstance(job_id, str) and job_id
+            if interrupt_metadata_quorum:
+                before_outage = wait_until(
+                    started_restore,
+                    ready_when=lambda job: (
+                        job is not None and job["phase"] == "running"
+                    ),
+                    timeout_s=30,
+                    interval_s=0.1,
+                )
+                assert before_outage is not None, cluster.debug_logs()
+                previous_attempt = before_outage["attempt_id"]
+                owner_index = cluster.quepaxa_metadata_work_owner_once()
+                assert owner_index is not None, cluster.debug_logs()
+                interrupt_quorum(owner_index)
             if crash_coordinator:
                 before_crash = wait_until(started_restore, timeout_s=30, interval_s=0.1)
                 assert before_crash is not None, cluster.debug_logs()
@@ -5383,9 +5438,10 @@ def _three_by_three_cluster_backup_restore(
             f"restore job {job_id} did not finish; last_jobs={last_jobs!r}\n"
             f"{cluster.debug_logs()}"
         )
-        if offline_metadata is not None:
+        if crash_coordinator or interrupt_metadata_quorum:
             assert restore_job["job_id"] == job_id, restore_job
             assert restore_job["attempt_id"] > previous_attempt, restore_job
+        if offline_metadata is not None:
             cluster.restart_crashed_node(metadata=True, index=offline_metadata)
         return restore_job
 

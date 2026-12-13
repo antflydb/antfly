@@ -130,14 +130,19 @@ pub fn Runtime(comptime Group: type) type {
                 self.active_generation.store(0, .release);
                 return;
             };
-            if (self.prepared_generation != owner.generation or self.active_generation.load(.acquire) == 0) {
+            // Losing quorum can stop a restore worker without advancing the
+            // catalog's ownership generation. The recovered worker must drain
+            // the old dispatch owner and rebuild the queue from durable rows
+            // even when the catalog assigns the same generation again.
+            const prepare = self.prepared_generation != owner.generation or self.active_generation.load(.acquire) == 0;
+            if (prepare) {
                 try catalog_http.ensureRestoreAdmissionReady(self.group);
             }
             if (!self.attached) {
                 try self.api.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
                 self.attached = true;
             }
-            if (self.prepared_generation != owner.generation) {
+            if (prepare) {
                 self.ready_generation.store(0, .release);
                 self.active_generation.store(owner.generation, .release);
                 errdefer self.active_generation.store(0, .release);
