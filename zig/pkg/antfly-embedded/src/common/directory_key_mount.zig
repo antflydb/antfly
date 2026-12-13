@@ -60,7 +60,13 @@ pub const Mount = struct {
     }
 
     pub fn root(self: *Mount) envelope.Managed {
-        return .{ .io = self.keyring.io, .provider = self.keyring.provider(), .owner = self.owner, .index_format = self.index_format };
+        return .{
+            .io = self.keyring.io,
+            .provider = self.keyring.provider(),
+            .owner = self.owner,
+            .index_format = self.index_format,
+            .minimum_index_format = self.index_format,
+        };
     }
 
     /// The catalog supplies a stable numeric ID. Renames keep that identity.

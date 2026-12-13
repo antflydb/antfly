@@ -13058,7 +13058,7 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(key, try read.get(.{}, key));
         }
 
-        test "directory encryption opens a version 3 standalone checkpoint and reexports version 4" {
+        test "directory encryption rejects a prerelease version 3 standalone checkpoint" {
             const a = std.testing.allocator;
             const io = std.testing.io;
             var tmp = std.testing.tmpDir(.{});
@@ -13085,47 +13085,9 @@ fn implementationTests() type {
             try std.testing.expectEqual(fixture.len, pos);
             var scope = WalProtection.initForDirectory(io, &@splat(5), @splat(6));
             defer scope.deinit();
-            var wrong = WalProtection.initForDirectory(io, &@splat(4), @splat(6));
-            defer wrong.deinit();
-            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, .{ .wal_protection = &wrong }));
+            try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, root, .{}));
+            try std.testing.expectError(error.LsmProtectionModeMismatch, Backend.open(a, root, .{ .wal_protection = &scope }));
             try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "wal.protection", .{}));
-            {
-                var reader = try Backend.open(a, root, .{ .wal_protection = &scope, .backend = .{ .read_only = true, .create_if_missing = false } });
-                defer reader.close();
-                var txn = try reader.beginRead();
-                defer txn.abort();
-                try std.testing.expectEqualStrings("value-never-written-clear-in-a-sorted-run", try txn.get(.{}, "bulk-private-row"));
-                try std.testing.expectEqualStrings("private-row-5", try txn.get(.{}, "updated"));
-                try std.testing.expectError(error.NotFound, txn.get(.{}, "private-row-1"));
-            }
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "wal.protection", .{}));
-            const copy = try std.fs.path.join(a, &.{ root, "export-v4" });
-            defer a.free(copy);
-            const options: Options = .{ .wal_protection = &scope, .flush_threshold = 1, .backend = .{ .create_if_missing = false } };
-            {
-                var writer = try Backend.open(a, root, options);
-                defer writer.close();
-                var txn = try writer.beginWrite();
-                defer txn.abort();
-                try txn.put(.{}, "after-migration", "first version 4 value");
-                try txn.commit();
-                try writer.finalizeDeferredStorageWork();
-                var snap = try writer.pinNativeCheckpoint();
-                defer snap.deinit();
-                try std.testing.expectEqual(@as(u32, 4), snap.artifactVersion());
-                try std.testing.expect(std.mem.startsWith(u8, snap.manifest_bytes, "AFDMCK01"));
-                _ = try snap.materialize(io, copy, .none);
-            }
-            for ([_][]const u8{ root, copy }) |path| {
-                var reopened = try Backend.open(a, path, options);
-                defer reopened.close();
-                var txn = try reopened.beginRead();
-                defer txn.abort();
-                try std.testing.expectEqualStrings("value-never-written-clear-in-a-sorted-run", try txn.get(.{}, "bulk-private-row"));
-                try std.testing.expectEqualStrings("private-row-5", try txn.get(.{}, "updated"));
-                try std.testing.expectError(error.NotFound, txn.get(.{}, "private-row-1"));
-                try std.testing.expectEqualStrings("first version 4 value", try txn.get(.{}, "after-migration"));
-            }
         }
 
         test "lsm wal protected standalone checkpoint restores a scoped writer and a read-only cut" {

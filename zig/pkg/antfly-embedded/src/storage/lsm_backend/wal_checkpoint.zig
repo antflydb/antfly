@@ -26,7 +26,8 @@ const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
 pub const magic = "AFWLCK01";
-pub const legacy_directory_magic = "AFDRCK01";
+const prerelease_directory_magic = "AFDRCK01";
+pub const prerelease_directory_version: u32 = 3;
 pub const directory_magic = "AFDMCK01";
 pub const managed_directory_magic = "AFDMCK02";
 pub const managed_directory_version: u32 = 5;
@@ -40,7 +41,7 @@ pub fn version(prefix: []const u8) u32 {
     if (std.mem.startsWith(u8, prefix, managed_aes_magic)) return managed_aes_version;
     if (std.mem.startsWith(u8, prefix, managed_directory_magic)) return managed_directory_version;
     if (std.mem.startsWith(u8, prefix, directory_magic)) return 4;
-    if (std.mem.startsWith(u8, prefix, legacy_directory_magic)) return 3;
+    if (std.mem.startsWith(u8, prefix, prerelease_directory_magic)) return prerelease_directory_version;
     if (std.mem.startsWith(u8, prefix, magic)) return 2;
     return 1;
 }
@@ -61,7 +62,7 @@ fn writeMagic(scope: *const Protection) []const u8 {
 fn accepts(scope: *const Protection, prefix: []const u8) bool {
     const v = version(prefix);
     if (scope.managed) return isManagedVersion(v);
-    return if (scope.runs != null) v == 3 or v == 4 or v == directory_aes_version else v == 2;
+    return if (scope.runs != null) v == 4 or v == directory_aes_version else v == 2;
 }
 
 pub const max_manifest_bytes = 128 * 1024 * 1024;

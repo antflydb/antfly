@@ -338,7 +338,7 @@ path with its deployed clients and identities.
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Qualify longer runs on production filesystems and rolling upgrades between released builds. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. The stripped macOS arm64 ReleaseFast library `cd21254a503c` passed encrypted Lite and managed directory tests through the source-tree Go, Rust, Python and Node bindings on macOS 27.0.1. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
+| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Extend managed SQL beyond exact-key operations. Extend inherited row authorization qualification across remaining graph traversal, search and embedding paths. |
 | Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
@@ -690,11 +690,8 @@ Sparse score reduction and compaction also use authenticated temporary runs.
 For encrypted Lite, root and named indexes use the directory containing the
 mounted Lite file. An encrypted directory primary uses its local index root
 for sorting, posting pages, term directories and per-document verification
-records, including when its envelope predates full-text enrollment. Lite
-persists the resulting sparse index inside its encrypted file. Fresh embedded
-directory enrollments persist it under an independent index key. Earlier
-primary-only and full-text-only directory enrollments still require volume
-encryption for persistent sparse files.
+records. Lite persists the resulting sparse index inside its encrypted file.
+Embedded directory enrollments persist it under an independent index key.
 [Sparse compaction](pkg/antfly-embedded/src/sparse/sparse.zig)
 
 A reader can finish replaying an old journal after another process has folded
@@ -5097,8 +5094,8 @@ shard, offset and captured length before sorting.
 Fresh HBC indexes encrypt immutable base and delta posting segments (`.afps`)
 under per-index keys. Checkpoint builders patch and checksum an encrypted
 scratch file before publishing immutable authenticated pages. A cold reader
-retains the fixed entry directory. For a freshly enrolled directory (v13),
-the base quantized posting directory authenticates its compact index at open.
+retains the fixed entry directory and authenticates the compact quantized
+posting index at open.
 A query reads only the leaves it selects and verifies their membership,
 quantized values and projection checksums. It can reuse those rows until the
 transaction ends, when the owner clears their plaintext. Each transaction
@@ -5108,10 +5105,8 @@ maintenance releases each leaf before advancing.
 On 64-bit systems, an encrypted HBC base segment can span up to 4 GiB.
 Publication checks a separate 64 MiB aggregate limit for retained posting
 indexes, other base values and live deltas before replacing `CURRENT`.
-In v13 the nested vector metadata directory and row chunks still count
-toward this limit. Formats v9 through v12 retain their 64 MiB serialized
-generation limit. A logical restore into a fresh owner creates the current
-format.
+The nested vector metadata directory and row chunks still count toward
+this limit.
 
 In three arm64 macOS debug runs, a 72.8 MiB checkpoint with 144 quantized
 leaves and 864,000 membership entries took a median 6.89 ms to cold-open
@@ -5122,7 +5117,7 @@ metadata, and one selected leaf occupied 530,228 bytes in the query. These
 measurements used a warm filesystem cache and fresh processes.
 [Native HBC qualification](pkg/antfly-embedded/src/storage/hbc_adapter.zig)
 
-Fresh v14 owners also read base HBC vector metadata one authenticated
+Directory owners read base HBC vector metadata one authenticated
 block at a time. Queries retain the blocks and values they reference.
 Checkpoint iteration releases processed blocks as it advances through
 the two metadata planes. A 75,872,405-byte checkpoint with 36,864 metadata
@@ -5130,10 +5125,8 @@ values retained 81,152 bytes at cold open, used 66,315 bytes for one
 selected value and cache, and used 629,883 bytes for 256 sparse selections.
 A full iteration held at most 63,862 bytes across the active planes. Other
 durable classes, including row-native chunks and deltas, still have size
-limits. A v13 archive restored into a fresh v14 owner and served a cold
-query after the source and archive keys were removed. A v13 writer refused
-the new directory without changing any file digests.
-[Cross-version SDK regression](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+limits.
+[SDK vector recovery tests](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 
 New directory owners also protect active and sealed HBC posting WALs
 (`.afpw`) and the posting checkpoint (`CURRENT`). Each 64 KiB frame
@@ -5141,24 +5134,13 @@ authenticates its index, WAL generation and logical offset. The `AUTHORITY`
 receipt binds the native posting store to its table and index. A physical
 backup captures the encrypted prefix through its last committed transaction.
 Recovery authenticates complete frames and repairs an interrupted active
-append. The earlier posting-segment format retains its original WAL and
-checkpoint until an encrypted logical restore into a fresh owner.
+append.
 
 Fresh directory HBC and LEANN compatibility LSM stores derive a separate
 key for each logical index. This protects their WAL, sorted runs and
 manifest journals, including compatibility projections rebuilt during
 logical restore and the files left by native HBC promotion. Lake partition
-spools require separate storage protection. Existing directory owners retain
-their enrolled index format until logical migration.
-
-After merging the HBC default change from `490ca80237`, the stripped
-macOS arm64 library `2be076549d39` reopened an encrypted index produced
-by pre-upgrade library `8c820598f777`. It queried the previous index,
-added a new index with the updated default, and cold-reopened and queried
-both indexes after writing to them. Three SDK vector recovery cases also
-passed, including a large encrypted vector restore. This run skipped the
-separate v13 archive fixture, which requires a pinned v13 library.
-[Vector recovery cases](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+spools require separate storage protection.
 
 When a freshly enrolled directory table uses `dense_embeddings: vector_store`,
 its `source-vectors` store derives a table-specific key distinct from the ANN
@@ -5167,7 +5149,7 @@ manifest, and the optional `SOURCE_DIRECTORY`, `SOURCE_CHECKPOINT` and
 `GC_DEADLINE` maintenance files. Query cuts retain the encrypted blocks and
 sealed WALs and charge active ciphertext bytes to the copy budget. The
 portable backup reader resolves payload references against the pinned source
-store. Earlier directory formats retain their original source-vector files.
+store.
 
 On arm64 macOS, 128 source embeddings of 512 float32 dimensions took a
 median 71.5 ms to write and checkpoint with the earlier format and 125 ms with
@@ -5190,48 +5172,11 @@ block-and-WAL protection, median batch and checkpoint time was 321 and
 block-protected batch took 3.82 s. Larger release-build workloads remain
 to be measured.
 
-**Existing primary-only and full-text-only directories retain their original
-format.** Both can expose row IDs in sparse runs and manifests. In primary-only
-directories, `indexes/full_text_index_v0/segments/*.seg` files can also contain full document
-or relational field values. Reopening the database or rotating its wrapping
-key preserves those files. To migrate, export an encrypted logical backup,
-import into a fresh keyring directory, verify queries after cold reopen,
-and handle the old volumes, snapshots and backups under their retention policy.
-Continue to encrypt the volumes containing index types, history, generated
-artifacts and scratch outside the paths described above.
-
-A stripped embedded contract test created primary-only and full-text-only
-source directories with the current engine and migrated each through an
-encrypted logical archive. It authenticated the fresh destination envelope
-under a separate wrapping key and verified the rebuilt full-text segments
-used authenticated pages. The source segments kept their original format.
-Cold search returned the imported document after removal of the source key,
-archive and archive key.
-[Directory migration test](pkg/antfly-embedded/src/capi/db.zig)
-
-A separate SDK and CLI drill used a stripped build of the original
-full-text-only writer at `0c96e97d2f`. The source sparse index contained the
-test row ID in plaintext. The current CLI rejected a wrong archive key
-before publishing and restored with the authorized key into a fresh
-directory. After removing the source key, archive and archive key, cold
-sparse ranking and full-text search returned both records. The test found
-neither of the sampled plaintext markers in the destination tree.
-The same drill passed with the current writer on stripped macOS arm64 CLI
-`1b5d7fc63c29` and current SDK library `a69f85166a90`. The CLI now runs
-archive staging and index activation inside the storage owner. An indexed
-restore into a protected directory fails before publication if a
-configured index reports a load failure.
-
-The drill also passed with the stripped primary-only writer at
-`00ec423fa9` (library SHA-256 prefix `85a0a44238ec`). That writer left
-the test term in plaintext full-text segments and the row ID in sparse
-index files. The migration preserved the source segments byte for byte.
-The destination's rebuilt full-text segments used protected pages,
-neither marker appeared in the destination files, and both search modes
-recovered the original records on a cold open.
-[Primary-only writer](https://github.com/antflydb/antfly/commit/00ec423fa9) ·
-[Full-text-only writer](https://github.com/antflydb/antfly/commit/0c96e97d2f) ·
-[SDK and CLI migration drill](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
+**Upgrades from released plaintext stores.** Released plaintext directories
+and their portable backups can move to a fresh encrypted owner. Keyring
+mounts for embedded databases and managed QuePaxa table directories require
+the current index protection profile. Support for migrating intermediate
+encrypted directory formats from PR builds is outside this release.
 
 Embedded plaintext-to-encrypted migration has been tested with relational
 equality and full-text lookup, unique constraint enforcement, sparse ranking,
@@ -5246,7 +5191,8 @@ equality lookup and uniqueness enforcement.
 
 Quiesce writes to the source before taking the final migration archive.
 Export an existing embedded directory through a read-only database handle.
-For an enrolled source, append `--source-keyring <owner-id> <keyring>`
+For a source enrolled in the current format, append
+`--source-keyring <owner-id> <keyring>`
 using that source's original credentials. The export streams directly to
 an AFE file and refuses to replace an existing archive. Restore it to a
 fresh path with a separate directory keyring.
@@ -5269,14 +5215,7 @@ It rejected a mismatched source owner and preserved the existing archive
 on a duplicate export. Both destinations returned the named table's row
 after cold reopen with the source and archive keys removed.
 
-The same ReleaseFast package exported directories written by the pinned
-primary-only and full-text-only writers directly on encrypted APFS.
-For each source, the archive made by the original writer and the archive
-made by the current CLI both restored into fresh protected directories.
-The source key envelope and full-text segments stayed byte-for-byte
-identical. The restored databases returned both sparse and full-text
-matches after cold reopen with the source and archive keys removed.
-[Historical directory migration tests](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
+[CLI export and recovery tests](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
 
 For policy-managed tables, create the archive with the SDK's
 `backup_to_file` under the source authority and supply the destination
@@ -6277,19 +6216,11 @@ trusted freshness record.
 · [Edit codec](pkg/antfly-embedded/src/storage/lsm_backend/manifest_edit_cipher.zig)
 · [Streaming replay](pkg/antfly-embedded/src/storage/lsm_backend/manifest_replay.zig)
 
-**Upgrade from the earlier encrypted-run format.** Quiesce the earlier writer
-and capture a version 3 native checkpoint with that build. Restore the cut
-into a fresh directory with the original table key and store ID. Verify the
-restored rows and take a version 4 backup before switching writers. An
-in-place open of the earlier live directory returns
-`LsmManifestMigrationRequired`. Keep the old volume encrypted through its
-retention period because it still contains plaintext manifest history.
-
-The macOS and Linux arm64 regressions use a version 3 backup captured from
-commit `3a6e7b3631`. They read its existing rows and deletion, add a row, and
-restore the version 4 export. They also cut an encrypted journal append short
-on disk, verify a read-only open preserves the bytes, and verify a writable
-open repairs the tail before accepting a new edit.
+**Native checkpoint compatibility.** Released plaintext native checkpoints
+remain readable. The reader rejects the version 3 encrypted-run checkpoint
+from PR builds. The active manifest recovery tests verify that a read-only
+open preserves a torn append and a writable open repairs it before accepting
+a new edit.
 [Backend recovery tests](pkg/antfly-embedded/src/storage/lsm_backend.zig)
 
 Ten alternating pairs on macOS arm64 compared the previous encrypted-run
@@ -6337,7 +6268,7 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 The stripped CLI qualified migration of the complete data voter roster
 in a plaintext QuePaxa group through full-history and compacted handoff.
 Rolling migration of existing QuePaxa catalog and agent replicas is qualified
-on encrypted APFS. Earlier directory enrollments remain migration work.
+on encrypted APFS.
 Antfly also owns general SQL
 over protected values and inherited authorization across graph, search,
 snippet, and embedding paths. Engine

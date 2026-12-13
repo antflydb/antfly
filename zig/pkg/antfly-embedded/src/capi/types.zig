@@ -496,6 +496,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.InvalidNativeMagic,
         error.TruncatedNativeHeader,
         error.UnsupportedNativeFormatVersion,
+        error.LsmDirectoryIndexProtectionRequired,
         error.InvalidNativeHeaderSize,
         error.NativeHeaderChecksumMismatch,
         error.InvalidNativePageSize,

@@ -1135,7 +1135,9 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            (primary.artifact_version >= 1 and primary.artifact_version <= wal_checkpoint.directory_aes_version));
+            primary.artifact_version >= 1 and
+            primary.artifact_version <= wal_checkpoint.directory_aes_version and
+            primary.artifact_version != wal_checkpoint.prerelease_directory_version);
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1195,6 +1197,11 @@ test "directory native checkpoint inventory requires the bounded wrapped key for
     files[0].size_bytes = 256;
     manifest.artifacts = files[1..];
     try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    manifest.primary.artifact_version = 1;
+    try validatePrimary(manifest.primary);
+    try validatePrimaryInventory(&manifest);
+    manifest.primary.artifact_version = wal_checkpoint.prerelease_directory_version;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(manifest.primary));
     manifest.primary.artifact_version = 4;
     try validatePrimaryInventory(&manifest);
     manifest.primary.artifact_version = wal_checkpoint.directory_aes_version;

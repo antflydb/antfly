@@ -5012,140 +5012,37 @@ pub fn restoreEncryptedDatabasePathToDirectory(
     try restoreDatabaseArchiveToDirectory(alloc, io, options.dest_path, &input.archive, .create, keys);
 }
 
-test "capi directory keyring migrates older index protection through an encrypted archive" {
+test "capi directory keyring rejects prerelease protection profiles" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const directory_key = @import("../common/directory_key.zig");
-    const marker = "migrationquokkasentinel";
-    const Fixture = struct {
-        fn expectOk(comptime stage: []const u8, code: capi.ErrorCode) !void {
-            if (code != .ok) std.debug.print("{s}: {s}\n", .{ stage, std.mem.span(antfly_last_error_detail()) });
-            try std.testing.expectEqual(capi.ErrorCode.ok, code);
-        }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
+    defer a.free(source);
+    const keyring = try std.fmt.allocPrintSentinel(a, "{s}/keys.json", .{parent}, 0);
+    defer a.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"source","keys":[{"id":"source","key":"1111111111111111111111111111111111111111111111111111111111111111"}]}
+    });
+    var previous = try resolveOpenOptions(null);
+    previous.directory_keys = .{ .keyring_path = keyring, .owner = "original", .index_format = .text };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, openGenericHandle(source, previous, false, &handle));
+    antfly_db_close(handle);
 
-        fn checkQuery(handle: ?*anyopaque, stage: []const u8) !void {
-            var result: capi.Buffer = .{};
-            defer antfly_buffer_free(&result);
-            const query = "{\"mode\":\"full_text\",\"index_name\":\"migration_text\",\"text_query_type\":\"match\",\"field\":\"text\",\"text\":\"" ++ marker ++ "\",\"limit\":5}";
-            try expectOk("search", antfly_db_search_json(handle, .fromSlice(query), &result));
-            const hits = try std.json.parseFromSlice(struct {
-                hits: []const struct { id_b64: []const u8 },
-            }, a, result.ptr.?[0..result.len], .{ .ignore_unknown_fields = true });
-            defer hits.deinit();
-            const key = "retained-document";
-            var encoded: [std.base64.standard.Encoder.calcSize(key.len)]u8 = undefined;
-            const expected = std.base64.standard.Encoder.encode(&encoded, key);
-            if (hits.value.hits.len != 1 or !std.mem.eql(u8, expected, hits.value.hits[0].id_b64)) {
-                std.debug.print("{s} search missed retained document\n", .{stage});
-                return error.MissingMigratedSearchHit;
-            }
-        }
-
-        fn checkTextSegments(root: []const u8, protected: bool) !void {
-            const path = try std.fs.path.join(a, &.{ root, "indexes", "migration_text", "segments" });
-            defer a.free(path);
-            var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-            defer dir.close(io);
-            var iterator = dir.iterate();
-            var found = false;
-            while (try iterator.next(io)) |entry| {
-                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".seg")) continue;
-                const bytes = try dir.readFileAlloc(io, entry.name, a, .limited(2 * 1024 * 1024));
-                defer a.free(bytes);
-                const protected_pages = bytes.len >= 84 and std.mem.eql(u8, bytes[bytes.len - 84 ..][0..5], "AFSR\x01");
-                try std.testing.expectEqual(protected, protected_pages);
-                if (protected and std.mem.indexOf(u8, bytes, marker) != null) return error.CleartextMigratedSegment;
-                found = true;
-            }
-            if (!found) {
-                std.debug.print("no immutable text segments under {s}\n", .{path});
-                return error.MissingMigratedTextSegment;
-            }
-        }
-
-        fn writeKey(dir: std.Io.Dir, path: []const u8, id: []const u8, byte: u8) !void {
-            const key: [32]u8 = @splat(byte);
-            const json = try std.fmt.allocPrint(a, "{{\"active\":\"{s}\",\"keys\":[{{\"id\":\"{s}\",\"key\":\"{s}\"}}]}}", .{ id, id, &std.fmt.bytesToHex(key, .lower) });
-            defer a.free(json);
-            try dir.writeFile(io, .{ .sub_path = path, .data = json });
-        }
-    };
-
-    for ([_]directory_key.IndexFormat{ .primary, .text }) |format| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
-        defer a.free(parent);
-        const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
-        defer a.free(source);
-        const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
-        defer a.free(dest);
-        const archive = try std.fmt.allocPrintSentinel(a, "{s}/migration.afe", .{parent}, 0);
-        defer a.free(archive);
-        const source_key = try std.fmt.allocPrintSentinel(a, "{s}/source.json", .{parent}, 0);
-        defer a.free(source_key);
-        const dest_key = try std.fmt.allocPrintSentinel(a, "{s}/dest.json", .{parent}, 0);
-        defer a.free(dest_key);
-        const archive_key = try std.fmt.allocPrintSentinel(a, "{s}/archive.json", .{parent}, 0);
-        defer a.free(archive_key);
-        try Fixture.writeKey(tmp.dir, "source.json", "source", 0x11);
-        try Fixture.writeKey(tmp.dir, "dest.json", "destination", 0x22);
-        try Fixture.writeKey(tmp.dir, "archive.json", "archive", 0x33);
-
-        var resolved = try resolveOpenOptions(null);
-        resolved.directory_keys = .{ .keyring_path = source_key, .owner = "legacy-owner", .index_format = format };
-        {
-            var handle: ?*anyopaque = null;
-            try Fixture.expectOk("open legacy directory", openGenericHandle(source, resolved, false, &handle));
-            defer antfly_db_close(handle);
-            try Fixture.expectOk("create text index", antfly_db_add_index_json(handle, .fromSlice("{\"name\":\"migration_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}")));
-            var batch: capi.Buffer = .{};
-            defer antfly_buffer_free(&batch);
-            const write = "{\"inserts\":{\"retained-document\":{\"text\":\"" ++ marker ++ "\"}},\"sync_level\":\"full_index\"}";
-            try Fixture.expectOk("write source row", antfly_db_batch_json(handle, .fromSlice(write), &batch));
-            try Fixture.expectOk("drain source indexes", antfly_db_run_until_idle(handle));
-            {
-                const guard = enterHandle(handle, .maintain) orelse return error.InvalidFixtureHandle;
-                defer guard.leave();
-                try guard.handle.database().sync(true);
-            }
-            try Fixture.checkQuery(handle, "legacy");
-            try Fixture.expectOk("export encrypted archive", antfly_db_backup_encrypted_file(handle, archive, archive_key, .fromSlice("{}")));
-        }
-        try Fixture.checkTextSegments(source, format == .text);
-
-        try tmp.dir.deleteFile(io, "source.json");
-        try restoreEncryptedDatabasePathToDirectory(a, io, .{
-            .backup_path = archive,
-            .dest_path = dest,
-            .archive_keyring = archive_key,
-            .owner = "recipient-owner",
-            .directory_keyring = dest_key,
-        });
-        try tmp.dir.deleteFile(io, "archive.json");
-        try tmp.dir.deleteFile(io, "migration.afe");
-
-        const envelope = try std.fs.path.join(a, &.{ dest, "directory.key" });
-        defer a.free(envelope);
-        const report_json = try @import("../common/backup_files.zig").verifyDirectoryKey(a, io, envelope, "recipient-owner", dest_key);
-        defer a.free(report_json);
-        const report = try std.json.parseFromSlice(struct {
-            wrapping_key_id: []const u8,
-            index_format: directory_key.IndexFormat,
-        }, a, report_json, .{ .ignore_unknown_fields = true });
-        defer report.deinit();
-        try std.testing.expectEqualStrings("destination", report.value.wrapping_key_id);
-        try std.testing.expectEqual(directory_key.IndexFormat.paged_vector_metadata, report.value.index_format);
-        try Fixture.checkTextSegments(dest, true);
-        // The old directory keeps its original format after export and restore.
-        try Fixture.checkTextSegments(source, format == .text);
-
-        const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
-        var restored: ?*anyopaque = null;
-        try Fixture.expectOk("cold-open destination", antfly_db_open_with_keyring(dest, "recipient-owner", dest_key, &readonly, &restored));
-        defer antfly_db_close(restored);
-        try Fixture.checkQuery(restored, "restored");
-    }
+    const manifest = "source/directory.key";
+    const before = try tmp.dir.readFileAlloc(io, manifest, a, .limited(32 * 1024));
+    defer a.free(before);
+    const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
+    handle = null;
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "original", keyring, &readonly, &handle));
+    try std.testing.expect(handle == null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "LsmDirectoryIndexProtectionRequired") != null);
+    const after = try tmp.dir.readFileAlloc(io, manifest, a, .limited(32 * 1024));
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
 }
 
 pub fn restorePortableBackupPathToDirectory(
