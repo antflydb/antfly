@@ -3769,3 +3769,21 @@ the last two matched the frozen split vector count. The first trial
 missed the 500 ms write p95 gate and the last missed the two-second
 targeted visibility gate. These observations support a lock contention
 diagnosis, not a controlled estimate of a speedup or full qualification.
+
+### Separating sidecar preparation from publication on v0.3.x
+
+For background flushes with a checkpoint file, measure
+`stage_file_ns` outside apply admission separately from `file_ns` inside
+publication. The former includes loading the old map, merging, encoding,
+writing and syncing scratch bytes. The latter includes revocation when
+needed, rename and directory sync. `installed=true` identifies a successful
+speculative publication. When a competing sidecar writer or dense count
+change invalidates the staged bytes, `file_ns` also includes a fresh merge
+and sync. Compare `publish_ns` with actual exclusive writer waits. Do not
+add stage timings to `total_ns`, which already includes them.
+
+Forced flushes and batches containing authoritative posting WAL updates
+keep the synchronous path. Storage without a checkpoint file uses its
+existing metadata transaction. Main uses a separate progress transaction
+with deferred durability for ordinary background updates. The table above
+predates speculative sidecar preparation.
