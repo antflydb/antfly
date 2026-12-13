@@ -760,6 +760,16 @@ restore reached the same five-minute wait limit. The run recorded
 `RaftBatchWriteOutcomeUnknown` during page import and repeated
 `QuorumUnavailable` during restore-job state reads.
 
+The stripped macOS arm64 Debug package `280dec1fd41f` uses one
+authoritative read per restore status poll. It passed CLI timeout and
+resume, encrypted portable document recovery in both directions between
+Raft and QuePaxa, and mixed-table QuePaxa recovery through coordinator
+and data-voter crashes. The 768-document QuePaxa rerun verified the source
+and exported the 67,309,290-byte plaintext archive. Its restore again
+reached the five-minute wait limit. Logs recorded temporary metadata
+quorum loss and `GroupLeaderUnavailable` while starting a restore owner.
+The run produced no paired timing results.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
