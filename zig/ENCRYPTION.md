@@ -6182,8 +6182,10 @@ acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The local QuePaxa Debug benchmark recovered 768 documents in each
 archive format with engine encryption on both source and destination
-voters. It verified 2,304 replica reads per format after cold reopen. An
-earlier ReleaseFast build hit the restore deadline before publication.
+voters. It verified 2,304 replica reads per format after cold reopen.
+The stripped ReleaseFast run at the same size verified two AFB restores
+and one AFE restore. A second AFE restore reached the 600-second deadline
+before publication. [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.

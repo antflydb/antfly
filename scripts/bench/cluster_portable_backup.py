@@ -141,7 +141,7 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root
         failures.append(f"{url}: response did not identify the admitted job")
     else:
         exc.add_note(f"Restore job observation failed at {', '.join(failures)}")
-        return
+        return {"job_id": job_id}
     status = {
         key: job.get(key)
         for key in (
@@ -154,6 +154,7 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root
         )
     }
     exc.add_note(f"Restore job observed at end of wait: {json.dumps(status)}")
+    return {"job_id": job_id, **status}
 
 
 @contextmanager
@@ -189,7 +190,7 @@ def sample_server_rss(cluster):
     cluster.assert_processes_alive()
 
 
-def run(args, root):
+def run(args, root, report):
     source = "source"
     restored = "restored"
     protect_source = args.protect_quepaxa_replicas
@@ -327,6 +328,26 @@ def run(args, root):
             _assert_quepaxa_table_protection(cluster, groups, markers)
 
     samples = {"afb": [], "afe": []}
+    report.update(
+        binary_sha256=archive_sha256(args.binary),
+        backend=args.backend,
+        rows=args.rows,
+        rows_per_shard=sorted(map(len, shard_keys.values())),
+        raw_value_bytes_per_row=args.value_bytes,
+        replicas_per_shard=3,
+        protected_quepaxa_replicas=protect_source,
+        protected_quepaxa_restore_replicas=protect_restore,
+        backup_deadline_seconds=args.backup_deadline_seconds,
+        shards=3,
+        source_seed={
+            "seconds": seed_seconds,
+            "max_rows_per_batch": batch_rows,
+            "shards": seed_shards,
+        },
+        source_verification=source_verification,
+        snapshot=snapshot,
+        samples=samples,
+    )
     first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
     for trial in range(args.trials):
         modes = first_pair if trial % 2 == 0 else first_pair[::-1]
@@ -334,6 +355,8 @@ def run(args, root):
             print(
                 f"Trial {trial + 1}/{args.trials}: {mode}", file=sys.stderr, flush=True
             )
+            incomplete = {"trial": trial + 1, "archive": mode}
+            report["incomplete_sample"] = incomplete
             with tempfile.TemporaryDirectory(dir=root) as directory:
                 sample_root = Path(directory)
                 archive = sample_root / f"snapshot.{mode}"
@@ -363,6 +386,7 @@ def run(args, root):
                 )
                 # The multi-shard bundle encloses its manifest in either format.
                 size = archive.stat().st_size
+                incomplete.update(archive_bytes=size, export=export)
                 digest = archive_sha256(archive)
                 restore_repository = sample_root / "restored"
                 with running_cluster(
@@ -400,9 +424,11 @@ def run(args, root):
                             coordinators = dict.fromkeys(
                                 (url, *cluster.metadata_admin_urls)
                             )
-                            add_restore_failure_evidence(
+                            job = add_restore_failure_evidence(
                                 exc, args.binary, coordinators, receipt, sample_root
                             )
+                            if job is not None:
+                                incomplete["restore_job"] = job
                             raise
                         receipt.seek(0)
                         job = json.load(receipt)
@@ -435,31 +461,12 @@ def run(args, root):
                     "verified_replica_rows": verified_replica_rows,
                 }
                 samples[mode].append(sample)
+                del report["incomplete_sample"]
                 print(
                     json.dumps({"trial": trial + 1, "archive": mode, **sample}),
                     file=sys.stderr,
                     flush=True,
                 )
-    return {
-        "binary_sha256": archive_sha256(args.binary),
-        "backend": args.backend,
-        "rows": args.rows,
-        "rows_per_shard": sorted(map(len, shard_keys.values())),
-        "raw_value_bytes_per_row": args.value_bytes,
-        "replicas_per_shard": 3,
-        "protected_quepaxa_replicas": protect_source,
-        "protected_quepaxa_restore_replicas": protect_restore,
-        "backup_deadline_seconds": args.backup_deadline_seconds,
-        "shards": 3,
-        "source_seed": {
-            "seconds": seed_seconds,
-            "max_rows_per_batch": batch_rows,
-            "shards": seed_shards,
-        },
-        "source_verification": source_verification,
-        "snapshot": snapshot,
-        "samples": samples,
-    }
 
 
 def stop_data_voters(cluster):
@@ -522,9 +529,13 @@ def main():
         dir=args.work_dir.resolve(strict=True)
     ) as directory:
         os.environ["TMPDIR"] = directory
-        with redirect_stdout(sys.stderr):
-            report = run(args, Path(directory))
-        print(json.dumps(report, indent=2))
+        report = {}
+        try:
+            with redirect_stdout(sys.stderr):
+                run(args, Path(directory), report)
+        finally:
+            if report:
+                print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

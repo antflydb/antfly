@@ -721,6 +721,11 @@ reconcile an uncertain write response, and the report counts those outcomes
 separately. The volume-only and engine-encrypted modes seed the same canary
 values. A 36-document smoke run on `06fcf44cf28f` verified the timing fields
 and all 108 replica reads per archive in both protection modes.
+Once the source snapshot passes its checks, the runner preserves the
+source measurements and completed samples in JSON if a trial fails.
+The `incomplete_sample` identifies the failed trial and includes
+the admitted job and its last observed status when available. The
+runner still exits with an error.
 
 Staged snapshot import targets 1 MiB of logical key and value bytes per
 page for primary rows and artifact and projection scans. A larger supported
@@ -1016,6 +1021,24 @@ The 67,309,562-byte AFB archive restored in 274.29 seconds, and the
 destination clusters passed the stopped-store audit and all 2,304
 replica reads after cold restart with the recovery inputs removed. These
 are single stripped Debug measurements on encrypted APFS.
+
+The stripped macOS arm64 ReleaseFast CLI `3feee1435239` ran the same
+768-document workload on encrypted APFS. With both source and restore
+voters engine-encrypted, seeding took about 260 seconds and two uncertain
+batch responses were verified by reading the expected documents. The
+per-shard median batch time was 0.28–0.89 seconds and the 95th percentile
+was 4.52–6.08 seconds. The source passed local reads on all three replicas
+of each shard and the stopped-store protection audit.
+
+The two AFB restores completed in 187.67 and 175.16 seconds. The first
+AES-256-GCM AFE restore completed in 207.76 seconds. All three passed the
+stopped-store protection audit and all 2,304 replica reads after cold
+restart with the recovery inputs removed. The second AFE trial reached
+the 600-second wait deadline. The admitted job was still `running` at
+attempt 18 with `RestoreValidationPending` and zero published or
+completed tables. Metadata and data voters logged quorum and authority
+interruptions during the timed-out trial. This series leaves repeatable
+ReleaseFast AFE recovery at this size open.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
