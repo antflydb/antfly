@@ -25531,7 +25531,6 @@ pub const ApiHttpServer = struct {
         var owner_cursor: usize = if (worker_state.value.staging_owner_phase == @backingInt(phase)) worker_state.value.staging_owner_cursor else 0;
         const saved_owner_cursor = owner_cursor;
         const saved_owner_phase = phase;
-        var begun_group: ?u64 = null;
         var validation_owners: RestoreValidationOwners = .{};
         defer validation_owners.handoffs.deinit(self.alloc);
         defer validation_owners.targets.deinit(self.alloc);
@@ -26384,13 +26383,8 @@ pub const ApiHttpServer = struct {
                     zig017_return_error = error.RestoreSourceProofMissing;
                     break :zig017_failure error.RestoreSourceProofMissing;
                 };
-                if (begun_group != range.group_id) {
-                    _ = (self.executeRestoreOwner(self.alloc, target.table.name, range.group_id, .{ .scope = scope, .action = .begin }, context) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
-                    begun_group = range.group_id;
-                }
+                // The first import commits a reserved owner's admission before
+                // reading the source. Later imports resume its durable cursor.
                 request.source = .{ .location = job.value.plan.source_location, .connection = job.value.plan.source_connection, .artifact = artifact };
             }
             const result = self.executeRestoreOwner(self.alloc, target.table.name, range.group_id, request, context) catch |err| {

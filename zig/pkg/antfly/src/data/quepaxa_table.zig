@@ -1359,9 +1359,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            var quorum = self.workWait(context.cancellation);
-            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
-            const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
+            const change = mutation orelse return self.restoreConsensusWait(context).run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
             const command = change.command;
             switch (command.action) {
                 .provision_initial_child, .release_initial_child, .cancel_initial_child => {},
@@ -1380,6 +1378,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, owner.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
+            try context.ensureActive();
+            // Local encoding consumes the caller's deadline. Start the peer
+            // budget when the command is ready for consensus.
+            var quorum = self.restoreConsensusWait(context);
 
             var predecessor = change.predecessor;
             if (predecessor == 0) {
@@ -1579,10 +1581,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             // A competing worker can move the cursor between preparation
             // and submission. Re-prepare from the current owner on retry.
+            quorum.write_position = .{ .group = binding.target.shard_id, .slot = predecessor +| 1 };
             return quorum.run(.row, Peer.submitResultAfter, .{ self.peer, predecessor, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
                 error.PrefixChanged => error.RestoreStagingProgressChanged,
                 else => err,
             };
+        }
+
+        fn restoreConsensusWait(self: *@This(), context: operation.RequestContext) ConsensusWait {
+            var quorum = self.workWait(context.cancellation);
+            const requested = quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, requested orelse std.math.maxInt(u64));
+            return quorum;
         }
 
         fn workWait(self: *@This(), cancellation: types.CancellationToken) ConsensusWait {

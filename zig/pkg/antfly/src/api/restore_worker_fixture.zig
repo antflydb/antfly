@@ -65,6 +65,7 @@ const Fixture = struct {
     indices: [3]u64 = @splat(0),
     sequence: u8 = 0,
     private_catalog: ?*catalog_mod.Catalog = null,
+    nonempty_begin_calls: usize = 0,
     imports: usize = 0,
     import_elapsed_ns: u64 = 0,
     import_max_ns: u64 = 0,
@@ -364,6 +365,7 @@ const Fixture = struct {
             }
             self.validations += 1;
         }
+        if (request.action == .begin and !request.scope.empty_generation) self.nonempty_begin_calls += 1;
         const reserved = blk: {
             var before = (try self.dbs[i].restoreStagingStatus(alloc)).?;
             defer before.deinit();
@@ -1258,6 +1260,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     }
     var published = (try source.adminSnapshot()).?;
     try std.testing.expectEqual(@as(usize, 0), fixture.validation_route_gaps);
+    try std.testing.expectEqual(@as(usize, 0), fixture.nonempty_begin_calls);
     if (policy.benchmark_rows > 1) {
         var artifact_bytes: u64 = 0;
         for (manifests[0..fixture.owner_count]) |manifest| for (manifest.shards) |shard| {
