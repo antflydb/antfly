@@ -4004,21 +4004,6 @@ reservations under a disk budget. They cannot establish the cost of
 reserving space for many mostly idle WALs. Reopening verifies bytes
 and logical length, without simulating a power failure.
 
-### Generation-scoped projection experiment
-
-`ANTFLY_EXPERIMENT_PROJECTION_COVER=1` allows the DB to retain one
-immutable batch of single-field projections per owner. It checks exact
-keys and field names, primary and replay revisions, store generation,
-schema, catalog and owner incarnation. Active row policy, privacy policy,
-special fields and incompatible requests use ordinary materialization.
-Filtering, presence and TTL checks still run. Updates and deletes
-invalidate the read cut. Held images remain charged to a shared 64 MiB
-budget until the last reader releases them.
-
-This measures reuse. It cannot make the first request hit an image
-built in advance. The earlier read-only fixture precomputed every key
-and also tested presence proofs. Report its results separately.
-
 With `ANTFLY_EXPERIMENT_WAL_EXTENTS=1` on native threaded Linux storage,
 a source checkpoint can reserve the newly rotated WAL after releasing
 the source mutex. Reservations require known available space and
@@ -4032,3 +4017,19 @@ With `ANTFLY_EXPERIMENT_SYNC_PRIORITY=1`, a checkpoint builder finishes
 a new shard sync inline while a foreground append sync is active.
 Existing workers still drain. This limits new fan-out per builder and
 does not preempt a device operation or remove a durability barrier.
+
+### Release comparison
+
+Use the shipping defaults on a fresh HBC generation. Check the stored
+quantization width since reopening an older index preserves its codec.
+Leave experimental overrides and the read-only projection fixture off.
+The fixture precomputes its key set and remains a separate research
+benchmark for the covering-index follow-up.
+
+For the matched four-vCPU, 8 GiB VM at 300 read IOPS, require a scheduled
+eight-query cold wave of at most 12 s (15 s with recovery), warm search
+p95 below 50 ms, write p95 below 500 ms and first correct document after
+restart below 2 s. Require no read failures, skipped arrivals or tenant
+violations. Verify same-process catch-up to the final acknowledged
+sequence and rank one before testing restart. The longer-term 5 s and
+7 s targets belong to the follow-up.
