@@ -162,6 +162,7 @@ pub fn Group(comptime Peer: type) type {
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
+        embedding_activity_cache: @import("service.zig").EmbeddingActivityCache = .{},
 
         /// Enrollment claims an empty projection. Recovery verifies the
         /// checkpoint already on disk against the local committed history.
@@ -1001,6 +1002,10 @@ pub fn Voter(comptime Peer: type) type {
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
             self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
             try store.ensureDerivedCatalogIndexes(log.config.group);
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.catalog.embedding_activity_cache.deinit(self.peer.alloc);
         }
 
         pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {

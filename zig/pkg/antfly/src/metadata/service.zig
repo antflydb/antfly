@@ -110,7 +110,7 @@ const runtime_status_protocol_probe_max_backoff_ns: u64 = 60 * std.time.ns_per_s
 const embedding_activity_ttl_ns: u64 = db_mod.types.embedding_activity_retention_ms * std.time.ns_per_ms;
 const embedding_activity_protocol_version = metadata_table_manager.embedding_activity_protocol_version;
 
-const EmbeddingActivityCache = struct {
+pub const EmbeddingActivityCache = struct {
     const shard_count = 16;
     const max_entries_per_shard = 8 * 1024;
     const max_owner_fences_per_shard = 8 * 1024;
@@ -362,7 +362,36 @@ const EmbeddingActivityCache = struct {
         }
     }
 
-    fn overlay(
+    pub fn observeSparse(
+        self: *@This(),
+        cache_alloc: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        store: metadata_table_manager.StoreRecord,
+        sparse: store_report_update.Update,
+        now_ns: u64,
+    ) !void {
+        if (sparse.activity.len == 0) return;
+        const statuses = try scratch.alloc(metadata_table_manager.RuntimeGroupStatusReport, sparse.activity.len);
+        defer scratch.free(statuses);
+        const indexes = try scratch.alloc(metadata_table_manager.RuntimeIndexStatusReport, sparse.activity.len);
+        defer scratch.free(indexes);
+        for (sparse.activity, statuses, indexes, 0..) |sample, *status, *index, i| {
+            index.* = .{
+                .name = sample.index_name,
+                .kind = sample.index_kind,
+                .coverage_generation = sample.coverage_generation,
+                .coverage_config_hash = sample.coverage_config_hash,
+                .embedding_activity_observed = true,
+                .embedding_activity = sample.activity,
+            };
+            status.* = .{ .group_id = sample.group_id, .indexes = indexes[i..][0..1] };
+        }
+        var report = sparse.report;
+        report.runtime_statuses = statuses;
+        try self.updateWithSequence(cache_alloc, &.{store}, &.{report}, now_ns, true);
+    }
+
+    pub fn overlay(
         self: *@This(),
         cache_alloc: std.mem.Allocator,
         stores: []metadata_table_manager.StoreRecord,

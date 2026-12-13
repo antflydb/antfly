@@ -94,6 +94,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 .request_timeout_ms = 2000,
                 .decoder_version = if (@hasDecl(Application, "decoder_version")) Application.decoder_version else 0,
             });
+            errdefer if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.owns_router = shared == null;
             self.router = shared orelse blk: {
                 const router = try a.create(Router);
@@ -108,6 +109,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         pub fn deinit(self: *Self) void {
             self.registration.unmount() catch unreachable;
             self.deinitOwnedRouter();
+            if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.http.deinit();
             self.store.deinit();
             self.log.deinit();

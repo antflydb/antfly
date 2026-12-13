@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import requests
+import test_backup_restore as backups
 from catalog_baseline import (
     JsonNumber,
     next_baseline_request,
@@ -62,9 +63,13 @@ def catalog_cluster(request):
         cluster.stop(test_failed=failed)
 
 
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
+
 def post_report(cluster, path, body):
     failures = []
-    for index, url in enumerate(cluster.metadata_urls):
+    urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
+    for index, url in enumerate(urls):
         if cluster.metadata_procs[index].poll() is not None:
             continue
         response = requests.post(
@@ -87,7 +92,7 @@ def require_success(response):
     )
 
 
-def register_reporter(cluster, groups):
+def register_reporter(cluster, groups, snapshot=None):
     post_report(cluster, "/internal/v1/nodes", {"node_id": 1000, "role": "data"})
     post_report(
         cluster,
@@ -101,7 +106,8 @@ def register_reporter(cluster, groups):
         },
     )
     deadline = time.monotonic() + 15
-    while not any(s["store_id"] == 1000 for s in cluster.metadata_snapshot()["stores"]):
+    read_snapshot = snapshot or cluster.metadata_snapshot
+    while not any(s["store_id"] == 1000 for s in read_snapshot()["stores"]):
         assert time.monotonic() < deadline, "registration did not apply"
         time.sleep(0.02)
     report = {
@@ -311,6 +317,91 @@ def test_large_inventory_uses_bounded_control_and_diagnostic_transfers(catalog_c
             )
             assert_alive()
             time.sleep(1)
+
+
+@backups.both_replication_backends
+def test_sparse_embedding_activity_keeps_the_report_cursor(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    report, cursor, reporter = register_reporter(
+        cluster, 2, snapshot=lambda: cluster.metadata_snapshot(0, request_timeout_s=10)
+    )
+    url = cluster.metadata_admin_urls[reporter]
+    path = "/internal/v1/nodes/1000/status/update"
+    patch = {
+        **report,
+        "group_statuses": [],
+        "runtime_statuses": [],
+        "embedding_activity_sequence": 2,
+    }
+
+    def post_sample(sequence, computed, **coverage):
+        response = requests.post(
+            url + path,
+            headers=internal_service_headers(),
+            json={
+                "telemetry_only": True,
+                "sequence": cursor["sequence"] + 1,
+                "base": cursor,
+                "report": patch,
+                "activity": [
+                    {
+                        "group_id": 100000,
+                        "index_name": "dense",
+                        "index_kind": "embeddings",
+                        **coverage,
+                        "activity": {
+                            "epoch": 1,
+                            "sample_sequence": sequence,
+                            "embeddings_computed": computed,
+                        },
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        require_success(response)
+        assert response.json() == cursor
+
+    def activity():
+        snapshot = cluster.metadata_snapshot(reporter, request_timeout_s=15)
+        (store,) = [item for item in snapshot["stores"] if item["store_id"] == 1000]
+        (runtime,) = [
+            item for item in store["runtime_statuses"] if item["group_id"] == 100000
+        ]
+        (index,) = runtime["indexes"]
+        return index.get("embedding_activity", {}).get("embeddings_computed", 0)
+
+    post_sample(2, 7)
+    assert activity() == 7
+    post_sample(1, 99)
+    post_sample(3, 99, coverage_generation=99)
+    assert activity() == 7
+
+    # A durable update with the same base must still apply. The transient
+    # samples did not spend its sequence or change the covering report.
+    _, durable = post_report(
+        cluster,
+        path,
+        {"sequence": 2, "base": cursor, "report": {**patch, "live": True}},
+    )
+    cursor = durable.json()
+    assert cursor["sequence"] == 2
+
+    if cluster.backend == "quepaxa":
+        offline = tuple(i for i in range(3) if i != reporter)
+        for i in offline:
+            cluster.metadata_procs[i].kill()
+            cluster.metadata_procs[i].wait(timeout=10)
+        post_sample(4, 8)
+        for i in offline:
+            cluster.restart_crashed_node(metadata=True, index=i)
+        assert activity() == 8
+        cluster.metadata_procs[reporter].kill()
+        cluster.metadata_procs[reporter].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=reporter)
+        assert activity() == 0
 
 
 def test_telemetry_batches_do_not_issue_raft_read_barriers(catalog_cluster):

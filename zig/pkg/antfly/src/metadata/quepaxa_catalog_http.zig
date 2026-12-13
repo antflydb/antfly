@@ -15,6 +15,7 @@
 
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
+const platform_time = @import("antfly_platform").time;
 const api = @import("api.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
@@ -581,11 +582,29 @@ fn AdapterFor(comptime Group: type) type {
                 try self.proposeTransitionCommand(.{ .upsert_store = record });
             }
 
-            pub fn ensureStoreTelemetryAuthority(_: *@This()) !void {
-                return error.UnsupportedOperation;
+            pub fn ensureStoreTelemetryAuthority(self: *@This()) !void {
+                const group = self.mutation.group;
+                try group.store.requireMetadataIncarnation(group.peer.log.config.group, group.peer.log.config.incarnation);
             }
 
-            pub fn observeSparseReportActivity(_: *@This(), _: std.mem.Allocator, _: report_update.Update) !void {}
+            pub fn observeSparseReportActivity(self: *@This(), alloc: std.mem.Allocator, update: report_update.Update) !void {
+                if (update.activity.len == 0) return;
+                const group = self.mutation.group;
+                const targets = try alloc.alloc(manager.RuntimeGroupStatusReport, update.activity.len);
+                defer alloc.free(targets);
+                for (update.activity, targets) |sample, *target| target.* = .{ .group_id = sample.group_id };
+                var selection = update;
+                selection.report.group_statuses = &.{};
+                selection.report.runtime_statuses = targets;
+                selection.removed_groups = &.{};
+
+                // These are volatile observations scoped to the applied local
+                // projection. Only the addressed report pages are needed.
+                if (selection.base == null) selection.base = (try group.store.reportCursor(self.metadata_group_id, update.report.store_id)) orelse return;
+                const store = (try group.store.readStoreReportTargets(alloc, self.metadata_group_id, selection)) orelse return;
+                defer manager.freeStore(alloc, store);
+                try group.embedding_activity_cache.observeSparse(group.peer.alloc, alloc, store, update, platform_time.monotonicNs());
+            }
         };
 
         fn reportStoreStatus(raw: *anyopaque, a: std.mem.Allocator, report: manager.StoreStatusReport) !void {
@@ -1494,6 +1513,7 @@ fn AdapterFor(comptime Group: type) type {
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
             const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
+            self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
             try api.finishSnapshot(self.peer.alloc, result, capture.budget);
             if (cut) |out| out.* = observed;
             return result.*;
