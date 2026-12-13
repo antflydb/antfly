@@ -163183,6 +163183,41 @@ test "filtered passage page projects top 100 with bounded source reads" {
         }
         std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
+    // Measure unprofiled single-request latency separately from the scheduled
+    // waves. Each slot has already passed the cold and warm oracle checks.
+    if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_WARM_ROUNDS")) |raw| {
+        const rounds = try std.fmt.parseInt(usize, raw, 10);
+        if (rounds == 0 or rounds > 10000 or precision == null or plan == null or
+            use_filters or use_cover or writer or capture) return error.InvalidWarmTrial;
+        const samples = try a.alloc(u64, rounds * width);
+        defer a.free(samples);
+        var wave: Wave = .{ .width = 1, .admission = null, .capture_shortlist = false, .cover = null };
+        const before = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+        for (samples, 0..) |*sample, n| {
+            const slot = n % width;
+            var q = plan.?[slot];
+            q.arrival_offset_ns = 0;
+            var reader: Reader = .{
+                .db = &db,
+                .wave = &wave,
+                .target = 0,
+                .frozen_query = q,
+                .selection = null,
+                .rebuilt = &precision.?,
+                .profiled = false,
+            };
+            try reader.check();
+            if (!std.mem.eql(u8, &reader.order, &cold_orders[slot])) return error.WarmRankingMismatch;
+            sample.* = reader.elapsed;
+        }
+        const after = try Device.sample() orelse return error.MissingBenchmarkDevice;
+        if (after.reads < before.reads or after.bytes < before.bytes) return error.WarmDeviceCounterReset;
+        std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+        std.debug.print("passage_sustained width={d} samples={d} p50_ns={d} p95_ns={d} p99_ns={d} max_ns={d} reads={d} bytes={d}\n", .{
+            width,                                 samples.len,              samples[(samples.len - 1) / 2], samples[(samples.len * 95 - 1) / 100],
+            samples[(samples.len * 99 - 1) / 100], samples[samples.len - 1], after.reads - before.reads,     after.bytes - before.bytes,
+        });
+    }
     if (frozen == null) {
         const predicate = "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}";
         var vector: [768]f32 = @splat(0);
