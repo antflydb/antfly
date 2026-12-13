@@ -1041,8 +1041,7 @@ restart with the recovery inputs removed. The second AFE trial reached
 the 600-second wait deadline. The admitted job was still `running` at
 attempt 18 with `RestoreValidationPending` and zero published or
 completed tables. Metadata and data voters logged quorum and authority
-interruptions during the timed-out trial. This series leaves repeatable
-ReleaseFast AFE recovery at this size open.
+interruptions during the timed-out trial.
 
 The volume-only comparison used the same binary and seeded rows on
 another encrypted APFS image, with engine encryption disabled on both
@@ -1055,8 +1054,7 @@ the 600-second wait deadline. The subsequent job lookup reported
 tables pending durability. The harness stopped before it could verify
 cold recovery or run the second pair. Cluster quorum and ownership
 interruptions occurred with volume-only protection as well. These local
-runs measure recovery under two storage configurations. Estimating the
-overhead of engine encryption requires complete repeated pairs.
+runs captured the incomplete comparisons before the retry change.
 
 The restore coordinator preserves its current attempt when a data owner
 cannot complete the QuePaxa read barrier before an import page, or when
@@ -1064,6 +1062,30 @@ metadata confirms that a staging command did not apply. It reads durable
 progress again after a bounded delay. A submitted page with an uncertain
 outcome still goes through receipt reconciliation. The linked data and
 authenticated HTTP tests cover these retry classifications.
+
+The stripped macOS arm64 ReleaseFast CLI `8f292bb2cca3` also passed a
+packaged recovery drill that interrupted metadata quorum and verified
+that the same job resumed when the owner regained quorum in the same
+generation. Both protection modes completed two archive pairs for the
+768-document workload on encrypted APFS. The engine-encrypted source
+seeded in 252.98 seconds, checked all 2,304 replica reads in 8.16
+seconds, and captured the snapshot in 13.23 seconds. The volume-only
+source took 161.61, 4.91, and 8.72 seconds respectively. Read-back
+verified two uncertain engine-encrypted batches and one volume-only
+batch. The engine-encrypted clusters passed the stopped-store
+protection audits. Every restore verified all 2,304 replica reads
+after cold restart with the recovery inputs removed.
+
+| Protection | Archive | Bytes | Restore trials | Highest restore CLI RSS |
+| --- | --- | ---: | ---: | ---: |
+| Engine and volume | AFB | 67,309,551 | 192.43 s and 183.20 s | 42.2 MiB |
+| Engine and volume | AES-256-GCM AFE | 67,315,342 | 263.37 s and 275.50 s | 37.6 MiB |
+| Volume only | AFB | 67,309,558 | 129.75 s and 188.19 s | 43.5 MiB |
+| Volume only | AES-256-GCM AFE | 67,315,349 | 144.76 s and 137.07 s | 37.8 MiB |
+
+The series measures complete local recovery on one macOS host. Isolating
+cipher overhead requires controlling consensus, host load, and filesystem
+I/O across larger repeated runs.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored

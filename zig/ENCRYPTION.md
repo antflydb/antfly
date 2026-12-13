@@ -6180,14 +6180,11 @@ directory enrollments, general SQL over protected values, and inherited
 authorization across graph, search, snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
-tests. The local QuePaxa Debug benchmark recovered 768 documents in each
-archive format with engine encryption on both source and destination
-voters. It verified 2,304 replica reads per format after cold reopen.
-The stripped ReleaseFast run at the same size verified two AFB restores
-and one AFE restore. A second AFE restore reached the 600-second deadline
-before publication. The volume-only run also hit a command deadline, and
-its AFB job reached publication before the follow-up observation. Repeat
-recovery at this size still needs qualification.
+tests. The stripped ReleaseFast package `8f292bb2cca3` passed the
+encrypted same-generation quorum recovery drill and eight 768-document
+QuePaxa restores across engine-encrypted and volume-only clusters. Each
+restore verified all 2,304 replica reads after cold restart. Repeat
+qualification in other deployment environments remains open.
 [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
