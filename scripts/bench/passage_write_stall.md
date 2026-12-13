@@ -4471,3 +4471,33 @@ failure still propagates, and the hint cannot certify a document's current
 presence or authorize a query. This control demonstrates avoided payload
 access for current projected entries. It does not identify which leaves
 were visited in the 80.53 s historical append.
+
+### Plain scan discovery on the retained generation
+
+On d390747a59 the first default trial reported 10,016 pending checks
+at sequence 9078. Discovery took 23.700 s. The rebuild loop spent
+41 microseconds deferring 14 dirty leaves and emitted no rows. Warm
+discovery on the same sequence took about 4 ms. The first default
+trial still passed freshness. In trace 0 a worker at 9110 was canceled
+after the last vector had already become visible. The two traced
+windows showed repeated other-owner lease refusals. The evidence
+separates expensive discovery from the unresolved visibility tail.
+
+| HTTP trial | Rows/s | Write p95 / max ms | Scheduled successes / arrivals | Targeted / equality / rank one s | Restart s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 194 | 327 / 342 | 108 / 108 | 43.32 / 48.94 / 48.41 | 0.838 |
+| Defaults 1 | 235 | 191 / 224 | 13 / 13 | 1.85 / 2.58 / 2.38 | 1.022 |
+| Defaults 2 | 229 | 177 / 226 | 13 / 13 | 1.90 / 2.39 / 1.90 | 1.369 |
+| Trace 3 | 193 | 225 / 306 | 64 / 65 | 24.19 / 26.80 / 27.18 | 1.174 |
+
+Trace 3 counted a scheduler-late arrival at the end of the window.
+There were no failed dispatched reads or scope violations. Both traced
+trials missed the targeted visibility deadline.
+
+The next change handles rows without projections. AFQD v3 charges a
+memberless row only for extended codes and their factors. If the charge
+and aligned length admit any such layout, inspect the verified entry.
+Otherwise an ordinary serving row can stay cold during discovery.
+The directory doesn't replace a query's checksums, policy or document
+presence checks. The 768-dimensional control compares memberless and
+ordinary rows with no extended bits and with four or eight extra bits.
