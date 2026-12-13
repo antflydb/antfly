@@ -2186,7 +2186,11 @@ pub fn reconcileStorageKernelOwnerDbControlled(
         .indexes_pending = provisioned.indexes_pending,
     };
     if (provisioned.indexes_pending != 0) {
-        _ = try db.advanceGeneratedArtifactCleanupPage(target_index_name);
+        _ = db.advanceGeneratedArtifactCleanupPage(target_index_name) catch |err| switch (err) {
+            // The owner stays open so ordered catalog withdrawal can apply.
+            error.IndexArtifactCleanupPending => .busy,
+            else => return err,
+        };
     }
 
     // A published restore generation carries a durable phase marker whose

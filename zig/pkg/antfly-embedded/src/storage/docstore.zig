@@ -3243,6 +3243,54 @@ pub const DocStore = struct {
         try self.putBatchWithReplay(null, writes, deletes, null);
     }
 
+    pub const GraphReclamationAuthority = ?@import("db/artifact_publication.zig").Authority;
+
+    fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8) !GraphReclamationAuthority {
+        const source = (try @import("source_authority.zig").load(txn)) orelse return null;
+        if (source.kind != .raft) return null;
+        const active = (try @import("db/artifact_publication.zig").authority(txn)) orelse return null;
+        if (!std.meta.eql(source.namespace, active.namespace)) return error.IndexArtifactCleanupPending;
+        try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name);
+        return active;
+    }
+
+    pub fn graphReclamationAuthorityBeforeScan(self: *DocStore, name: []const u8) !GraphReclamationAuthority {
+        var txn = try self.beginReadTxn();
+        defer txn.abort();
+        return graphReclamationAuthority(&txn, self.alloc, name);
+    }
+
+    /// Reclaim one bounded page under the existing retired index reservation.
+    /// Compare its cursor and the catalog in the writer that commits the
+    /// deletions, so a delayed page cannot affect a replacement generation.
+    pub fn reclaimGraphIndexPage(
+        self: *DocStore,
+        tombstone: []const u8,
+        expected: []const u8,
+        authority_before_scan: GraphReclamationAuthority,
+        next: []const u8,
+        deletes: []const []const u8,
+    ) !void {
+        const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, tombstone);
+        defer self.alloc.free(name);
+        var batch = try self.beginWriteBatchWithOptions(.{});
+        errdefer batch.abort();
+        const current = batch.get(tombstone) catch |err| switch (err) {
+            error.NotFound => return error.IndexArtifactCleanupPending,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, current, expected)) return error.IndexArtifactCleanupPending;
+        const current_authority = try graphReclamationAuthority(&batch, self.alloc, name);
+        if (!std.meta.eql(authority_before_scan, current_authority)) return error.IndexArtifactCleanupPending;
+        if (current_authority != null) batch.artifact_inputs.retired_graph_index = name;
+        for (deletes) |key| {
+            if (!internal_keys.matchesGraphArtifactIndexName(key, name)) return error.InvalidInternalUserKey;
+            batch.delete(key) catch |err| if (err != error.NotFound) return err;
+        }
+        try batch.put(tombstone, next);
+        try batch.commit();
+    }
+
     pub const ReplayAppend = struct {
         sequence: u64,
         payload: []const u8,

@@ -15503,21 +15503,21 @@ pub const IndexManager = struct {
                 defer self.alloc.free(index_name);
                 const prefix = try denseIndexMetadataPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage, null);
             },
             .derived_coverage => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.derivedCoverageOutcomePrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization, null);
             },
             .graph_global_contenders => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.graphGlobalEdgeContenderIndexPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata, raw);
             },
             .algebraic_canonical_facts => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .facts, .algebraic_canonical_tuples),
             .algebraic_canonical_tuples => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .tuples, .algebraic_canonical_dictionary),
@@ -15544,6 +15544,7 @@ pub const IndexManager = struct {
         defer if (upper_owned) |upper| self.alloc.free(upper);
         const graph_index_name = if (cleanup_graph) try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key) else null;
         defer if (graph_index_name) |name| self.alloc.free(name);
+        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name) else null;
 
         const ScanState = struct {
             manager: *IndexManager,
@@ -15571,11 +15572,7 @@ pub const IndexManager = struct {
                 }
                 if (!should_delete) should_delete = cleanupRecordMatchesEmbedding(state.record, candidate);
                 if (!should_delete) if (state.graph_index_name) |index_name| {
-                    should_delete = internal_keys.matchesGraphEdgeIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphRetirementIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphAssetStateIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphEdgeContenderIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphGlobalEdgeContenderIndexName(candidate, index_name);
+                    should_delete = internal_keys.matchesGraphArtifactIndexName(candidate, index_name);
                 };
                 if (should_delete) try state.deletes.append(state.manager.alloc, try state.manager.alloc.dupe(u8, candidate));
 
@@ -15607,19 +15604,14 @@ pub const IndexManager = struct {
         try delete_keys.ensureTotalCapacity(self.alloc, state.deletes.items.len + 1);
         for (state.deletes.items) |delete_key| delete_keys.appendAssumeCapacity(delete_key);
 
-        if (state.stopped) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, state.last_key.?);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys.items);
-            return .{ .found = true, .completed = false };
-        }
-
-        const next_phase: GeneratedArtifactCleanupPhase = if (cleanup_graph) .graph_global_contenders else .dense_metadata;
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_phase: GeneratedArtifactCleanupPhase = if (state.stopped) record.phase else if (cleanup_graph) .graph_global_contenders else .dense_metadata;
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, state.last_key);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys.items);
+        if (cleanup_graph) {
+            try store.reclaimGraphIndexPage(key, raw, authority_before_scan, next_value, delete_keys.items);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys.items);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15630,7 +15622,13 @@ pub const IndexManager = struct {
         record: GeneratedArtifactCleanupRecord,
         prefix: []const u8,
         next_phase: GeneratedArtifactCleanupPhase,
+        graph_tombstone: ?[]const u8,
     ) !GeneratedArtifactCleanupDrainResult {
+        const authority_before_scan = if (graph_tombstone != null) authority: {
+            const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
+            defer self.alloc.free(name);
+            break :authority try store.graphReclamationAuthorityBeforeScan(name);
+        } else null;
         const rows = try store.scanPrefixPage(
             self.alloc,
             prefix,
@@ -15643,22 +15641,18 @@ pub const IndexManager = struct {
         defer self.alloc.free(delete_keys);
         for (rows, 0..) |row, i| delete_keys[i] = row.key;
 
-        if (rows.len == generated_artifact_cleanup_scan_limit) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, rows[rows.len - 1].key);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys);
-            return .{ .found = true, .completed = false };
-        }
-
-        if (next_phase == .finalization) {
+        const cursor = if (rows.len == generated_artifact_cleanup_scan_limit) rows[rows.len - 1].key else null;
+        if (cursor == null and next_phase == .finalization) {
             if (delete_keys.len != 0) try store.putBatch(&.{}, delete_keys);
             return .{ .found = true, .completed = true };
         }
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(if (cursor != null) record.phase else next_phase, record, cursor);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys);
+        if (graph_tombstone) |expected| {
+            try store.reclaimGraphIndexPage(key, expected, authority_before_scan, next_value, delete_keys);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15710,7 +15704,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(storage_namespace);
         const prefix = try self.algebraicCleanupPrefixAlloc(storage_namespace, family);
         defer self.alloc.free(prefix);
-        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase);
+        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase, null);
     }
 
     pub fn drainGeneratedArtifactCleanupOutboxPage(self: *IndexManager, store: anytype) !GeneratedArtifactCleanupDrainResult {
@@ -49082,7 +49076,7 @@ test "generated artifact cleanup upgrades v2 debt without losing its cursor or o
     }
 }
 
-test "graph retirement durably removes edge artifacts and source state before same-name recreation" {
+test "graph retirement waits for ordered withdrawal before reclaiming artifacts and allowing recreation" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-artifact-remove-outbox");
@@ -49137,8 +49131,48 @@ test "graph retirement durably removes edge artifacts and source state before sa
         .{ .key = unrelated_global_contender_key, .value = "other-global-contender" },
     }, &.{});
 
+    const inventory = @import("../artifact_inventory.zig");
+    const ordered = struct {
+        fn install(a: std.mem.Allocator, s: *docstore_mod.DocStore, previous: ?inventory.Binding) !inventory.Binding {
+            const namespace: [24]u8 = @splat(1);
+            var txn = try s.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../source_authority.zig").bind(&txn, .raft, namespace);
+            var catalogs = try inventory.copyCatalogs(a, &txn);
+            defer catalogs.deinit(a);
+            const command = try inventory.desiredCommand(a, &txn, namespace, catalogs, .{
+                .ordered = previous,
+                .applied_index = 0,
+                .local = try inventory.local(&txn),
+                .ready = false,
+            }, 16);
+            try inventory.stageOrdered(a, &txn, command, command.binding.epoch);
+            try txn.commit();
+            return command.binding;
+        }
+    };
+    const active = try ordered.install(alloc, &store, null);
     try std.testing.expect(try manager.remove(&store, cfg.name));
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.addManaged(&store, cfg, null));
+    try std.testing.expectError(error.IndexArtifactCleanupPending, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, store.delete(edge_key));
+    _ = try ordered.install(alloc, &store, active);
+    const retained = @import("../../retained_effects.zig");
+    const pin: [32]u8 = @splat(2);
+    try store.put(&internal_keys.identity_namespace_key, &@as(retained.Namespace, @splat(1)));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try retained.admitWithArtifactCapabilities(&txn, @splat(1), 1, pin, retained.default_limit, true, true, true);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try retained.release(&txn, @splat(1), 1, pin);
+        try txn.commit();
+    }
     while (true) {
         var result = try manager.drainGeneratedArtifactCleanupOutboxPage(&store);
         defer result.deinit();

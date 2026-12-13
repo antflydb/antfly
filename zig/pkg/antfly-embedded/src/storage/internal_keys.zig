@@ -2349,6 +2349,14 @@ pub fn matchesGraphEdgeIndexName(key: []const u8, index_name: []const u8) bool {
     return matchesGraphRelationshipIndexName(key, index_name, false);
 }
 
+pub fn matchesGraphArtifactIndexName(key: []const u8, index_name: []const u8) bool {
+    return matchesGraphEdgeIndexName(key, index_name) or
+        matchesGraphRetirementIndexName(key, index_name) or
+        matchesGraphAssetStateIndexName(key, index_name) or
+        matchesGraphEdgeContenderIndexName(key, index_name) or
+        matchesGraphGlobalEdgeContenderIndexName(key, index_name);
+}
+
 pub fn matchesGraphRetirementIndexName(key: []const u8, index_name: []const u8) bool {
     return matchesGraphRelationshipIndexName(key, index_name, true);
 }

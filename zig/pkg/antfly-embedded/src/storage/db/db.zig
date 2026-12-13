@@ -38049,6 +38049,7 @@ pub const DB = struct {
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
+            if (command.mode == .activate) self.scheduleGeneratedArtifactCleanup();
             if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
                 // Receiver acceptance drives the document's next completion
                 // prefix. Waiting for the producer cadence would hold it up
@@ -38435,6 +38436,9 @@ pub const DB = struct {
             try txn.commit();
             self.local_execution.producer_catalog_generation.store(0, .release);
         }
+        // A retirement page may have exhausted its retries while this
+        // catalog still admitted the old graph producer.
+        self.scheduleGeneratedArtifactCleanup();
         if (payload != null) try self.flushDurableReplicationOutboxes();
     }
 

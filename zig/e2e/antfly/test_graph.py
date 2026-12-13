@@ -955,7 +955,11 @@ def _add_taxonomy_to_hosted_table(cluster, session, base, table):
 
 def _remove_hosted_taxonomy(cluster, session, base, table):
     def verify(index):
-        assert ready_index_status(index, until="queryable"), index
+        config = index["config"]
+        assert config["name"] == "taxonomy" and config["type"] == "graph", config
+        assert config["edge_types"] == [
+            {"name": "parent", "field": "parents", "topology": "dag"}
+        ], config
 
     mutate_owned_resource(
         session,

@@ -63,6 +63,9 @@ pub const Capture = struct {
     dag_graph_key_bytes: usize = 0,
     dag_rows: dag_effects.FieldPreimages = .empty,
     dag_source_mutation: bool = false,
+    /// Borrowed for one reclamation page after checking the tombstone and
+    /// installed catalogs in this same writer.
+    retired_graph_index: ?[]const u8 = null,
     dag_fence_changed: bool = false,
     staging: bool = false,
     staged: bool = false,
@@ -221,7 +224,11 @@ pub const Capture = struct {
                 self.dag_graph_key_bytes += key.len + size;
             }
         }
-        if (keys.isGraphEdgeArtifactKey(key)) {
+        const retired_graph_artifact = if (self.retired_graph_index) |name|
+            value == null and keys.matchesGraphArtifactIndexName(key, name)
+        else
+            false;
+        if (!retired_graph_artifact and keys.isGraphEdgeArtifactKey(key)) {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
@@ -268,7 +275,9 @@ pub const Capture = struct {
             defer if (owned) alloc.free(document);
             const owner = try self.artifact_owners.getOrPut(alloc, document);
             if (!owner.found_existing) owned = false;
-            if (self.selected == null) return;
+            // A withdrawn graph name has no live publication revision to
+            // advance. Keep the intent and DAG source fences for reclamation.
+            if (self.selected == null or retired_graph_artifact) return;
             // Chunk reconstruction pages fence an entire root/unit stream,
             // including insertions and deletions beyond their current cursor.
             // The manifest need not exist: its revision is a prefix witness,

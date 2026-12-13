@@ -210,6 +210,23 @@ pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
     return generation;
 }
 
+/// The cleanup tombstone reserves the physical name. Ordered publication
+/// must also have withdrawn that name before old bytes can be reclaimed.
+pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8) !void {
+    const catalog = (try load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
+    defer catalog.deinit();
+    const command = catalog.value.command;
+    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
+        !std.meta.eql(command.binding.digest, active.catalog_digest)) return error.IndexArtifactCleanupPending;
+    for ([_][]const u8{ try get(txn, index_key), command.catalogs.indexes }) |indexes| {
+        if (indexes.len == 0) continue;
+        var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
+        while (try entries.next()) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return error.IndexArtifactCleanupPending;
+        }
+    }
+}
+
 /// Missing generations have no ordered contributors. The fenced scan still
 /// visits all primary rows and artifacts for the proposed generation.
 pub fn requireScanGeneration(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64) !void {
