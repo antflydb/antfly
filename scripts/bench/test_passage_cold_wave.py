@@ -118,6 +118,23 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             path.write_text(receipt)
             _, _, stats = db_wave(path, plan, 1)
             self.assertEqual(stats["physical_reads"], 4)
+            paired = (
+                "1/2 storage.db.db.test.filtered passage page projects top 100 only after a fresh wave release...OK\n"
+                "2/2 storage.db.db.test.filtered passage page projects top 100 with bounded source reads..."
+                + receipt.replace("1 passed", "2 passed")
+            )
+            path.write_text(paired)
+            self.assertEqual(db_wave(path, plan, 1)[2], stats)
+            for bad in (
+                paired.replace("release...OK", "release...FAIL"),
+                paired.replace("2 passed", "1 passed"),
+                paired.replace("2/2 storage", "2/2 unrelated"),
+                paired.replace("0 skipped", "1 skipped"),
+                paired + "1 passed; 0 skipped; 0 failed; 0 leaked.\n",
+            ):
+                path.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "missing standalone"):
+                    db_wave(path, plan, 1)
             self.assertIsNone(stats["concurrent_recovery_io"])
             build = "passage_alias_build enabled=true duplicate_rows=7 files=2 ns=3000000000\n"
             counters = "passage_alias_build_io reads=13 bytes=53248 peak_rss_kib=91\n"

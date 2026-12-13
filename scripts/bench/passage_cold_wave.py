@@ -206,10 +206,10 @@ def projection_image(lines, width):
 
 def db_wave(path, plan, width, *, warm=False, precision=None):
     """Read a Zig DB receipt whose successful test checked the source digest."""
+    original = path.read_text().splitlines()
     # Zig writes its progress prefix without a newline before the first event.
     lines = [
-        re.sub(r"^\d+/\d+ [^\n]*?\.\.\.(?=passage_)", "", line)
-        for line in path.read_text().splitlines()
+        re.sub(r"^\d+/\d+ [^\n]*?\.\.\.(?=passage_)", "", line) for line in original
     ]
     phase = str(warm).lower()
     records_present = any(
@@ -219,7 +219,16 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
         raise ValueError("precision trials require their own scoped recall gate")
     if any(line.startswith("passage_shortlist ") for line in lines):
         raise ValueError(f"{path}: shortlist capture is an untimed diagnostic")
-    if lines.count("1 passed; 0 skipped; 0 failed; 0 leaked.") != 1:
+    # The broad Zig suite filter also selects the release-file regression.
+    # Accept its exact pair of test names, never arbitrary multi-test logs.
+    gate = "1/2 storage.db.db.test.filtered passage page projects top 100 only after a fresh wave release...OK"
+    wave = "2/2 storage.db.db.test.filtered passage page projects top 100 with bounded source reads..."
+    paired = (
+        original[:1] == [gate] and len(original) > 1 and original[1].startswith(wave)
+    )
+    expected = 2 if paired else 1
+    summaries = [line for line in lines if re.match(r"^\d+ passed;", line)]
+    if summaries != [f"{expected} passed; 0 skipped; 0 failed; 0 leaked."]:
         raise ValueError(f"{path}: missing standalone test success")
     evictions = re.findall(r"passage_page_eviction pages=(\d+)", "\n".join(lines))
     if len(evictions) != 1 or int(evictions[0]) <= 0:
