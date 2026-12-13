@@ -1850,7 +1850,7 @@ pub fn applySchemaUpdateRecord(
     schema_json: []const u8,
 ) !metadata_table_manager.TableRecord {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
-    return applySchemaRecord(alloc, table, schema_json, false, false, null, .lineage_v1);
+    return applySchemaRecord(alloc, table, schema_json, .{});
 }
 
 /// Recompute an already prepared schema update without minting a second index
@@ -1862,7 +1862,9 @@ pub fn applySchemaUpdateRecordWithIncarnation(
     schema_json: []const u8,
     incarnation: u64,
 ) !metadata_table_manager.TableRecord {
-    return reconstructSchemaUpdateRecord(alloc, table, schema_json, incarnation, .lineage_v1);
+    try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
+    if (!@import("antfly_local_sources").storage_coverage_identity.isValid(incarnation)) return error.InvalidIndexConfig;
+    return applySchemaRecord(alloc, table, schema_json, .{ .pinned_incarnation = incarnation });
 }
 
 pub fn reconstructSchemaUpdateRecord(
@@ -1872,29 +1874,42 @@ pub fn reconstructSchemaUpdateRecord(
     incarnation: u64,
     format: SchemaRecordFormat,
 ) !metadata_table_manager.TableRecord {
+    return witnessSupportRecord(alloc, table, schema_json, incarnation, format);
+}
+
+/// Initial MATCH PARTIAL plans persist the exact parent update. Use the
+/// same read-schema encoding when preparing a plan and replaying its log.
+/// Only replay supplies an existing index incarnation.
+pub fn witnessSupportRecord(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    schema_json: []const u8,
+    incarnation: ?u64,
+    format: SchemaRecordFormat,
+) !metadata_table_manager.TableRecord {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
-    if (!@import("antfly_local_sources").storage_coverage_identity.isValid(incarnation)) return error.InvalidIndexConfig;
-    return applySchemaRecord(alloc, table, schema_json, false, false, incarnation, format);
+    if (incarnation) |token| if (!@import("antfly_local_sources").storage_coverage_identity.isValid(token)) return error.InvalidIndexConfig;
+    return applySchemaRecord(alloc, table, schema_json, .{ .pinned_incarnation = incarnation, .witness_format = format });
 }
 
 /// Only the fresh-generation rewrite reservation may use this constructor.
 /// It does not publish the schema or permit changing existing stored rows.
 pub fn prepareSchemaRewriteRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
-    return applySchemaRecord(alloc, table, schema_json, true, false, null, .lineage_v1);
+    return applySchemaRecord(alloc, table, schema_json, .{ .rewrite = true });
 }
 
 /// Construct the immutable candidate for a coordinated FK generation plan.
 /// This does not publish the table: metadata's dedicated fenced state machine
 /// is the only consumer allowed to commit the returned record.
 pub fn prepareForeignKeyPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
-    return applySchemaRecord(alloc, table, schema_json, false, true, null, .lineage_v1);
+    return applySchemaRecord(alloc, table, schema_json, .{ .fk_publication = true });
 }
 
 /// DROP needs a distinct private source-fence epoch even when no outgoing FK
 /// changes. This image is consumed only by the validated deletion protocol;
 /// ordinary idempotent ALTERs continue to retain their current epoch.
 pub fn prepareSqlDropPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
-    return applySchemaRecordWithEpoch(alloc, table, schema_json, false, true, null, .lineage_v1, true);
+    return applySchemaRecord(alloc, table, schema_json, .{ .fk_publication = true, .force_epoch = true });
 }
 
 /// Prepare, but never publish, the exact validation-only NOT NULL successor.
@@ -2001,9 +2016,13 @@ pub fn foreignKeyPublicationIndexesValid(alloc: std.mem.Allocator, table_name: [
 
 pub const SchemaRecordFormat = enum { legacy, lineage_v1 };
 
-fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, rewrite: bool, fk_publication: bool, pinned_incarnation: ?u64, format: SchemaRecordFormat) !metadata_table_manager.TableRecord {
-    return applySchemaRecordWithEpoch(alloc, table, schema_json, rewrite, fk_publication, pinned_incarnation, format, false);
-}
+const SchemaRecordOptions = struct {
+    rewrite: bool = false,
+    fk_publication: bool = false,
+    force_epoch: bool = false,
+    pinned_incarnation: ?u64 = null,
+    witness_format: ?SchemaRecordFormat = null,
+};
 
 fn hasRelationalContract(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
     if (schema_json.len == 0) return false;
@@ -2028,22 +2047,22 @@ fn declaresRelationalStorage(alloc: std.mem.Allocator, schema_json: []const u8) 
     return mode != .string or !std.mem.eql(u8, mode.string, "document");
 }
 
-fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, rewrite: bool, fk_publication: bool, pinned_incarnation: ?u64, format: SchemaRecordFormat, force_epoch: bool) !metadata_table_manager.TableRecord {
+fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, options: SchemaRecordOptions) !metadata_table_manager.TableRecord {
     try @import("../system_catalog/native_indexes.zig").validateStoredGinBindings(alloc, schema_json, table.indexes_json, table.sql_native_indexes_json);
     try @import("antfly_local_sources").schema_relational_index_namespace.validate(alloc, schema_json, table.indexes_json);
     const current_version = try schemaVersion(table.schema_json);
     const comparison = try compareSchemaDefinitions(alloc, table.schema_json, schema_json);
-    const schema_changed = force_epoch or !comparison.equal;
+    const schema_changed = options.force_epoch or !comparison.equal;
     // A legacy document schema that cannot derive runtime mappings has no
     // relational contract to preserve; repairing it validates only the
     // replacement. A declared relational schema always keeps the checks.
-    if (schema_changed and !rewrite and try hasRelationalContract(alloc, table.schema_json)) {
+    if (schema_changed and !options.rewrite and try hasRelationalContract(alloc, table.schema_json)) {
         try @import("antfly_local_sources").schema_column_nullability.validateSchemaUpdate(alloc, table.schema_json, schema_json);
         try @import("antfly_local_sources").schema_relational_expression.validateSchemaUpdate(alloc, table.schema_json, schema_json);
         try @import("antfly_local_sources").schema_relational_checks.validateSchemaUpdate(alloc, table.schema_json, schema_json);
     }
-    if (schema_changed and !rewrite) {
-        if (!fk_publication and !try foreignKeyDefinitionsUnchanged(alloc, table.schema_json, schema_json))
+    if (schema_changed and !options.rewrite) {
+        if (!options.fk_publication and !try foreignKeyDefinitionsUnchanged(alloc, table.schema_json, schema_json))
             return error.ForeignKeyGenerationPublicationRequired;
     }
     const next_version = if (schema_changed)
@@ -2056,7 +2075,7 @@ fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_t
     var updated = try metadata_table_manager.cloneTable(alloc, table.*);
     errdefer metadata_table_manager.freeTable(alloc, updated);
 
-    const normalized_schema_json = try normalizeSchemaRecord(alloc, schema_json, next_version, table.schema_json, format);
+    const normalized_schema_json = try normalizeSchemaRecord(alloc, schema_json, next_version, table.schema_json, options.witness_format orelse .lineage_v1);
     var normalized_schema_json_owned = true;
     errdefer if (normalized_schema_json_owned) alloc.free(normalized_schema_json);
     // schemasSemanticallyEqual derives both runtime schemas, so the candidate
@@ -2079,15 +2098,17 @@ fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_t
     }
 
     if (table.read_schema_json.len == 0) {
-        const normalized_read_schema_json = if (table.schema_json.len > 0)
+        const normalized_read_schema_json = if (table.schema_json.len == 0)
+            try normalizeSchemaVersion(alloc, "{}", 0)
+        else if (options.witness_format) |format|
             try normalizeSchemaRecord(alloc, table.schema_json, current_version, null, format)
         else
-            try normalizeSchemaVersion(alloc, "{}", 0);
+            try pinnedReadSchema(alloc, table.schema_json, current_version);
         alloc.free(updated.read_schema_json);
         updated.read_schema_json = normalized_read_schema_json;
     }
 
-    const next_indexes_json = try upsertVersionedFullTextIndexFromReadIndex(alloc, updated.indexes_json, current_version, next_version, pinned_incarnation, table.full_text_read_index);
+    const next_indexes_json = try upsertVersionedFullTextIndexFromReadIndex(alloc, updated.indexes_json, current_version, next_version, options.pinned_incarnation, table.full_text_read_index);
     alloc.free(updated.indexes_json);
     updated.indexes_json = next_indexes_json;
     try refreshSchemaReaderRequirements(alloc, &updated, comparison.next_requirements, if (table.read_schema_json.len == 0) comparison.previous_requirements else null);
@@ -4605,6 +4626,13 @@ test "SQL index DDL birth survives compatible updates and resets after removal o
 
 pub fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
     return normalizeSchemaRecord(alloc, schema_json, version, predecessor, .lineage_v1);
+}
+
+/// The read layout pins the predecessor schema exactly, binding history
+/// included. Lineage normalization would strip column lineage and index
+/// lifetimes with no predecessor to restamp them from.
+fn pinnedReadSchema(alloc: std.mem.Allocator, schema_json: []const u8, version: u32) ![]u8 {
+    return normalizeSchemaRecord(alloc, schema_json, version, null, .legacy);
 }
 
 fn normalizeSchemaRecord(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8, format: SchemaRecordFormat) ![]u8 {
@@ -7549,4 +7577,18 @@ test "schema patch preserves and clears stored v0.3 TTL" {
     try std.testing.expect(!result.value.object.contains("ttl_duration_ns"));
     try std.testing.expect((result.value.object.get("ttl") orelse .null) == .null);
     try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(alloc, old, "{\"ttl_field\":\"other\"}"));
+}
+
+test "pinned read schema keeps binding history that lineage normalization would strip" {
+    const a = std.testing.allocator;
+    const schema =
+        \\{"version":3,"x-antfly-column-lineage":{"version":2,"start":0},"x-antfly-index-lifetimes":{"version":2,"births":{"shared_check_name":1}}}
+    ;
+    const pinned = try pinnedReadSchema(a, schema, 3);
+    defer a.free(pinned);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-column-lineage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-index-lifetimes") != null);
+    const stripped = try normalizeSchemaRecord(a, schema, 3, null, .lineage_v1);
+    defer a.free(stripped);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "x-antfly-index-lifetimes") == null);
 }

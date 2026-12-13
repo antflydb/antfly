@@ -2459,7 +2459,7 @@ test "initial MATCH PARTIAL publication pins parent witness support" {
         \\{"version":1,"storage_mode":"relational","default_type":"row","foreign_keys":[{"name":"fk","child_columns":["a","b"],"parent_table":"parent","parent_columns":["a","b"],"match":"partial"}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"a":{"type":"integer","nullable":true},"b":{"type":"integer","nullable":true}},"additionalProperties":false}}}}
     ;
     const parent_json =
-        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["a","b"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"a":{"type":"integer","nullable":true},"b":{"type":"integer","nullable":true}},"additionalProperties":false}}}}
+        \\{"version":1,"x-antfly-column-lineage":{"version":1,"start":0},"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["a","b"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"a":{"type":"integer","nullable":true},"b":{"type":"integer","nullable":true}},"additionalProperties":false}}}}
     ;
     var child = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, child_json);
     defer child.deinit(alloc);
@@ -2483,6 +2483,19 @@ test "initial MATCH PARTIAL publication pins parent witness support" {
     const recomputed = try @import("../api/tables.zig").applySchemaUpdateRecordWithIncarnation(alloc, &no_full_text, supported, 1);
     defer table_manager.freeTable(alloc, recomputed);
     try std.testing.expect(table_manager.tableDefinitionsEqual(no_full_text_after, recomputed));
+    // A pre-upgrade lineage_v1 support plan retained the normalized
+    // predecessor without binding history, even for a stamped parent.
+    try std.testing.expectEqualStrings(parent_json, no_full_text_after.read_schema_json);
+    const tables = @import("../api/tables.zig");
+    const prepared = try tables.witnessSupportRecord(alloc, &no_full_text, supported, null, .lineage_v1);
+    defer table_manager.freeTable(alloc, prepared);
+    const historical_read = try tables.normalizeSchemaVersion(alloc, parent_json, 1);
+    defer alloc.free(historical_read);
+    try std.testing.expectEqualStrings(historical_read, prepared.read_schema_json);
+    var historical = no_full_text_after;
+    historical.read_schema_json = historical_read;
+    try std.testing.expect(try supportUpdateMatches(alloc, no_full_text, historical, supported, 1, .lineage_v1));
+    try std.testing.expect(!try supportUpdateMatches(alloc, no_full_text, no_full_text_after, supported, 1, .lineage_v1));
     try validation.validateParent(alloc, "parent", supported);
     var names_arena = std.heap.ArenaAllocator.init(alloc);
     defer names_arena.deinit();

@@ -79,7 +79,7 @@ fn pending(receipt: catalog.DdlReceipt, rows: u64) catalog.DdlOutcome {
 }
 fn owner(raw: *anyopaque, a: A, table: []const u8, group: u64, request: @import("../../restore_owner.zig").Request, context: operation.RequestContext) !@import("../../restore_owner.zig").Response {
     const server: *http.ApiHttpServer = @ptrCast(@alignCast(raw));
-    return server.executeRestoreOwner(a, table, group, request, context);
+    return server.executeCapturedRestoreOwner(a, table, group, request, context);
 }
 fn remoteJobs(server: *http.ApiHttpServer) bool {
     return server.cfg.deployment_mode != .standalone and server.restore_job_store.replicated == null;

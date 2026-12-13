@@ -23252,11 +23252,11 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         var local_worker = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
         // Restore validation stages groups in its private catalog. Use the
-        // local write owner for those groups until the live catalog publishes them.
-        var hosted_worker = if (catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable)
-            self.hosted_transaction_worker
-        else
-            null;
+        // local write owner for those groups until the live catalog publishes
+        // them. Completion admission resolves tables in the live catalog, so it
+        // likewise applies only there.
+        const live_catalog = catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable;
+        var hosted_worker = if (live_catalog) self.hosted_transaction_worker else null;
         const worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(
@@ -23270,7 +23270,7 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
-                .completion = self.completion_coordinator,
+                .completion = if (live_catalog) self.completion_coordinator else null,
                 .completion_context = .{ .cancellation = cancellation },
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
