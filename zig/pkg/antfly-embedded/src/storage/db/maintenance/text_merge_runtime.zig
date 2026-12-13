@@ -65,6 +65,7 @@ pub var test_execute_admission_failures_remaining: std.atomic.Value(u32) = .init
 pub var test_finish_admission_failures_remaining: std.atomic.Value(u32) = .init(0);
 pub var test_task_failure_error: anyerror = error.PersistentDescriptorAdmissionExhausted;
 pub var test_finish_lookup_required_remaining: std.atomic.Value(u32) = .init(0);
+pub var test_publication_grace: std.atomic.Value(bool) = .init(false);
 pub var test_publication_handoffs: std.atomic.Value(u32) = .init(0);
 pub var test_lookup_prepare_apply_lock_released: std.atomic.Value(bool) = .init(false);
 pub var test_wait_for_fd_admission: std.atomic.Value(bool) = .init(false);
@@ -205,6 +206,7 @@ const PlatformTextMergeRuntime = struct {
     shutdown: bool = false,
     notified: bool = false,
     backpressure_events: u64 = 0,
+    draining_producers: std.atomic.Value(usize) = .init(0),
     backpressure_ns: u64 = 0,
     backpressure_timeouts: u64 = 0,
     backpressure_failures: u64 = 0,
@@ -547,6 +549,29 @@ const PlatformTextMergeRuntime = struct {
         return self.runOnceTask();
     }
 
+    // The registered turn pins its prepared output, but holds neither
+    // index lock here. Leave admission open behind cold readers instead
+    // of making every new reader queue behind merge publication. A
+    // producer waiting for capacity, shutdown, or one elapsed pressure
+    // budget restores fair admission. Lookup retries share that budget.
+    fn lockForPublication(self: *TextMergeRuntime, started: *?u64) void {
+        const io = self.io.?;
+        var delay_us: u64 = 100;
+        while (!self.apply_mutex.tryLockExclusive()) {
+            if (started.* == null) started.* = self.backpressureNowNs();
+            self.mutex.lockUncancelable(io);
+            const urgent = self.shutdown or self.admission_closed or self.producer_admission_head != null;
+            self.mutex.unlock(io);
+            if (urgent or self.draining_producers.load(.acquire) != 0 or self.backpressureExpired(started.*.?)) break;
+            if (builtin.is_test) test_publication_grace.store(true, .release);
+            // Cancellation cannot discard an in-flight merge. Fall through
+            // to the normal uncancelable retirement path.
+            io.sleep(.fromMicroseconds(@intCast(delay_us)), .awake) catch break;
+            delay_us = @min(delay_us * 2, 8000);
+        } else return;
+        lockApplyExclusive(self.apply_mutex);
+    }
+
     fn runOnceTask(self: *TextMergeRuntime) !bool {
         var maybe_task: ?index_manager_mod.IndexManager.TextMergeTask = null;
         const io = self.io orelse return false;
@@ -626,6 +651,7 @@ const PlatformTextMergeRuntime = struct {
         defer result.deinit(work_alloc);
 
         var preparation_passes: usize = 0;
+        var grace_started: ?u64 = null;
         var next_lease: ?*std.atomic.Mutex = null;
         defer if (next_lease) |lease| lease.unlock();
         while (true) {
@@ -639,7 +665,7 @@ const PlatformTextMergeRuntime = struct {
             if (!handed_off) {
                 if (publication_lease) |lease| lease.unlock();
                 publication_lease = null;
-                lockApplyExclusive(self.apply_mutex);
+                self.lockForPublication(&grace_started);
             }
             const finish_fd_epoch = self.native_storage_pool.admissionEpoch();
             const trace_lock = self.apply_mutex.trace_id;
@@ -741,6 +767,8 @@ const PlatformTextMergeRuntime = struct {
             self.backpressure_events += 1;
         }
         defer self.recordBackpressureElapsed(started_ns);
+        _ = self.draining_producers.fetchAdd(1, .acq_rel);
+        defer _ = self.draining_producers.fetchSub(1, .acq_rel);
         self.notify();
         while (!isShutdown(self)) {
             const wait_epoch = self.producer_wait_epoch.load(.acquire);

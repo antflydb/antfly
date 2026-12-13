@@ -131219,11 +131219,36 @@ test "text merge publication handoff releases index lease before global contenti
     var trial = Trial{};
     const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
     {
+        text_merge_runtime_mod.test_publication_grace.store(false, .release);
+        text_merge_runtime_mod.test_task_begin_entered.store(false, .release);
+        text_merge_runtime_mod.test_release_after_task_begin.store(false, .release);
+        text_merge_runtime_mod.test_block_after_task_begin.store(true, .release);
+        defer text_merge_runtime_mod.test_block_after_task_begin.store(false, .release);
         const worker = try std.Thread.spawn(.{}, Trial.merge, .{ &trial, &runtime });
         defer worker.join();
         var writer: ?std.Thread = null;
         defer if (writer) |thread| thread.join();
         defer trial.pause.resume_commit.set(std.testing.io);
+        defer text_merge_runtime_mod.test_release_after_task_begin.store(true, .release);
+        for (0..2000) |_| {
+            if (text_merge_runtime_mod.test_task_begin_entered.load(.acquire)) break;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.MergeDidNotStart;
+        {
+            // A cold query pins shared access after task selection. Once the
+            // output is ready, a second query must still be admitted.
+            const gate = resources.apply_mutex;
+            gate.lockShared();
+            defer gate.unlockShared();
+            text_merge_runtime_mod.test_release_after_task_begin.store(true, .release);
+            for (0..2000) |_| {
+                if (text_merge_runtime_mod.test_publication_grace.load(.acquire) or
+                    gate.exclusive_waiters.load(.acquire) != 0) break;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.MergeDidNotReachAdmission;
+            if (!gate.tryLockShared()) return error.MergeBlockedSecondReader;
+            gate.unlockShared();
+        }
         try trial.pause.entered.waitTimeout(std.testing.io, deadline);
         writer = try std.Thread.spawn(.{}, Trial.write, .{ &trial, &db });
         try trial.acknowledged.waitTimeout(std.testing.io, deadline);
