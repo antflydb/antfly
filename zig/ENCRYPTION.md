@@ -6116,15 +6116,22 @@ The Kubernetes operator in Colony turns encryption policy into cluster
 configuration. Its rollout responsibilities are to select approved storage
 classes, mount key references, run isolated restore drills and coordinate
 migration or rotation one voter at a time. Quorum health and successful Antfly
-verification gate the next voter. Use a stable restore idempotency key across
-Kubernetes Job retries and retain the Antfly job ID. The operator can report a
-key wait as a recoverable condition and continue observing that job after
-access is restored.
+verification gate the next voter.
 
 Colony's operator already resolves backup and restore storage through
 named server connections and selects each PVC's StorageClass. Wire the
-encryption policy into those existing reconciliation paths. Persist the
-Antfly restore job identity and the verified archive identity in status.
+encryption policy into those existing reconciliation paths. The current
+restore controller passes `--wait` to the CLI and reports completion from
+the Kubernetes Job condition. For an encrypted recovery drill, use a
+stable restore `--idempotency-key` for retries of the same request, retain
+Antfly's opaque `job_id` in status, and reconcile the result of that job.
+Bind the verified archive identity to the result. Before reporting the
+drill as verified, require durable publication and completed replica
+recovery for every table intended for the drill. Record a key wait as a
+recoverable condition while the Antfly job is still pending.
+[Colony restore controller](https://github.com/antflydb/colony/blob/2d9f74b25c612e23fc2e89f951e8a636583e5a18/go/pkg/operator/controllers/antfly/antflyrestore_controller.go) ·
+[Antfly restore job status](../specs/openapi/antfly/metadata.yaml#L8616)
+
 Retain the captured directory owner for every protected shard alongside
 the immutable archive identity in the trusted recovery catalog. The
 operator supplies those bindings when verifying the retained native
@@ -6145,10 +6152,13 @@ the copy unverified while those files remain unclassified.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective
 KMS policy. The Colony CRD declares `ebsEncrypted` and `ebsKmsKeyId` and
-validates their combination. The PVC controller selects a StorageClass, so
-deployment acceptance checks the class configuration and the encryption and
-key reported for the bound volume. A StorageClass change for an existing
-cluster requires replacement storage and a verified recovery.
+validates their combination. The PVC controller reads the requested
+StorageClass independently of those fields. Colony provisions the
+approved class and key policy. To enforce that policy, the operator must
+check the selected class before provisioning and verify the encryption
+and key on the bound volume before admitting a replacement voter. A
+StorageClass change for an existing cluster requires replacement storage
+and a verified recovery.
 [Operator backup and restore](https://github.com/antflydb/colony/blob/main/go/pkg/operator/docs/operations/backup-restore.md) ·
 [Operator storage](https://github.com/antflydb/colony/blob/main/go/pkg/operator/docs/operations/storage.md)
 
