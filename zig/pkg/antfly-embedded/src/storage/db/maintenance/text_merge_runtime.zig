@@ -642,7 +642,14 @@ const PlatformTextMergeRuntime = struct {
                 lockApplyExclusive(self.apply_mutex);
             }
             const finish_fd_epoch = self.native_storage_pool.admissionEpoch();
-            _ = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, publication_lease != null) catch |err| {
+            const trace_lock = self.apply_mutex.trace_id;
+            const trace_op = self.apply_mutex.trace_holder;
+            const clock = @import("antfly_platform").time;
+            const started = if (trace_lock != 0) clock.monotonicNs() else 0;
+            var profile = index_manager_mod.IndexManager.TextMergeResult.PublicationProfile{ .last_ns = started };
+            if (trace_lock != 0) result.publication_profile = &profile;
+            defer result.publication_profile = null;
+            const applied = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, publication_lease != null) catch |err| {
                 if (err == error.TextMergePublicationLookupRequired) {
                     // A post-snapshot deletion needs an output identity map.
                     // Release the database-wide apply lock before the O(n)
@@ -709,7 +716,11 @@ const PlatformTextMergeRuntime = struct {
                 self.signalProducerAdmissionChanged();
                 return err;
             };
+            const finished = if (trace_lock != 0) clock.monotonicNs() else 0;
             self.apply_mutex.unlockExclusive();
+            if (trace_lock != 0) std.log.info("antfly_stall_text_publish lock={d} op={d} applied={} validation_ns={d} storage_wait_ns={d} materialize_ns={d} txn_open_validate_ns={d} prepare_writer_ns={d} metadata_ns={d} commit_ns={d} swap_ns={d} remaining_ns={d} total_ns={d}", .{
+                trace_lock, trace_op, applied, profile.validation_ns, profile.storage_wait_ns, profile.materialize_ns, profile.txn_open_validate_ns, profile.prepare_writer_ns, profile.metadata_ns, profile.commit_ns, profile.swap_ns, finished -| profile.last_ns, finished -| started,
+            });
             self.signalProducerAdmissionChanged();
             return true;
         }

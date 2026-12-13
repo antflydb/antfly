@@ -2136,6 +2136,7 @@ pub const IndexManager = struct {
     };
 
     pub const TextMergeResult = struct {
+        pub const PublicationProfile = persistent_mod.PersistentIndex.MergePublicationProfile;
         const OutputLocation = struct {
             segment: u32,
             doc: u32,
@@ -2154,6 +2155,7 @@ pub const IndexManager = struct {
             occupied: bool = false,
         };
 
+        publication_profile: ?*PublicationProfile = null,
         segments: [][]u8 = &.{},
         prepared_segments: []persistent_mod.PreparedMergeSegment = &.{},
         prepared_owner: ?*persistent_mod.PersistentIndex = null,
@@ -27073,11 +27075,12 @@ pub const IndexManager = struct {
             const prepared_segments = result.prepared_segments;
             result.prepared_segments = &.{};
             result.prepared_owner = null;
-            break :blk entry.persistent.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratch(
+            break :blk entry.persistent.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratchProfiled(
                 task.mergeAllocator(),
                 old_ids,
                 prepared_segments,
                 publication_deletes.bitmaps,
+                result.publication_profile,
             ) catch |err| switch (err) {
                 error.EmptySegment => try entry.persistent.removeSegmentsIfActive(old_ids),
                 else => {
@@ -27089,11 +27092,12 @@ pub const IndexManager = struct {
         } else blk: {
             const segments = result.segments;
             result.segments = &.{};
-            break :blk entry.persistent.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratch(
+            break :blk entry.persistent.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
                 task.mergeAllocator(),
                 old_ids,
                 segments,
                 publication_deletes.bitmaps,
+                result.publication_profile,
             ) catch |err| switch (err) {
                 error.EmptySegment => try entry.persistent.removeSegmentsIfActive(old_ids),
                 else => {

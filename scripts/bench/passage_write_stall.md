@@ -3840,3 +3840,54 @@ holds overlapped 330 ms and 108 ms waits. The caller at 0x6b16528
 returns from the text merge scheduler's runOnceTask in this binary.
 The longest write included 784 ms between LSM append open and write,
 which covers opening the file, checking its size and seeking.
+
+### Isolating first-append costs and merge admission
+
+The 387 and 784 ms open-to-write intervals on `89f0db3d6b` occurred
+on the first source-vector append of each affected trial. Both came
+before primary backend submission. Subsequent builds split this interval
+at `lsm_append_stat` and `lsm_append_seek`. The storage interface also
+handles the primary WAL, so use the surrounding phases to identify it.
+
+Run this independent fixture from the repository root with Zig 0.17.
+Use a disposable directory on the Linux device under test. Build each
+filter separately and copy the binaries to the guest if cross compiling.
+Use `-target aarch64-linux-musl` for Wolfspider.
+
+```sh
+for phase in seed measure; do
+    zig test scripts/bench/source_append.zig -O ReleaseFast --test-no-exec \
+        --test-filter "$phase source append" -femit-bin="$PWD/$phase"
+done
+```
+
+In a fresh directory run the absolute path to `seed`. For a direct run,
+execute `measure` there. For an overlay run, use the seeded directory
+as the lower layer of an OverlayFS mount with fresh empty upper and work
+directories on the same device. Execute `measure` in the mounted view.
+Repeat in direct, overlay, overlay, direct order with new directories.
+Each run generates four files per size, advises eviction after sync,
+checks file size before timing, appends two 98,304-byte batches with
+a sync after each and verifies every byte. The seek timer includes writer
+setup. Eviction advice alone does not establish cold residency.
+
+On the matched VM, the two median first opens for 3,246,080 bytes
+were 0.001 and 0.002 ms direct versus 53.6 and 47.1 ms on the overlay.
+Median overlay opens of an existing empty file took 11.6 and 13.6 ms.
+All 96 appends verified. The slowest overlay open took 84.6 ms. Stat
+and seek each took less than 0.005 ms across all four runs. This exposed
+a first-open cost without concurrent load. It did not reproduce the
+784 ms delay. The separate file sync reached 205 ms on a direct volume.
+
+For a local diagnostic with real merge transactions, run from `zig/`
+with `ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig build lite-merge-publication-runtime-test antfly-cold-split-test -j2`.
+`antfly_stall_text_publish` separates validation, storage admission,
+materialization, transaction setup, writer preparation, metadata, commit,
+snapshot swap and remaining work on normal returns. It is emitted after
+exclusive release. Join by lock and operation ID. A zero can mean that a
+stage was skipped. `antfly_stall_last_reader` identifies the release
+that drained the last shared lease while a writer held the gate. The
+caller address belongs to the exact binary. This is a release site, and
+a lease can be transferred between tasks. It does not prove the duration
+of a particular reader. The write-stall checker joins these late messages
+to the relevant wait using monotonic timestamps.
