@@ -7540,7 +7540,7 @@ pub const DataServer = struct {
     // Dispatch only: waiting for an applied cleanup entry here would prevent
     // the control/Raft driver from advancing that very entry.
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
-        const raft = self.data_raft orelse return;
+        if (self.data_raft == null and self.quepaxa_shards == null) return;
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.backgroundMonotonicNs() < self.graph_cleanup_retry_at_ns.load(.acquire)) return;
@@ -7556,10 +7556,18 @@ pub const DataServer = struct {
                 self.graph_cleanup_retry_at_ns.store(self.backgroundMonotonicNs() +| std.time.ns_per_s, .release);
                 return;
             };
-            lockAtomic(&self.data_raft_mutex);
-            const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
-            self.data_raft_mutex.unlock();
-            if (!leader) continue;
+            const route = if (self.quepaxa_shards) |host| host.route(visit.range.group_id) else .raft;
+            switch (route) {
+                .unavailable => continue,
+                .mounted => {},
+                .raft => {
+                    const raft = self.data_raft orelse continue;
+                    lockAtomic(&self.data_raft_mutex);
+                    const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
+                    self.data_raft_mutex.unlock();
+                    if (!leader) continue;
+                },
+            }
             const table = visit.table orelse continue;
             const job = try self.alloc.create(GraphCleanupJob);
             errdefer self.alloc.destroy(job);
@@ -7584,6 +7592,11 @@ pub const DataServer = struct {
         _ = server.graph_cleanup_attempts.fetchAdd(1, .monotonic);
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
+        if (server.quepaxa_shards) |host| switch (host.route(job.group_id)) {
+            .mounted => |mounted| return runQuePaxaGraphCleanup(job, mounted),
+            .unavailable => return,
+            .raft => {},
+        };
         if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return;
         // The leader-local cleanup read also discovers unfinished activation
         // after a declaration is removed. On a failed cleanup read preserve
@@ -7595,23 +7608,51 @@ pub const DataServer = struct {
                     std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
             } else _ = server.dag_activation_cursors.remove(job.group_id);
         };
-        const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
-        const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease) catch |err| {
-            if (server.background_jobs_shutdown.load(.acquire)) return;
+        var status = (try readGraphCleanupStatus(job, .leader_lease, server.dataRaftBudget(5 * std.time.ns_per_s))) orelse return;
+        defer status.deinit();
+        probe_dag = job.declared_dag or status.value.dag_activation_pending;
+        if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
+    }
+
+    fn runQuePaxaGraphCleanup(job: *GraphCleanupJob, mounted: *@import("quepaxa_table.zig").TableHost) !void {
+        const server = job.server;
+        {
+            // Idle shards need neither a quorum read nor an ownership claim.
+            var hint = (try readGraphCleanupStatus(job, .stale, server.dataRaftBudget(5 * std.time.ns_per_s))) orelse return;
+            defer hint.deinit();
+            if (!hint.value.pending) return;
+        }
+        const token = server.availableShardWork(mounted, job.group_id) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+        const source = server.write_source.catalog;
+        var budget = source.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = cancellation;
+        var fence = try captureQuePaxaWriteFence(server.alloc, source, job.group_id, job.table, budget);
+        antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+        var status = (try readGraphCleanupStatus(job, .read_index, budget)) orelse return;
+        defer status.deinit();
+        if (status.value.pending) try mounted.batchOwned(server.alloc, fence, job.table, status.value.request(), cancellation, token);
+    }
+
+    fn readGraphCleanupStatus(job: *GraphCleanupJob, consistency: @import("../raft/read_gate.zig").ReadConsistency, budget: antfly.public_api.table_catalog.RoutingBudget) !?std.json.Parsed(antfly.db.types.GraphEndpointCleanupStatus) {
+        const server = job.server;
+        const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, consistency) catch |err| {
+            if (server.background_jobs_shutdown.load(.acquire)) return null;
             if (@import("graph_cleanup_sweep.zig").isDeferredRead(err)) {
                 // No command was proposed. Preserve the sweep cursor and let
                 // other maintenance make progress before revisiting this pass.
                 server.graph_cleanup_retry_at_ns.store(server.backgroundMonotonicNs() +| 100 * std.time.ns_per_ms, .release);
-                return;
+                return null;
             }
             return err;
         };
-        var response = observed orelse return;
+        var response = observed orelse return null;
         defer response.deinit(server.alloc);
-        var status = try std.json.parseFromSlice(antfly.db.types.GraphEndpointCleanupStatus, server.alloc, response.json, .{});
-        defer status.deinit();
-        probe_dag = job.declared_dag or status.value.dag_activation_pending;
-        if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
+        return try std.json.parseFromSlice(antfly.db.types.GraphEndpointCleanupStatus, server.alloc, response.json, .{ .allocate = .alloc_always });
     }
 
     fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64, declared_dag: bool) !void {

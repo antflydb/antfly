@@ -1784,6 +1784,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
                 if (install.table_id != fence.table_id or install.owner_group_id != group) return error.TopologyChanged;
+            } else if (req.graph_endpoint_cleanup) {
+                if (work_token == null) return error.ShardWorkChanged;
+                if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
+                    identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                try types.validateGraphEndpointCleanupCommand(req);
             } else if (req.activate_range_tracking) {
                 if (self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
                 try local.storage_range_protection.validateRequest(req);
@@ -2095,7 +2100,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (local.api_internal_batch.requiresCompletionProtocol(req))
+                    } else if (req.graph_endpoint_cleanup or local.api_internal_batch.requiresCompletionProtocol(req))
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2306,7 +2311,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null) {
+            } else if (req.split_transition == null and req.row_policy_publication == null and !req.graph_endpoint_cleanup) {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
@@ -2770,12 +2775,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (history_control or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
             }
-            if (online_merge) return;
+            // Cleanup keys address the shard's guarded internal retirement queue.
+            if (online_merge or req.graph_endpoint_cleanup) return;
             for (req.writes) |row| try checkKey(routing, fence, row.key);
             for (req.transforms) |row| try checkKey(routing, fence, row.key);
             for (req.deletes) |key| try checkKey(routing, fence, key);
@@ -3238,6 +3244,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
+    if (req.graph_endpoint_cleanup) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
     if (local.api_internal_batch.requiresCompletionProtocol(req))

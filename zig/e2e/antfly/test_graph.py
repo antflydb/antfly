@@ -35,8 +35,10 @@ from helpers import (
 )
 
 from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
+    both_replication_backends,
     three_by_three_backup_cluster as replicated_cluster_fixture,
 )
 
@@ -584,6 +586,93 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         )
         result = write({middle: {}, last: {"parents": first}})
         assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
+
+
+@both_replication_backends
+def test_graph_endpoint_cleanup_drains_large_fan_in(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "graph_cleanup_fan_in"
+    hub = "hub"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {
+                "num_shards": 1,
+                "indexes": {
+                    "links": {"type": "graph", "edge_types": [{"name": "ref"}]}
+                },
+            },
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        _seed_cluster_docs_when_writable(cluster, session, table, {hub: {"version": 1}})
+        # The planner limits a maintenance page to 256 effects.
+        for start in range(0, 520, 40):
+            documents = {
+                f"source-{idx:04d}": {"_edges": {"links": {"ref": [{"target": hub}]}}}
+                for idx in range(start, start + 40)
+            }
+            result = _seed_cluster_docs_when_writable(
+                cluster, session, table, documents, sync_level="full_index"
+            )
+            assert result is not None and result["inserted"] == len(documents)
+
+        def check_neighbors(expected, *, voter=0):
+            keys = ["source-0000", "source-0260", "source-0519"]
+            queries = {
+                key: {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "edge_types": ["ref"],
+                        "max_depth": 1,
+                    },
+                }
+                for key in keys
+            }
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json={"graph_queries": queries, "limit": 10},
+                timeout=10,
+            )
+            # The graph read can report a generic query failure while its
+            # retirement queue is pending. Readiness still requires HTTP 200.
+            if response.status_code == 503 or (
+                not expected
+                and response.status_code == 500
+                and response.text == "query failed"
+            ):
+                return False
+            assert response.status_code == 200, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            results = response.json()["responses"][0].get("graph_results") or {}
+            return all(
+                key in results
+                and {node["key"] for node in results[key].get("nodes", [])} == expected
+                for key in keys
+            )
+
+        assert wait_until(lambda: check_neighbors({hub}), timeout_s=60)
+        deleted = _batch_cluster_docs_when_writable(
+            cluster, session, table, deletes=(hub,), sync_level="write"
+        )
+        assert deleted is not None and deleted["deleted"] == 1
+        assert wait_until(lambda: check_neighbors(set()), timeout_s=60)
+        _seed_cluster_docs_when_writable(cluster, session, table, {hub: {"version": 2}})
+        assert wait_until(lambda: check_neighbors(set()), timeout_s=60)
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(
+                lambda: check_neighbors(set(), voter=voter), timeout_s=60
+            ), cluster.debug_logs()
 
 
 @pytest.mark.fresh_antfly_process

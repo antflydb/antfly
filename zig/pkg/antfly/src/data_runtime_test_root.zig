@@ -4212,6 +4212,15 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, cleanup, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, cleanup, .none, suspended));
 
+        const graph_cleanup = (app.db.types.GraphEndpointCleanupStatus{}).request();
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, graph_cleanup, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, graph_cleanup, .none, suspended));
+        var unsafe_cleanup = graph_cleanup;
+        unsafe_cleanup.deletes = &.{"doc"};
+        try std.testing.expectError(error.InvalidBatchRequest, successor.batchOwned(a, fence, binding.table, unsafe_cleanup, .none, replacement));
+        try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
+        try voters[1].expectRow(io, "{\"count\":2}");
+
         const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
             .action = .begin,
             .sql_drop_control = true,
