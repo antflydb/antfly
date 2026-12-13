@@ -7131,7 +7131,29 @@ pub const DB = struct {
     }
 
     fn storageChangeTokenLocked(self: *DB) u64 {
-        const write_stats = self.snapshotLsmWriteStatsLocked();
+        // Apply admission pins backend lifetimes. This fingerprint only
+        // invalidates directory-byte estimates, never readiness or replay.
+        var sample: lsm_backend_mod.Backend.DiskUsageSample = .{};
+        switch (self.core.primary_store_owner) {
+            .lsm => |owner| sample.add(owner.handle.backend),
+            else => {},
+        }
+        for (self.core.index_manager.text_indexes.items) |*entry| {
+            switch (entry.persistent.main_store_owner) {
+                .lsm => |handle| sample.add(handle.backend),
+                else => {},
+            }
+        }
+        for (self.core.index_manager.dense_indexes.items) |*entry| {
+            switch (entry.index.env_owner) {
+                .lsm => |handle| sample.add(handle.backend),
+                else => {},
+            }
+        }
+        return storageChangeFingerprint(sample);
+    }
+
+    fn storageChangeFingerprint(write_stats: anytype) u64 {
         var hasher = std.hash.Wyhash.init(0x6c736d5f73746f72);
         // Directory scans are intentionally coarser than write accounting.
         // Bucket WAL growth so a sustained stream cannot force one recursive
@@ -147659,6 +147681,54 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
     defer hits.deinit();
     try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
     try std.testing.expectEqualStrings("passage", hits.hits[0].id);
+}
+
+test "independent maintenance status and foreground admission survive a stalled text WAL" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("status-busy-text-wal");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
+    const before = db.storageChangeTokenLocked();
+    try seedTextMergeAdmission(&db);
+    const text = db.core.textIndexEntry("ft_v1").?;
+    const backend = switch (text.persistent.main_store_owner) {
+        .lsm => |handle| handle.backend,
+        else => return error.TestUnexpectedResult,
+    };
+    // Tiny postings alone need not cross the 1 MiB WAL bucket. Exercise
+    // the physical publication accounting path on this idle test backend.
+    try std.testing.expect(backend.mu.tryLock());
+    backend.recordPreparedCompactionWriteStats(4096, 4096, 1, 4096, .{}, 0);
+    backend.mu.unlock();
+    const expected = DB.storageChangeFingerprint(db.snapshotLsmWriteStats());
+    try std.testing.expectEqual(expected, db.storageChangeTokenLocked());
+    try std.testing.expect(before != expected);
+    const Probe = struct {
+        done: std.Io.Event = .unset,
+        result: anyerror!?types.DBStats = undefined,
+        fn run(self: *@This(), owner: *DB) void {
+            self.result = owner.runtimeStatusStatsConsistentIfAvailable(std.testing.allocator);
+            self.done.set(std.testing.io);
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expect(backend.mu.tryLock());
+    const worker = std.Thread.spawn(.{}, Probe.run, .{ &probe, &db }) catch |err| {
+        backend.mu.unlock();
+        return err;
+    };
+    const completed = probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    const admitted = db.core.apply_mutex.tryLockExclusive();
+    if (admitted) db.core.apply_mutex.unlockExclusive();
+    backend.mu.unlock();
+    worker.join();
+    const stats = (try probe.result) orelse return error.MissingStatus;
+    defer types.freeDBStats(a, stats);
+    try completed;
+    try std.testing.expect(admitted);
+    try std.testing.expectEqual(expected, stats.storage_change_token);
 }
 
 test "independent maintenance status observation skips a busy publisher without obstructing writes" {

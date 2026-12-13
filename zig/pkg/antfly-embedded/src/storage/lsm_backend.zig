@@ -1779,6 +1779,17 @@ pub const Backend = struct {
     wal_unrepaired_tail: ?wal_mod.TornTail = null,
     remembered_compaction: ?compaction_mod.RememberedCompaction = null,
     open_stats: OpenStats = .{},
+    // The disk-usage cache needs a change hint, not a consistent copy of
+    // every diagnostic. Mirror just the counters in its fingerprint at
+    // their mutation sites. A poll racing a publication may see a mixed
+    // hint and refresh again, but cannot wait behind backend I/O.
+    disk_usage_hint: struct {
+        wal_append_bytes: CounterU64 = .init(0),
+        wal_resets: CounterU64 = .init(0),
+        table_file_bytes: CounterU64 = .init(0),
+        manifest_writes: CounterU64 = .init(0),
+        manifest_bytes: CounterU64 = .init(0),
+    } = .{},
     write_stats: WriteStats = .{},
     read_stats: AtomicReadStats = .{},
     point_async_batches_active: CounterU64 = .init(0),
@@ -2419,6 +2430,25 @@ pub const Backend = struct {
 
     pub fn snapshotReadStats(self: *const Backend) ReadStats {
         return self.read_stats.snapshot();
+    }
+
+    pub const DiskUsageSample = struct {
+        wal_append_bytes: u64 = 0,
+        wal_resets: u64 = 0,
+        table_file_bytes: u64 = 0,
+        manifest_writes: u64 = 0,
+        manifest_bytes: u64 = 0,
+
+        pub fn add(self: *@This(), backend: *const Backend) void {
+            inline for (comptime std.meta.fieldNames(@This())) |field| {
+                @field(self, field) +|= @field(backend.disk_usage_hint, field).load(.monotonic);
+            }
+        }
+    };
+
+    pub fn publishManifestHint(self: *Backend) void {
+        self.disk_usage_hint.manifest_writes.store(self.write_stats.manifest_writes, .monotonic);
+        self.disk_usage_hint.manifest_bytes.store(self.write_stats.manifest_bytes, .monotonic);
     }
 
     pub fn snapshotWriteStats(self: *const Backend) WriteStats {
@@ -6022,6 +6052,7 @@ pub const Backend = struct {
         self.write_stats.manifest_checkpoints += @intFromBool(persisted.checkpoint);
         self.write_stats.manifest_edits += @intFromBool(bytes != 0 and !persisted.checkpoint);
         self.write_stats.manifest_bytes += bytes;
+        if (bytes != 0) self.publishManifestHint();
         self.write_stats.manifest_ns += self.writeStatsElapsedNs(start_ns);
         self.current_manifest_bytes = persisted.total;
         // A successfully published run-set manifest is the durable boundary
@@ -6122,6 +6153,7 @@ pub const Backend = struct {
         self.write_stats.wal_append_records += 1;
         self.write_stats.wal_append_entries += @intCast(state.entryCount());
         self.write_stats.wal_append_bytes += append_result.bytes;
+        self.disk_usage_hint.wal_append_bytes.store(self.write_stats.wal_append_bytes, .monotonic);
         self.write_stats.wal_segment_syncs += append_result.segment_syncs;
         self.write_stats.wal_index_syncs += append_result.index_syncs;
         const append_ns = self.writeStatsElapsedNs(start_ns);
@@ -6292,6 +6324,7 @@ pub const Backend = struct {
         self.wal_unrepaired_tail = null;
         self.syncTrackedWalRetentionUsageCurrentLocked();
         self.write_stats.wal_resets += 1;
+        self.disk_usage_hint.wal_resets.store(self.write_stats.wal_resets, .monotonic);
         self.write_stats.wal_reset_ns += self.writeStatsElapsedNs(start_ns);
         // This operation is only valid after the corresponding state is
         // durably manifested. Keep cleanup-only retry paths and future callers
@@ -6336,6 +6369,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
@@ -6353,6 +6387,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
@@ -6370,6 +6405,7 @@ pub const Backend = struct {
         self.write_stats.compaction_max_ns = @max(self.write_stats.compaction_max_ns, elapsed_ns);
         self.write_stats.table_file_writes +|= files;
         self.write_stats.table_file_bytes +|= file_bytes;
+        self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
         self.recordTableCompressionWriteStats(compression);
     }
 
@@ -6381,6 +6417,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
