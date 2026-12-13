@@ -103,6 +103,7 @@ pub const civilFromDays = handles.civilFromDays;
 pub const extractValueAtPath = handles.extractValueAtPath;
 pub const replication_ingress = antfly.capi_dependencies.storage_db_replication_ingress;
 pub const raft_engine = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 pub const kernel_error_identity = @import("kernel_error_identity");
 pub const kernel_wal_owner = antfly.kernel_wal_owner;
 
@@ -320,7 +321,7 @@ pub const MetadataApplyStoreHandle = struct {
 };
 
 pub const MetadataPreparedSnapshotHandle = struct {
-    source: raft_engine.runtime.storage_iface.SnapshotSource,
+    source: checkpoint_storage.Pin,
 };
 
 pub const MetadataListenerBridge = struct {
@@ -8762,7 +8763,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
             if (native_offset > payload_size) return error.InvalidSnapshot;
             const witness: antfly.capi_dependencies.storage_db_native_raft_snapshot.MaterializationWitness = .{ .native_offset = native_offset, .native_size = payload_size - native_offset, .stream = receipt };
             try witness.validate(payload_size);
-            var buffer: [raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes]u8 = undefined;
+            var buffer: [checkpoint_storage.Artifact.max_application_manifest_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             try std.json.Stringify.value(witness, .{}, &writer);
             return alloc.dupe(u8, writer.buffered());

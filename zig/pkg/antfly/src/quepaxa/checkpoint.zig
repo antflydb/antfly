@@ -19,6 +19,7 @@
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 const application_entry = @import("apply.zig");
 const results_mod = @import("results.zig");
 const Snapshot = @import("application_snapshot.zig").Snapshot;
@@ -194,7 +195,7 @@ pub const CheckpointedApply = struct {
         cut: Snapshot.Cut,
         incarnation: ?[32]u8,
         results: results_mod.Results.SnapshotPrefix,
-        source: raft.runtime.storage_iface.SnapshotSource,
+        source: checkpoint_storage.Pin,
 
         pub fn deinit(self: NativeSnapshotPin) void {
             self.source.deinit();
@@ -572,7 +573,7 @@ pub const CheckpointedApply = struct {
         return return_outcome.encode(result.rejection);
     }
 
-    pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !raft.runtime.storage_iface.SnapshotSource {
+    pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !checkpoint_storage.Pin {
         if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
         return (try self.machine.prepareSnapshot(group, index)) orelse error.HandoffSnapshotUnavailable;
     }

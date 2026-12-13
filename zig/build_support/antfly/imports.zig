@@ -75,6 +75,7 @@ pub const AntflyRootImports = struct {
     // HTTP schema serving is opt-in at the owning compilation roots.
     embedded_openapi: *std.Build.Module,
     raft_engine: *std.Build.Module,
+    replication_checkpoint: *std.Build.Module,
     quepaxa: *std.Build.Module,
     public_openapi: *std.Build.Module,
     public_server_openapi: *std.Build.Module,
@@ -407,6 +408,7 @@ pub const AntflyRootImports = struct {
     }
 
     fn configureServerContracts(self: @This(), mod: *std.Build.Module) void {
+        mod.addImport("replication_checkpoint", self.replication_checkpoint);
         mod.addImport("antfly_provision_contract", self.provision_contract);
         mod.addImport("antfly_read_state_observer", self.read_state_observer);
     }

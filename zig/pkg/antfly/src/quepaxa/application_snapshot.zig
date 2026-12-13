@@ -16,7 +16,7 @@
 //! An authenticated cut of the table's two application stores and outcomes.
 //! The receiver must independently have the matching retained consensus log.
 const std = @import("std");
-const storage = @import("raft_engine").runtime.storage_iface;
+const checkpoint_storage = @import("replication_checkpoint");
 const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
@@ -61,9 +61,9 @@ pub const Snapshot = struct {
         return parts.finish(key, incarnation);
     }
 
-    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: storage.SnapshotArtifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
+    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
         const manifest = image.applicationManifest();
-        if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
+        if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
         const parts = try encode(a, native_magic, cut, manifest, size, results.len, limit);
@@ -79,9 +79,9 @@ pub const Snapshot = struct {
 
     /// Write a byte-identical native package without allocating the physical
     /// image. The caller owns publication and durability of the fresh spool.
-    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: storage.SnapshotArtifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
+    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
         const manifest = image.applicationManifest();
-        if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
+        if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
         const total = try encodedSize(manifest.len, size, results.len);
@@ -158,7 +158,7 @@ pub const Snapshot = struct {
         if (!combined and !std.mem.eql(u8, header[0..8], magic)) return error.InvalidApplicationSnapshot;
         const index = std.mem.readInt(u64, header[24..32], .big);
         const first_len = try sizeFrom(header[64..72]);
-        if (combined and first_len > storage.SnapshotArtifact.max_application_manifest_bytes)
+        if (combined and first_len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const native_len = try sizeFrom(header[72..80]);
         const results_len = try sizeFrom(header[80..88]);

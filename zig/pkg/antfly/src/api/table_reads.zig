@@ -1548,12 +1548,7 @@ pub const HotStandbyReadGate = union(enum) {
             .shared => |state| try state.checkRead(request),
             .standby => |standby| {
                 const decision = try hot_standby_read_gate_mod.evaluateStandby(standby, request);
-                switch (decision.action) {
-                    .serve_standby => {},
-                    .wait_for_apply => return error.HAReadWaitForApply,
-                    .wait_for_metadata => return error.HAReadWaitForMetadata,
-                    .route_to_primary => return error.HAReadRequiresPrimary,
-                }
+                try decision.requireLocalRead();
             },
         }
     }
