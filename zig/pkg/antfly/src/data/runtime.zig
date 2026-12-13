@@ -18,6 +18,7 @@ const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
+const snapshot_retention = @import("../replication/snapshot_retention.zig");
 const store_report_update = @import("../metadata/store_report_update.zig");
 const store_report_baseline = @import("../metadata/store_report_baseline.zig");
 const report_collection = @import("../metadata/report_collection.zig");
@@ -14060,7 +14061,7 @@ pub const DataServer = struct {
         return std.fmt.allocPrint(alloc, "{s}/.schema-validation-retained/group-{d}", .{ self.write_source.replica_root_dir, group });
     }
 
-    fn retainSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../raft/storage/snapshot_retention_source.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../raft/storage/snapshot_retention_source.zig").RetainedSnapshot {
+    fn retainSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: snapshot_retention.Request, context: antfly.public_api.operation.RequestContext) !snapshot_retention.RetainedSnapshot {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const payloads = @import("../raft/storage/snapshot_payload_store.zig");
         try context.ensureActive();
@@ -14101,44 +14102,31 @@ pub const DataServer = struct {
         return retained;
     }
 
-    fn reopenSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../raft/storage/snapshot_retention_source.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../raft/storage/snapshot_retention_source.zig").RetainedReader {
+    fn reopenSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: snapshot_retention.Request, expected: ?snapshot_retention.CapturedPayload, context: antfly.public_api.operation.RequestContext) !snapshot_retention.RetainedSnapshot {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
         try request.validate();
-        // Keep the shared executor alive until the descriptor is closed. Never
-        // borrow state.io_impl: replica removal may destroy that executor as
-        // soon as we release the Raft mutex.
-        const Lifetime = struct {
-            alloc: std.mem.Allocator,
-            lane: backend_runtime_mod.BackendRuntime.ControlLaneLease,
-            fn release(raw: *anyopaque) void {
-                const owner: *@This() = @ptrCast(@alignCast(raw));
-                const allocator = owner.alloc;
-                owner.lane.release();
-                allocator.destroy(owner);
-            }
-        };
-        const lifetime = try alloc.create(Lifetime);
-        errdefer alloc.destroy(lifetime);
-        lifetime.* = .{ .alloc = alloc, .lane = try (self.backend_runtime orelse return error.BackendRuntimeUnavailable).acquireControlLane() };
-        errdefer lifetime.lane.release();
+        var lane = try (self.backend_runtime orelse return error.BackendRuntimeUnavailable).acquireControlLane();
+        defer lane.release();
+        const io = lane.io();
         const payloads = @import("../raft/storage/snapshot_payload_store.zig");
         const identity: payloads.SnapshotIdentity = .{ .index = request.index, .term = request.term };
         const directory = try self.schemaSnapshotDirectory(alloc, request.group_id);
         defer alloc.free(directory);
-        var reader = try payloads.openRetained(alloc, lifetime.lane.io(), directory, request.reference, identity);
-        errdefer reader.deinit();
-        // A reserved producer may have crashed between linking and syncing.
-        // Complete that local durability barrier before capture can be signed.
+        var reader = try payloads.openRetained(alloc, io, directory, request.reference, identity);
+        defer reader.deinit();
+        // A producer may have crashed between linking and syncing. Complete
+        // that local durability barrier before the capture can be signed.
         const retained_dir = try std.fs.path.join(alloc, &.{ directory, "retained" });
         defer alloc.free(retained_dir);
-        try fs_paths.syncDirPortable(lifetime.lane.io(), retained_dir);
-        try context.ensureActive();
-        reader.lifetime = .{ .ptr = lifetime, .release = Lifetime.release };
-        return reader;
+        try fs_paths.syncDirPortable(io, retained_dir);
+        return if (expected) |capture|
+            reader.readCaptured(alloc, capture, context)
+        else
+            reader.readWithContext(alloc, context);
     }
 
-    fn releaseSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../raft/storage/snapshot_retention_source.zig").Request, expected: ?@import("../raft/storage/snapshot_retention_source.zig").CapturedPayload, context: antfly.public_api.operation.RequestContext) !void {
+    fn releaseSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: snapshot_retention.Request, expected: ?snapshot_retention.CapturedPayload, context: antfly.public_api.operation.RequestContext) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
         try request.validate();

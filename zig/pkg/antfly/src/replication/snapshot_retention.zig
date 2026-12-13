@@ -13,13 +13,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded control-lane bridge to the existing replica checkpoint owner.
-//! Retention is local durability, not a metadata grant or quorum proof.
+//! Local ownership of an immutable application checkpoint. The caller
+//! validates the protocol's checkpoint proof and authorizes retirement.
 const std = @import("std");
 const operation = @import("antfly_local_sources").api_operation;
-pub const RetainedSnapshot = @import("snapshot_payload_store.zig").RetainedSnapshot;
-pub const RetainedReader = @import("snapshot_payload_store.zig").RetainedReader;
-pub const CapturedPayload = @import("snapshot_payload_store.zig").CapturedPayload;
+
+pub const Position = struct { index: u64 = 0, term: u64 = 0 };
+
+pub const CapturedPayload = struct { payload_len: u64, digest: [32]u8 };
+
+/// A local retention reference and its immutable image description.
+pub const RetainedSnapshot = struct {
+    reference: [32]u8,
+    identity: Position,
+    payload_len: u64,
+    digest: [32]u8,
+    application_manifest: []u8,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.application_manifest);
+        self.* = undefined;
+    }
+};
 
 /// Synchronous durable capture barrier, before source quorum certification or
 /// signing. Implementations must release their file guard before returning.
@@ -45,10 +60,9 @@ pub const Request = struct {
 pub const Source = struct {
     ptr: *anyopaque,
     retain: *const fn (*anyopaque, std.mem.Allocator, Request, operation.RequestContext) anyerror!RetainedSnapshot,
-    /// Opens only. The callback releases replica serialization before returning;
-    /// its IO runtime must outlive the returned descriptor. No replica-state
-    /// pointer may escape that serialization.
-    reopen: ?*const fn (*anyopaque, std.mem.Allocator, Request, operation.RequestContext) anyerror!RetainedReader = null,
+    /// Reopen the exact immutable reference and verify it outside publication
+    /// serialization. A saved capture proof can avoid rehashing the body.
+    reopen: ?*const fn (*anyopaque, std.mem.Allocator, Request, ?CapturedPayload, operation.RequestContext) anyerror!RetainedSnapshot = null,
     /// Only the producer's durably authorized retirement lane may call this.
     /// It remains available after leadership loss and replica removal.
     release: ?*const fn (*anyopaque, std.mem.Allocator, Request, ?CapturedPayload, operation.RequestContext) anyerror!void = null,
@@ -70,17 +84,13 @@ pub const Source = struct {
         try context.ensureActive();
         try request.validate();
         const reopen = self.reopen orelse return error.NativeSnapshotRequired;
-        var reader = try reopen(self.ptr, alloc, request, context);
-        defer reader.deinit();
-        return reader.readCaptured(alloc, expected, context);
+        return reopen(self.ptr, alloc, request, expected, context);
     }
 
     pub fn recoverRetained(self: @This(), alloc: std.mem.Allocator, request: Request, context: operation.RequestContext) !RetainedSnapshot {
         try context.ensureActive();
         try request.validate();
         const reopen = self.reopen orelse return error.NativeSnapshotRequired;
-        var reader = try reopen(self.ptr, alloc, request, context);
-        defer reader.deinit();
-        return reader.readWithContext(alloc, context);
+        return reopen(self.ptr, alloc, request, null, context);
     }
 };

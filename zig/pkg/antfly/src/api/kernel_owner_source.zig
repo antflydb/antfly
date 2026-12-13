@@ -58,7 +58,7 @@ const transaction_recovery_source = @import("transaction_recovery_source.zig");
 const common_config = @import("antfly_local_sources").common_config;
 const native_index_control = @import("antfly_local_sources").storage_db_relational_index_owner_control;
 const raft_index_control = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
-const snapshot_retention = @import("../raft/storage/snapshot_retention_source.zig");
+const snapshot_retention = @import("../replication/snapshot_retention.zig");
 const index_owner_job = @import("antfly_local_sources").storage_db_relational_index_owner_job;
 const scraping = @import("antfly_scraping");
 
