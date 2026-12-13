@@ -37,7 +37,7 @@ pub fn isPure(comptime name: []const u8) bool {
 /// no result. The plan defers them like any node, keeps them in recording
 /// order, and never drops one as dead.
 pub fn writesOperand(comptime name: []const u8) bool {
-    for ([_][]const u8{"cacheWrite"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    for ([_][]const u8{ "cacheWrite", "kvCacheWrite" }) |entry| if (std.mem.eql(u8, entry, name)) return true;
     return false;
 }
 

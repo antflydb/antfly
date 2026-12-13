@@ -2228,6 +2228,16 @@ pub const ColdCleanupServices = struct {
     detach_dense_f32: ?*const fn (*const ComputeBackend, []const CT, *const anyopaque, @import("../execution/cleanup_context.zig").Context) anyerror!?DetachedDenseF32Payload = null,
 };
 
+/// One layer's keys or values of one sequence in paged KV storage
+/// (`VTable.pagedKvView`). No sliding window: positions are absolute.
+pub const PagedKvViewRequest = struct {
+    manager: *runtime.kv.manager.KvManager,
+    sequence_id: runtime.kv.manager.SequenceId,
+    pool_id: runtime.kv.block.KvPoolId,
+    layer_index: usize,
+    plane: enum { keys, values },
+};
+
 pub const ComputeBackend = struct {
     /// Bind a caller-supplied exact outer cleanup boundary. No token/epoch
     /// is stored in this backend value; only explicit target owners support it.
@@ -3536,6 +3546,17 @@ pub const ComputeBackend = struct {
         /// plan keeps writes in order and never drops one (`plan/traits.zig`
         /// `writesOperand`); the cache itself enters a plan through `adopt`.
         cacheWrite: ?*const fn (ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// Write key and value rows `[row, row + rows)` into a pair of
+        /// caches together: paged storage keeps a token's keys and values
+        /// in one write. An ordered effect under a plan, like `cacheWrite`.
+        kvCacheWrite: ?*const fn (ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// A tensor standing for one layer's keys or values of one sequence
+        /// in the backend's paged KV storage. `kvCacheWrite` and
+        /// `cacheAttention` read and write its pages through the sequence's
+        /// block table at run time, so paging stays a backend detail. Made
+        /// outside a plan (the request holds the manager) and adopted into
+        /// one; freeing it leaves the storage alone. Null declines.
+        pagedKvView: ?*const fn (ctx: *anyopaque, request: *const PagedKvViewRequest) anyerror!?CT = null,
         /// Attention of `q` (`q_rows` rows of `heads * head_dim`) over the
         /// first `length` rows of `k_cache` and `v_cache` (rows of
         /// `kv_heads * head_dim`; each key head serves `heads / kv_heads`
@@ -5121,6 +5142,19 @@ pub const ComputeBackend = struct {
         @memcpy(out[a_data.len..][0..b_data.len], b_data);
         const shape = [_]i32{ @intCast(rows_a + rows_b), @intCast(cols) };
         return self.fromFloat32Shape(out, &shape);
+    }
+
+    /// Write key and value rows into a pair of caches
+    /// (`VTable.kvCacheWrite`, else one `cacheWrite` each).
+    pub fn kvCacheWrite(self: *const ComputeBackend, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) !void {
+        if (self.vtable.kvCacheWrite) |write| return write(self.ptr, k_cache, v_cache, k, v, row, rows, cols);
+        try self.cacheWrite(k_cache, k, row, rows, cols);
+        try self.cacheWrite(v_cache, v, row, rows, cols);
+    }
+
+    pub fn pagedKvView(self: *const ComputeBackend, request: *const PagedKvViewRequest) !?CT {
+        const make = self.vtable.pagedKvView orelse return null;
+        return make(self.ptr, request);
     }
 
     /// Write `values` into rows `[row, row + rows)` of `cache` in place

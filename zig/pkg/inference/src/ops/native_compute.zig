@@ -1121,6 +1121,8 @@ const Buf = struct {
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
     writable_kv_plane: bool = false,
+    /// A view of paged KV storage (`pagedKvViewOp`): no data of its own.
+    paged_kv: ?PagedKvBinding = null,
     physical_lease: ?*ops.physical_storage.Lease = null,
     retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
@@ -7873,6 +7875,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
     .cacheAttention = &cacheAttentionOp,
+    .kvCacheWrite = &kvCacheWriteOp,
+    .pagedKvView = &pagedKvViewOp,
     .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
@@ -41187,6 +41191,39 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
     return true;
 }
 
+const PagedKvBinding = struct {
+    manager: *runtime.kv.manager.KvManager,
+    sequence_id: runtime.kv.manager.SequenceId,
+    pool_id: runtime.kv.block.KvPoolId,
+    layer_index: usize,
+    plane: @FieldType(ops.PagedKvViewRequest, "plane"),
+
+    fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
+        return self.manager == other.manager and self.sequence_id == other.sequence_id and self.pool_id == other.pool_id and self.layer_index == other.layer_index;
+    }
+};
+
+fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const view = try self.makeBuf(&.{}, false);
+    toBuf(view).paged_kv = .{ .manager = request.manager, .sequence_id = request.sequence_id, .pool_id = request.pool_id, .layer_index = request.layer_index, .plane = request.plane };
+    return view;
+}
+
+/// Paged views write through `writeLayerKvSuffix`, as `gqaPagedAttention`
+/// does for its step; dense caches take one row copy each.
+fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const keys = toBuf(k_cache).paged_kv;
+    const values = toBuf(v_cache).paged_kv;
+    if (keys == null and values == null) {
+        try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+        return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+    }
+    const binding = keys orelse return error.InvalidTensorShape;
+    if (values == null or !binding.samePlace(values.?) or binding.plane != .keys or values.?.plane != .values) return error.InvalidTensorShape;
+    try binding.manager.writeLayerKvSuffix(binding.sequence_id, binding.layer_index, row + rows, rows, try getDataChecked(k), try getDataChecked(v));
+}
+
 /// Attention over the first `length` rows of a KV cache, grouped-query:
 /// query head h reads key head `h / (heads / kv_heads)`. Declines caches
 /// that are not dense f32.
@@ -41194,6 +41231,22 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if (heads == 0 or kv_heads == 0 or head_dim == 0 or heads % kv_heads != 0 or q_rows == 0 or length == 0) return error.InvalidTensorShape;
     if (causal and q_rows > length) return error.InvalidTensorShape;
+    if (toBuf(k_cache).paged_kv) |binding| {
+        // The paged attention `gqaPagedAttention` runs after its own write,
+        // over the block table as it stands now.
+        const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
+        if (!causal or !binding.samePlace(values)) return error.InvalidTensorShape;
+        const attention: AttentionContext = .{
+            .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+            .total_sequence_len = length,
+            .query_sequence_len = q_rows,
+            .kv_sequence_len = length,
+            .layer_index = binding.layer_index,
+            .kv_cache = .{ .sequence_id = binding.sequence_id, .pool_id = binding.pool_id, .logical_block_count = 0, .tail_tokens = 0 },
+            .kv_manager = binding.manager,
+        };
+        return try gqaPagedAttentionDirect(self, binding.manager, binding.layer_index, try getDataChecked(q), null, attention, heads, kv_heads, head_dim);
+    }
     const queries = getDataChecked(q) catch return null;
     const keys = getDataChecked(k_cache) catch return null;
     const values = getDataChecked(v_cache) catch return null;

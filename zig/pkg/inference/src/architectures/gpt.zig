@@ -698,6 +698,40 @@ pub const PlainKvCache = struct {
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
 
+    /// The same cache over a sequence's paged KV storage: one paged view
+    /// per layer for keys and for values (`ComputeBackend.pagedKvView`).
+    /// Positions are the sequence's, and the storage owns the rows.
+    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, kv_width: usize, manager: *runtime.kv.manager.KvManager, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId) !?PlainKvCache {
+        const k = try allocator.alloc(CT, layers);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(CT, layers);
+        errdefer allocator.free(v);
+        var made: usize = 0;
+        errdefer for (k[0..made], v[0..made]) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        };
+        while (made < layers) : (made += 1) {
+            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys })) orelse {
+                allocator.free(k);
+                allocator.free(v);
+                for (k[0..made], v[0..made]) |key, value| {
+                    cb.free(key);
+                    cb.free(value);
+                }
+                return null;
+            };
+            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values }) catch |err| {
+                cb.free(k[made]);
+                return err;
+            }) orelse {
+                cb.free(k[made]);
+                return error.UnsupportedOperation;
+            };
+        }
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = std.math.maxInt(usize), .kv_width = kv_width };
+    }
+
     pub fn deinit(self: *PlainKvCache, cb: *const ComputeBackend) void {
         for (self.k, self.v) |key, value| {
             cb.free(key);
@@ -711,10 +745,7 @@ pub const PlainKvCache = struct {
     /// everything cached so far.
     fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool) !CT {
         if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
-        if (!skip_write) {
-            try cb.cacheWrite(self.k[layer], k, self.positions, q_rows, self.kv_width);
-            try cb.cacheWrite(self.v[layer], v, self.positions, q_rows, self.kv_width);
-        }
+        if (!skip_write) try cb.kvCacheWrite(self.k[layer], self.v[layer], k, v, self.positions, q_rows, self.kv_width);
         return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true);
     }
 };

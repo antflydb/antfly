@@ -2559,12 +2559,30 @@ const PlainKvDecode = struct {
     plan: ?*plan_mod.PlanCompute = null,
     /// The tokens the cache holds.
     history: std.ArrayListUnmanaged(i64) = .empty,
+    /// The paged sequence the views stand for.
+    sequence_id: ?runtime.kv.manager.SequenceId = null,
 
-    fn mode() enum { off, eager, plan } {
+    fn mode() enum { off, eager, plan, paged, paged_plan } {
         const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse return .off;
         if (std.mem.eql(u8, value, "1")) return .eager;
         if (std.mem.eql(u8, value, "plan")) return .plan;
+        if (std.mem.eql(u8, value, "paged")) return .paged;
+        if (std.mem.eql(u8, value, "paged-plan")) return .paged_plan;
         return .off;
+    }
+
+    fn paged() bool {
+        return switch (mode()) {
+            .paged, .paged_plan => true,
+            else => false,
+        };
+    }
+
+    fn planned() bool {
+        return switch (mode()) {
+            .plan, .paged_plan => true,
+            else => false,
+        };
     }
 
     fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
@@ -5493,7 +5511,7 @@ pub const NativeGenerationPipeline = struct {
 
                     if (PlainKvDecode.mode() != .off and self.gpt_config.sliding_window == 0) {
                         owns_last_logits = true;
-                        break :logits_blk try self.plainKvLogits(allocator, token_ids[0..seq_len.*]);
+                        break :logits_blk try self.plainKvLogits(allocator, token_ids[0..seq_len.*], decode_state);
                     }
 
                     if (self.scheduler) |scheduler| {
@@ -6197,14 +6215,28 @@ pub const NativeGenerationPipeline = struct {
     /// it has not seen run as one forward (all of them on a new sequence),
     /// eagerly or through a plan keyed by their count with the cache
     /// position and length as dynamic inputs.
-    fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64) ![]f32 {
+    fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
+        const kv_width = @as(usize, self.gpt_config.effectiveKVHeads()) * @as(usize, self.gpt_config.headDim());
+        const layers: usize = @intCast(self.gpt_config.num_hidden_layers);
+        // Paged: the views stand for this sequence's paged KV, which the
+        // prefill already filled; a new sequence makes new views.
+        if (PlainKvDecode.paged()) if (self.plain_kv) |plain| if (plain.sequence_id != decode_state.sequence_id) {
+            plain.deinit(&self.cb);
+            self.allocator.destroy(plain);
+            self.plain_kv = null;
+        };
         const plain = self.plain_kv orelse made: {
             const made = try self.allocator.create(PlainKvDecode);
             errdefer self.allocator.destroy(made);
-            const capacity = @min(@as(usize, @intCast(self.gpt_config.max_position_embeddings)), 8192);
-            const kv_width = @as(usize, self.gpt_config.effectiveKVHeads()) * @as(usize, self.gpt_config.headDim());
-            made.* = .{ .cache = try gpt_arch.PlainKvCache.init(&self.cb, self.allocator, @intCast(self.gpt_config.num_hidden_layers), capacity, kv_width) };
-            if (PlainKvDecode.mode() == .plan) {
+            if (PlainKvDecode.paged()) {
+                const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
+                const cache = (try gpt_arch.PlainKvCache.initPaged(&self.cb, self.allocator, layers, kv_width, manager, decode_state.sequence_id.?, decode_state.pool_id.?)) orelse return error.UnsupportedOperation;
+                made.* = .{ .cache = cache, .sequence_id = decode_state.sequence_id };
+            } else {
+                const capacity = @min(@as(usize, @intCast(self.gpt_config.max_position_embeddings)), 8192);
+                made.* = .{ .cache = try gpt_arch.PlainKvCache.init(&self.cb, self.allocator, layers, capacity, kv_width) };
+            }
+            if (PlainKvDecode.planned()) {
                 var options = plan_mod.optionsFor(&self.cb);
                 options.adopt_foreign = true;
                 made.plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options);
@@ -6213,10 +6245,17 @@ pub const NativeGenerationPipeline = struct {
             break :made made;
         };
         var start = plain.cache.positions;
-        // A sequence that does not continue the cached one starts over; the
-        // last token always runs, so its logits come out.
-        if (start > ids.len or !std.mem.eql(i64, plain.history.items[0..start], ids[0..start])) start = 0;
-        if (start == ids.len) start -= 1;
+        if (PlainKvDecode.paged()) {
+            // Paged storage holds every earlier row: run the newest token.
+            start = ids.len - 1;
+            plain.history.clearRetainingCapacity();
+            try plain.history.appendSlice(self.allocator, ids[0..start]);
+        } else {
+            // A sequence that does not continue the cached one starts over;
+            // the last token always runs, so its logits come out.
+            if (start > ids.len or !std.mem.eql(i64, plain.history.items[0..start], ids[0..start])) start = 0;
+            if (start == ids.len) start -= 1;
+        }
         plain.cache.positions = start;
         plain.history.shrinkRetainingCapacity(start);
         const rows = ids.len - start;
