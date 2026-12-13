@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import requests
 import test_backup_restore as backups
+from conftest import internal_service_headers, setting_authority_header
 from helpers import wait_until
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import (
@@ -36,7 +37,7 @@ LOST_REPLY_SEQUENCE = "catalog_sequence_lost_reply"
 
 
 @dataclass
-class SequenceReply:
+class CatalogReply:
     upstream: str
     mutation: dict
     success: dict
@@ -55,14 +56,12 @@ def metadata_transport_fault(monkeypatch, request):
     stall_all = mode == "all"
     drop_handoff = mode == "prepared_handoff_reply"
     drop_sequence = mode == "sequence_reply"
-    dropped = None
-    sequence_reply = []
+    committed_reply = []
     exact_outcome = threading.Event()
     fault_path = "/metadata/v1/status" if stall_all else "/metadata/v1/runtime-topology"
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
-            nonlocal dropped
             with fault_lock:
                 stall = (
                     enabled.is_set()
@@ -102,11 +101,12 @@ def metadata_transport_fault(monkeypatch, request):
                 "table"
             ) == LOST_REPLY_SEQUENCE and "create" in sequence.get("operation", {})
             with fault_lock:
-                if sequence_reply and target_create:
-                    sequence_reply[0].replayed = True
+                if committed_reply and target_create:
+                    committed_reply[0].replayed = True
                 block_outcome = (
-                    bool(sequence_reply)
-                    and call.get("sql_sequence_outcome") == sequence_reply[0].mutation
+                    drop_sequence
+                    and bool(committed_reply)
+                    and call.get("sql_sequence_outcome") == committed_reply[0].mutation
                 )
             if block_outcome:
                 # Make the initiating API return the recovery token. Another
@@ -127,11 +127,11 @@ def metadata_transport_fault(monkeypatch, request):
             ) as response:
                 if call and response.ok:
                     with fault_lock:
-                        if drop_sequence and target_create and not sequence_reply:
+                        if drop_sequence and target_create and not committed_reply:
                             success = (response.json() or {}).get("success")
                             if success is not None:
-                                sequence_reply.append(
-                                    SequenceReply(
+                                committed_reply.append(
+                                    CatalogReply(
                                         self.server.upstream, sequence, success
                                     )
                                 )
@@ -142,17 +142,25 @@ def metadata_transport_fault(monkeypatch, request):
                         advance = mutation.get("operation", {}).get("advance", {})
                         if (
                             drop_handoff
-                            and dropped is None
+                            and not committed_reply
                             and "handoff" in advance.get("action", {})
                             and "success" in (response.json() or {})
                         ):
-                            dropped = mutation
+                            committed_reply.append(
+                                CatalogReply(
+                                    self.server.upstream,
+                                    mutation,
+                                    response.json()["success"],
+                                )
+                            )
                             observed.set()
                             self.close_connection = True
                             return
                         if (
-                            dropped is not None
-                            and call.get("sql_prepared_outcome") == dropped
+                            drop_handoff
+                            and committed_reply
+                            and call.get("sql_prepared_outcome")
+                            == committed_reply[0].mutation
                             and "success" in (response.json() or {})
                         ):
                             exact_outcome.set()
@@ -215,7 +223,7 @@ def metadata_transport_fault(monkeypatch, request):
         command_with_metadata_proxy,
     )
     try:
-        yield enabled, observed, exact_outcome, sequence_reply
+        yield enabled, observed, exact_outcome, committed_reply
     finally:
         stopped.set()
         for proxy in proxies:
@@ -267,7 +275,7 @@ def test_dag_commit_recovers_lost_metadata_handoff_reply(
     metadata_transport_fault, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
-    enabled, dropped, exact_outcome, _ = metadata_transport_fault
+    enabled, dropped, exact_outcome, committed_reply = metadata_transport_fault
     table = "dag_catalog_handoff_reply"
     url = cluster.data_api_urls[0]
     with requests.Session() as session:
@@ -299,14 +307,72 @@ def test_dag_commit_recovers_lost_metadata_handoff_reply(
         assert exact_outcome.is_set(), (
             "the coordinator must read the exact handoff outcome"
         )
-        row = session.get(
-            f"{url}/tables/{table}/documents/source",
-            params={"consistency": "read_index"},
-            timeout=10,
-        )
-        assert row.status_code == 200 and row.json() == {
-            "parents": ["target", "leaf"]
-        }, row.text
+        (original,) = committed_reply
+        stopped = cluster.metadata_admin_urls.index(original.upstream)
+        survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != stopped)
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.assert_processes_alive(offline_metadata=stopped)
+
+        lookup = json.dumps({"sql_prepared_outcome": original.mutation}).encode()
+
+        def recovered_handoff():
+            for voter in survivors:
+                try:
+                    reply = session.post(
+                        cluster.metadata_admin_urls[voter]
+                        + "/internal/v1/system-catalog",
+                        data=lookup,
+                        headers={
+                            **internal_service_headers(),
+                            **setting_authority_header(lookup, "admin"),
+                            "Content-Type": "application/json",
+                            "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                            "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                            "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                        },
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if reply.status_code in (
+                    503,
+                    504,
+                ) or backups._is_metadata_not_leader_response(reply):
+                    continue
+                assert reply.status_code == 200, reply.text
+                return reply.json()
+            return None
+
+        recovered = wait_until(recovered_handoff, timeout_s=30, interval_s=0.25)
+        assert recovered == {"success": original.success}, cluster.debug_logs()
+
+        cluster.restart_cold_majority(metadata=False)
+
+        def row(observer, key):
+            response = session.get(
+                f"{observer}/tables/{table}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            if response.status_code in (503, 504):
+                return None
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        for observer in cluster.data_api_urls[1:]:
+            for key, expected in {
+                "source": {"parents": ["target", "leaf"]},
+                "leaf": {},
+            }.items():
+                assert (
+                    wait_until(
+                        lambda: row(observer, key),
+                        timeout_s=30,
+                        interval_s=0.25,
+                        ready_when=lambda value: value is not None,
+                    )
+                    == expected
+                ), cluster.debug_logs()
 
 
 @backups.both_replication_backends

@@ -837,8 +837,10 @@ still require the graph coordinator when a DAG constraint is active.
 
 When the DAG coordinator loses the successful metadata handoff reply, it
 reads the exact command's durable journal outcome. The same process test drops
-the reply on Raft and QuePaxa, then requires a committed response and verifies
-the document on the public read path.
+the reply on Raft and QuePaxa and requires a committed response. With the
+responding metadata voter offline, a cold quorum returns the exact original
+handoff result. Strong reads from both cold data voters verify the source
+document and the new endpoint.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
 Identified writes first admitted through the DAG coordinator, stale-authority
