@@ -4724,6 +4724,19 @@ the retired voter's archive WAL under an independent directory key, verified
 that a corrupted snapshot was rejected on restart, and then recovered the
 original receipt and committed a fresh write on the newest cold quorum.
 
+The stripped macOS arm64 CLI `6e77ef0b5d1e` passed three consecutive compacted
+replacements from plaintext data voters on encrypted APFS for document and
+relational tables. After the second replacement, the two enrolled voters
+cold-recovered and sealed the next cut with every original voter offline.
+The retained voter reused its own projection and verified the copied recovery
+package against the compacted WAL. After the final replacement, all three
+enrolled voters authenticated 15 storage envelopes, recovered the original
+receipt, served the index, and read back a new write on the cold roster.
+The same package qualified the first replacement from a plaintext donor that
+had already compacted and reclaimed its original WAL before transfer enrollment.
+For both table types, the cold quorum recovered the acknowledged increment
+exactly once and kept a voter that lost its admitted WAL from voting.
+
 Before stopping any predecessor voter in a reserved manual replacement, send
 the authorized `prepare_protected_compaction` action. It probes every
 predecessor voter for protected-snapshot decoder support and returns the
@@ -4769,9 +4782,13 @@ full-history replacements, including the cold restart of the fully enrolled
 roster. Use it with `--compacted-voter-replacement` to qualify the first
 protected voter through compacted handoff. That drill pauses a predecessor
 to check that the prepare action refuses to activate until all decoders
-respond.
+respond. Add `--precompact-plaintext-donor` to prune the donor's WAL before
+rolling out the transfer key and staging the first protected voter.
 Use `--repeated-compacted-voter-replacement` with encrypted verification
 to qualify two compacted replacements and retirement of an encrypted donor.
+Add `--plaintext-predecessors` to that mode to qualify consecutive compacted
+replacements of the entire original roster. The final handoff stages a
+retained voter whose predecessor WAL is already compacted.
 Use `--resume-voter-replacement` for coordinator takeover after sealing.
 The replacement options also exercise manual, repeated, and split scenarios.
 
@@ -6288,12 +6305,9 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
 
 The stripped CLI qualified migration of the complete data voter roster
-in a plaintext QuePaxa group with full retained history. The compacted
-drills cover the first replacement from that starting state and a second
-handoff from a predecessor admitted under an encrypted compacted checkpoint.
-Remaining migration work includes the full roster under compacted handoff,
-predecessors that pruned their own WAL before rollout, metadata replicas,
-and earlier directory enrollments. Antfly also owns general SQL
+in a plaintext QuePaxa group through full-history and compacted handoff.
+Remaining migration work includes metadata replicas and earlier directory
+enrollments. Antfly also owns general SQL
 over protected values and inherited authorization across graph, search,
 snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and

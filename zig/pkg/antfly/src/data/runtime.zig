@@ -35916,16 +35916,18 @@ pub const DataServer = struct {
         };
         if (stage.compacted_history and retained != null) return error.WrongReplicaPlacement;
         if (retained) |old| {
-            const history = try donor.handoffInfo(tmp);
-            if (history.application != plan.application or history.snapshot_base != null or
-                history.anchor.index != stage.cut.index or !std.meta.eql(history.anchor.hash, stage.cut.hash))
-                return error.WrongPredecessorHistory;
-            const seal = (try donor.next(tmp, stage.cut.index - 1)) orelse return error.ParentNotSealed;
-            defer seal.content.deinit(tmp);
-            const membership = @import("quepaxa").membership;
-            if (seal.disposition != .reconfigure or !membership.matchesVoters(seal.content.bytes(), plan.predecessor_epoch + 1, &new_nodes) or
-                !std.meta.eql(try membership.planDigest(seal.content.bytes(), plan.predecessor_epoch + 1), @as(?[32]u8, ready.plan_digest)))
-                return error.WrongSuccessor;
+            if (!try old.hasRetainedCompactedSeal(ready, plan.application)) {
+                const history = try donor.handoffInfo(tmp);
+                if (history.application != plan.application or history.snapshot_base != null or
+                    history.anchor.index != stage.cut.index or !std.meta.eql(history.anchor.hash, stage.cut.hash))
+                    return error.WrongPredecessorHistory;
+                const seal = (try donor.next(tmp, stage.cut.index - 1)) orelse return error.ParentNotSealed;
+                defer seal.content.deinit(tmp);
+                const membership = @import("quepaxa").membership;
+                if (seal.disposition != .reconfigure or !membership.matchesVoters(seal.content.bytes(), plan.predecessor_epoch + 1, &new_nodes) or
+                    !std.meta.eql(try membership.planDigest(seal.content.bytes(), plan.predecessor_epoch + 1), @as(?[32]u8, ready.plan_digest)))
+                    return error.WrongSuccessor;
+            }
             _ = try old.sealSuccessor(plan, ready, request);
             try old.applySealedCut(ready, request);
         }

@@ -2725,6 +2725,7 @@ def assert_initial_placement(
     voter_replacement=None,
     verify_encrypted_replacement=None,
     plaintext_predecessors=False,
+    precompact_plaintext_donor=False,
     relational_replacement=False,
     data_voters=3,
     previous_replacement_data_binary=None,
@@ -4094,6 +4095,29 @@ def assert_initial_placement(
                     )
                     time.sleep(0.2)
                 verify_voter(voter, 1)
+            if precompact_plaintext_donor:
+                processes[donor].kill()
+                processes[donor].wait(timeout=15)
+                start_data(donor, compact_group=group)
+                original = await_data_restarts(original, (donor,), read_path)
+                replica = checkpoint.parent
+                selector = replica / "quepaxa-voter-wal.v1"
+                deadline = time.monotonic() + 45
+                while not selector.is_file() or (replica / "wal").exists():
+                    assert processes[donor].poll() is None, logs[donor].read_text()
+                    assert time.monotonic() < deadline, logs[donor].read_text()[-2500:]
+                    time.sleep(0.2)
+                generation = selector.read_bytes()
+                assert generation[:4] in (b"QWG1", b"QWG3"), generation
+                image = replica / f"quepaxa-wal-{generation[4:20].hex()}"
+                assert (
+                    snapshot_receipt_bytes(image / "quepaxa-compaction-snapshot.v1") > 0
+                )
+                assert not (image / "wal" / "wal.protection").exists()
+                print(
+                    "The plaintext donor pruned its WAL before transfer enrollment",
+                    flush=True,
+                )
             snapshot_transfer_enabled = True
             for voter in predecessor:
                 processes[voter].kill()
@@ -5375,7 +5399,9 @@ def assert_initial_placement(
             assert set(cluster.processes) == set(metadata_quorum)
             second_replacement = 104
             stores = register_data_root(second_replacement)
-            retiring = replacement if compacted else donor
+            retiring = (
+                replacement if compacted and not plaintext_predecessors else donor
+            )
             second_successor = [
                 second_replacement if voter == retiring else voter
                 for voter in successor
@@ -5417,7 +5443,7 @@ def assert_initial_placement(
                 assert_compacted_checkpoint(second_replacement, epoch=3)
             activate_replacement(second_ready, second_receipts)
 
-            if compacted:
+            if compacted and retiring == replacement:
                 retired_root = cluster.root / f"data-{retiring}"
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
@@ -5585,6 +5611,7 @@ def assert_initial_placement(
                 start_data(replacement)
                 warmed = await_data_restarts(latest, (replacement,), read_path)
                 enrolled = cold_open_data_majority(warmed, enrolled_quorum, read_path)
+                assert all(processes[voter].poll() is not None for voter in ids)
                 for voter in enrolled_quorum:
                     assert len(verify_voter(voter, 3)) == 5
                     endpoint = enrolled[voter]["api_url"]
@@ -5631,13 +5658,35 @@ def assert_initial_placement(
                         "cut": final_ready["cut"],
                     }
                 }
-                activate_replacement(
-                    final_ready,
-                    [
-                        control(voter, stage, epoch=3, approval=final_approval)
-                        for voter in (second_replacement, final_voter)
-                    ],
+                prior_image = (
+                    assert_compacted_checkpoint(second_replacement, epoch=3)
+                    if compacted
+                    else None
                 )
+                retained = control(
+                    second_replacement, stage, epoch=3, approval=final_approval
+                )
+                if compacted:
+                    retained_image = assert_compacted_checkpoint(
+                        second_replacement, epoch=4
+                    )
+                    assert not retained_image.samefile(prior_image)
+                    with (
+                        retained_image.open("rb") as staged,
+                        prior_image.open("rb") as prior,
+                    ):
+                        assert (
+                            hashlib.file_digest(staged, "sha256").digest()
+                            == hashlib.file_digest(prior, "sha256").digest()
+                        )
+                    assert retained == control(
+                        second_replacement, stage, epoch=3, approval=final_approval
+                    )
+                    stage["stage"]["compacted_history"] = True
+                admitted = control(final_voter, stage, epoch=3, approval=final_approval)
+                if compacted:
+                    assert_compacted_checkpoint(final_voter, epoch=4)
+                activate_replacement(final_ready, [retained, admitted])
                 cold_open_catalog()
                 assert_roster(final_roster)
                 final = cold_open_data_majority(stores, final_roster, read_path)
@@ -5667,6 +5716,10 @@ def assert_initial_placement(
                     status,
                     body,
                 )
+                for voter in final_roster:
+                    assert_mixed_document(
+                        final[voter]["api_url"], "third", 5, indexed=False, cold=True
+                    )
                 print(
                     "All three enrolled voters cold-recovered and authenticated 15 storage envelopes",
                     flush=True,
@@ -7766,6 +7819,11 @@ if __name__ == "__main__":
         help="Start the original data voters without at-rest enrollment and enroll only the incoming voter",
     )
     parser.add_argument(
+        "--precompact-plaintext-donor",
+        action="store_true",
+        help="Prune the plaintext donor's WAL before enrolling the snapshot transfer key",
+    )
+    parser.add_argument(
         "--relational-replacement",
         action="store_true",
         help="Use a relational table with an indexed column in the encrypted voter replacement drill",
@@ -8140,10 +8198,16 @@ if __name__ == "__main__":
     if args.plaintext_predecessors and (
         not args.verify_encrypted_replacement
         or args.voter_replacement
-        not in ("single", "automatic", "repeated", "compacted")
+        not in ("single", "automatic", "repeated", "compacted", "repeated-compacted")
     ):
         parser.error(
             "--plaintext-predecessors requires encrypted verification and a compatible replacement scenario"
+        )
+    if args.precompact_plaintext_donor and (
+        not args.plaintext_predecessors or args.voter_replacement != "compacted"
+    ):
+        parser.error(
+            "--precompact-plaintext-donor requires --plaintext-predecessors and --compacted-voter-replacement"
         )
     if args.verify_encrypted_replacement:
         for kind in ("WAL", "DATA", "PRIMARY", "DATA_SNAPSHOT"):
@@ -8397,6 +8461,7 @@ if __name__ == "__main__":
                 if args.verify_encrypted_replacement
                 else None,
                 plaintext_predecessors=args.plaintext_predecessors,
+                precompact_plaintext_donor=args.precompact_plaintext_donor,
                 relational_replacement=args.relational_replacement,
             )
             if args.voter_replacement == "mounted-compaction":

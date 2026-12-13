@@ -111,7 +111,7 @@ pub fn Replica(comptime voters: usize) type {
             compacted_history: bool = false,
             context: operation.RequestContext = .{},
             /// A quiesced predecessor on the same physical application root.
-            retained: ?*const Self = null,
+            retained: ?*Self = null,
             /// An offline predecessor on the same physical application root.
             retained_root: ?[]const u8 = null,
             /// Optional combined application image from a voter of the same
@@ -632,6 +632,25 @@ pub fn Replica(comptime voters: usize) type {
             try self.peer.applyThrough(cut.cut.index, &self.checkpoint, 128);
         }
 
+        fn compactedHistoryAnchor(self: *Self) !?qp.membership.Anchor {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return self.log.compacted_snapshot;
+        }
+
+        pub fn hasRetainedCompactedSeal(self: *Self, ready: successor_plan.ReadyCut, application: u64) !bool {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (self.log.compacted_snapshot == null or self.log.sealed == null) return false;
+            const history = try self.log.handoffInfo(self.alloc);
+            if (history.group != ready.group or history.epoch != ready.predecessor_epoch or
+                history.application != application or history.anchor.index != ready.cut.index or
+                !std.mem.eql(u8, &history.anchor.hash, &ready.cut.hash) or
+                !std.meta.eql(try self.log.successorPlanDigest(self.alloc), @as(?[32]u8, ready.plan_digest)))
+                return error.WrongPredecessorHistory;
+            return true;
+        }
+
         /// The placement controller must authorize serving before calling this.
         /// Like mounting and retirement, publication is serialized by the caller.
         pub fn publishServing(self: *Self, router: *Router) !void {
@@ -797,6 +816,11 @@ pub fn Replica(comptime voters: usize) type {
                 self.log = Log.recoverCompactedSuccessor(a, &self.journal, config, plan, compaction) catch |err| recover: {
                     if (admitted or !self.genesis.pending) return err;
                     if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
+                    if (input.retained) |prior| {
+                        try prior.peer.mutex.lock(io);
+                        defer prior.peer.mutex.unlock(io);
+                        break :recover try Log.installCompactedSuccessor(a, &self.journal, &prior.log, config, plan, compaction);
+                    }
                     if (!try self.hasStagedSnapshot()) return error.ApplicationSnapshotRecoveryRequired;
                     const donor = input.predecessor orelse return err;
                     break :recover try Log.installCompactedSuccessor(a, &self.journal, &donor, config, plan, compaction);
@@ -871,6 +895,15 @@ pub fn Replica(comptime voters: usize) type {
                 empty.deinit();
             }
             const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, options.apply) else false;
+            if (compacted) |selected| if (!downloaded_snapshot) {
+                const file = try self.genesis.dir.openFile(io, Peer.compaction_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer_config.key, config.incarnation, staged_snapshot_limit);
+                try Checkpoint.verifySnapshotCut(&self.log, image.cut, config.parent.?.index);
+                if (image.cut.index != selected.snapshot.index or !std.mem.eql(u8, &image.cut.prefix, &selected.snapshot.hash))
+                    return error.WrongApplicationHistory;
+                try @import("../quepaxa/results.zig").Results.verifySnapshotFile(&self.log, image.cut.index, io, file, image.results_offset, image.results_len, TableApply.QuePaxaResults.rejection);
+            };
             self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
@@ -959,8 +992,34 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
+            const retained = if (input.retained) |prior| try prior.compactedHistoryAnchor() else null;
             if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
-                if (input.retained != null or input.retained_root != null) return error.WrongReplicaPlacement;
+                if (input.retained_root != null or (input.retained != null and !std.meta.eql(retained, @as(?qp.membership.Anchor, anchor))))
+                    return error.WrongReplicaPlacement;
+                return Peer.archiveCompaction(anchor, peer.key);
+            }
+            if (retained) |anchor| {
+                if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+                const prior = input.retained.?;
+                if (admitted or !self.genesis.pending or self.journal.lastLsn() != 0 or
+                    !prior.application_quiesced or anchor.index > input.cut.index or input.retained_root != null)
+                    return error.WrongReplicaPlacement;
+                try input.context.ensureActive();
+                const io = self.genesis.io;
+                const name = Peer.compaction_snapshot_name;
+                const source = prior.peer.voter_snapshot_dir orelse prior.checkpoint.dir;
+                const stat = try source.statFile(io, name, .{ .follow_symlinks = false });
+                if (stat.kind != .file or stat.size > staged_snapshot_limit) return error.InvalidApplicationSnapshot;
+                // Copy to a private inode so damage to a retired archive
+                // cannot modify this voter's recovery package.
+                std.Io.Dir.copyFile(source, name, self.genesis.dir, name, io, .{ .replace = false }) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                const file = try self.genesis.dir.openFile(io, name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                try file.sync(io);
+                try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.genesis.dir);
                 return Peer.archiveCompaction(anchor, peer.key);
             }
             const donor = input.predecessor orelse {
