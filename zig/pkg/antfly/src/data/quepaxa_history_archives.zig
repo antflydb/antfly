@@ -21,6 +21,7 @@ const replicas = @import("quepaxa_replica.zig");
 const replica_root = @import("../replication/replica_root.zig");
 const WalOptions = @import("../storage/wal_runtime.zig").WalOptions;
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
+const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const Results = @import("../quepaxa/results.zig").Results;
 const voter_wal = @import("../quepaxa/voter_wal.zig");
 const rejection = @import("runtime.zig").RaftTableApplyStateMachine.QuePaxaResults.rejection;
@@ -148,7 +149,7 @@ pub fn Archive(comptime Replica: type) type {
             const has_retired = try directoryExists(io, dir, retired);
             if (!has_original and !has_retired) return;
             if (self.log.compacted_snapshot) |snapshot| {
-                const verified = try verifySnapshot(a, io, self.dir, &self.log, self.peer.config.key, cut);
+                const verified = try verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut);
                 if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
             }
             if (has_original) {
@@ -215,7 +216,7 @@ pub fn Archive(comptime Replica: type) type {
                 try Log.recoverSealedArchive(a, &archive.journal, manifest.config, manifest.cut);
             errdefer archive.log.deinit();
             if (manifest.snapshot) |snapshot| {
-                const verified = try verifySnapshot(a, io, dir, &archive.log, peer.key, manifest.cut);
+                const verified = try verifySnapshot(io, dir, &archive.log, peer.key, manifest.cut);
                 if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
             }
             if (try archive.log.successorPlanDigest(a) == null) return error.WrongSuccessor;
@@ -269,17 +270,13 @@ pub fn Archive(comptime Replica: type) type {
             return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
         }
 
-        fn verifySnapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor) !qp.membership.Anchor {
+        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor) !qp.membership.Anchor {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
             defer file.close(io);
-            const length = try file.length(io);
-            if (length > limit) return error.SnapshotTooLarge;
-            const bytes = try a.alloc(u8, @intCast(length));
-            defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
-            const image = try Checkpoint.checkedNativeSnapshot(log, bytes, key, limit, seal.index);
-            try Results.verifySnapshot(log, image.cut.index, image.results, rejection);
+            const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, limit);
+            try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
+            try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, rejection);
             return .{ .index = image.cut.index, .hash = image.cut.prefix };
         }
 
@@ -330,7 +327,7 @@ pub fn Archive(comptime Replica: type) type {
                 else
                     false;
                 if (!copied) try preserveSnapshot(a, io, peer, source, dir);
-                manifest.snapshot = try verifySnapshot(a, io, dir, peer.log, peer.config.key, manifest.cut);
+                manifest.snapshot = try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut);
             }
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);

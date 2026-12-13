@@ -136,6 +136,9 @@ generation pointer. Restart verifies the selected generation and its application
 checkpoint before publishing the peer and table routes. Startup fails closed
 when the selected generation is incomplete or missing. Live and cold retirement
 use that same selection to archive the sealed history and native snapshot.
+For a compacted archive, publication, cold recovery, and WAL reclamation
+authenticate the package and check its retained receipts against the WAL
+using bounded reads.
 The archive verifies the sealed cut before reclaiming the selected journal.
 The generation pointer continues to fence the root after reclamation.
 Normal startup settles the selected pointer and verifies the WAL, snapshot,

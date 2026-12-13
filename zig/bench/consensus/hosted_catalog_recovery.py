@@ -4853,7 +4853,8 @@ def assert_initial_placement(
                             manifest
                         )
                         package = path.parent / "quepaxa-handoff-archive.v1"
-                        assert package.read_bytes()[:8] == b"AFQASNP2", package
+                        with package.open("rb") as image:
+                            assert image.read(8) == b"AFQASNP2", package
                         (checkpoint,) = (
                             cursor
                             for cursor in retired_root.rglob("quepaxa-applied.v1")
@@ -4871,6 +4872,42 @@ def assert_initial_placement(
                     )
                 print(
                     "Retired a compacted voter after persisting its snapshot and sealed archive",
+                    flush=True,
+                )
+                processes[retiring].kill()
+                processes[retiring].wait(timeout=15)
+                offset = logs[retiring].stat().st_size
+                with package.open("r+b", buffering=0) as image:
+                    midpoint = package.stat().st_size // 2
+                    image.seek(midpoint)
+                    original = image.read(1)
+                    image.seek(midpoint)
+                    image.write(bytes([original[0] ^ 1]))
+                    os.fsync(image.fileno())
+                    try:
+                        start_data(retiring)
+                        deadline = time.monotonic() + 30
+                        rejected = (
+                            f"QuePaxa history archive recovery failed name={group}-2 "
+                            "err=InvalidApplicationSnapshot"
+                        ).encode()
+                        while True:
+                            with logs[retiring].open("rb") as log:
+                                log.seek(offset)
+                                output = log.read()
+                            if rejected in output:
+                                break
+                            assert processes[retiring].poll() is None, output
+                            assert time.monotonic() < deadline, output
+                            time.sleep(0.2)
+                    finally:
+                        processes[retiring].kill()
+                        processes[retiring].wait(timeout=15)
+                        image.seek(midpoint)
+                        image.write(original)
+                        os.fsync(image.fileno())
+                print(
+                    "Cold archive recovery rejected a corrupted snapshot",
                     flush=True,
                 )
 
