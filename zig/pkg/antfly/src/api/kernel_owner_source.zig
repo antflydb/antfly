@@ -544,6 +544,15 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
             opening.ctx = retry.ctx;
             reader.mutex.unlock();
         }
+        // These requests require the activated owner. They must wait on
+        // recovery without consuming a borrower or retrying the callback.
+        for ([_]db_types.LookupOptions{ .{ .include_primary_digest = true }, .{ .fields = &.{"_embeddings.vec"} } }) |options| {
+            var full = options;
+            full.execution_deadline_ns = platform_time.monotonicNs() +| 25 * std.time.ns_per_ms;
+            try std.testing.expectError(error.Timeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "last", full, .stale));
+            try std.testing.expectEqual(@as(usize, 0), retry.attempts);
+            try std.testing.expect(!reader.cold_open.hasPendingRechecks());
+        }
         try std.testing.expectError(error.OpeningPointReadCompleted, reader.acquireDescriptorAfterTransition(
             2,
             "docs",
@@ -4890,6 +4899,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const OpeningPointRequest = struct {
+        primary_eligible: bool = true,
         initial_wait: ?anyerror = null,
         last_wait: ?anyerror = null,
         saturated: usize = 0,
@@ -4929,6 +4939,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         apply_open: ?*const ApplyOpen = null,
         prepare_graph_indexes: bool = false,
         allow_deferred_catalog: bool = false,
+
+        fn primaryRequest(self: *const ReadControls) ?*OpeningPointRequest {
+            const point = self.point_request orelse return null;
+            return if (point.primary_eligible) point else null;
+        }
 
         fn forLookup(opts: db_types.LookupOptions) ReadControls {
             var controls = from(opts);
@@ -5896,7 +5911,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         var reason = initial_error;
         if (controls.point_request) |point| point.initial_wait = initial_error;
-        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.point_request != null };
+        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.primaryRequest() != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
         if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
@@ -6220,7 +6235,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
         if (self.mutex.reservations.forGroup(group_id)) |slot| {
-            if (controls.point_request) |point| if (slot.lookup) |opening| {
+            if (controls.primaryRequest()) |point| if (slot.lookup) |opening| {
                 const current = self.catalog_observations.get(group_id);
                 if (current != null and opening.observation.eql(current.?) and
                     !self.publicationPendingLocked(group_id, table_name) and
@@ -7428,7 +7443,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
         var controls = ReadControls.forLookup(opts);
-        var point: OpeningPointRequest = .{ .json = request_json, .consistency = consistency };
+        var point: OpeningPointRequest = .{
+            .json = request_json,
+            .consistency = consistency,
+            .primary_eligible = @import("antfly_local_sources").storage_db_query_projection.supportsOpeningLookup(key, opts),
+        };
         if (controls.recovery == .join) controls.point_request = &point;
         controls.allow_deferred_catalog = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"identity\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_publication\"}") or

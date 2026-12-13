@@ -54,6 +54,32 @@ pub const SpecialFieldLoader = struct {
     ) anyerror!?std.json.Value,
 };
 
+/// Share the static primary-only contract with admission. A request that
+/// needs the full owner should wait for activation, even if a primary is live.
+pub fn supportsOpeningLookup(key: []const u8, opts: types.LookupOptions) bool {
+    const keys = @import("../../internal_keys.zig");
+    if (key.len == 0 or keys.isInternalUserKey(key) or keys.isControlRecordKey(key) or
+        keys.isDocumentUnitArtifactRecordKey(key)) return false;
+    // The ordinary owner handles private controls and derived fields
+    // after activation. A point read may project primary fields only.
+    inline for (comptime std.meta.fieldNames(types.LookupOptions)) |name| {
+        if (comptime !(std.mem.eql(u8, name, "fields") or std.mem.eql(u8, name, "include_all_fields") or
+            std.mem.eql(u8, name, "output_exact") or std.mem.eql(u8, name, "privacy_policy_version") or
+            std.mem.eql(u8, name, "row_policy_database") or std.mem.eql(u8, name, "row_policy_principal_proof") or
+            std.mem.eql(u8, name, "execution_io") or std.mem.eql(u8, name, "execution_deadline_ns") or std.mem.eql(u8, name, "cancellation")))
+        {
+            const value = @field(opts, name);
+            switch (@typeInfo(@TypeOf(value))) {
+                .optional => if (value != null) return false,
+                .pointer => if (value.len != 0) return false,
+                else => if (value != @field(types.LookupOptions{}, name)) return false,
+            }
+        }
+    }
+    const special = parseSpecialFieldSelection(opts.fields);
+    return !special.all_artifacts and !special.all_chunks and !special.all_embeddings;
+}
+
 pub fn buildLookupFieldSelectionPlan(opts: types.LookupOptions) FieldSelectionPlan {
     var plan = buildFieldSelectionPlan(opts.fields, opts.include_all_fields);
     plan.projection.output_exact = opts.output_exact;
