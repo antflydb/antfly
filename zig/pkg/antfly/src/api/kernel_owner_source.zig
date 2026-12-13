@@ -6435,6 +6435,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
     }
 
+    /// Check the exact published restore on the existing root without
+    /// reconciling its current schema or indexes to the original restore plan.
+    pub fn verifyPublishedRestoreOwner(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !void {
+        var lease = try self.acquireWithControls(group, table, .{ .durable_catalog = true, .allow_deferred_catalog = true });
+        defer lease.deinit();
+        const target = scope.target_namespace;
+        if (!lease.entry.identity.eql(.{ .table_id = target.table_id, .shard_id = target.shard_id, .range_id = target.range_id }))
+            return error.RestoreStagingScopeChanged;
+        var state = try prepareRestoreOwnerControlOnLease(alloc, &lease, table, .{ .scope = scope, .action = .status }, .{}, .{});
+        defer state.deinit();
+        if (state.value.response.phase != .published or state.value.batch_json != null)
+            return error.ApplicationSnapshotRecoveryRequired;
+    }
+
     pub fn primeInitialChildOwner(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor) !void {
         if (descriptor.initial_child_bootstrap_json.len == 0 or descriptor.restore_bootstrap_json.len != 0 or
             descriptor.lsm_root_generation != self.visibleRootGeneration(group_id)) return error.InvalidInitialChildPublication;

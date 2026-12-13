@@ -34664,9 +34664,9 @@ pub const DataServer = struct {
                 break :mount openActiveQuePaxaReplica(host, table_host, options, active, predecessor_path);
             } else local_host.Host.Replica.open(table_host, &host.router, options);
             const opened = mount catch |err| switch (err) {
-                error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
-                    // A missing or incomplete local WAL cannot vote. Leave
-                    // the route unavailable and retry on reconciliation.
+                error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer, error.RestoreValidationPending => {
+                    // An incomplete log or restore index check keeps the
+                    // replica off the voting route until reconciliation retries.
                     if (host.reportMissingLog(id.*))
                         std.log.warn("QuePaxa shard unavailable group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;

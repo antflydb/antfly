@@ -5383,6 +5383,25 @@ def test_cross_backend_table_recovery(
         )
 
 
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypatch):
+    _cross_backend_table_recovery(
+        tmp_path,
+        monkeypatch,
+        "quepaxa",
+        "quepaxa",
+        "encrypted-portable",
+        False,
+        "document",
+        None,
+        evolve_index=True,
+    )
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -5392,6 +5411,8 @@ def _cross_backend_table_recovery(
     source_encrypted,
     storage_mode,
     volume_offline,
+    *,
+    evolve_index=False,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -5646,6 +5667,50 @@ def _cross_backend_table_recovery(
                 target, session, table, inserts={"new": later_document}
             )
 
+            post_restore_index = None
+            if evolve_index:
+                post_restore_index = "after_restore"
+                assert_created_index(
+                    _check_response(
+                        session.post(
+                            f"{target.data_api_urls[0]}/tables/{table}/indexes/{post_restore_index}",
+                            json={"name": post_restore_index, "type": "full_text"},
+                            timeout=30,
+                        )
+                    ),
+                    post_restore_index,
+                    "full_text",
+                )
+
+            def text_index_contains(base, key, body, index=None):
+                payload = {
+                    "full_text_search": {"match": {"field": "body", "text": body}},
+                    "limit": 1,
+                }
+                if index is not None:
+                    payload["indexes"] = [index]
+                response = session.post(
+                    f"{base}/tables/{table}/query", json=payload, timeout=3
+                )
+                if response.status_code in (404, 409, 503):
+                    return False
+                return any(
+                    hit["_id"] == key
+                    for result in _check_response(response)["responses"]
+                    for hit in result.get("hits", {}).get("hits", [])
+                )
+
+            if post_restore_index is not None:
+                assert wait_until(
+                    lambda: text_index_contains(
+                        target.data_api_urls[0],
+                        "new",
+                        later_document["body"],
+                        post_restore_index,
+                    ),
+                    timeout_s=60,
+                ), target.debug_logs()
+
             stopping = target.data_procs.copy()
             if volume_offline is not None or plaintext_migration:
                 stopping.extend(target.metadata_procs)
@@ -5726,31 +5791,25 @@ def _cross_backend_table_recovery(
                 _assert_group_local_rows(
                     target, topology, {**documents, "new": later_document}
                 )
+            if post_restore_index is not None:
+                for base in target.data_api_urls:
+                    detail = _check_response(
+                        session.get(
+                            f"{base}/tables/{table}/indexes/{post_restore_index}",
+                            timeout=10,
+                        )
+                    )
+                    assert_created_index(
+                        detail["config"], post_restore_index, "full_text"
+                    )
+                return
 
             def read_row(base, key, body):
                 if storage_mode == "document":
                     row = _lookup_doc_from_url(session, base, table, key)
                     if not encrypted_export or row is None:
                         return row
-                    response = session.post(
-                        f"{base}/tables/{table}/query",
-                        json={
-                            "full_text_search": {
-                                "match": {"field": "body", "text": body}
-                            },
-                            "limit": 1,
-                        },
-                        timeout=3,
-                    )
-                    if response.status_code in (404, 409, 503):
-                        return None
-                    if any(
-                        hit["_id"] == key
-                        for result in _check_response(response)["responses"]
-                        for hit in result.get("hits", {}).get("hits", [])
-                    ):
-                        return row
-                    return None
+                    return row if text_index_contains(base, key, body) else None
                 response = session.post(
                     f"{base}/tables/{table}/rows/query",
                     json={

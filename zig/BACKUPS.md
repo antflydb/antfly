@@ -770,6 +770,16 @@ reached the five-minute wait limit. Logs recorded temporary metadata
 quorum loss and `GroupLeaderUnavailable` while starting a restore owner.
 The run produced no paired timing results.
 
+The stripped macOS arm64 Debug package `f0b8d288529a` cold-reopened
+all three encrypted QuePaxa data voters after restoring an AFE archive
+and adding a full-text index. The test confirms the new index serves
+before shutdown, removes the input archive and staging repository,
+and checks every restored row by shard-local reads and the index
+definition after restart. A pending index check keeps the replica off
+the voting route until a reconciliation retry succeeds. Public lookup
+and search after that index change remain open qualification gates.
+[Cold recovery cases](e2e/antfly/test_backup_restore.py)
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
