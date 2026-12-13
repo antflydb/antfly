@@ -3879,6 +3879,12 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 return (try store.managedTablePointRouteJson(alloc, group_ids.main_metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
             },
+            .managed_table_range_plan => |request| {
+                if (!context.setting_admin) return error.Forbidden;
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return (try store.managedTableRangePlanJson(alloc, group_ids.main_metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
+            },
             .managed_table_enrollment_status => |request| {
                 if (!context.setting_admin) return error.Forbidden;
                 try context.ensureActive();

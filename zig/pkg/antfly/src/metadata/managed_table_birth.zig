@@ -203,6 +203,68 @@ pub const PointRoute = struct {
     }
 };
 
+/// A coordinator requests one catalog cut for the whole byte-ordered span.
+pub const RangePlanRequest = struct {
+    target: catalog.Target,
+    sql_principal: sql.Principal,
+    lower: ?Bound = null,
+    upper: ?Bound = null,
+
+    pub const Bound = struct {
+        key_hex: []const u8,
+        inclusive: bool = true,
+
+        pub fn key(self: Bound, storage: *[PointRouteRequest.max_key_bytes]u8) ![]const u8 {
+            return PointRouteRequest.decodeKey(self.key_hex, storage);
+        }
+    };
+
+    pub fn validate(self: RangePlanRequest) !void {
+        try self.target.validate();
+        try self.sql_principal.validate();
+        if (self.sql_principal.kind != .user) return error.InvalidCatalogMutation;
+    }
+};
+
+pub const RangePlan = struct {
+    pub const max_encoded_bytes = 16 * 1024 * 1024;
+
+    catalog_revision: u64,
+    publication: Publication,
+    primary_policy: [16]u8,
+    policy_digest: [32]u8,
+    scope: local.storage_lite_protected_documents.principal_authority.Scope,
+    grant_authority: PointRoute.GrantAuthority,
+    sql_authority: sql.Authority,
+    endpoints: []const Endpoint,
+    shards: []const Shard,
+
+    pub fn encode(self: RangePlan, a: A) ![]u8 {
+        const size = try @import("changefeed_json.zig").size(self);
+        if (size > max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const bytes = try a.alloc(u8, @intCast(size));
+        errdefer a.free(bytes);
+        var output = std.Io.Writer.fixed(bytes);
+        try std.json.Stringify.value(self, .{}, &output);
+        return bytes;
+    }
+
+    pub const Endpoint = struct {
+        identity: enrollment.Identity,
+        data_url: ?[]const u8,
+    };
+
+    pub const Shard = struct {
+        ordinal: u32,
+        range: keys.SnapshotBinding,
+        cohort_digest: [32]u8,
+        start: []const u8,
+        end: ?[]const u8,
+        /// Endpoint indexes in the committed voter order.
+        replicas: []const u32,
+    };
+};
+
 /// Recover an enrollment by its exact logical target and coordinator-selected
 /// policy identity. The caller may have lost the original reservation reply.
 pub const EnrollmentStatusRequest = struct {

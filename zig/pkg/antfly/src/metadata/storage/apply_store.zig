@@ -26261,7 +26261,55 @@ pub const ApplyStore = struct {
     }
 
     fn managedTablePointRouteTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_birth.PointRouteRequest, row_key: []const u8) !?managed_birth.PointRoute {
-        const target = request.target;
+        const cut = (try self.managedRouteCutTxn(a, txn, group, request.target, request.require_serving, request.sql_principal)) orelse return null;
+        const ordinal = try @import("../../api/tables.zig").initialShardForKey(cut.table.min_ranges, row_key);
+        const shard = try managedRouteShardTxn(a, txn, group, cut, ordinal);
+        const replicas = try a.alloc(store_root_enrollment.Identity, shard.cohort.replicas.len);
+        for (replicas, shard.cohort.replicas) |*out, member| out.* = member.identity;
+        const urls: []const ?[]const u8 = if (request.include_data_urls) endpoints: {
+            const resolved = try a.alloc(?[]const u8, replicas.len);
+            for (replicas, resolved) |identity, *url| url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+            break :endpoints resolved;
+        } else &.{};
+        return .{
+            .publication = cut.publication,
+            .range = shard.authority.binding(),
+            .cohort_digest = shard.digest,
+            .primary_policy = cut.pending.primary_policy,
+            .policy_digest = cut.policy_digest,
+            .scope = cut.scope,
+            .replicas = replicas,
+            .data_urls = urls,
+            .sql_authority = cut.sql_authority,
+            .grant_authority = if (request.include_grant_authority) cut.grantAuthority() else null,
+        };
+    }
+
+    const ManagedRouteCut = struct {
+        pending: managed_birth.Pending,
+        table: metadata.TableRecord,
+        publication: managed_birth.Publication,
+        policy_digest: [32]u8,
+        protocol_version: u32,
+        catalog_revision: u64,
+        scope: @FieldType(managed_birth.PointRoute, "scope"),
+        sql_authority: ?Authorization.records.Authority,
+
+        fn grantAuthority(self: ManagedRouteCut) managed_birth.PointRoute.GrantAuthority {
+            const pending = self.pending;
+            const policy = pending.definition.policy;
+            return .{
+                .kind = if (pending.definition.relational_schema == null) .document else .relational,
+                .issuer = pending.definition.issuer,
+                .read_role = policy.read_role,
+                .write_role = policy.write_role,
+                .decrypt_role = policy.decrypt_role,
+                .decrypt_roles = policy.decrypt_roles,
+            };
+        }
+    };
+
+    fn managedRouteCutTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, target: system_catalog.Target, require_serving: bool, principal: ?Authorization.Principal) !?ManagedRouteCut {
         const view: system_catalog_storage.View = .{ .alloc = a, .txn = txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, txn, group) };
         const database = (try view.lookup(.database, 0, target.database)) orelse return null;
         const namespace = (try view.lookup(.namespace, database.id, target.namespace)) orelse return null;
@@ -26269,7 +26317,7 @@ pub const ApplyStore = struct {
         var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
         const name = (try registry.getEntry(.{ .namespace_id = namespace.id, .name = target.table })) orelse return null;
         const reservation = name.active orelse name.pending orelse return null;
-        if (reservation.kind != .table or (request.require_serving and name.active == null)) return null;
+        if (reservation.kind != .table or (require_serving and name.active == null)) return null;
 
         var key: [256]u8 = undefined;
         const source = (try stagingGet(txn, try managed_birth.keyForTable(&key, group, reservation.table_id))) orelse return null;
@@ -26293,9 +26341,9 @@ pub const ApplyStore = struct {
         const policy_digest = reservation.schema_digest;
         if (publication.ranges != table.min_ranges or publication.copies != table.min_ranges * table.desired_replica_count)
             return error.InvalidCatalogRecord;
-        const sql_authority: ?Authorization.records.Authority = if (request.sql_principal) |principal| cut: {
+        const sql_authority: ?Authorization.records.Authority = if (principal) |user| cut: {
             if (pending.definition.relational_schema == null) return null;
-            const inherited = try AuthorizationRows.closure(a, txn, group, principal, .inherit);
+            const inherited = try AuthorizationRows.closure(a, txn, group, user, .inherit);
             var selected: std.ArrayList(Authorization.Role) = .empty;
             for (inherited) |role| {
                 const instance = std.fmt.bytesToHex(role.instance, .lower);
@@ -26307,50 +26355,118 @@ pub const ApplyStore = struct {
                     std.mem.eql(u8, &instance, policy.decrypt_role) or field_role)
                     try selected.append(a, role);
             }
-            break :cut .{ .principal = principal, .roles = selected.items };
+            break :cut .{ .principal = user, .roles = selected.items };
         } else null;
-        const ordinal = try @import("../../api/tables.zig").initialShardForKey(table.min_ranges, row_key);
-        const data_group = try managedRangeGroup(pending, table, ordinal);
+        return .{
+            .pending = pending,
+            .table = table,
+            .publication = publication,
+            .policy_digest = policy_digest,
+            .protocol_version = activation.version,
+            .catalog_revision = view.meta.revision,
+            .scope = scope,
+            .sql_authority = sql_authority,
+        };
+    }
+
+    const ManagedRouteShard = struct {
+        authority: managed_birth.RangeAuthority,
+        cohort: managed_cohort.Cohort,
+        digest: [32]u8,
+    };
+
+    fn managedRouteShardTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, cut: ManagedRouteCut, ordinal: u32) !ManagedRouteShard {
+        var key: [256]u8 = undefined;
+        const data_group = try managedRangeGroup(cut.pending, cut.table, ordinal);
         const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
         const selected = try managed_birth.RangeReservation.decode(witness);
-        if (selected.table_id != table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
-        const authority = try requireManagedReservedRangeTxn(a, txn, pending, table, data_group, ordinal);
+        if (selected.table_id != cut.table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
+        const authority = try requireManagedReservedRangeTxn(a, txn, cut.pending, cut.table, data_group, ordinal);
         const cohort_bytes = (try stagingGet(txn, try managed_cohort.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
         if (cohort_bytes.len == 0 or cohort_bytes.len > managed_cohort.max_bytes) return error.InvalidCatalogRecord;
         // Seal, snapshot installation and standby replay verify the signatures.
         // The serving node also matches these exact bytes against its mount.
         const cohort = try std.json.parseFromSliceLeaky(managed_cohort.Cohort, a, cohort_bytes, .{});
-        try cohort.requireScope(try managed_cohort.Scope.fromDefinitionDigest(authority, policy_digest), table.desired_replica_count);
-        if (activation.version < publication.protocolVersion() or activation.version < cohort.scope.requiredVersion() or
-            (table.min_ranges > 1 and cohort.scope.range_count == null))
+        try cohort.requireScope(try managed_cohort.Scope.fromDefinitionDigest(authority, cut.policy_digest), cut.table.desired_replica_count);
+        if (cut.protocol_version < cut.publication.protocolVersion() or cut.protocol_version < cohort.scope.requiredVersion() or
+            (cut.table.min_ranges > 1 and cohort.scope.range_count == null))
             return error.InvalidCatalogRecord;
-        const replicas = try a.alloc(store_root_enrollment.Identity, cohort.replicas.len);
-        for (replicas, cohort.replicas) |*out, member| out.* = member.identity;
-        const urls: []const ?[]const u8 = if (request.include_data_urls) endpoints: {
-            const resolved = try a.alloc(?[]const u8, replicas.len);
-            for (replicas, resolved) |identity, *url| {
-                url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+        return .{ .authority = authority, .cohort = cohort, .digest = managed_cohort.durableDigest(cohort_bytes) };
+    }
+
+    pub fn managedTableRangePlanJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_birth.RangePlanRequest) !?[]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const plan = (try self.managedTableRangePlanTxn(arena.allocator(), &txn, group, request)) orelse return null;
+        return try plan.encode(alloc);
+    }
+
+    fn managedTableRangePlanTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_birth.RangePlanRequest) !?managed_birth.RangePlan {
+        var lower_storage: [managed_birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+        var upper_storage: [managed_birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+        const lower = if (request.lower) |bound| try bound.key(&lower_storage) else "";
+        const upper = if (request.upper) |bound| try bound.key(&upper_storage) else null;
+        const cut = (try self.managedRouteCutTxn(a, txn, group, request.target, true, request.sql_principal)) orelse return null;
+        if (cut.pending.definition.relational_schema == null) return error.Forbidden;
+        const membership = cut.sql_authority orelse return error.InvalidCatalogRecord;
+        const reader = try store_root_enrollment.decodeHex(16, cut.pending.definition.policy.read_role);
+        for (membership.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &reader)) break;
+        } else return error.Forbidden;
+
+        const tables = @import("../../api/tables.zig");
+        const start = try tables.initialShardForKey(cut.table.min_ranges, lower);
+        var end = if (upper) |key| (try tables.initialShardForKey(cut.table.min_ranges, key)) + 1 else cut.table.min_ranges;
+        if (upper) |key| {
+            const lower_inclusive = if (request.lower) |bound| bound.inclusive else true;
+            const upper_inclusive = request.upper.?.inclusive;
+            const order = std.mem.order(u8, lower, key);
+            if (order == .gt or (order == .eq and (!lower_inclusive or !upper_inclusive))) {
+                end = start;
+            } else if (!upper_inclusive and end > 1) {
+                // The exclusive upper bound at a shard's first key leaves
+                // that entire shard outside the scan.
+                const range = try tables.deriveInitialRangeForShard(a, cut.table, cut.pending.placement.?.transition_generation, end - 1);
+                if (std.mem.eql(u8, range.start_key, key)) end -= 1;
             }
-            break :endpoints resolved;
-        } else &.{};
+        }
+        var directory: std.AutoArrayHashMapUnmanaged(store_root_enrollment.Identity, ?[]const u8) = .empty;
+        var per_shard = std.heap.ArenaAllocator.init(a);
+        defer per_shard.deinit();
+        const shards = try a.alloc(managed_birth.RangePlan.Shard, end - start);
+        for (shards, start..) |*out, ordinal| {
+            defer _ = per_shard.reset(.retain_capacity);
+            const shard = try managedRouteShardTxn(per_shard.allocator(), txn, group, cut, @intCast(ordinal));
+            const replicas = try a.alloc(u32, shard.cohort.replicas.len);
+            for (shard.cohort.replicas, replicas) |member, *index| {
+                const endpoint = try directory.getOrPut(a, member.identity);
+                if (!endpoint.found_existing) endpoint.value_ptr.* = try self.managedDataUrlTxn(a, txn, group, member.identity);
+                index.* = @intCast(endpoint.index);
+            }
+            out.* = .{
+                .ordinal = @intCast(ordinal),
+                .range = shard.authority.binding(),
+                .cohort_digest = shard.digest,
+                .start = try a.dupe(u8, shard.authority.range.start_key),
+                .end = if (shard.authority.range.end_key) |key| try a.dupe(u8, key) else null,
+                .replicas = replicas,
+            };
+        }
+        const endpoints = try a.alloc(managed_birth.RangePlan.Endpoint, directory.count());
+        for (endpoints, directory.keys(), directory.values()) |*out, identity, url| out.* = .{ .identity = identity, .data_url = url };
         return .{
-            .publication = publication,
-            .range = authority.binding(),
-            .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
-            .primary_policy = pending.primary_policy,
-            .policy_digest = policy_digest,
-            .scope = scope,
-            .replicas = replicas,
-            .data_urls = urls,
-            .sql_authority = sql_authority,
-            .grant_authority = if (request.include_grant_authority) .{
-                .kind = if (pending.definition.relational_schema == null) .document else .relational,
-                .issuer = pending.definition.issuer,
-                .read_role = policy.read_role,
-                .write_role = policy.write_role,
-                .decrypt_role = policy.decrypt_role,
-                .decrypt_roles = policy.decrypt_roles,
-            } else null,
+            .catalog_revision = cut.catalog_revision,
+            .publication = cut.publication,
+            .primary_policy = cut.pending.primary_policy,
+            .policy_digest = cut.policy_digest,
+            .scope = cut.scope,
+            .grant_authority = cut.grantAuthority(),
+            .sql_authority = membership,
+            .endpoints = endpoints,
+            .shards = shards,
         };
     }
 
@@ -97897,6 +98013,65 @@ test "managed hidden table staging fences a fresh SQL reservation and recovers a
     try std.testing.expectError(error.Forbidden, reopened.prepareManagedTableReservation(scratch, group, changed));
 }
 
+fn verifyManagedRangePlanForTest(
+    store: *ApplyStore,
+    scratch: std.mem.Allocator,
+    txn: *docstore.DocStore.Txn,
+    group: u64,
+    range_request: managed_birth.RangePlanRequest,
+    routed: managed_birth.PointRoute,
+    sibling_group: u64,
+) !void {
+    const second_group = routed.range.group_id;
+    const plan = (try store.managedTableRangePlanTxn(scratch, txn, group, range_request)).?;
+    const encoded_plan = try plan.encode(scratch);
+    const decoded_plan = try std.json.parseFromSliceLeaky(managed_birth.RangePlan, scratch, encoded_plan, .{});
+    try std.testing.expectEqualDeep(plan.publication, decoded_plan.publication);
+    try std.testing.expectEqualDeep(plan.shards, decoded_plan.shards);
+    try std.testing.expectEqualDeep(plan.endpoints, decoded_plan.endpoints);
+    try std.testing.expectEqualDeep(routed.publication, plan.publication);
+    try std.testing.expectEqual((try system_catalog_storage.readMeta(scratch, txn, group)).revision, plan.catalog_revision);
+    try std.testing.expect(plan.sql_authority.principal.eql(range_request.sql_principal));
+    try std.testing.expectEqual(@as(usize, 2), plan.shards.len);
+    try std.testing.expectEqual(sibling_group, plan.shards[0].range.group_id);
+    try std.testing.expectEqualStrings("", plan.shards[0].start);
+    try std.testing.expectEqualStrings("80", plan.shards[0].end.?);
+    try std.testing.expectEqualDeep(routed.range, plan.shards[1].range);
+    try std.testing.expectEqualStrings("80", plan.shards[1].start);
+    try std.testing.expect(plan.shards[1].end == null);
+    try std.testing.expectEqual(routed.cohort_digest, plan.shards[1].cohort_digest);
+    try std.testing.expectEqual(@as(usize, 3), plan.endpoints.len);
+    for (plan.shards[1].replicas, routed.replicas) |endpoint, expected| {
+        try std.testing.expectEqualDeep(expected, plan.endpoints[endpoint].identity);
+    }
+
+    var span = range_request;
+    span.upper = .{ .key_hex = "3830", .inclusive = false };
+    const left_plan = (try store.managedTableRangePlanTxn(scratch, txn, group, span)).?;
+    try std.testing.expectEqual(@as(usize, 1), left_plan.shards.len);
+    try std.testing.expectEqual(sibling_group, left_plan.shards[0].range.group_id);
+    span.upper.?.inclusive = true;
+    try std.testing.expectEqual(@as(usize, 2), (try store.managedTableRangePlanTxn(scratch, txn, group, span)).?.shards.len);
+    span.lower = .{ .key_hex = "3830" };
+    const boundary_plan = (try store.managedTableRangePlanTxn(scratch, txn, group, span)).?;
+    try std.testing.expectEqual(@as(usize, 1), boundary_plan.shards.len);
+    try std.testing.expectEqual(second_group, boundary_plan.shards[0].range.group_id);
+    span.upper.?.inclusive = false;
+    try std.testing.expectEqual(@as(usize, 0), (try store.managedTableRangePlanTxn(scratch, txn, group, span)).?.shards.len);
+    span.upper.?.key_hex = "00";
+    try std.testing.expectError(error.InvalidCatalogMutation, store.managedTableRangePlanTxn(scratch, txn, group, span));
+
+    var cohort_key_buffer: [160]u8 = undefined;
+    const cohort_key = try managed_cohort.key(&cohort_key_buffer, group, second_group);
+    const stored_cohort = try scratch.dupe(u8, try txn.get(cohort_key));
+    try txn.delete(cohort_key);
+    try std.testing.expectError(error.InvalidCatalogRecord, store.managedTableRangePlanTxn(scratch, txn, group, range_request));
+    span = range_request;
+    span.upper = .{ .key_hex = "3830", .inclusive = false };
+    try std.testing.expectEqual(@as(usize, 1), (try store.managedTableRangePlanTxn(scratch, txn, group, span)).?.shards.len);
+    try txn.put(cohort_key, stored_cohort);
+}
+
 test "managed hidden table staging rolls back with live occupancy and rebuilds from its source" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -100437,6 +100612,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     serving_point.require_serving = true;
     const publish: managed_birth.Publish = .{ .table_id = ready.table_id, .policy_id = ready.policy_id, .installation = ready.installation };
     try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, serving_point)) == null);
+    const range_request: managed_birth.RangePlanRequest = .{
+        .target = point.target,
+        .sql_principal = .{ .kind = .user, .instance = @splat(4) },
+    };
+    try std.testing.expect((try store.managedTableRangePlanJson(scratch, group, range_request)) == null);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTablePublishControl(group, publish, false));
     const publish_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
         .version = topology_protocol.managed_table_publish_version,
@@ -100558,11 +100738,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(usize, 1), routed.sql_authority.?.roles.len);
         try std.testing.expectEqual(reader.instance, routed.sql_authority.?.roles[0].instance);
         try std.testing.expectEqual(revision_update.expected_revision + 1, routed.publication.grant_revision);
+        try verifyManagedRangePlanForTest(&store, scratch, &txn, group, range_request, routed, sibling_group);
         record.generation += 1;
         record.grants = &.{};
         try sql_rows.write(scratch, &txn, group, record);
         const revoked = (try store.managedTablePointRouteTxn(scratch, &txn, group, query, row_key)).?;
         try std.testing.expectEqual(@as(usize, 0), revoked.sql_authority.?.roles.len);
+        try std.testing.expectError(error.Forbidden, store.managedTableRangePlanTxn(scratch, &txn, group, range_request));
     }
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });

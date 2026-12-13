@@ -3414,8 +3414,12 @@ same cursor in split server builds. The file owner intersects requested
 bounds with the range in the authenticated mount ticket. Private values
 are borrowed only while the page callback runs. A Raft range read waits
 for a quorum read barrier and pins its mounted owner. It checks leadership
-and mount state before and after each page. Query coordination across
-replicas and derived search authorization remain open.
+and mount state before and after each page. An internal catalog operation
+plans the primary-key span in one metadata transaction. It reads live role
+membership and the publication and cohort records for the selected
+shards, and shares replica endpoints across shards. The SQL coordinator
+still needs to open and combine those shard cursors. Derived search
+authorization remains open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`

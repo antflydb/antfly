@@ -3352,6 +3352,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk (try store.managedTablePointRouteJson(alloc, svc.metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
         },
+        .managed_table_range_plan => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk (try store.managedTableRangePlanJson(alloc, svc.metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
+        },
         .managed_table_enrollment_status => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();

@@ -1480,6 +1480,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?[]u8, alloc, group, .{ .managed_table_point_route = request });
     }
 
+    pub fn managedTableRangePlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_birth.zig").RangePlanRequest) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .managed_table_range_plan = request });
+    }
+
     pub fn managedTablePublishControl(self: *RaftApplyStore, group: u64, publish: @import("../metadata/managed_table_birth.zig").Publish, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_publish_control = .{ .publish = publish, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;
