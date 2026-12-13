@@ -792,9 +792,13 @@ revision serializes decision progress, and the participants accept only the
 exact recorded decision and source evidence. The shared hosted suite
 commits one mutation across three- and five-voter graph shards through
 an ingress that mounts neither group. It separately loses an applied
-resolution reply and blocks source delivery until both quorums reopen.
-It verifies both rows after recovery and checks that a subsequent cycle
-aborts the whole two-table transaction.
+resolution reply and blocks source delivery until the metadata majority and
+both data majorities reopen. It verifies both rows after recovery, checks that
+a subsequent cycle aborts the whole two-table transaction, and then reparents
+both sources through a surviving gateway. In one QuePaxa blocked-delivery run,
+the committed rows recovered but the next mutation remained retryable until the
+test deadline. The isolated rerun passed. This case remains a qualification gap
+for new graph writes after failover.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 The data server exposes routed writes and participant delivery through
@@ -834,7 +838,10 @@ A QuePaxa row write committed before DAG activation can replay its original
 receipt after activation and a cold restart of both quorums. The test discards
 the first successful reply, verifies that the replay leaves the increment
 applied once, and rejects a changed payload under the same key. Fresh writes
-still require the graph coordinator when a DAG constraint is active.
+still require the graph coordinator when a DAG constraint is active. The
+coordinator allocates an internal transaction ID. A public idempotency key
+for a write first admitted through that coordinator still needs a durable
+binding to its request and terminal outcome.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 When the DAG coordinator loses the successful metadata handoff reply, it
