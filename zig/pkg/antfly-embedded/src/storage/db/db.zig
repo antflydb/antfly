@@ -50152,13 +50152,21 @@ pub const DB = struct {
         defer _ = types.write_stall_trace.enterActivity(previous);
         if (!self.core.tryLockApplyShared()) return null;
         var result: RuntimeStatusObservation = blk: {
-            defer self.core.unlockApplyShared();
-            const stats_value = (try self.tryStatsLocked(alloc)) orelse return null;
+            var profile: StatusPollProfile = .{};
+            const lock_id = self.core.apply_mutex.trace_id;
+            const trace = if (lock_id != 0) profile.begin() else null;
+            defer {
+                const end = if (trace != null) monotonicTimeNs() else 0;
+                self.core.unlockApplyShared();
+                if (trace) |t| t.report(lock_id, end);
+            }
+            const stats_value = (try self.tryStatsLocked(alloc, trace)) orelse return null;
             if (self.core.apply_mutex.exclusiveAdmissionClosed()) {
                 types.freeDBStats(alloc, stats_value);
                 return null;
             }
             errdefer types.freeDBStats(alloc, stats_value);
+            if (trace) |t| t.next("source_authority");
             var txn = try self.core.store.beginReadTxn();
             defer txn.abort();
             const authority = @import("../source_authority.zig");
@@ -52017,6 +52025,45 @@ pub const DB = struct {
         return lease != null;
     }
 
+    // Retain the longest stage and its exact interval even for aborted
+    // captures. No allocation or logging inside shared admission.
+    const StatusPollProfile = struct {
+        start: u64 = 0,
+        last: u64 = 0,
+        stage: []const u8 = "catalog",
+        slow: []const u8 = "catalog",
+        slow_start: u64 = 0,
+        slow_end: u64 = 0,
+
+        fn begin(self: *@This()) *@This() {
+            self.start = monotonicTimeNs();
+            self.last = self.start;
+            return self;
+        }
+
+        fn record(self: *@This(), now: u64) void {
+            if (now -| self.last > self.slow_end -| self.slow_start) {
+                self.slow_start = self.last;
+                self.slow_end = now;
+                self.slow = self.stage;
+            }
+            self.last = now;
+        }
+
+        fn next(self: *@This(), comptime name: []const u8) void {
+            self.record(monotonicTimeNs());
+            self.stage = name;
+        }
+
+        fn report(self: *@This(), lock_id: u64, end: u64) void {
+            if (end -| self.start < std.time.ns_per_ms) return;
+            self.record(end);
+            std.log.info("antfly_stall_reader lock={d} operation=runtime_status_poll start_ns={d} end_ns={d} slow_stage={s} slow_start_ns={d} slow_end_ns={d}", .{
+                lock_id, self.start, end, self.slow, self.slow_start, self.slow_end,
+            });
+        }
+    };
+
     fn statsLocked(self: *DB, alloc: Allocator) !types.DBStats {
         const configs = try self.core.listIndexes(alloc);
         defer types.freeIndexConfigs(alloc, configs);
@@ -52024,15 +52071,15 @@ pub const DB = struct {
     }
 
     fn statsForConfigsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig) !types.DBStats {
-        return self.captureStatsLocked(alloc, configs, false);
+        return self.captureStatsLocked(alloc, configs, false, null);
     }
 
     // Only optional publisher polls can abandon an observation. Never let a
     // second poll queue behind a capture while both retain apply admission.
-    fn tryStatsLocked(self: *DB, alloc: Allocator) !?types.DBStats {
+    fn tryStatsLocked(self: *DB, alloc: Allocator, trace: ?*StatusPollProfile) !?types.DBStats {
         const configs = try self.core.listIndexes(alloc);
         defer types.freeIndexConfigs(alloc, configs);
-        return self.captureStatsLocked(alloc, configs, true) catch |err| switch (err) {
+        return self.captureStatsLocked(alloc, configs, true, trace) catch |err| switch (err) {
             error.StatusObservationDeferred => null,
             else => return err,
         };
@@ -52048,7 +52095,7 @@ pub const DB = struct {
         if (optional and self.core.apply_mutex.exclusiveAdmissionClosed()) return error.StatusObservationDeferred;
     }
 
-    fn captureStatsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig, comptime optional: bool) !types.DBStats {
+    fn captureStatsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig, comptime optional: bool, trace: ?*StatusPollProfile) !types.DBStats {
         // Serialize owner captures, not HTTP reads. A stamp orders the whole
         // coherent capture; concurrent captures cannot assign a newer revision
         // to an older payload. Individual index snapshots retain their own
@@ -52059,10 +52106,13 @@ pub const DB = struct {
         defer self.status_publication_mutex.unlock();
         try self.checkStatusAdmission(optional);
         self.status_publication_revision += 1;
+        if (trace) |t| t.next("repair_state");
         var durable_index_repairs = try self.loadIndexRepairStateForStats(alloc);
         defer if (durable_index_repairs) |*state| state.deinit(alloc);
+        if (trace) |t| t.next("async_stats");
         const async_indexing = self.snapshotAsyncIndexingStats();
         try self.checkStatusAdmission(optional);
+        if (trace) |t| t.next("identity");
         var raw_identity_stats = try doc_identity.fastStatsFromStore(self.core.store);
         // Coalesced primary writes update this summary immediately after the
         // store accepts the batch, while a probe transaction can still see the
@@ -52077,6 +52127,7 @@ pub const DB = struct {
         // identity catalog and only when sparse-index capping needs it.
         var primary_doc_count_fallback: ?u64 = null;
         try self.checkStatusAdmission(optional);
+        if (trace) |t| t.next("repair_summary");
         const repair_summary = try self.artifactRepairSummaryRootSnapshot(alloc);
         const repair_issue_count = repair_summary.count;
         var repair_index_fallback = ArtifactRepairIndexFallbackCounts{ .alloc = alloc };
@@ -52095,9 +52146,12 @@ pub const DB = struct {
         var term_doc_freq_cache_misses: u64 = 0;
         for (configs) |cfg| {
             try self.checkStatusAdmission(optional);
+            if (trace) |t| t.next("projection_checkpoint");
             const projection_checkpoint = try self.core.loadProjectionCheckpoint(alloc, cfg.name);
+            if (trace) |t| t.next("applied_sequence");
             const applied_sequence = try self.managedIndexAppliedSequence(alloc, cfg.name);
             try self.checkStatusAdmission(optional);
+            if (trace) |t| t.next("target_sequence");
             const target_sequence = try self.projectionStatsTargetSequence(alloc, cfg, applied_sequence);
             var item = types.DBIndexStats{
                 .name = try alloc.dupe(u8, cfg.name),
@@ -52117,7 +52171,9 @@ pub const DB = struct {
                 }
             }
             try self.checkStatusAdmission(optional);
+            if (trace) |t| t.next("source_replay");
             try self.populateIndexSourceReplayStats(alloc, cfg.name, applied_sequence, target_sequence, &item);
+            if (trace) |t| t.next("derived_readiness");
             initializeDerivedCoverageIdentity(cfg, &item);
             if (cfg.kind == .dense_vector) {
                 item.dense_native_storage_phase = self.core.index_manager.denseNativeStoragePhase(cfg.name);
@@ -52142,6 +52198,7 @@ pub const DB = struct {
                 applyTerminalLoadFailureStatus(&item);
             }
             try self.checkStatusAdmission(optional);
+            if (trace) |t| t.next("repair_index");
             const index_repair_summary = try self.artifactRepairSummaryIndexSnapshotForStats(alloc, cfg.name, repair_summary.ready, &repair_index_fallback);
             item.repair_issue_count = index_repair_summary.count;
             item.repair_summary_ready = index_repair_summary.ready;
@@ -52149,6 +52206,7 @@ pub const DB = struct {
             item.repair_scan_issue_count = index_repair_summary.repair_scan_count;
             item.repair_degraded = item.repair_degraded or !index_repair_summary.ready or item.repair_issue_count != 0;
 
+            if (trace) |t| t.next("serving");
             var serving_observed = false;
             switch (cfg.kind) {
                 .full_text => {
@@ -52186,8 +52244,10 @@ pub const DB = struct {
                         item.hbc_cache = dbHbcCacheStats(entry.index.hbcCacheStats());
                         item.hbc_posting.refresh_pending = entry.index.postingRefreshPending();
                         visible_doc_count = @max(visible_doc_count, item.doc_count);
+                        if (trace) |t| t.next("dense_status");
                         try self.markDenseCoverageRegressionIfNeeded(alloc, cfg.name, &item);
                     }
+                    if (trace) |t| t.next("dense_coverage");
                     try self.populateConfiguredDerivedCoverageCounts(cfg.name, &item);
                     if (denseCatchUpAffectsIndex(item, async_indexing.dense_catch_up)) {
                         item.catch_up_active = true;
@@ -52260,6 +52320,7 @@ pub const DB = struct {
             }
             try self.checkStatusAdmission(optional);
             if (cfg.kind == .dense_vector or cfg.kind == .sparse_vector) {
+                if (trace) |t| t.next("vector_ready");
                 item.serving_snapshot_ready = self.vectorServingSnapshotReady(
                     alloc,
                     &item,
@@ -52271,15 +52332,19 @@ pub const DB = struct {
             // progress, so its terminal load state must take precedence.
             if (item.load_error != null) applyTerminalLoadFailureStatus(&item);
             any_index_repair_degraded = any_index_repair_degraded or item.repair_degraded;
+            if (trace) |t| t.next("stamp");
             self.stampIndexObservation(cfg, &item, if (durable_index_repairs) |*state| state else null, serving_observed);
             index_stats[index_count] = item;
             index_count += 1;
         }
 
         try self.checkStatusAdmission(optional);
+        if (trace) |t| t.next("storage_token");
+        const storage_token = self.storageChangeTokenLocked();
+        if (trace) |t| t.next("runtime_summary");
         return .{
             .runtime_owner_id = self.backend_owner_id,
-            .storage_change_token = self.storageChangeTokenLocked(),
+            .storage_change_token = storage_token,
             .source_doc_count = identity_stats.live_ordinals,
             .schema_epoch = self.core.table_catalog.active_schema_version,
             .row_format_version = self.core.table_catalog.row_format_version,
