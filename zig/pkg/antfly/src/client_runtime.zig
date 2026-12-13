@@ -212,7 +212,14 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         header_storage[header_count] = .{ name, try std.fmt.bufPrint(&value_storage[i], "{d}", .{number}) };
         header_count += 1;
     };
+    var timeouts: httpx.Timeouts = .{};
+    if (std.mem.eql(u8, command, "backup")) if (deadline_ms) |budget| {
+        // Snapshot creation can use the entire server budget before sending
+        // a response. Allow the normal read timeout for its delivery.
+        timeouts.read_ms +|= budget;
+    };
     var http = httpx.Client.initWithConfig(init.gpa, io, .{
+        .timeouts = timeouts,
         .tls_key_exchange = cli.output.apiTlsKeyExchange() catch |err| return cli.output.argumentFailure(err),
         .tls_ca_file = cli.output.apiTlsCaFile() catch |err| return cli.output.argumentFailure(err),
         .retry_policy = .{ .max_retries = 0 },

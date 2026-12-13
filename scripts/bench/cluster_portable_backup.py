@@ -265,8 +265,14 @@ def run(args, root):
                     cluster, session, source, batch, timeout_s=120, api_url=api_url
                 )
         _assert_group_local_rows(cluster, replicated(cluster, source), documents)
+        backup_deadline = (
+            ("--deadline-ms", args.backup_deadline_seconds * 1000)
+            if args.backup_deadline_seconds is not None
+            else ()
+        )
         snapshot = measure_cli(
             args.binary,
+            *backup_deadline,
             "backup",
             "--table",
             source,
@@ -405,6 +411,7 @@ def run(args, root):
         "raw_value_bytes_per_row": args.value_bytes,
         "replicas_per_shard": 3,
         "protected_quepaxa_replicas": args.protect_quepaxa_replicas,
+        "backup_deadline_seconds": args.backup_deadline_seconds,
         "shards": 3,
         "snapshot": snapshot,
         "samples": samples,
@@ -433,6 +440,7 @@ def main():
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--first-archive", choices=("afb", "afe"), default="afb")
     parser.add_argument("--restore-wait-seconds", type=int, default=300)
+    parser.add_argument("--backup-deadline-seconds", type=int)
     parser.add_argument(
         "--protect-quepaxa-replicas",
         action="store_true",
@@ -453,6 +461,11 @@ def main():
         )
     if args.protect_quepaxa_replicas and args.backend != "quepaxa":
         parser.error("--protect-quepaxa-replicas requires --backend quepaxa")
+    if (
+        args.backup_deadline_seconds is not None
+        and not 1 <= args.backup_deadline_seconds <= 1800
+    ):
+        parser.error("--backup-deadline-seconds must be between 1 and 1800")
     args.binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(
         dir=args.work_dir.resolve(strict=True)

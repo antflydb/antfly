@@ -681,6 +681,9 @@ benchmark authenticates the primary, change-journal, and projection
 envelopes and checks the stopped data roots for a plaintext value canary
 per shard. It checks the journal's enrollment files and verifies every
 restored row after cold reopen. The storage audit runs outside the timers.
+For larger snapshots, `--backup-deadline-seconds` passes an explicit
+deadline to the backup CLI and server. The CLI allows the usual socket
+read window for delivery after that deadline.
 
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
@@ -897,6 +900,10 @@ the retry published one complete manifest. Encrypted five-voter recovery,
 encrypted recovery after index creation, and QuePaxa cold full-text
 recovery also passed. Two native tests verified coalescing eligibility for
 plain full-text indexes and re-evaluation after a catalog revision change.
+With engine-level protection enabled, the 36-document pair verified
+all 108 replica reads per format. A 768-document Debug run under concurrent
+compilation seeded and verified the source rows, then hit the CLI response
+timeout while capturing the snapshot. Neither restore trial started.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored

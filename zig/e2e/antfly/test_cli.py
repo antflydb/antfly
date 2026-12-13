@@ -169,6 +169,57 @@ def parse_json(output: str) -> dict | list:
     return json.loads(output.strip())
 
 
+def test_backup_cli_explicit_deadline_extends_response_wait():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append((self.path, self.headers.get("x-antfly-timeout-ms")))
+            # A backup sends no response while building the snapshot. This
+            # interval exceeds httpx's default 30-second socket read timeout.
+            time.sleep(31)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = subprocess.run(
+                [
+                    binary,
+                    "--no-agent",
+                    "--deadline-ms",
+                    "40000",
+                    "backup",
+                    "--url",
+                    f"http://127.0.0.1:{server.server_address[1]}",
+                    "--table",
+                    "docs",
+                    "--backup-id",
+                    "slow-backup",
+                    "--connection",
+                    "recovery",
+                    "--location",
+                    "file:///backups",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert calls == [("/db/v1/tables/docs/backup", "40000")]
+
+
 def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     job_id = "9007199254740993"
