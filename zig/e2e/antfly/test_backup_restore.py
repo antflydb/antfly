@@ -54,6 +54,7 @@ from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
+from replication_recovery_workload import assert_strong_scan, assert_workload_state
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -3489,7 +3490,9 @@ def _exercise_cold_split_writes(
 def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster, cold_restart_after_backup=True
+    )
 
 
 @both_replication_backends
@@ -3637,6 +3640,7 @@ def _three_by_three_cluster_backup_restore(
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
     overwrite: bool = False,
+    cold_restart_after_backup: bool = False,
 ) -> None:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
@@ -3829,6 +3833,13 @@ def _three_by_three_cluster_backup_restore(
             )
         )
         (repository / ".antfly-incomplete" / f"{head['attempt_id']}.json").unlink()
+
+    if cold_restart_after_backup:
+        # Reopen the repository after killing both service roles. The source
+        # table is already gone, so only the published checkpoint can supply it.
+        for metadata in (True, False):
+            cluster.restart_cold_majority(metadata=metadata)
+            cluster.restart_crashed_node(metadata=metadata, index=0)
 
     def run_restore(restore_payload: dict, attempt: str) -> dict:
         restore_coordinator_url = None
@@ -4048,21 +4059,11 @@ def _three_by_three_cluster_backup_restore(
         f"source={original_group_ids}, restored={restored_group_ids}"
     )
 
-    def restored_docs_visible_from_every_data_node() -> bool | None:
-        for api_url in cluster.data_api_urls:
-            for key, expected in source_docs.items():
-                doc = _lookup_doc_from_url(session, api_url, table_name, key)
-                if doc is None or doc.get("title") != expected["title"]:
-                    return None
-        return True
-
-    assert wait_until(
-        restored_docs_visible_from_every_data_node,
-        timeout_s=60.0,
-        interval_s=0.5,
-    ), (
-        f"restored documents were not readable through every data node\n{cluster.debug_logs()}"
-    )
+    for api_url in cluster.data_api_urls:
+        assert_workload_state(
+            session, api_url, table_name, restored_table_id, rows=source_docs
+        )
+        assert_strong_scan(session, api_url, table_name, source_docs)
 
     assert wait_until(
         lambda: cluster.restore_progress_cleared(table_name) or None,
