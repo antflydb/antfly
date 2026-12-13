@@ -13159,8 +13159,12 @@ pub const DataServer = struct {
         };
         defer cursor.close();
 
-        // Qualify and decode the first page before committing HTTP success.
-        var page = try cursor.next(a, request.grant, .{}, controls);
+        // A proof-only request pins and authorizes the cursor without paging rows.
+        // For a scan, decode the first page before committing HTTP success.
+        var page: ManagedRaftRanges.ManagedRangeFile.RangeCursor.Page = if (request.snapshot_only)
+            .{ .rows = &.{}, .more = false }
+        else
+            try cursor.next(a, request.grant, .{}, controls);
         defer page.deinit(a);
         try context.ensureActive();
         const applied_index = try cursor.check(controls);

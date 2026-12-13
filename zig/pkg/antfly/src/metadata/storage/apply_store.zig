@@ -98172,6 +98172,10 @@ fn verifyManagedRangeStreamForTest(
     try std.testing.expect(proof.primary_position.?.index <= proof.applied_index);
     try std.testing.expectEqual(@as(usize, 2), mock.attempts);
     try std.testing.expectEqual(@as(usize, 1), mock.rows);
+    mock.attempts = 0;
+    try client.confirm(a, plan, 0, request, proof, .{});
+    try std.testing.expectEqual(@as(usize, 2), mock.attempts);
+    try std.testing.expectEqual(@as(usize, 1), mock.rows);
     mock.truncate = true;
     mock.attempts = 0;
     try std.testing.expectError(error.UpstreamResponseTruncated, client.fetch(a, plan, 0, request, 4096, .{ .ptr = &mock, .row = Mock.observe }, .{}));

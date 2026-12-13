@@ -11076,25 +11076,49 @@ pub const ApiHttpServer = struct {
         }
 
         pub fn readShard(self: *const ManagedSqlRange, a: std.mem.Allocator, shard_index: usize, minimum_index: u64, conditions: []const managed_ranges.Request.Condition, max_bytes: usize, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !managed_ranges.Prefix {
+            const request = try self.shardRequest(a, shard_index, context);
+            defer a.free(request.lookup.key_hex);
+            var scan = request;
+            scan.minimum_index = minimum_index;
+            scan.conditions = conditions;
+            return self.client.fetch(a, self.plan(), shard_index, scan, max_bytes, consumer, context);
+        }
+
+        /// Call after capturing all shard snapshots and before exposing rows.
+        /// If each mount and its ordered primary receipt stayed unchanged
+        /// through its confirmation, the captures share the cut between
+        /// the last capture and the first confirmation.
+        pub fn confirmSnapshots(self: *const ManagedSqlRange, a: std.mem.Allocator, captured: []const managed_ranges.Prefix, context: api_operation.RequestContext) !void {
+            try context.ensureActive();
+            const cut = self.plan();
+            if (captured.len != cut.shards.len) return error.InvalidManagedReadResult;
+            for (captured, cut.shards) |proof, shard| {
+                if (proof.group != shard.range.group_id) return error.InvalidManagedReadResult;
+            }
+            for (captured, 0..) |proof, i| {
+                const request = try self.shardRequest(a, i, context);
+                defer a.free(request.lookup.key_hex);
+                try self.client.confirm(a, cut, i, request, proof, context);
+            }
+        }
+
+        fn shardRequest(self: *const ManagedSqlRange, a: std.mem.Allocator, shard_index: usize, context: api_operation.RequestContext) !managed_ranges.Request {
             const cut = self.plan();
             if (shard_index >= cut.shards.len) return error.InvalidCatalogMutation;
             if (self.input.private_columns.len != 0 and context.forbid_managed_field_decryption) return error.Forbidden;
             const shard = cut.shards[shard_index];
             const anchor = if (shard.start.len != 0) shard.start else "\x01";
             const key_hex = try managed_birth.PointRouteRequest.keyHexAlloc(a, anchor);
-            defer a.free(key_hex);
-            return self.client.fetch(a, cut, shard_index, .{
+            return .{
                 .lookup = .{ .target = self.input.target, .key_hex = key_hex, .require_serving = true },
                 .expected = shard.range,
                 .publication = cut.publication,
                 .cohort_digest = shard.cohort_digest,
                 .grant = self.grant,
-                .minimum_index = minimum_index,
                 .lower = self.input.lower,
                 .upper = self.input.upper,
                 .private_columns = self.input.private_columns,
-                .conditions = conditions,
-            }, max_bytes, consumer, context);
+            };
         }
     };
 
@@ -45059,6 +45083,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         decrypted: usize = 0,
         planned_ranges: usize = 0,
         streamed_ranges: usize = 0,
+        confirmed_ranges: usize = 0,
+        advance_second_range: bool = false,
         expected_decrypt_role: ?[]const u8 = null,
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
@@ -45164,7 +45190,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             defer std.crypto.secureZero(u8, parsed.value.grant);
             const read = parsed.value;
             try read.validate();
-            try std.testing.expectEqualStrings(if (self.streamed_ranges == 0) "01" else "73", read.lookup.key_hex);
+            const second = read.expected.group_id != self.route.range.group_id;
+            try std.testing.expectEqualStrings(if (second) "73" else "01", read.lookup.key_hex);
+            if (read.snapshot_only) try std.testing.expectEqual(@as(?usize, range.Prefix.complete_wire_len), request.max_response_bytes);
             try std.testing.expectEqualStrings("726f77", read.lower.?.key_hex);
             try std.testing.expectEqualStrings("notes", read.private_columns[0]);
             try std.testing.expectEqual(self.route.publication.grant_revision, read.publication.grant_revision);
@@ -45182,14 +45210,14 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 .incarnation = 55,
                 .mount_epoch = 1,
                 .term = 3,
-                .applied_index = 8,
-                .primary_position = null,
+                .applied_index = if (read.snapshot_only) 9 else 8,
+                .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range) 9 else 7 },
             };
             try proof.write(&wire.writer);
             try range.finish(&wire.writer);
             try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });
             try writer.writeAll(wire.written());
-            self.streamed_ranges += 1;
+            if (read.snapshot_only) self.confirmed_ranges += 1 else self.streamed_ranges += 1;
             return true;
         }
 
@@ -45408,10 +45436,18 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         {
             var read = try server.admitManagedSqlRange(a, &identity, input, .{});
             defer read.deinit();
-            for (read.plan().shards, 0..) |shard, i| {
-                const proof = try read.readShard(a, i, 8, &.{}, 4096, .{ .ptr = &fixture, .row = Observe.row }, .{});
+            var captured: [2]range.Prefix = undefined;
+            for (read.plan().shards, &captured, 0..) |shard, *proof, i| {
+                proof.* = try read.readShard(a, i, 8, &.{}, 4096, .{ .ptr = &fixture, .row = Observe.row }, .{});
                 try std.testing.expectEqual(shard.range.group_id, proof.group);
             }
+            try std.testing.expectError(error.InvalidManagedReadResult, read.confirmSnapshots(a, captured[0..1], .{}));
+            try std.testing.expectEqual(@as(usize, 0), fixture.confirmed_ranges);
+            try read.confirmSnapshots(a, &captured, .{});
+            try std.testing.expectEqual(@as(usize, 2), fixture.confirmed_ranges);
+            fixture.advance_second_range = true;
+            try std.testing.expectError(error.SqlStatementSnapshotRequired, read.confirmSnapshots(a, &captured, .{}));
+            try std.testing.expectEqual(@as(usize, 4), fixture.confirmed_ranges);
         }
         try std.testing.expectEqual(@as(usize, 1), fixture.planned_ranges);
         try std.testing.expectEqual(@as(usize, 2), fixture.streamed_ranges);

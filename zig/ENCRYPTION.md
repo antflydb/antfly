@@ -3432,10 +3432,14 @@ decrypt roles in one scoped grant for its shards. That grant carries the
 publication's revision and the data owner verifies it on each page. The
 stripped two-shard, three-voter recovery fixture on encrypted APFS exercised
 this client and the Raft-backed data operation through an in-process HTTP
-transport adapter. The packaged HTTP path still needs qualification. SQL
-execution still needs to dispatch the shard reads and establish a data cut
-shared by the selected shard snapshots before returning rows. Derived
-search authorization remains open.
+transport adapter. The coordinator can confirm the captures with a
+fresh Raft quorum read at each shard. The confirmation returns only the
+proof and completion marker. It checks the same mount and row receipt
+while allowing Raft progress that leaves the rows unchanged. When every
+confirmation succeeds after all captures finish, the captures share the
+data cut between capture and confirmation. The SQL executor still needs
+to use this confirmation before returning rows. The packaged HTTP path
+still needs qualification. Derived search authorization remains open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`

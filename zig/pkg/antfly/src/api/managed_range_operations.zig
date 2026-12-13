@@ -40,6 +40,7 @@ pub const Request = struct {
     cohort_digest: [32]u8,
     grant: []u8,
     minimum_index: u64 = 0,
+    snapshot_only: bool = false,
     lower: ?birth.RangePlanRequest.Bound = null,
     upper: ?birth.RangePlanRequest.Bound = null,
     private_columns: []const []const u8 = &.{},
@@ -67,6 +68,7 @@ pub const Request = struct {
         _ = try self.lookup.key(&key);
         if (self.lower) |bound| _ = try bound.key(&key);
         if (self.upper) |bound| _ = try bound.key(&key);
+        if (self.snapshot_only and self.conditions.len != 0) return error.InvalidCatalogMutation;
         for (self.conditions) |condition| switch (condition.value) {
             .null, .integer, .bool, .string => {},
             else => return error.InvalidCatalogMutation,
@@ -138,6 +140,7 @@ pub const Prefix = struct {
     /// An empty primary may have no ordered row apply yet.
     primary_position: ?local.storage_db_types.OrderedApplyReceipt,
     const wire_len = magic.len + 6 * @sizeOf(u64) + @sizeOf(u128);
+    pub const complete_wire_len = wire_len + @sizeOf(u32);
 
     pub fn write(self: Prefix, writer: *std.Io.Writer) !void {
         try self.validate();
@@ -165,6 +168,12 @@ pub const Prefix = struct {
         };
         try proof.validate();
         return proof;
+    }
+
+    fn sameSnapshot(self: Prefix, later: Prefix) bool {
+        return self.group == later.group and self.incarnation == later.incarnation and
+            self.mount_epoch == later.mount_epoch and self.term == later.term and
+            std.meta.eql(self.primary_position, later.primary_position);
     }
 
     fn validate(self: Prefix) !void {
@@ -237,7 +246,7 @@ fn outside(key: []const u8, lower: []const u8, lower_inclusive: bool, upper: ?[]
 
 pub const Decoder = struct {
     alloc: std.mem.Allocator,
-    consumer: Consumer,
+    consumer: ?Consumer,
     group: u64,
     minimum_index: u64,
     wants_private: bool,
@@ -305,7 +314,7 @@ pub const Decoder = struct {
                 if (size == 0) {
                     self.complete = true;
                 } else {
-                    if (size < lengths_size or size > max_record_size) return error.InvalidManagedReadResult;
+                    if (self.consumer == null or size < lengths_size or size > max_record_size) return error.InvalidManagedReadResult;
                     self.record_size = size;
                 }
             }
@@ -318,7 +327,8 @@ pub const Decoder = struct {
             (self.last_len != 0 and std.mem.order(u8, row.key, self.last_key[0..self.last_len]) != .gt) or
             outside(row.key, self.lower, self.lower_inclusive, self.upper, self.upper_inclusive) or
             outside(row.key, self.shard_start, true, self.shard_end, false)) return error.InvalidManagedReadResult;
-        try self.consumer.row(self.consumer.ptr, row);
+        const consumer = self.consumer orelse return error.InvalidManagedReadResult;
+        try consumer.row(consumer.ptr, row);
         self.last_len = row.key.len;
         @memcpy(self.last_key[0..self.last_len], row.key);
     }
@@ -339,10 +349,24 @@ pub const Client = struct {
     secret: []const u8,
     issuer: []const u8,
 
+    /// Use a fresh quorum read. Raft progress can include non-row entries,
+    /// so only the mount identity and the pinned primary receipt must match.
+    pub fn confirm(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, captured: Prefix, context: Context) !void {
+        try captured.validate();
+        if (captured.group != request.expected.group_id) return error.InvalidManagedReadResult;
+        var observation = request;
+        observation.snapshot_only = true;
+        observation.conditions = &.{};
+        observation.minimum_index = @max(request.minimum_index, captured.applied_index);
+        const later = try self.fetch(a, plan, shard_index, observation, Prefix.complete_wire_len, null, context);
+        if (!captured.sameSnapshot(later)) return error.SqlStatementSnapshotRequired;
+    }
+
     /// The consumer owns provisional rows until fetch returns a complete proof.
-    pub fn fetch(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, max_bytes: usize, consumer: Consumer, context: Context) !Prefix {
+    pub fn fetch(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, max_bytes: usize, consumer: ?Consumer, context: Context) !Prefix {
         try request.validate();
-        if (shard_index >= plan.shards.len or max_bytes < Prefix.wire_len + 4) return error.InvalidCatalogMutation;
+        if (shard_index >= plan.shards.len or max_bytes < Prefix.complete_wire_len or
+            (consumer == null) != request.snapshot_only) return error.InvalidCatalogMutation;
         const shard = plan.shards[shard_index];
         if (!std.meta.eql(request.expected, shard.range) or
             !std.meta.eql(request.publication, plan.publication) or
@@ -510,4 +534,15 @@ test "managed relational range stream requires an ordered complete binary respon
     try std.testing.expectEqual(proof, try decoder.result());
     try std.testing.expectError(error.InvalidManagedReadResult, decoder.write("unexpected trailing bytes"));
     try std.testing.expectError(error.InvalidManagedReadResult, decoder.result());
+
+    var proof_only: Decoder = .{
+        .alloc = a,
+        .consumer = null,
+        .group = proof.group,
+        .minimum_index = proof.applied_index,
+        .wants_private = true,
+    };
+    defer proof_only.deinit();
+    try std.testing.expectError(error.InvalidManagedReadResult, proof_only.write(output.written()[0 .. Prefix.wire_len + 4]));
+    try std.testing.expectEqual(@as(usize, 0), proof_only.record.capacity);
 }
