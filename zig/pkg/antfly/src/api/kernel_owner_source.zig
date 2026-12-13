@@ -387,14 +387,18 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
 }
 
 test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
-    try exerciseRecoveringPointReader(false);
+    try exerciseRecoveringPointReader(false, false);
 }
 
 test "restored primary fences old tenant point reads while dense recovery remains paused" {
-    try exerciseRecoveringPointReader(true);
+    try exerciseRecoveringPointReader(true, false);
 }
 
-fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
+test "query joins cold owner recovery during the first successful transient inspection" {
+    try exerciseRecoveringPointReader(false, true);
+}
+
+fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startup: bool) !void {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -516,6 +520,35 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     defer probe.deinit();
     reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause, .primary_saturated = Fixture.onSaturation };
     defer f.done.set(io);
+    if (startup) {
+        const Inspection = struct {
+            fn run(src: *Source) !void {
+                var descriptor = try src.loadDescriptorForAdmission(src.alloc, 2, "docs", src.catalog.budget(null), true);
+                defer descriptor.deinit(src.alloc);
+                var controls = descriptor.readControls(.{});
+                controls.startup_shared_open = true;
+                controls.allow_deferred_catalog = true;
+                var lease = try src.acquireDescriptorOnce(2, "docs", descriptor.path, descriptor.view(), .shared, .transient, controls);
+                defer lease.deinit();
+                _ = lease.finishIdleInspection(true);
+            }
+        };
+        var inspection = try io.concurrent(Inspection.run, .{&reader});
+        defer {
+            f.done.set(io);
+            _ = inspection.await(io) catch {};
+        }
+        try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        try probe.check("", false);
+        try probe.check("?consistency=stale", false);
+        f.done.set(io);
+        try inspection.await(io);
+        // A reopen can mask the outage when close is fast on the tiny fixture.
+        try std.testing.expectEqual(@as(usize, 1), reader.ownerCountForTest());
+        try probe.check("", false);
+        try probe.check("?consistency=stale", false);
+        return;
+    }
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
     try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
@@ -6122,6 +6155,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         observation: metadata_api.CatalogRoutingChangeToken,
         ctx: ?*anyopaque = null,
         read: ?abi.OpeningLookup = null,
+        // Protected by the registry mutex through withdrawal and borrower drain.
+        resident_requested: bool = false,
         users: std.atomic.Value(u32) = .init(0),
 
         fn ordinary(d: descriptor_contract.Descriptor) bool {
@@ -10395,6 +10430,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                     lock(&self.mutex.state);
                     // Withdrawal may destroy its stack immediately after the
                     // last decrement. Complete the wake under registry state.
+                    if (residency == .resident and (status == .ok or status == .not_found))
+                        opening.resident_requested = true;
                     _ = opening.users.fetchSub(1, .release);
                     std.Io.Threaded.global_single_threaded.io().futexWake(u32, &opening.users.raw, std.math.maxInt(u32));
                     if (status == .ok or status == .not_found) {
@@ -10773,6 +10810,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             break :opened try client.Owner.open(open_request);
         };
         errdefer owner.deinit();
+        // Early point reads return without acquiring a normal resident lease.
+        // Carry their demand across the first startup inspection so its release
+        // cannot close a serving primary. This only affects residency. Subsequent
+        // requests still validate their own descriptor, policy and read barrier.
+        const foreground_handoff = controls.startup_shared_open and residency == .transient and
+            expose_primary and opening.resident_requested and catalog_deferred == 0 and
+            !self.publicationPendingLocked(group_id, table_name) and
+            if (self.catalog_observations.get(group_id)) |current| opening.observation.eql(current) else false;
+        if (foreground_handoff and db_types.write_stall_trace.enabled())
+            std.log.info("antfly_stall_owner_open group={d} phase=foreground_handoff at_ns={d}", .{ group_id, platform_time.monotonicNs() });
         entry.* = .{
             .group_id = group_id,
             .table_name = owned_table_name,
@@ -10797,7 +10844,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0),
             .catalog_deferred = catalog_deferred != 0,
             .active_users = 1,
-            .resident = residency == .resident,
+            .resident = residency == .resident or foreground_handoff,
             .exclusive_pending = false,
             .exclusive_active = exclusive,
         };
