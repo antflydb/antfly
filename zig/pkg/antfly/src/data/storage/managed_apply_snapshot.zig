@@ -661,6 +661,17 @@ pub const Opened = struct {
     /// Check a retained writer receipt against the exact authenticated bytes and
     /// the committed replica term before using its source materialization.
     pub fn verifiedNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !std.json.Parsed(native_snapshot.MaterializationWitness) {
+        return self.verifyNativeWitness(a, encoded, committed_term, .managed);
+    }
+
+    /// The caller has the committed QuePaxa cut. Both the plaintext native
+    /// stream and its witness arrived in authenticated encrypted records.
+    pub fn verifyPlainNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !void {
+        const verified = try self.verifyNativeWitness(a, encoded, committed_term, .plaintext);
+        defer verified.deinit();
+    }
+
+    fn verifyNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64, format: enum { managed, plaintext }) !std.json.Parsed(native_snapshot.MaterializationWitness) {
         var clear = try self.openWitness(a, encoded);
         defer clear.deinit(a);
         var parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit, .allocate = .alloc_always });
@@ -669,7 +680,7 @@ pub const Opened = struct {
         try witness.requireFor(self.group_id, self.applied_index, committed_term, self.bytes.len);
         const state = try shard_state.GroupStateSnapshotStream.init(self.bytes);
         const native = state.native_primary orelse return error.InvalidSnapshot;
-        if (!std.mem.startsWith(u8, native, native_snapshot.managed_magic) or native.len != witness.native_size or
+        if (std.mem.startsWith(u8, native, native_snapshot.managed_magic) != (format == .managed) or native.len != witness.native_size or
             !std.meta.eql(try native_snapshot.identity(native), witness.stream.identity)) return error.InvalidSnapshot;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(native[0 .. native.len - digest.len], &digest, .{});

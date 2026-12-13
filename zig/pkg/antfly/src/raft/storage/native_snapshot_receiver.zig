@@ -120,6 +120,9 @@ pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt
     try cancellation.check();
     const applied: ?local.storage_db_types.OrderedApplyReceipt = if (expected.native_index == 0) null else .{ .term = expected.native_term, .index = expected.native_index };
     try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null);
+    // The first read only verifies the primary. Repair creates the new
+    // journal, so the second open can require its authenticated envelope.
+    if (managed) |keys| opts.change_journal_directory_key = keys.destination.change_journal;
     try cancellation.check();
     var candidate = try db.DB.open(alloc, stage.path(), opts);
     errdefer candidate.close();

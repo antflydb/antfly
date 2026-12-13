@@ -2348,6 +2348,15 @@ pub const SnapshotPrepareRequest = extern struct {
     expected_applied_index: u64 = 0,
 };
 
+pub const QuePaxaEnrollmentPrepareRequest = extern struct {
+    snapshot: SnapshotPrepareRequest,
+    context: ?*anyopaque = null,
+    range_start: BorrowedBytes = .{},
+    range_end: BorrowedBytes = .{},
+    witness: BorrowedBytes = .{},
+    committed_term: u64 = 0,
+};
+
 /// Coarse local backup-restore request. The manifest is a complete JSON value
 /// and every byte slice is borrowed for the synchronous prepare/reconcile call.
 pub const RestorePrepareRequest = extern struct {
@@ -3231,6 +3240,11 @@ pub extern fn antfly_storage_backup_pin_reclaim_json(
 pub extern fn antfly_storage_snapshot_prepare_import(
     request: *const SnapshotPrepareRequest,
     origin: *const [32]u8,
+    out_snapshot: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_snapshot_prepare_quepaxa_enrollment(
+    request: *const QuePaxaEnrollmentPrepareRequest,
     out_snapshot: *?*anyopaque,
 ) callconv(.c) Status;
 

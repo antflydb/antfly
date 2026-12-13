@@ -289,6 +289,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageBackupPinReclaimJson, "antfly_storage_backup_pin_reclaim_json");
     exportInternal(&storage_kernel_exports.storageSnapshotPrepare, "antfly_storage_snapshot_prepare");
     exportInternal(&storage_kernel_exports.storageSnapshotPrepareImport, "antfly_storage_snapshot_prepare_import");
+    exportInternal(&storage_kernel_exports.storageSnapshotPrepareQuePaxaEnrollment, "antfly_storage_snapshot_prepare_quepaxa_enrollment");
     exportInternal(&storage_kernel_exports.storageOwnerSnapshotCapture, "antfly_storage_owner_snapshot_capture");
     exportInternal(&storage_kernel_exports.storageSnapshotCaptureDestroy, "antfly_storage_snapshot_capture_destroy");
     exportInternal(&storage_kernel_exports.storageSnapshotCaptureBindLease, "antfly_storage_snapshot_capture_bind_lease");

@@ -29,6 +29,7 @@ const frozen = @import("relational/rows/frozen_contract.zig");
 pub const ManagedCutKeys = struct {
     primary: @import("../../common/directory_key.zig").Managed,
     frozen: ?@import("../../common/directory_key.zig").Managed = null,
+    change_journal: ?@import("../../common/directory_key.zig").Managed = null,
 };
 
 pub const Identity = struct {

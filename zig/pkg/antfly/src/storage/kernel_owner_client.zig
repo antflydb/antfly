@@ -2351,6 +2351,12 @@ pub const Snapshot = struct {
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
+    pub fn prepareQuePaxaEnrollment(request: abi.QuePaxaEnrollmentPrepareRequest) !Snapshot {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
     pub fn prepareRestore(request: abi.RestorePrepareRequest) !RestorePreparation {
         var result: abi.RestorePrepareResult = .{};
         try statusToError(abi.antfly_storage_restore_prepare(&request, &result));

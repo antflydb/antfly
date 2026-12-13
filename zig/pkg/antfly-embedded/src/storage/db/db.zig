@@ -30079,6 +30079,7 @@ pub const DB = struct {
         if (keys) |managed| {
             options.primary_backend.lsm.directory_key = managed.primary;
             options.frozen_directory_key = managed.frozen;
+            options.change_journal_directory_key = managed.change_journal;
         }
         try finishSnapshotRuntimeRepair(alloc, staged.path(), options);
         // Prove a fresh owner can use the files, not merely the rebuilding

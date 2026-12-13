@@ -288,17 +288,22 @@ pub const CheckpointedApply = struct {
     /// Offline restore of a combined image, using the state machine's physical
     /// installer. The caller exclusively owns the destination replica root.
     /// The retained log supplies both the history proof and replay term.
-    pub fn restoreNativeSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !void {
+    pub const ProtectedNativeInstaller = struct {
+        ptr: *anyopaque,
+        install: *const fn (ptr: *anyopaque, group: u64, index: u64, term: u64, encoded: []const u8, witness: []const u8) anyerror!void,
+    };
+
+    pub fn restoreNativeSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64, protected: ?ProtectedNativeInstaller) !void {
         const snapshot = try checkedNativeSnapshot(log, encoded, key, limit, max_index);
         var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
         defer self.deinit();
-        return self.restoreOpenedNativeSnapshot(log, snapshot);
+        return self.restoreOpenedNativeSnapshot(log, snapshot, protected);
     }
 
     /// Reopen using an authenticated file from the exclusively owned replica
     /// root. A completed claim needs only the streamed package and WAL proof.
     /// An incomplete installation borrows a read-only mapping for the native ABI.
-    pub fn openNativeSnapshotFile(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize) !CheckpointedApply {
+    pub fn openNativeSnapshotFile(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize, protected: ?ProtectedNativeInstaller) !CheckpointedApply {
         try validateRestoreCut(log, verified.cut);
         const claim = snapshotClaim(verified.cut, verified.tag);
         var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
@@ -316,20 +321,25 @@ pub const CheckpointedApply = struct {
         defer mapping.destroy(io);
         const snapshot = try checkedNativeSnapshot(log, mapping.memory, key, limit, claim.index);
         if (!std.meta.eql(claim, snapshotClaim(snapshot.cut, snapshot.tag))) return error.ConflictingApplicationSnapshot;
-        try self.restoreOpenedNativeSnapshot(log, snapshot);
+        try self.restoreOpenedNativeSnapshot(log, snapshot, protected);
         return self;
     }
 
-    fn restoreOpenedNativeSnapshot(checkpoint: *CheckpointedApply, log: anytype, snapshot: Snapshot) !void {
+    fn restoreOpenedNativeSnapshot(checkpoint: *CheckpointedApply, log: anytype, snapshot: Snapshot, protected: ?ProtectedNativeInstaller) !void {
         const position = try log.committedPosition(snapshot.cut.index);
+        const verified_installer = if (snapshot.images.protected_native) protected orelse return error.ApplicationSnapshotUnavailable else null;
 
         const Installer = struct {
             machine: raft.runtime.storage_iface.StateMachine,
             group: u64,
             term: u64,
+            protected: ?ProtectedNativeInstaller,
 
             fn install(raw: *anyopaque, images: SnapshotImages) !void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
+                if (self.protected) |handler| {
+                    return handler.install(handler.ptr, self.group, images.index, self.term, images.native, images.native_manifest orelse return error.InvalidApplicationSnapshot);
+                }
                 // applyReady borrows the authenticated bytes for the duration
                 // of the synchronous storage installation.
                 try self.machine.applyReady(self.group, .{
@@ -338,7 +348,7 @@ pub const CheckpointedApply = struct {
                 }, &.{}, &.{});
             }
         };
-        var installer: Installer = .{ .machine = checkpoint.machine, .group = snapshot.cut.group, .term = position.epoch };
+        var installer: Installer = .{ .machine = checkpoint.machine, .group = snapshot.cut.group, .term = position.epoch, .protected = verified_installer };
         return checkpoint.restoreOpenedPackage(log, snapshot, .{ .ptr = &installer, .install = Installer.install });
     }
 

@@ -4195,6 +4195,98 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
+test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    const source_path = try std.fs.path.join(scratch, &.{ root, "source" });
+    const source_projection = try std.fs.path.join(scratch, &.{ root, "source-projection" });
+    const destination = try std.fs.path.join(scratch, &.{ root, "destination" });
+    const target_path = try std.fs.path.join(scratch, &.{ destination, "group-8181", "table-db" });
+    try tmp.dir.createDirPath(io, "destination/group-8181");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wire.json", .data =
+        \\{"active":"wire","keys":[{"id":"wire","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(19), .keyring_path = try tmp.dir.realPathFileAlloc(io, "wire.json", scratch) };
+    const disk_keyring = try tmp.dir.realPathFileAlloc(io, "disk.json", scratch);
+
+    var donor_context: client.Context = .{};
+    try donor_context.ensure();
+    defer donor_context.deinit();
+    const table: abi.OpenRequest = .{ .context = donor_context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 };
+    var donor = try client.Owner.open(table);
+    defer donor.deinit();
+    var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
+    write.deinit();
+    var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context.handle }, null, transfer);
+    defer source.deinit();
+    const barrier = try @import("../data/raft_batch.zig").encodeProtocolBarrier(a, "docs", @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version);
+    defer a.free(barrier);
+    const log = try @import("../replication/application.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = barrier }});
+    defer a.free(log);
+    try source.applyBatch(8181, 7, log);
+    var pinned = (try source.prepareSnapshot(8181, 7)) orelse return error.TestExpectedEqual;
+    defer pinned.deinit();
+    var capture = try donor.captureNativeRaftSnapshot(8181, 7);
+    defer capture.deinit();
+    try pinned.attachNative(capture.handle.?);
+    capture.handle = null;
+    var artifact = try pinned.materializeFile(a);
+    defer artifact.deinit(a);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
+    defer a.free(bytes);
+
+    var target_context: client.Context = .{};
+    try target_context.ensure();
+    defer target_context.deinit();
+    try client.Context.configureTableDirectoryKeys(target_context.handle, destination, disk_keyring);
+    var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle, .native_source_delegate = true }, disk_keyring, transfer);
+    defer target.deinit();
+    var request: abi.QuePaxaEnrollmentPrepareRequest = .{
+        .snapshot = .{ .path = .fromSlice(target_path), .table_name = .fromSlice("docs"), .group_id = 8181, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181, .encoded_snapshot = .fromSlice(bytes), .projection_store = target.handle, .expected_applied_index = 7 },
+        .context = target_context.handle,
+        .witness = .fromSlice(artifact.application_manifest),
+        .committed_term = 1,
+    };
+    var rejected: ?*anyopaque = null;
+    try std.testing.expect(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected) != .ok);
+    try std.testing.expect(rejected == null);
+    try std.testing.expect((try target.latestBatch(8181)) == null);
+    request.committed_term = 2;
+    request.range_end = .fromSlice("stale-bound");
+    try std.testing.expect(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected) != .ok);
+    try std.testing.expect(rejected == null);
+    try std.testing.expect((try target.latestBatch(8181)) == null);
+    request.range_end = .{};
+    {
+        var snapshot = try client.Snapshot.prepareQuePaxaEnrollment(request);
+        defer snapshot.deinit();
+        try snapshot.promote();
+        try std.testing.expect(!(try snapshot.publishPrepared()));
+        try snapshot.commit();
+    }
+    const journal_key = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "directory.key" });
+    try std.Io.Dir.cwd().access(io, journal_key, .{});
+    try tmp.dir.access(io, "destination/group-8181/table-directory-key.enrolled", .{});
+    var recipient = table;
+    recipient.context = target_context.handle;
+    recipient.path = .fromSlice(target_path);
+    var owner = try client.Owner.open(recipient);
+    defer owner.deinit();
+    var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
+    defer found.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);
+    try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
+}
+
 test "opaque data raft apply owner preserves batch snapshot and placement lifecycle" {
     const source_root = "/tmp/antfly-storage-kernel-data-apply-source";
     const restored_root = "/tmp/antfly-storage-kernel-data-apply-restored";

@@ -1840,6 +1840,30 @@ pub const RaftTableApplyStateMachine = struct {
         return installNativeSnapshotForReplication(ptr, alloc, projection_store, group_id, applied_index, encoded, true);
     }
 
+    pub fn quepaxaEnrollmentSnapshotInstaller(self: *RaftTableApplyStateMachine) @import("../quepaxa/checkpoint.zig").CheckpointedApply.ProtectedNativeInstaller {
+        return .{ .ptr = self, .install = installProtectedQuePaxaSnapshot };
+    }
+
+    fn installProtectedQuePaxaSnapshot(ptr: *anyopaque, group_id: u64, index: u64, term: u64, encoded: []const u8, witness: []const u8) !void {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        const handle = projection.handle orelse return error.StorageKernelOwnerUnavailable;
+        const snapshot: raft_engine.core.types.Snapshot = .{ .metadata = .{ .index = index, .term = term }, .data = @constCast(encoded) };
+        const completed = try self.prepareRetryApplyCheckpoint(group_id, snapshot, &.{});
+        if (completed < index) {
+            owner.discardSchemaApplyForRootReplacement(group_id);
+            try self.write_source.installQuePaxaEnrollmentSnapshotGroupLocal(self.alloc, handle, group_id, index, encoded, .{
+                .encoded = witness,
+                .committed_term = term,
+            });
+            self.advanceRetryApplyCheckpoint(group_id, index, term, false);
+        }
+        try self.publishAppliedReady(group_id, index, &.{}, index);
+        if (completed <= index) self.clearRetryApplyCheckpoint(group_id);
+    }
+
     fn installNativeSnapshotForReplication(ptr: *anyopaque, alloc: std.mem.Allocator, projection_store: *anyopaque, group_id: u64, applied_index: u64, encoded: []const u8, allow_missing_bounds: bool) !void {
         const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
         // Reserve the completion receipt before either store can publish. A

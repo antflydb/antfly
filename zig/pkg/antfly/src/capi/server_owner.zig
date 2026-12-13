@@ -1003,6 +1003,7 @@ pub const StorageSnapshot = struct {
     staged: db_mod.generation_lifecycle.StagedGeneration,
     transition: ?db_mod.generation_lifecycle.ExclusiveTransition = null,
     restore_live_path: ?[]u8 = null,
+    publish_directory_enrollment: bool = false,
     promoted: bool = false,
     published: bool = false,
     finalized: bool = false,
@@ -9634,6 +9635,33 @@ pub fn prepareRetainedManagedStorageSnapshot(request: *const kernel_owner_abi.Sn
     return prepareStorageSnapshotWithContext(request, managed, evidence, null);
 }
 
+/// Prepare enrollment from a plaintext native image inside an encrypted
+/// QuePaxa transfer. The host has already verified the committed history cut
+/// and supplies the local directory policy and current catalog bounds.
+pub fn prepareQuePaxaEnrollmentSnapshot(
+    request: *const kernel_owner_abi.SnapshotPrepareRequest,
+    destination: @import("../raft/storage/native_snapshot.zig").ManagedCutKeys,
+    bounds: shard_state_store.AppliedDataRange,
+    witness: []const u8,
+    committed_term: u64,
+) !*StorageSnapshot {
+    if (request.path.len == 0 or request.table_name.len == 0 or request.group_id == 0 or destination.change_journal == null)
+        return error.InvalidArgument;
+    const alloc = std.heap.c_allocator;
+    const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
+    var input = try projection.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice());
+    defer input.deinit(alloc);
+    const admitted = try input.admitQuePaxaEnrollment(alloc, witness, committed_term);
+    const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
+    try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
+    if (!std.mem.eql(u8, state.byte_range.start, bounds.start) or !std.mem.eql(u8, state.byte_range.end, bounds.end)) return error.SnapshotRangeMismatch;
+    return prepareNativeStorageSnapshotWithContext(request, state, .{ .quepaxa_enrollment = admitted }, .{
+        .source = null,
+        .destination = destination,
+        .activated_protocol = try state.batchProtocolVersion(request.group_id),
+    }, null);
+}
+
 fn prepareStorageSnapshotWithOrigin(request: *const kernel_owner_abi.SnapshotPrepareRequest, origin: ?[32]u8) !*StorageSnapshot {
     return prepareStorageSnapshotWithContext(request, null, null, origin);
 }
@@ -9667,7 +9695,7 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     if (state.native_primary != null) {
         const verified = if (input) |*value| value else return error.InvalidSnapshot;
         if (verified.protected) |protected| try protected.requireNativeIdentity(state);
-        return prepareNativeStorageSnapshotWithContext(request, state, verified, managed, origin);
+        return prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = verified }, managed, origin);
     }
     if (origin != null) return error.NativeSnapshotRequired;
 
@@ -9767,10 +9795,15 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
     if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
     try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
     if (input.protected) |verified| try verified.requireNativeIdentity(state);
-    return prepareNativeStorageSnapshotWithContext(request, state, &input, null, origin);
+    return prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = &input }, null, origin);
 }
 
-fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, input: *const data_raft_apply.RaftApplyStore.SnapshotInput, managed: ?snapshot_receiver.Managed, origin: ?[32]u8) !*StorageSnapshot {
+const NativeSnapshotProjection = union(enum) {
+    ordinary: *const data_raft_apply.RaftApplyStore.SnapshotInput,
+    quepaxa_enrollment: data_raft_apply.RaftApplyStore.SnapshotInput.QuePaxaEnrollment,
+};
+
+fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, projection: NativeSnapshotProjection, managed: ?snapshot_receiver.Managed, origin: ?[32]u8) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
@@ -9783,9 +9816,10 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     if (!std.mem.eql(u8, &namespace, &expected.namespace)) return error.InvalidSnapshot;
     if (origin) |approved| {
         if (std.mem.allEqual(u8, &approved, 0)) return error.InvalidArgument;
+        if (projection != .ordinary) return error.InvalidArgument;
         // A fresh destination has no published native primary. A retry may
         // find the same origin after either storage publication completed.
-        try checkNativeImportPrimary(alloc, input.owner, request.path.slice(), approved, true);
+        try checkNativeImportPrimary(alloc, projection.ordinary.owner, request.path.slice(), approved, true);
     }
     const returns = @import("../data/storage/raft_return_receipts.zig");
     var controls = state.controls();
@@ -9814,8 +9848,11 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
         defer db.close();
         if (origin) |approved| {
             try persistNativeImportOrigin(alloc, io, &db, approved);
-            try input.installNativeImport(alloc, db.core.store, approved);
-        } else try input.install(alloc, db.core.store);
+            try projection.ordinary.installNativeImport(alloc, db.core.store, approved);
+        } else switch (projection) {
+            .ordinary => |input| try input.install(alloc, db.core.store),
+            .quepaxa_enrollment => |admitted| try admitted.install(alloc, db.core.store),
+        }
     }
     // Both authority and derived readiness have been verified before sealing.
     try staged.seal();
@@ -9957,6 +9994,34 @@ pub fn storageSnapshotPrepareImport(
     return .ok;
 }
 
+pub fn storageSnapshotPrepareQuePaxaEnrollment(
+    request: *const kernel_owner_abi.QuePaxaEnrollmentPrepareRequest,
+    out_snapshot: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    out_snapshot.* = null;
+    const snapshot = &request.snapshot;
+    if (snapshot.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (!borrowedBytesValid(snapshot.path) or !borrowedBytesValid(snapshot.table_name) or
+        !borrowedBytesValid(snapshot.encoded_snapshot) or !borrowedBytesValid(request.range_start) or
+        !borrowedBytesValid(request.range_end) or !borrowedBytesValid(request.witness) or
+        request.committed_term == 0 or request.witness.len == 0) return .invalid_argument;
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    const projection = asDataApplyStore(snapshot.projection_store) orelse return .invalid_argument;
+    if (projection.context != context) return .invalid_argument;
+    const keys = context.table_directory_keys orelse return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);
+    var scope: TableDirectoryKeys.Scope = undefined;
+    var options: db_mod.OpenOptions = .{};
+    keys.configure(snapshot.path.slice(), snapshot.group_id, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
+    const prepared = prepareQuePaxaEnrollmentSnapshot(snapshot, .{
+        .primary = options.primary_backend.lsm.directory_key.?,
+        .change_journal = options.change_journal_directory_key,
+    }, .{ .start = request.range_start.slice(), .end = request.range_end.slice() }, request.witness.slice(), request.committed_term) catch |err|
+        return storageOwnerStatusFromError(err);
+    prepared.publish_directory_enrollment = true;
+    out_snapshot.* = prepared;
+    return .ok;
+}
+
 pub fn storageSnapshotPublishPrepared(
     snapshot_handle: ?*anyopaque,
     out_result: *kernel_owner_abi.SnapshotPublishResult,
@@ -9981,6 +10046,12 @@ pub fn storageSnapshotPromote(snapshot_handle: ?*anyopaque) callconv(.c) kernel_
 pub fn storageSnapshotCommit(snapshot_handle: ?*anyopaque) callconv(.c) kernel_owner_abi.Status {
     const snapshot: *StorageSnapshot = @ptrCast(@alignCast(snapshot_handle orelse return .invalid_argument));
     if (!snapshot.published or snapshot.finalized) return .invalid_argument;
+    if (snapshot.publish_directory_enrollment) {
+        // A fresh admitted voter must fail closed if its protected primary
+        // later disappears. Publish the marker while the generation is fenced.
+        TableDirectoryKeys.publishEnrollment(snapshot.staged.io orelse std.Options.debug_io, snapshot.staged.livePath()) catch |err|
+            return storageOwnerStatusFromError(err);
+    }
     snapshot.staged.commitPublication() catch |err| return storageOwnerStatusFromError(err);
     if (snapshot.restore_live_path) |path| {
         var io_impl = std.Io.Threaded.init(snapshot.alloc, .{});

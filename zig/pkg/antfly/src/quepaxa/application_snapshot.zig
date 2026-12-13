@@ -73,6 +73,7 @@ pub const Snapshot = struct {
         projection: []const u8,
         native: []const u8,
         native_manifest: ?[]const u8 = null,
+        protected_native: bool = false,
     };
 
     pub const Cut = struct {
@@ -96,7 +97,7 @@ pub const Snapshot = struct {
     pub fn seal(a: std.mem.Allocator, cut: Cut, images: Images, results: []const u8, key: [32]u8, incarnation: ?[32]u8) ![]u8 {
         if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0 or results.len == 0)
             return error.InvalidApplicationSnapshot;
-        if (images.native_manifest != null) return error.InvalidApplicationSnapshot;
+        if (images.native_manifest != null or images.protected_native) return error.InvalidApplicationSnapshot;
         const parts = try encode(a, magic, cut, images.projection, images.native.len, results.len, std.math.maxInt(usize));
         @memcpy(parts.native, images.native);
         @memcpy(parts.results, results);
@@ -248,6 +249,7 @@ pub const Snapshot = struct {
                 .projection = if (layout.format == .split) first else "",
                 .native = native,
                 .native_manifest = if (layout.format == .split) null else first,
+                .protected_native = layout.format == .protected_native,
             },
             .results = bytes[layout.results_at..layout.tag_at],
             .tag = tag,

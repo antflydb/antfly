@@ -2748,7 +2748,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         ptr: *anyopaque,
         request: storage_snapshot_source.PrepareRequest,
     ) !*anyopaque {
-        _ = ptr;
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         const encoded: abi.SnapshotPrepareRequest = .{
             .path = .fromSlice(request.path),
             .table_name = .fromSlice(request.table_name),
@@ -2763,7 +2763,17 @@ pub const ProvisionedKernelOwnerSource = struct {
             .projection_store = request.projection_store,
             .expected_applied_index = request.expected_applied_index,
         };
-        const snapshot = if (request.import_origin) |origin|
+        const snapshot = if (request.quepaxa_enrollment) |enrollment| prepare: {
+            if (request.import_origin != null) return error.InvalidArgument;
+            break :prepare try client.Snapshot.prepareQuePaxaEnrollment(.{
+                .snapshot = encoded,
+                .context = (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable,
+                .range_start = .fromSlice(enrollment.range_start),
+                .range_end = .fromSlice(enrollment.range_end),
+                .witness = .fromSlice(enrollment.witness),
+                .committed_term = enrollment.committed_term,
+            });
+        } else if (request.import_origin) |origin|
             try client.Snapshot.prepareImport(encoded, origin)
         else
             try client.Snapshot.prepare(encoded);

@@ -1124,6 +1124,26 @@ pub const ApplyStore = struct {
             return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, null, null);
         }
 
+        pub const QuePaxaEnrollment = struct {
+            input: *const SnapshotInput,
+
+            pub fn install(self: QuePaxaEnrollment, alloc: std.mem.Allocator, native_source: *docstore.DocStore) !void {
+                const input = self.input;
+                return input.owner.installSnapshotInternal(alloc, input.group_id, input.index, input.bytes, native_source, null, null);
+            }
+        };
+
+        pub fn admitQuePaxaEnrollment(self: *const SnapshotInput, alloc: std.mem.Allocator, witness: []const u8, committed_term: u64) !QuePaxaEnrollment {
+            if (self.owner.managed_keys == null or !self.owner.native_source_delegate or self.owner.no_sync or self.index == 0)
+                return error.WrongHandoffApplication;
+            const verified = self.protected orelse return error.ManagedApplySnapshotProtectionRequired;
+            const state = try shard_state_store.GroupStateSnapshotStream.init(self.bytes);
+            if (try state.batchProtocolVersion(self.group_id) < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version)
+                return error.UnsupportedSnapshotFormat;
+            try verified.verifyPlainNativeWitness(alloc, witness, committed_term);
+            return .{ .input = self };
+        }
+
         pub fn installNativeImport(self: *const @This(), alloc: std.mem.Allocator, native_source: *docstore.DocStore, origin: [32]u8) !void {
             if (!self.owner.native_source_delegate or self.owner.no_sync or self.index == 0) return error.WrongHandoffApplication;
             if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
@@ -4290,6 +4310,89 @@ fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8
     try std.testing.expectError(error.CorruptInput, wrong.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
     evidence.expected_term += 1;
     try std.testing.expectError(error.InvalidSnapshotRetention, authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
+}
+
+test "data raft apply store authenticates a QuePaxa plaintext enrollment witness at the committed cut" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const ring_path = try tmp.dir.realPathFileAlloc(io, "ring.json", a);
+    defer a.free(ring_path);
+    var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+    const authority: apply_snapshot.Authority = .{ .scope = @splat(0x43), .provider = ring.provider() };
+    const root = try std.fs.path.join(a, &.{ base, "target" });
+    defer a.free(root);
+    var target = try ApplyStore.initNodeWithSnapshot(a, .{ .root_dir = root, .io = io, .native_source_delegate = true }, ring_path, .{ .scope = authority.scope, .keyring_path = ring_path });
+    defer target.deinit();
+    const native_root = try std.fs.path.join(a, &.{ base, "native" });
+    defer a.free(native_root);
+    var primary = try lsm_backend.Backend.open(a, native_root, .{});
+    defer primary.close();
+    try primary.ingestSortedTableEntries(&.{.{ .key = "document", .value = "sensitive" }});
+    const native = @import("../../raft/storage/native_snapshot.zig");
+    const group = 31;
+    const cut = 5;
+    const term = 2;
+    const required = @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+    var capture: native.Capture = .{
+        .alloc = a,
+        .io = io,
+        .identity = .{ .group_id = group, .namespace = @splat(0), .through_index = cut, .native_term = term, .native_index = cut, .origin = .{
+            .physical_root_incarnation = 7,
+            .namespace = null,
+            .authority = null,
+            .applied = .{ .term = term, .index = cut },
+            .schema_header = null,
+            .transaction_directory = null,
+            .schema_outcomes = null,
+        } },
+        .primary = .{ .lsm = try primary.pinNativeCheckpoint() },
+        .activated_protocol = required,
+    };
+    defer capture.deinit();
+
+    const projection_root = try std.fmt.allocPrintSentinel(a, "{s}/source", .{base}, 0);
+    defer a.free(projection_root);
+    var projection = try docstore.DocStore.open(a, projection_root, .{});
+    defer projection.close();
+    const protocol_key = try shard_state_store.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(protocol_key);
+    var protocol_bytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &protocol_bytes, required, .little);
+    try projection.put(protocol_key, &protocol_bytes);
+    var tx = try projection.beginReadTxn();
+    defer tx.abort();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var sealed = try authority.start(a, io, group, cut, &output.writer);
+    defer sealed.stream.deinit(a);
+    try shard_state_store.writeNativeSnapshotPrefixTxn(&tx, a, group, &sealed.stream.interface, try capture.encodedSize(), null, .{ .start = "", .end = "" });
+    const offset = sealed.stream.plaintextSize();
+    const stream = try capture.writeWithReceipt(&sealed.stream.interface, .none);
+    try sealed.stream.finish();
+    const receipt: native.MaterializationWitness = .{ .native_offset = offset, .native_size = sealed.stream.plaintextSize() - offset, .stream = stream };
+    const proof = try std.json.Stringify.valueAlloc(a, receipt, .{});
+    defer a.free(proof);
+    const witness = try authority.sealWitness(a, io, group, cut, sealed.materialization, proof);
+    defer a.free(witness);
+
+    var incoming = try target.openSnapshotForInstall(a, group, cut, output.written());
+    defer incoming.deinit(a);
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, incoming.install(a, null));
+    try std.testing.expectError(error.InvalidSnapshot, incoming.admitQuePaxaEnrollment(a, witness, term - 1));
+    try std.testing.expectError(error.CorruptInput, incoming.admitQuePaxaEnrollment(a, "", term));
+    const other_witness = try authority.sealWitness(a, io, group, cut, @splat(0x91), proof);
+    defer a.free(other_witness);
+    try std.testing.expectError(error.CorruptInput, incoming.admitQuePaxaEnrollment(a, other_witness, term));
+    const admitted = try incoming.admitQuePaxaEnrollment(a, witness, term);
+    try std.testing.expect(admitted.input == &incoming);
+    try std.testing.expect((try target.latestBatch(group)) == null);
 }
 
 test "data raft apply store managed keys protect groups replay and staged installs" {

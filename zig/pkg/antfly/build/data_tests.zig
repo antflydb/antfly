@@ -385,6 +385,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store installs snapshot watermark atomically",
         "data raft apply store migrates a plaintext projection with encrypted snapshots",
         "data raft apply store managed snapshot seals spool and logical export",
+        "data raft apply store authenticates a QuePaxa plaintext enrollment witness",
         "QuePaxa packages protected native snapshots without downgrading the image",
         "data raft apply store bounds and retires resource-managed group owners",
         "data raft apply placement transition retains union on abort and retires without allocation",

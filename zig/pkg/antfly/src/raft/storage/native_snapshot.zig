@@ -756,7 +756,11 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
         target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
         transfer = .{
             .source = if (mode == .managed) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
-            .destination = .{ .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io }, .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io } },
+            .destination = .{
+                .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io },
+                .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io },
+                .change_journal = if (mode == .enroll) .{ .provider = target_ring.provider(), .owner = "recipient-journal", .io = io } else null,
+            },
             .activated_protocol = protocol.native_managed_snapshot_protocol_version,
         };
         if (transfer.source) |keys| {
@@ -880,6 +884,11 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
         try std.testing.expectEqual(.durable, try staged.publish());
         read_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
         read_opts.frozen_directory_key = transfer.destination.frozen;
+        read_opts.change_journal_directory_key = transfer.destination.change_journal;
+        if (mode == .enroll) {
+            const journal_key = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "directory.key" });
+            try std.Io.Dir.cwd().access(io, journal_key, .{});
+        }
     } else {
         try std.testing.expectEqualStrings(frozen_magic, output.written()[0..8]);
         try extract(a, io, output.written(), target_path, receipt.identity, .none);
@@ -908,6 +917,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
         var follower_opts = opts;
         follower_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
         follower_opts.frozen_directory_key = transfer.destination.frozen;
+        follower_opts.change_journal_directory_key = transfer.destination.change_journal;
         var follower = try DB.open(a, target_path, follower_opts);
         defer follower.close();
         try adapter.applyOrdered(&follower, .{ .timestamp_ns = 2, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 11 });

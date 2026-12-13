@@ -4729,6 +4729,12 @@ seals a new manifest with their stored sizes and the recipient's key. This
 preserves the original table records and frozen history without replaying
 them as new user writes.
 
+The enrollment installer checks the encrypted witness against the committed
+term, the native stream, and the authenticated apply image. It also checks
+the range against the receiving catalog. Before admitting the voter, the
+storage owner creates and reopens the protected change journal and durably
+records directory enrollment so a missing primary blocks recovery.
+
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.

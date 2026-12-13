@@ -840,7 +840,7 @@ pub fn Replica(comptime voters: usize) type {
                 var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
                 empty.deinit();
             }
-            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config) else false;
+            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, options.apply) else false;
             self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
@@ -849,7 +849,7 @@ pub fn Replica(comptime voters: usize) type {
                     const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
                     defer file.close(io);
                     const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
-                    break :checkpoint try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
+                    break :checkpoint try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit, options.apply.quepaxaEnrollmentSnapshotInstaller());
                 }
                 break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
@@ -1012,7 +1012,7 @@ pub fn Replica(comptime voters: usize) type {
             return true;
         }
 
-        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config) !bool {
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, apply: *TableApply) !bool {
             if (comptime !linked_storage) return false;
             if (input.retained != null or input.retained_root != null) return false;
 
@@ -1021,6 +1021,7 @@ pub fn Replica(comptime voters: usize) type {
             const dir = self.genesis.dir;
             const machine = self.machine.stateMachine();
             const observer = self.results.observer();
+            const installer = apply.quepaxaEnrollmentSnapshotInstaller();
             const fs = @import("antfly_runtime_fs").fs_paths;
             if (try self.hasStagedSnapshot()) {
                 const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
@@ -1033,7 +1034,7 @@ pub fn Replica(comptime voters: usize) type {
                 // checkpoint claim, which names these exact authenticated bytes.
                 try fs.syncDirectoryHandlePortable(io, dir);
                 try input.context.ensureActive();
-                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
                 checkpoint.deinit();
                 return true;
             }
@@ -1044,7 +1045,7 @@ pub fn Replica(comptime voters: usize) type {
                     var empty = try self.genesis.openApplication(&self.log, machine, observer);
                     empty.deinit();
                 }
-                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index);
+                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index, installer);
                 return false;
             }
 
@@ -1072,7 +1073,7 @@ pub fn Replica(comptime voters: usize) type {
             try file.sync(io);
             try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
             try fs.syncDirectoryHandlePortable(io, dir);
-            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
             checkpoint.deinit();
             return true;
         }
