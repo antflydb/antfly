@@ -4436,7 +4436,8 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             interval_s=0.25,
         ), cluster.debug_logs()
         cluster.restart_crashed_node(metadata=False, index=0)
-        for base in cluster.data_api_urls:
+
+        def assert_restored_tables(base):
             restored_rows = wait_until(
                 lambda base=base: complete_indexed_rows(base),
                 timeout_s=60,
@@ -4469,6 +4470,74 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                     )
                     == expected
                 )
+
+        for base in cluster.data_api_urls:
+            assert_restored_tables(base)
+
+        # Reopen a majority of the restored owners from disk and use the
+        # backed-up row version for a fresh conditional mutation.
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        survivors = cluster.data_api_urls[1:]
+        for base in survivors:
+            assert_restored_tables(base)
+
+        key = next(iter(source_versions))
+        updated = {
+            **relational_rows[key],
+            "price": relational_rows[key]["price"] + 1000,
+        }
+        update = {
+            "schema_version": query["schema_version"],
+            "mutations": [
+                {"key": key, "expected_version": source_versions[key], "row": updated}
+            ],
+            "sync_level": "write",
+        }
+        mutation_path = f"/tables/{relational_table}/rows/mutate"
+        response = session.post(
+            f"{survivors[0]}{mutation_path}", json=update, timeout=30
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+
+        stale_update = {
+            **update,
+            "mutations": [
+                {
+                    **update["mutations"][0],
+                    "row": {**updated, "price": updated["price"] + 1},
+                }
+            ],
+        }
+        stale = session.post(
+            f"{survivors[1]}{mutation_path}", json=stale_update, timeout=30
+        )
+        assert stale.status_code == 409, (stale.text, cluster.debug_logs())
+        assert stale.json() == {"error": "batch transaction conflicted"}, stale.text
+        updated_versions = set()
+        for base in survivors:
+            rows = wait_until(
+                lambda base=base: complete_indexed_rows(base),
+                timeout_s=60,
+                interval_s=0.25,
+            )
+            assert rows is not None, cluster.debug_logs()
+            (updated_row,) = (row for row in rows if row["_id"] == key)
+            assert updated_row["row"] == {
+                "id": updated["id"],
+                "price": updated["price"],
+            }
+            updated_versions.add(updated_row["version"])
+            assert {
+                row["_id"]: row["version"] for row in rows if row["_id"] != key
+            } == {
+                row_key: version
+                for row_key, version in source_versions.items()
+                if row_key != key
+            }
+        assert (
+            len(updated_versions) == 1 and source_versions[key] not in updated_versions
+        )
 
 
 @pytest.mark.objectstore_integration
