@@ -368,6 +368,40 @@ def textgrid_to_segments(path: Path) -> list[Segment]:
     return segments
 
 
+AISHELL4_SAMPLE_RATE = 16000
+
+
+def first_channel_wav(source: Path, target: Path, block_frames: int = 1 << 20) -> None:
+    """Write the first channel of `source` as 16-bit mono WAV.
+
+    AISHELL-4 ships 8-channel FLAC from a microphone array. The systems take
+    mono WAV, and the 8-channel files exceed the CLI's input limit, so the
+    first array channel (the usual single-distant-microphone choice) is
+    written once at prepare time.
+    """
+    import soundfile
+
+    if target.exists():
+        return
+    partial = target.with_suffix(".partial.wav")
+    with soundfile.SoundFile(str(source)) as reader:
+        if reader.samplerate != AISHELL4_SAMPLE_RATE:
+            raise ValueError(
+                f"{source}: expected {AISHELL4_SAMPLE_RATE} Hz, got {reader.samplerate}"
+            )
+        with soundfile.SoundFile(
+            str(partial),
+            "w",
+            samplerate=reader.samplerate,
+            channels=1,
+            subtype="PCM_16",
+            format="WAV",
+        ) as writer:
+            for block in reader.blocks(blocksize=block_frames, always_2d=True):
+                writer.write(block[:, 0])
+    partial.rename(target)
+
+
 def prepare_aishell4_test(cache_dir: Path, session=None) -> dict:
     root = cache_dir / "aishell4"
     archive = root / "test.tar.gz"
@@ -382,6 +416,8 @@ def prepare_aishell4_test(cache_dir: Path, session=None) -> dict:
     textgrid_dir = _find_one(root, "TextGrid") or extracted / "TextGrid"
     rttm_dir = root / "rttm"
     rttm_dir.mkdir(parents=True, exist_ok=True)
+    mono_dir = root / "mono"
+    mono_dir.mkdir(parents=True, exist_ok=True)
 
     files = []
     total_bytes = 0
@@ -390,10 +426,12 @@ def prepare_aishell4_test(cache_dir: Path, session=None) -> dict:
         if uri in AISHELL4_BAD_SESSIONS:
             LOG.info("skipping known-bad AISHELL-4 session %s", uri)
             continue
-        audio_path = wav_dir / f"{uri}.flac"
-        if not audio_path.exists():
+        array_path = wav_dir / f"{uri}.flac"
+        if not array_path.exists():
             LOG.warning("no audio for AISHELL-4 uri %s, skipping", uri)
             continue
+        audio_path = mono_dir / f"{uri}.wav"
+        first_channel_wav(array_path, audio_path)
         segments = textgrid_to_segments(tg_path)
         rttm_path = rttm_dir / f"{uri}.rttm"
         write_rttm(rttm_path, uri, segments)
@@ -414,7 +452,7 @@ def prepare_aishell4_test(cache_dir: Path, session=None) -> dict:
         "num_files": len(files),
         "total_audio_bytes": total_bytes,
         "files": files,
-        "note": "Mandarin meeting speech; annotations converted here from Praat TextGrid.",
+        "note": "Mandarin meeting speech, first array channel as mono WAV; annotations converted here from Praat TextGrid.",
     }
 
 

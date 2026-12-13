@@ -56301,38 +56301,15 @@ const MediaOutputExecution = struct {
         const scratch = self.speaker_scratch;
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
-        const rate = provider.sample_rate;
-        const known_total: ?u64 = if (provider.final_samples) |length| length(provider.context) else provider.samples;
-        var total16: ?u64 = if (known_total) |samples| analysis.resampledLength(samples, rate) else null;
-        var wanted = analyzer.need(speaker_step_frames, total16);
-        var source = analysis.sourceRange(wanted.first, wanted.end, rate);
-        if (known_total) |samples| source.end = @min(source.end, samples);
-        const source_first = std.math.cast(usize, source.first) orelse return error.TimestampOverflow;
-        const source_end = std.math.cast(usize, source.end) orelse return error.TimestampOverflow;
-        var lease = try provider.read(provider.context, scratch, source_first, source_end);
-        defer lease.deinit(scratch);
-        const got = lease.pcm.samples;
-        for (got) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudio;
-        // A short read is the end of an open-ended source.
-        var total = known_total;
-        if (total == null and got.len < source_end - source_first) {
-            total = source_first + got.len;
-            total16 = analysis.resampledLength(total.?, rate);
-            wanted = analyzer.need(speaker_step_frames, total16);
-        }
-        if (total16) |t| wanted.end = @min(wanted.end, t);
-        const pcm = if (wanted.end > wanted.first)
-            try analysis.resampleRange(scratch, got, source.first, rate, total, wanted.first, wanted.end)
-        else
-            try scratch.alloc(f32, 0);
-        defer scratch.free(pcm);
+        const step = try analysis.readStep(analyzer, provider, scratch, speaker_step_frames);
+        defer scratch.free(step.pcm);
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
         defer regions.deinit(self.allocator);
         while (true) {
             const backend = try self.analysisBackend(state);
             _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-            analyzer.advance(backend, pcm, wanted.first, total16, speaker_step_frames, &regions) catch |err| {
+            analyzer.advance(backend, step.pcm, step.first, step.total, speaker_step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };
@@ -56343,10 +56320,10 @@ const MediaOutputExecution = struct {
         self.allocator.free(state.analysis);
         state.analysis = encoded;
         state.next_window += 1;
-        state.total_samples = total orelse state.total_samples;
+        state.total_samples = step.source_total orelse state.total_samples;
         state.complete = analyzer.finished;
         const covered_ns: u128 = @intCast(speakerCoverage(state));
-        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * rate / std.time.ns_per_s);
+        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * provider.sample_rate / std.time.ns_per_s);
         state.valid = true;
     }
 

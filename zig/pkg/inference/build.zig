@@ -2047,7 +2047,7 @@ pub fn build(b: *std.Build) void {
     // timeline and plan tests always run; ONNX parity, plan conformance and
     // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the
     // default model path) names the weights.
-    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed" } });
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling" } });
     const run_shot_tests = b.addRunArtifact(shot_tests);
     run_shot_tests.has_side_effects = true;
     b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);

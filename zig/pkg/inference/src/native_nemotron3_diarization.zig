@@ -439,6 +439,91 @@ pub const Model = struct {
         const embed_frames = arch.embedFrames(self.config, embedded.frames);
         return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(profile), embedded.data, embed_frames, embedded.frames, self.silence, check);
     }
+
+    /// Diarize an encoded recording (any format `audio.decode` reads) with
+    /// `profile`, decoding and resampling it one analysis step at a time. WAV
+    /// is read by range and compressed formats through a streaming decoder,
+    /// so memory does not grow with the recording; formats without one are
+    /// decoded whole. `keep_probabilities` also keeps the activity rows.
+    pub fn diarizeEncoded(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, profile: ProfileName, keep_probabilities: bool) !Streamed {
+        const providers = @import("pipelines/media_chunking_audio.zig");
+        var analyzer = try analysis.Analyzer.init(allocator, self.config, .{ .profile = profile }, self.analysisBackend());
+        defer analyzer.deinit();
+        var result: Streamed = .{};
+        errdefer result.deinit(allocator);
+        if (keep_probabilities) analyzer.probabilities = &result.probabilities;
+        if (audio.detectFormat(bytes) == .wav) {
+            var wav = providers.Wav{ .parsed = try audio.wav.parseData(bytes) };
+            try self.analyzeProvider(allocator, &analyzer, wav.provider(), &result);
+        } else if (try providers.Stream.start(allocator, bytes, .{})) |stream| {
+            defer stream.deinit();
+            try self.analyzeProvider(allocator, &analyzer, stream.provider(), &result);
+        } else {
+            var decoded = try audio.decode(allocator, bytes, .{});
+            defer decoded.deinit();
+            var pcm = providers.Pcm{ .pcm = .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate } };
+            try self.analyzeProvider(allocator, &analyzer, pcm.provider(), &result);
+        }
+        result.saturated = analyzer.saturated();
+        return result;
+    }
+
+    /// Spectrogram frames per analysis step: 128 encoder frames.
+    const stream_step_frames: u64 = 1024;
+
+    fn analyzeProvider(self: *Model, allocator: std.mem.Allocator, analyzer: *analysis.Analyzer, provider: anytype, result: *Streamed) !void {
+        while (!analyzer.finished) {
+            const input = try analysis.readStep(analyzer, provider, allocator, stream_step_frames);
+            defer allocator.free(input.pcm);
+            try analyzer.advance(self.analysisBackend(), input.pcm, input.first, input.total, stream_step_frames, &result.regions);
+            if (input.total) |total| result.samples = total;
+        }
+    }
+};
+
+/// A recording diarized by `Model.diarizeEncoded`.
+pub const Streamed = struct {
+    /// The contiguous region timeline, a speaker bit set per region.
+    regions: std.ArrayListUnmanaged(analysis.Region) = .empty,
+    /// `[frames, speakers]` activity probabilities, when kept.
+    probabilities: std.ArrayListUnmanaged(f32) = .empty,
+    /// Length of the recording in 16 kHz samples.
+    samples: u64 = 0,
+    saturated: bool = false,
+
+    pub fn deinit(self: *Streamed, allocator: std.mem.Allocator) void {
+        self.regions.deinit(allocator);
+        self.probabilities.deinit(allocator);
+    }
+
+    /// Each speaker's turns, ordered by start and then speaker. Caller frees.
+    pub fn segmentsAlloc(self: *const Streamed, allocator: std.mem.Allocator) ![]diarization.Segment {
+        var out: std.ArrayListUnmanaged(diarization.Segment) = .empty;
+        errdefer out.deinit(allocator);
+        for (0..model_config.max_speakers) |speaker| {
+            const bit = @as(u8, 1) << @intCast(speaker);
+            var open: ?usize = null;
+            for (self.regions.items) |region| {
+                const start: u64 = @intCast(@divFloor(region.start_ns, std.time.ns_per_ms));
+                const end: u64 = @intCast(@divFloor(region.end_ns, std.time.ns_per_ms));
+                if (region.speakers & bit == 0) {
+                    open = null;
+                } else if (open) |index| {
+                    out.items[index].end_ms = end;
+                } else {
+                    open = out.items.len;
+                    try out.append(allocator, .{ .start_ms = start, .end_ms = end, .speaker = @intCast(speaker) });
+                }
+            }
+        }
+        std.sort.pdq(diarization.Segment, out.items, {}, struct {
+            fn less(_: void, lhs: diarization.Segment, rhs: diarization.Segment) bool {
+                if (lhs.start_ms != rhs.start_ms) return lhs.start_ms < rhs.start_ms;
+                return lhs.speaker < rhs.speaker;
+            }
+        }.less);
+        return out.toOwnedSlice(allocator);
+    }
 };
 
 /// The names Sortformer's forward reads, for every checkpoint tensor it uses.
@@ -566,19 +651,16 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout.interface;
     for (paths.items) |path| {
-        const bytes = try c_file.readFile(allocator, path);
-        defer allocator.free(bytes);
-        var decoded = try audio.decode(allocator, bytes, .{});
-        defer decoded.deinit();
-        const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
-        defer allocator.free(pcm);
+        // Mapped, not read: the recording is decoded one step at a time.
+        var mapped = try c_file.MmapRegion.init(allocator, path);
+        defer mapped.deinit();
         const start = platform.time.monotonicNs();
-        var result = try model.diarizePcm(allocator, pcm, opts.profile, null);
+        var result = try model.diarizeEncoded(allocator, mapped.data, opts.profile, opts.format == .probs);
         defer result.deinit(allocator);
         const diarize_ms = msSince(start);
-        const segments = try diarization.segmentsAlloc(allocator, result, model.config.frameMs(), model.config.postProcessing(opts.profile));
+        const segments = try result.segmentsAlloc(allocator);
         defer allocator.free(segments);
-        const audio_seconds = @as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(model.config.sampling_rate));
+        const audio_seconds = @as(f64, @floatFromInt(result.samples)) / @as(f64, @floatFromInt(model.config.sampling_rate));
         switch (opts.format) {
             .rttm => {
                 const uri = std.fs.path.stem(path);
@@ -603,7 +685,10 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
                 }
                 try out.writeAll("]}\n");
             },
-            .probs => try writeNpy(allocator, io, opts.output.?, result.probabilities, result.frames, result.speakers),
+            .probs => {
+                const speakers: usize = model.config.num_speakers;
+                try writeNpy(allocator, io, opts.output.?, result.probabilities.items, result.probabilities.items.len / speakers, speakers);
+            },
         }
         try out.flush();
     }
@@ -935,6 +1020,78 @@ test "diarization plan speed on accelerated backends" {
         }
     }
     if (checked == 0) return error.SkipZigTest;
+}
+
+test "streamed segments follow each speaker's bit across regions" {
+    const a = std.testing.allocator;
+    var streamed: Streamed = .{};
+    defer streamed.deinit(a);
+    const ms = std.time.ns_per_ms;
+    try streamed.regions.appendSlice(a, &.{
+        .{ .start_ns = 0, .end_ns = 500 * ms, .speakers = 0 },
+        .{ .start_ns = 500 * ms, .end_ns = 900 * ms, .speakers = 0b01 },
+        .{ .start_ns = 900 * ms, .end_ns = 1200 * ms, .speakers = 0b11 },
+        .{ .start_ns = 1200 * ms, .end_ns = 1500 * ms, .speakers = 0b10 },
+        .{ .start_ns = 1500 * ms, .end_ns = 1600 * ms, .speakers = 0 },
+        .{ .start_ns = 1600 * ms, .end_ns = 2000 * ms, .speakers = 0b01 },
+    });
+    const segments = try streamed.segmentsAlloc(a);
+    defer a.free(segments);
+    try std.testing.expectEqualSlices(diarization.Segment, &.{
+        .{ .start_ms = 500, .end_ms = 1200, .speaker = 0 },
+        .{ .start_ms = 900, .end_ms = 1500, .speaker = 1 },
+        .{ .start_ms = 1600, .end_ms = 2000, .speaker = 0 },
+    }, segments);
+}
+
+/// 16 kHz samples one streamed analysis step covers.
+const stream_step_samples = Model.stream_step_frames * 160;
+
+test "streamed diarization of encoded audio matches the whole-recording pass" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    plan_mod.test_override = false;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    const compressed = @embedFile("testdata/video/codecs/aac-lc-speech-en.m4a");
+    // Two voices back to back, repeated past three analysis steps: a
+    // 44.1 kHz WAV read by range and resampled per step. The AAC original
+    // goes through the streaming decoder.
+    var voices: std.ArrayListUnmanaged(f32) = .empty;
+    defer voices.deinit(a);
+    while (voices.items.len <= 3 * stream_step_samples * 44100 / 16000) {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            var decoded = try audio.decode(a, @embedFile("testdata/video/codecs/" ++ name), .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, 44100);
+            defer a.free(samples);
+            try voices.appendSlice(a, samples);
+        }
+    }
+    const resampled = voices.items;
+    const wav = try audio.wav.encodeMono(a, resampled, .{ .audio_format = 3, .sample_rate = 44100, .bits_per_sample = 32 });
+    defer a.free(wav);
+    for ([_][]const u8{ wav, compressed }) |bytes| {
+        var whole_audio = try audio.decode(a, bytes, .{});
+        defer whole_audio.deinit();
+        const pcm = try audio.copyOrResample(a, whole_audio.samples, whole_audio.sample_rate, model.config.sampling_rate);
+        defer a.free(pcm);
+        var whole = try model.diarizePcm(a, pcm, .offline, null);
+        defer whole.deinit(a);
+        const expected = try diarization.segmentsAlloc(a, whole, model.config.frameMs(), model.config.postProcessing(.offline));
+        defer a.free(expected);
+        var streamed = try model.diarizeEncoded(a, bytes, .offline, true);
+        defer streamed.deinit(a);
+        const actual = try streamed.segmentsAlloc(a);
+        defer a.free(actual);
+        try std.testing.expectEqual(@as(u64, pcm.len), streamed.samples);
+        try std.testing.expectEqual(whole.probabilities.len, streamed.probabilities.items.len);
+        var worst: f32 = 0;
+        for (whole.probabilities, streamed.probabilities.items) |x, y| worst = @max(worst, @abs(x - y));
+        std.debug.print("streamed diarization: {d:.1} s, {d} segments ({d} whole), max |prob diff| {d}\n", .{ @as(f64, @floatFromInt(pcm.len)) / 16000.0, actual.len, expected.len, worst });
+        try std.testing.expectEqualSlices(diarization.Segment, expected, actual);
+    }
 }
 
 test "nemotron3 diarization loads NVIDIA's GGUF export" {

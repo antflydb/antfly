@@ -38,6 +38,7 @@ dependencies = [
 
 [package.optional-dependencies]
 multilingual = [
+    { name = "soundfile" },
     { name = "textgrid" },
 ]
 transformers = [
@@ -59,6 +60,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "requests", specifier = ">=2.31" },
     { name = "scipy", specifier = ">=1.11" },
+    { name = "soundfile", marker = "extra == 'multilingual'", specifier = ">=0.12" },
     { name = "soundfile", marker = "extra == 'transformers'", specifier = ">=0.12" },
     { name = "textgrid", marker = "extra == 'multilingual'", specifier = ">=1.6" },
     { name = "torch", marker = "extra == 'transformers'", specifier = ">=2.2" },
