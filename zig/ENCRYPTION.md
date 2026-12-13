@@ -3497,6 +3497,21 @@ the connection closed at 30.04 seconds. It delivered the first row in
 also passed the clustered protected-range regression, including leader
 replacement and decryption revocation.
 
+The retained shard scan has a 20 ms work target, and Pgwire aims for a
+1 MiB delivery page when its projection includes managed plaintext.
+Shard row and byte caps, lease expiry, and authorization on either side of
+each shard page still apply. Stripped Debug package `262fe9ae5195` reopened
+all six processes on the populated encrypted APFS fixture. It delivered the
+first row in 0.88 seconds and verified all 2,304 rows and all 135 MiB of
+binary values against a point read in 20.58 seconds (6.56 MiB/s). Each
+metadata node used the 16 MiB Pgwire retained-memory limit. The execution
+watchdog counter stayed at zero. A second reopen verified all rows in
+22.94 seconds (5.88 MiB/s), with the first row in 2.37 seconds.
+On a fresh encrypted APFS fixture, the same package delivered all 256
+rows and 15 MiB in 2.96 seconds (5.06 MiB/s), with the first row in
+0.82 seconds. That regression also passed the delayed-page, lease expiry,
+leader replacement, and decryption revocation checks.
+
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
 exercised independently authorized document fields and relational column

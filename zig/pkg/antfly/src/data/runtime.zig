@@ -13291,7 +13291,12 @@ pub const DataServer = struct {
                 if (lease.next_sequence != request_page.sequence) return error.RetainedReadSequenceMismatch;
                 // Advancing storage is irreversible even if the response is lost.
                 errdefer registry.close(request_page.token, scope) catch {};
-                var page = try lease.cursor.next(a, request.grant, .{ .rows = request_page.rows }, controls);
+                // Each retained page checks catalog and lease authority on both sides of the read.
+                // Allow enough scan time to fill the existing row and byte budgets.
+                var page = try lease.cursor.next(a, request.grant, .{
+                    .rows = request_page.rows,
+                    .time_ns = 20 * std.time.ns_per_ms,
+                }, controls);
                 defer page.deinit(a);
                 var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
                 proof.more = page.more;

@@ -2653,10 +2653,14 @@ const OwnedRead = struct {
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
         opening.install(&stream_backend);
+        const managed_plaintext = self.native_adapter.managed_plaintext_projections.len != 0;
+        const default_limits: @import("antfly_local_sources").sql_runtime.Limits = .{};
         const limits = server.cfg.sqlLimits(.{
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
             .page_rows = 256,
-            .spill_bytes = if (self.native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes,
+            // Bound retained plaintext while amortizing authority checks on large binary reads.
+            .page_bytes = if (managed_plaintext) 1024 * 1024 else default_limits.page_bytes,
+            .spill_bytes = if (managed_plaintext) 0 else default_limits.spill_bytes,
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });
