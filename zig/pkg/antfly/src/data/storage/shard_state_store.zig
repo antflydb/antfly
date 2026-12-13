@@ -123,11 +123,29 @@ pub const MergeSourceTransition = struct {
 pub const MergeReceiverCheckpoint = struct {
     checkpoint: db_types.MergeReplicationCheckpoint,
 
+    pub fn init(alloc: std.mem.Allocator, checkpoint: db_types.MergeReplicationCheckpoint) !MergeReceiverCheckpoint {
+        var owned = checkpoint;
+        owned.receiver_base_start = try alloc.dupe(u8, checkpoint.receiver_base_start);
+        errdefer alloc.free(owned.receiver_base_start);
+        owned.receiver_base_end = try alloc.dupe(u8, checkpoint.receiver_base_end);
+        errdefer alloc.free(owned.receiver_base_end);
+        owned.merged_start = try alloc.dupe(u8, checkpoint.merged_start);
+        errdefer alloc.free(owned.merged_start);
+        owned.merged_end = try alloc.dupe(u8, checkpoint.merged_end);
+        errdefer alloc.free(owned.merged_end);
+        owned.page_source_catalogs = if (checkpoint.page_source_catalogs) |catalogs| try catalogs.clone(alloc) else null;
+        return .{ .checkpoint = owned };
+    }
+
     pub fn deinit(self: MergeReceiverCheckpoint, alloc: std.mem.Allocator) void {
-        alloc.free(@constCast(self.checkpoint.receiver_base_start));
-        alloc.free(@constCast(self.checkpoint.receiver_base_end));
-        alloc.free(@constCast(self.checkpoint.merged_start));
-        alloc.free(@constCast(self.checkpoint.merged_end));
+        alloc.free(self.checkpoint.receiver_base_start);
+        alloc.free(self.checkpoint.receiver_base_end);
+        alloc.free(self.checkpoint.merged_start);
+        alloc.free(self.checkpoint.merged_end);
+        if (self.checkpoint.page_source_catalogs) |catalogs| {
+            var owned = catalogs;
+            owned.deinit(alloc);
+        }
     }
 };
 

@@ -3442,22 +3442,9 @@ pub const ApplyStore = struct {
         }
         if (operations.items.len != operation_start) try operations.append(alloc, .{ .flush_split_delta = raft_index });
         if (decoded.batch.req.merge_checkpoint) |checkpoint| {
-            const receiver_base_start = try alloc.dupe(u8, checkpoint.receiver_base_start);
-            errdefer alloc.free(receiver_base_start);
-            const receiver_base_end = try alloc.dupe(u8, checkpoint.receiver_base_end);
-            errdefer alloc.free(receiver_base_end);
-            const merged_start = try alloc.dupe(u8, checkpoint.merged_start);
-            errdefer alloc.free(merged_start);
-            const merged_end = try alloc.dupe(u8, checkpoint.merged_end);
-            errdefer alloc.free(merged_end);
-            var owned = checkpoint;
-            owned.receiver_base_start = receiver_base_start;
-            owned.receiver_base_end = receiver_base_end;
-            owned.merged_start = merged_start;
-            owned.merged_end = merged_end;
-            try operations.append(alloc, .{ .merge_receiver_checkpoint = .{
-                .checkpoint = owned,
-            } });
+            const owned = try shard_state_store.MergeReceiverCheckpoint.init(alloc, checkpoint);
+            errdefer owned.deinit(alloc);
+            try operations.append(alloc, .{ .merge_receiver_checkpoint = owned });
         }
         if (topology_guarded) try operations.append(alloc, .topology_end);
     }
@@ -3487,6 +3474,54 @@ test "data raft schema controls cannot advance projection state before native de
         try std.testing.expectEqual(@as(usize, 0), retained.len);
         try std.testing.expectEqual(@as(u16, 0), try store.raftBatchProtocolVersionForRequest(72));
     }
+}
+
+test "data raft merge projection owns the donor artifact catalog after decoding" {
+    const alloc = std.testing.allocator;
+    const local = @import("antfly_local_sources");
+    const catalogs: local.storage_db_artifact_inventory.Catalogs = .{
+        .indexes = "AIDX\x02\x00\x00\x00\x00\x00\x00\x00",
+        .enrichments = "[]",
+        .resolvers = "{\"version\":4,\"resolvers\":[]}",
+    };
+    const binding: local.storage_db_artifact_inventory.Binding = .{
+        .epoch = 1,
+        .digest = catalogs.digest(),
+        .semantic_digest = try catalogs.semanticDigest(alloc),
+        .effect_protocol = 16,
+    };
+    const encoded = try data_raft_batch.encode(alloc, "rows", .{ .merge_checkpoint = .{
+        .kind = .begin_copy,
+        .transition_id = 9,
+        .donor_group_id = 2,
+        .receiver_group_id = 3,
+        .receiver_base_start = "m",
+        .receiver_base_end = "",
+        .merged_start = "",
+        .merged_end = "",
+        .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        .page_receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 },
+        .page_source = .{
+            .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+            .pin_digest = @splat(1),
+            .applied_index = 3,
+            .retention = .{ .epoch = 1, .after_sequence = 0 },
+            .artifact_catalog = binding,
+        },
+        .page_source_catalogs = catalogs,
+    } });
+    defer alloc.free(encoded);
+    var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
+    defer {
+        for (operations.items) |operation| ApplyStore.freeDataOperation(alloc, operation);
+        operations.deinit(alloc);
+    }
+    try ApplyStore.appendDataOperations(alloc, 4, encoded, &operations, true, null, false);
+    const checkpoint = for (operations.items) |operation| {
+        if (operation == .merge_receiver_checkpoint) break operation.merge_receiver_checkpoint.checkpoint;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(catalogs, checkpoint.page_source_catalogs.?);
+    try std.testing.expectEqual(binding.digest, checkpoint.page_source_catalogs.?.digest());
 }
 
 test "data raft integrity transfer refuses projection only owners and retains native protocol barrier" {

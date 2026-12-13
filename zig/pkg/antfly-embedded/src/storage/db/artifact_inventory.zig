@@ -187,6 +187,15 @@ pub const Catalogs = struct {
         }
         return hash.finalResult();
     }
+
+    pub fn clone(self: Catalogs, alloc: std.mem.Allocator) !Catalogs {
+        const indexes = try alloc.dupe(u8, self.indexes);
+        errdefer alloc.free(indexes);
+        const enrichments = try alloc.dupe(u8, self.enrichments);
+        errdefer alloc.free(enrichments);
+        return .{ .indexes = indexes, .enrichments = enrichments, .resolvers = try alloc.dupe(u8, self.resolvers) };
+    }
+
     pub fn deinit(self: *Catalogs, alloc: std.mem.Allocator) void {
         alloc.free(self.indexes);
         alloc.free(self.enrichments);
@@ -606,12 +615,7 @@ pub fn catalogs(txn: anytype) !Catalogs {
     return .{ .indexes = try get(txn, index_key), .enrichments = try get(txn, enrichment_key), .resolvers = try get(txn, resolver_key) };
 }
 pub fn copyCatalogs(alloc: std.mem.Allocator, txn: anytype) !Catalogs {
-    const view = try catalogs(txn);
-    const indexes = try alloc.dupe(u8, view.indexes);
-    errdefer alloc.free(indexes);
-    const enrichments = try alloc.dupe(u8, view.enrichments);
-    errdefer alloc.free(enrichments);
-    return .{ .indexes = indexes, .enrichments = enrichments, .resolvers = try alloc.dupe(u8, view.resolvers) };
+    return (try catalogs(txn)).clone(alloc);
 }
 pub fn local(txn: anytype) !LocalBinding {
     const bytes = try get(txn, local_key);

@@ -171,13 +171,19 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
     };
     defer if (artifact_preview) |*preview| preview.catalogs.deinit(alloc);
     const artifact_ready = if (artifact_preview) |preview| try db.artifactMaterializationsReady(&txn, preview.catalogs) else false;
-    if (request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
-        eligible = eligible and artifact_ready;
-        if (artifact_preview) |preview| if (preview.binding.effect_protocol >= 16) {
-            const active = try @import("artifact_publication.zig").authority(&txn);
-            const baseline = try @import("artifact_producer_obligations.zig").load(&txn);
-            eligible = eligible and active != null and baseline != null and baseline.?.baseline_complete and active.?.epoch == preview.binding.epoch and std.mem.eql(u8, &active.?.catalog_digest, &preview.binding.digest);
-        };
+    if (eligible and request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
+        if (artifact_preview) |preview| {
+            // Catalog withdrawal and the successor baseline can finish in
+            // separate apply turns. Keep the queued merge retryable while the
+            // new catalog is being installed and its baseline is verified.
+            if (!artifact_ready) return error.StorageReadTemporarilyUnavailable;
+            if (preview.binding.effect_protocol >= 16) {
+                const active = (try @import("artifact_publication.zig").authority(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
+                const baseline = (try @import("artifact_producer_obligations.zig").load(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
+                if (!baseline.baseline_complete or active.epoch != preview.binding.epoch or
+                    !std.mem.eql(u8, &active.catalog_digest, &preview.binding.digest)) return error.StorageReadTemporarilyUnavailable;
+            }
+        } else eligible = false;
     }
     if (try topology.current(&txn) != null) return error.IntegrityTopologyBusy;
     if (retained) |value| if (value.active()) {
@@ -390,6 +396,20 @@ test "relational index system online admission facts are unbound read only and r
     try std.testing.expect(released.eligible);
     try std.testing.expectEqual(@as(u64, 2), released.donor_term);
     try std.testing.expectEqual(@as(u64, 2), released.next_consumer_epoch);
+
+    artifact_command.previous = artifact_command.binding;
+    artifact_command.binding.epoch += 1;
+    artifact_command.binding.effect_protocol = 16;
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = artifact_command }, .{ .term = 2, .index = 7 });
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, Fetch.run(&db, request));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const active = (try @import("artifact_publication.zig").authority(&txn)).?;
+        try @import("artifact_producer_obligations.zig").advanceBaseline(alloc, &txn, active, "", "", true);
+        try txn.commit();
+    }
+    try std.testing.expect((try Fetch.run(&db, request)).eligible);
     try db.batch(.{ .merge_checkpoint = checkpoint });
     const typed_path = try std.fmt.allocPrint(alloc, "{s}-typed", .{path});
     defer alloc.free(typed_path);
