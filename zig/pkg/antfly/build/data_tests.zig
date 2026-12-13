@@ -355,6 +355,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "FK retirement worker",
         "data raft online topology arbitration persists exact rejection and scopes release across reopen",
         "data raft history control",
+        "data merge proof adoption",
         // Regressions previously selected only by unit-test-progress.
         "split status decodes an omitted nullable source phase",
         "derive merge transition phases",
