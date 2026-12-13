@@ -2760,11 +2760,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag and !isDagActivationCommand(req)) {
-                // The shared transaction coordinator proves the source and
-                // authority effects. The local publication path needs both
-                // effects to belong to the same physical shard.
-                if (!routing.coversKeyspace() or
-                    (req.transaction == null and (routing.ranges.len != 1 or !isLocalDagPublication(req))))
+                // Multi-shard graph effects use the shared transaction
+                // coordinator. Fenced artifact commands stage the input on
+                // the source shard and finalize co-located effects.
+                if (!routing.coversKeyspace() or (req.transaction == null and !isDagPublicationCommand(req)))
                     return error.UnsupportedTableCommand;
             }
             if (record.sql_persistence != null or record.sql_materialized_view_id != null or
@@ -3190,7 +3189,7 @@ fn isDagActivationCommand(req: types.BatchRequest) bool {
     return req.dag_source_fence != null or (if (req.artifact_catalog) |command| command.dag_activations != null else false);
 }
 
-fn isLocalDagPublication(req: types.BatchRequest) bool {
+fn isDagPublicationCommand(req: types.BatchRequest) bool {
     // Graph effects enter through the durable upload finalizer, which checks
     // the exact upload and the co-located graph authority.
     if (req.artifact_publication) |command|

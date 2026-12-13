@@ -10238,7 +10238,7 @@ pub const DataServer = struct {
         var snapshot = (try table_catalog.captureTableRouting(self.alloc, self.write_source.catalog, job.table_name.?, budget, true)) orelse return error.TopologyChanged;
         defer snapshot.deinit(self.alloc);
         if (snapshot.execution != .raft or
-            (snapshot.has_dag and (snapshot.ranges.len != 1 or !snapshot.coversKeyspace())))
+            (snapshot.has_dag and !snapshot.coversKeyspace()))
             return error.UnsupportedTableCommand;
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         const namespace = publication.namespaceFromBytes(job.proposal.namespace);
@@ -17554,21 +17554,24 @@ pub const DataServer = struct {
             .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             .cancellation = cancellation,
         };
-        const command = req.dag_source_fence orelse return error.InvalidBatchRequest;
+        var command = req.dag_source_fence orelse return error.InvalidBatchRequest;
+        // The source derives release bindings from the committed authority plan.
+        command.bindings = null;
+        const forwarded: antfly.db.types.BatchRequest = .{ .dag_source_fence = command, .sync_level = .write };
         switch (host.route(group)) {
             .mounted => |mounted| {
                 return self.applyDagSourceFenceAtOwner(alloc, table, fence, req, mounted, context) catch |err| switch (err) {
-                    error.NotLeader, error.ShardWorkChanged => self.forwardDagSourceFence(alloc, table, fence, command, context),
+                    error.NotLeader, error.ShardWorkChanged => self.forwardDagOwnedBatch(alloc, table, fence, forwarded, context),
                     else => err,
                 };
             },
             // The local mount directory can omit a remotely placed shard.
             // Discovery still requires an authoritative QuePaxa placement.
-            .unavailable, .raft => return self.forwardDagSourceFence(alloc, table, fence, command, context),
+            .unavailable, .raft => return self.forwardDagOwnedBatch(alloc, table, fence, forwarded, context),
         }
     }
 
-    fn forwardDagSourceFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, source_command: DagAuthority.SourceFenceCommand, context: antfly.public_api.operation.RequestContext) !void {
+    fn forwardDagOwnedBatch(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
         if (self.api_server_cfg.internal_service_secret == null) return error.GraphConstraintNotReady;
         var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.MetadataSnapshotUnavailable;
         defer self.status_source.freeAdminSnapshot(&snapshot);
@@ -17583,11 +17586,7 @@ pub const DataServer = struct {
         const route = (try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, fence.table_id, fence.route.group_id, &client, context)) orelse
             return error.GraphConstraintOwnerChanged;
         defer alloc.free(route.uri);
-        // The source constructs any release bindings from its read of the
-        // committed authority plan. They do not need to travel in this RPC.
-        var command = source_command;
-        command.bindings = null;
-        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, .{ .dag_source_fence = command, .sync_level = .write });
+        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, req);
         defer alloc.free(body);
         const encoded_fence = try std.json.Stringify.valueAlloc(alloc, fence, .{});
         defer alloc.free(encoded_fence);
@@ -18157,7 +18156,7 @@ pub const DataServer = struct {
         if (graph_cycle) return;
         const seal = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
         const upload = seal.upload;
-        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+        const discard: antfly.db.types.BatchRequest = .{
             .sync_level = .write,
             .artifact_publication_transport = .{
                 .action = .discard,
@@ -18167,7 +18166,34 @@ pub const DataServer = struct {
                 .manifest_root = upload.root,
                 .created_index = upload.created_index,
             },
-        }, budget.token());
+        };
+        if (self.quepaxa_shards) |host| {
+            const context: antfly.public_api.operation.RequestContext = .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+                .cancellation = budget.token(),
+            };
+            switch (host.route(route.route.group_id)) {
+                .mounted => |mounted| {
+                    return self.discardDagUploadAtOwner(a, member.table_name, route, discard, mounted, context) catch |err| switch (err) {
+                        error.NotLeader, error.ShardWorkChanged => self.forwardDagOwnedBatch(a, member.table_name, route, discard, context),
+                        else => err,
+                    };
+                },
+                .unavailable => return self.forwardDagOwnedBatch(a, member.table_name, route, discard, context),
+                .raft => {},
+            }
+        }
+        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, discard, budget.token());
+    }
+
+    fn discardDagUploadAtOwner(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, mounted: *@import("quepaxa_table.zig").TableHost, context: antfly.public_api.operation.RequestContext) !void {
+        const control = req.artifact_publication_transport orelse return error.InvalidBatchRequest;
+        if (control.action != .discard) return error.InvalidBatchRequest;
+        try context.ensureActive();
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        const token = try self.availableShardWork(mounted, fence.route.group_id);
+        try mounted.batchOwned(alloc, fence, table, req, context.cancellation, token);
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
@@ -19415,6 +19441,19 @@ pub const DataServer = struct {
                     try self.applyDagSourceFenceAtOwner(alloc, table_name, fence, req, table_host, request);
                     return {};
                 }
+                if (req.artifact_publication_transport) |control| if (control.action == .discard) {
+                    const fence = switch (authority) {
+                        .catalog => |value| value,
+                        else => return error.InvalidCatalogRouteFence,
+                    };
+                    if (fence.route.group_id != group_id or request.batch_identity != null) return error.InvalidBatchRequest;
+                    if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
+                    var bounded = try request.platformDeadline();
+                    const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+                    bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
+                    try self.discardDagUploadAtOwner(alloc, table_name, fence, req, table_host, bounded);
+                    return {};
+                };
                 if (!forwarded_backup_control)
                     return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request);
             },

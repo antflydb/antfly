@@ -511,38 +511,15 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
         if cluster.backend == "quepaxa":
             placed = cluster.metadata_snapshot(0, request_timeout_s=10)
             table_id = cluster.table_ids[table]
-            groups = [
-                int(shard["group_id"])
-                for shard in sorted(placed["ranges"], key=lambda r: r["start_key"])
-                if int(shard["table_id"]) == table_id
-            ]
-            # Commit distinct work owners while the table has no graph jobs.
-            # The authority must reach the other voters during activation.
-            for voter, group in enumerate(groups):
-                node = cluster.data_node_ids[voter]
-                placement = next(
-                    intent["record"]
-                    for intent in placed["placement_intents"]
-                    if int(intent["record"]["group_id"]) == group
-                    and int(intent["record"]["local_node_id"]) == node
-                )
-                assignment = session.post(
-                    f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
-                    headers=internal_service_headers(),
-                    json={
-                        "metadata_group": int(placed["status"]["metadata_group_id"]),
-                        "metadata_incarnation": placed["status"][
-                            "metadata_incarnation"
-                        ],
-                        "table_id": table_id,
-                        "node": node,
-                        "placement_version": int(placement["metadata_version"]),
-                    },
-                    timeout=10,
-                )
-                assert assignment.status_code == 200, (
-                    f"{assignment.text}\n{cluster.debug_logs()}"
-                )
+            shards = sorted(
+                (
+                    shard
+                    for shard in placed["ranges"]
+                    if int(shard["table_id"]) == table_id
+                ),
+                key=lambda shard: shard["start_key"],
+            )
+            _assign_dag_work_owners(cluster, session, table, placed, shards)
             added = session.post(
                 f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy",
                 json=index,
@@ -601,10 +578,12 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
             )
         if cluster.backend == "quepaxa":
             cluster.restart_cold_majority(metadata=False)
-            new = 5
+            live_voters = cluster.data_node_ids[1:]
+            new = live_voters[0]
         else:
             group = int(ranges[0]["group_id"])
             old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+            live_voters = [voter for voter in cluster.data_node_ids if voter != old]
             process = cluster.data_procs[old - 4]
             process.kill()
             process.wait(timeout=10)
@@ -648,7 +627,31 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
             result.text
         )
         result = write({middle: {}, last: {"parents": first}})
-        assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
+        assert result.status_code in (201, 202), result.text
+        outcome = result.json()
+        assert outcome["inserted"] == 2, result.text
+        if result.status_code == 202:
+            assert outcome["status"] == "committed_pending", result.text
+
+        def row_visible(voter, key, expected_parent):
+            response = session.get(
+                f"{cluster.data_api_urls[voter - 4]}{path}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503):
+                return False
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json().get("parents") == expected_parent
+
+        # A committed-pending response must converge without resubmitting.
+        for voter in live_voters:
+            assert wait_until(
+                lambda: (
+                    row_visible(voter, middle, None) and row_visible(voter, last, first)
+                ),
+                timeout_s=90,
+            ), cluster.debug_logs()
 
 
 def _add_hosted_dag_index(cluster, session, table, documents):
@@ -798,19 +801,67 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             assert "parents" not in target.json(), target.text
 
 
+def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
+    # Commit distinct work owners while the table has no graph jobs.
+    for voter, shard in enumerate(shards):
+        group = int(shard["group_id"])
+        node = cluster.data_node_ids[voter]
+        placement = next(
+            intent["record"]
+            for intent in snapshot["placement_intents"]
+            if int(intent["record"]["group_id"]) == group
+            and int(intent["record"]["local_node_id"]) == node
+        )
+        assignment = session.post(
+            f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
+            headers=internal_service_headers(),
+            json={
+                "metadata_group": int(snapshot["status"]["metadata_group_id"]),
+                "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
+                "table_id": cluster.table_ids[table],
+                "node": node,
+                "placement_version": int(placement["metadata_version"]),
+            },
+            timeout=10,
+        )
+        assert assignment.status_code == 200, (
+            f"{assignment.text}\n{cluster.debug_logs()}"
+        )
+
+
 @both_replication_backends
-def test_hosted_generated_dag_publication(three_by_three_backup_cluster):
+@pytest.mark.parametrize("shard_count", [1, 2])
+def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_count):
     cluster = three_by_three_backup_cluster
     table = "generated_dag_publication"
-    root, leaf, fact, other = "root", "leaf", "fact", "other"
+    root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
 
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": shard_count}
+        )
         assert wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
             timeout_s=90,
         ), cluster.debug_logs()
+        if shard_count == 2:
+            snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+            authority, source = sorted(
+                (
+                    r
+                    for r in snapshot["ranges"]
+                    if int(r["table_id"]) == cluster.table_ids[table]
+                ),
+                key=lambda r: r["start_key"],
+            )
+            assert root < authority["end_key"] <= fact
+            assert source["start_key"] <= min(leaf, fact, other)
+            assert authority["group_id"] != source["group_id"]
+            if cluster.backend == "quepaxa":
+                _assign_dag_work_owners(
+                    cluster, session, table, snapshot, (authority, source)
+                )
         index = f"/tables/{table}/indexes/taxonomy"
         base = cluster.data_api_urls[0]
         added = session.post(
@@ -838,13 +889,37 @@ def test_hosted_generated_dag_publication(three_by_three_backup_cluster):
                     response.status_code == 503
                     and response.json().get("code") == "graph_constraint_not_ready"
                 ):
-                    return False
-                assert response.status_code == 201, (
+                    return None
+                assert response.status_code in (201, 202), (
                     f"{response.text}\n{cluster.debug_logs()}"
                 )
-                return True
+                return response
 
-            assert wait_until(attempt, timeout_s=60), cluster.debug_logs()
+            result = wait_until(attempt, timeout_s=60)
+            assert result is not None, cluster.debug_logs()
+            assert result.json()["inserted"] == 1, result.text
+            if result.status_code == 201:
+                return
+            assert result.json()["status"] == "committed_pending", result.text
+
+            def visible_row():
+                response = session.get(
+                    f"{base}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (404, 503):
+                    return False
+                assert response.status_code == 200, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                row = response.json()
+                return all(
+                    row.get(field) == expected for field, expected in value.items()
+                )
+
+            assert wait_until(visible_row, timeout_s=90), cluster.debug_logs()
 
         def output(voter, state):
             response = session.get(

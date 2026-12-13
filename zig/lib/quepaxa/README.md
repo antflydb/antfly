@@ -736,14 +736,17 @@ data proposals enforce the shared DAG command floor. Both engines commit
 an acyclic field update and reject cycles submitted through field and
 explicit-edge writes. After cold metadata and data restarts, another
 reversal is rejected and both surviving data voters return the original
-target row. Single-shard generated graph publication also uses the
-committed shard assignment. The asset producer retains its token across
-execution. The graph producer holds a token while planning and staging an
-upload. The recovery worker validates the durable upload incarnation under
-the current assignment and the ordered writer enforces cycle constraints.
-The shared hosted test observes rejection of a generated cycle, acceptance
-of a corrected edge, and traversal on both survivors after a cold data
-restart.
+target row. Generated graph publication uses the committed shard assignment
+while planning and staging an upload. The asset producer retains its token
+across execution. The recovery worker validates the exact upload incarnation.
+When the source and graph authority are on separate shards, the shared
+transaction coordinator seals the staged source and orders the authority vote.
+Discarding an aborted upload requires the source's current work assignment.
+Ordered apply verifies the abort and upload incarnation before deleting bytes.
+The shared hosted test exercises cycle rejection, repaired publication, and
+traversal on both cold data survivors on one- and two-shard tables. The
+two-shard QuePaxa case assigns the source and authority to different work
+owners. [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 Cross-shard activation sends each source fence change through authenticated
 group batch delivery. The source owner verifies its namespace, the
@@ -755,9 +758,8 @@ different QuePaxa work owners. It exercises a cycle across all three shards
 and accepts an atomic batch that removes the conflicting edge, after a
 cold QuePaxa data restart or Raft authority leader loss.
 
-Identified DAG writes, generated effects whose authority is on another
-shard, and transaction recovery with different replica placements remain
-release gates.
+Identified DAG writes and transaction recovery with different replica
+placements remain release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.
