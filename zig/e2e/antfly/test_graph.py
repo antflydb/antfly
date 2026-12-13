@@ -1001,6 +1001,79 @@ def test_hosted_dag_activation_recovers_cycle_rejection(three_by_three_backup_cl
             )
 
 
+@_replication_backends(data_voters=6)
+@pytest.mark.parametrize(
+    "owner_link_fault", ["dag_activation_source_fences"], indirect=True
+)
+def test_hosted_dag_source_rejects_stale_activation_fences(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = "dag_source_fence"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=2, replica_count=3
+            ),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(0)
+        groups = {
+            int(shard["group_id"])
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == cluster.table_ids[table]
+        }
+        rosters = [
+            {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+            for group in groups
+        ]
+        assert len(rosters) == 2 and rosters[0].isdisjoint(rosters[1]), rosters
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"0:root": {}, "z:child": {"parents": "0:root"}}
+        )
+        base = f"{cluster.data_api_urls[0]}/tables/{table}"
+        response = session.post(
+            f"{base}/indexes/links",
+            json={
+                "type": "graph",
+                "edge_types": [
+                    {"name": "parent", "field": "parents", "topology": "dag"}
+                ],
+            },
+            timeout=30,
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+
+        def queryable():
+            response = session.get(f"{base}/indexes/links", timeout=5)
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(queryable, timeout_s=90), cluster.debug_logs()
+        assert owner_link_fault.unknown_attempt == (409, "GraphConstraintNotReady")
+        assert owner_link_fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
+
+        response = session.post(
+            f"{base}/batch",
+            json={"inserts": {"0:root": {"parents": "z:child"}}},
+            timeout=30,
+        )
+        assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.json()["code"] == "graph_cycle", response.text
+        committed = _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts={"z:child": {"parents": []}}
+        )
+        assert committed is not None and committed["status"] == "committed", committed
+
+
 @both_replication_backends
 def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster

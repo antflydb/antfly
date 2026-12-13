@@ -1301,9 +1301,63 @@ def test_cdc_accepted_fault_matches_committed_upload_without_forwarded_publish()
     assert fault.original is upload
 
 
+class DagActivationFenceProbe(OwnerLinkFault):
+    def __init__(self, window):
+        super().__init__(window)
+        self.acquires = {}
+        self.unknown_attempt = None
+        self.stale_acquire = None
+
+    def probe(self, control, body, send, *, before):
+        command = control.get("_dag_source_fence")
+        if not isinstance(command, dict):
+            return
+        path = control["_fault_path"]
+        if not path.endswith("/batch-routed-v1"):
+            return
+        action = command.get("action")
+        attempt = tuple(command["fence"]["activation"])
+        key = (path, attempt)
+        if before and action == "acquire":
+            with self.lock:
+                if key in self.acquires:
+                    return
+                self.acquires[key] = body
+            # The real request supplies the receiver, route and source cut.
+            # Only the attempt identity changes, so admission can distinguish
+            # an absent authority record from an invalid route.
+            other = list(attempt)
+            other[0] ^= 1
+            probe = {
+                "sync_level": "write",
+                "_merge_checkpoint": {"kind": "dag_source_fence_v1"},
+                "_dag_source_fence": {
+                    **command,
+                    "fence": {**command["fence"], "activation": other},
+                },
+            }
+            with send(json.dumps(probe).encode()) as response:
+                with self.lock:
+                    self.unknown_attempt = (response.status_code, response.text)
+        elif not before and action == "release":
+            with self.lock:
+                acquire = self.acquires.pop(key, None)
+            if acquire is not None:
+                # Keep the release reply withheld while the receiver handles
+                # a late acquire under the current catalog route.
+                with send(acquire) as response:
+                    with self.lock:
+                        self.stale_acquire = (response.status_code, response.text)
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    fault_type = CdcUploadFault if request.param.startswith("cdc_") else OwnerLinkFault
+    if request.param.startswith("cdc_"):
+        fault_type = CdcUploadFault
+    elif request.param == "dag_activation_source_fences":
+        fault_type = DagActivationFenceProbe
+    else:
+        fault_type = OwnerLinkFault
     fault = fault_type(request.param)
     params = request.node.callspec.params
     proxy_raft = (
@@ -1395,19 +1449,27 @@ def owner_link_fault(request, monkeypatch):
                     # Explicit slow-owner case only: each probe fits the
                     # production turn budget, but two serial probes do not.
                     time.sleep(fault.status_delay_s)
-                try:
-                    with self.upstream_session.request(
+                forwarded_headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in {"host", "connection", "content-length"}
+                }
+
+                def send(payload):
+                    return self.upstream_session.request(
                         self.command,
                         upstreams[index] + self.path,
-                        data=body,
-                        headers={
-                            key: value
-                            for key, value in self.headers.items()
-                            if key.lower()
-                            not in {"host", "connection", "content-length"}
-                        },
+                        data=payload,
+                        headers=forwarded_headers,
                         timeout=10,
-                    ) as response:
+                    )
+
+                try:
+                    if isinstance(fault, DagActivationFenceProbe):
+                        fault.probe(control, body, send, before=True)
+                    with send(body) as response:
+                        if isinstance(fault, DagActivationFenceProbe) and response.ok:
+                            fault.probe(control, body, send, before=False)
                         if is_owner:
                             fault.observe_response(index, control, response)
                         if (
