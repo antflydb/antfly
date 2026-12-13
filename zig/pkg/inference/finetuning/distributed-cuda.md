@@ -105,6 +105,21 @@ trajectory capture for distributed GLiDE jobs.
 Use a fresh output path and reserve checkpoint space on rank zero. Qwen4
 can use node-local paths as described below.
 
+### Export a GLiDE adapter after training
+
+After all workers finish successfully, run the CPU merge once on a host with
+access to the original model and rank zero’s output directory. The
+`install-cuda-trainers` step includes `merge-glide`. It runs independently
+of the launcher, NCCL and Python. Allow space for a full copy of the model
+and use a fresh destination.
+
+```sh
+zig-out/bin/merge-glide /models/GLiDE-27B /runs/glide /models/GLiDE-27B-tuned
+```
+
+This applies to decoder LoRA, NF4 QLoRA and vision LoRA. Readout jobs
+already export their decision head directly.
+
 ## Objective and checkpoint contracts
 
 | Trainer | Work assignment and reduction | Operational constraints |

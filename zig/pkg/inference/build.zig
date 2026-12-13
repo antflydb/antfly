@@ -2072,7 +2072,8 @@ pub fn build(b: *std.Build) void {
         }
         for (training_commands) |command| {
             const name = command.executable.name;
-            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
+                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
                 install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
     }
