@@ -2865,10 +2865,11 @@ pub const ColumnTable = opaque {
     const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
 
     pub const RangeOptions = struct {
-        pub const Condition = RelationalRows.Condition;
+        const ReaderValues = @import("../read_reader_values.zig");
+        pub const Condition = ReaderValues.Condition;
 
-        lower: ?RelationalRows.PrimaryBound = null,
-        upper: ?RelationalRows.PrimaryBound = null,
+        lower: ?ReaderValues.PrimaryBound = null,
+        upper: ?ReaderValues.PrimaryBound = null,
         conditions: []const Condition = &.{},
         private_columns: []const []const u8 = &.{},
     };
@@ -2925,7 +2926,7 @@ pub const ColumnTable = opaque {
     }
 
     pub const RangeCursor = opaque {
-        pub const Budget = RelationalRows.Budget;
+        pub const Budget = @import("../read_session_values.zig").Budget;
 
         const Cursor = struct {
             state: *State,
