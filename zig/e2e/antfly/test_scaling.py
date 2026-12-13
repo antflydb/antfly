@@ -2967,32 +2967,32 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"{cluster.debug_logs()}"
     )
 
-    def replicated_after_removal(
-        indices: tuple[int, ...] | None = None,
-    ) -> dict[int, set[int]] | None:
+    remaining_nodes = {int(node["id"]) for node in cluster.data_nodes} - {node_to_stop}
+
+    def replicated_after_removal(indices: tuple[int, ...] | None = None) -> bool:
         snapshots = _all_metadata_snapshots(cluster, indices)
         if snapshots is None:
-            return None
+            return False
         for snapshot in snapshots:
             if any(
                 int(entry["node_id"]) == node_to_stop
                 for entry in (*snapshot["nodes"], *snapshot["stores"])
             ):
-                return None
+                return False
             if any(
                 int(intent["record"]["local_node_id"]) == node_to_stop
                 for intent in snapshot["placement_intents"]
             ):
-                return None
+                return False
         rosters = [serving_rosters(snapshot) for snapshot in snapshots]
-        if all(roster == rosters[0] for roster in rosters) and all(
-            len(nodes) == 3 for nodes in rosters[0].values()
-        ):
-            return rosters[0]
-        return None
+        return all(roster == rosters[0] for roster in rosters) and all(
+            len(nodes) == 3 and nodes <= remaining_nodes
+            for nodes in rosters[0].values()
+        )
 
-    settled = wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5)
-    assert settled is not None, cluster.debug_logs()
+    assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
+        cluster.debug_logs()
+    )
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
 
     # Recover the finalized removal without a live catalog replica. Leave one
@@ -3004,13 +3004,11 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         process.wait(timeout=10)
     cluster.recover_metadata_nodes(survivors)
 
-    assert (
-        wait_until(
-            lambda: replicated_after_removal(survivors),
-            timeout_s=60.0,
-            interval_s=0.5,
-        )
-        == settled
+    # Reconciliation can still rebalance the remaining nodes after restart.
+    assert wait_until(
+        lambda: replicated_after_removal(survivors),
+        timeout_s=60.0,
+        interval_s=0.5,
     ), cluster.debug_logs()
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
     fresh_docs = docs_in_every_range("after-drain")
@@ -3018,9 +3016,9 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
     _assert_docs_readable(cluster, table_name, fresh_docs, consistency="read_index")
 
     cluster.recover_metadata_nodes((2,))
-    assert (
-        wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5) == settled
-    ), cluster.debug_logs()
+    assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
+        cluster.debug_logs()
+    )
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(
