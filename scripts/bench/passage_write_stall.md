@@ -4801,3 +4801,101 @@ uncached ordinals and a span at most 1.125 times the requested count
 use the cursor. Copy values before advancing the cursor. Ignore unrequested
 ordinals, preserve missing slots for legacy fallback and retain the
 existing revision check on cache fills. No new cache is populated at open.
+
+### Post-merge investigation of a slow replacement query
+
+The retained VM ran 6d59d3f420, server SHA-256
+`69741bd226a16ade7cad10d3c1cb3dd6eaeba8292db2d76001365c87b1229247`.
+This included ordinal streaming and optional acceleration batching.
+It preceded the point-lookup activation change in 544c695b96.
+
+All 202 scheduled HTTP requests succeeded with zero skips and no
+scope violations. All four replacement trials reached 9110 and returned
+the final vector at rank one in the same process. Two missed timing
+gates. One default run included a 2.750 s scheduled read. Trace 0
+first retrieved the acknowledged vector after 73.754 s and ranked it
+first after 77.197 s. Write p95 was 147–329 ms. Restart document
+visibility took 0.827–1.144 s.
+
+In trace 0 the first broad query returned 100 hits without the last
+vector after 66.637 s. The owner's kernel call accounted for 66.63 s.
+During that call 67 recovery turns declined exclusive promotion for
+other owner leases. Shared inspection still ran. Status showed the
+vector sequence advancing from 9078 to 9083 during the interval.
+The trace did not time individual kernel stages.
+
+Run `zig build antfly-storage-owner-source-test
+'-Dstorage-owner-source-test-filter=query joins cold owner recovery'`
+from `zig/`. The staged batch case separately checks an old pin during
+catch-up and a real scoped query paused at kernel entry. The latter
+runs 67 whole-catalog inspections under that query lease. Each must
+observe live status without reprovisioning, then both tenants must
+receive their own projected hit. This models the lease overlap, not
+the latency of cold disk access. Keep the owner alive through the
+kernel call. The lease also protects its lifetime during restore
+and eviction. An independent immutable read view would have to own
+those dependencies before the lease could be released earlier.
+
+The separate 4-bit eight-query DB waves all matched the scoped oracle,
+including the warm repeats. One-row scans on sequence 2273 with 122
+captured bytes fell from 84–101 per peer on 604a2b2766 to 1–5.
+Two of four peers reached 8560 before the deadline on each revision.
+
+| Peer | Cold wave s | Serving reads | Peer reads | Warm max ms | Catch-up after wave s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paused 1 | 15.413 | 3260 | 0 | 56.15 | >180 |
+| Active 2 | 20.885 | 3200 | 1312 | 16.72 | 159.47 |
+| Active 3 | 24.026 | 3175 | 2346 | 17.18 | >180 |
+| Paused 4 | 15.337 | 3186 | 0 | 58.70 | 169.91 |
+
+The local v0.3.x ReleaseFast ordinal fixture with 32,768 contiguous
+keys measured 4.289–4.332 ms streaming versus 14.941–17.749 ms for
+batched probes. This isolates the mapping lookup, excluding cache
+insertion, search, projection and cross-process contention.
+
+### Synthetic WAL copy-up on Linux
+
+On disposable storage run `python3 scripts/bench/passage_wal_copyup.py
+seed LOWER DIRECT` with two empty directories. Mount a fresh overlay
+using LOWER as the read-only layer, with empty upper and work
+directories on the same device. Run `python3
+scripts/bench/passage_wal_copyup.py probe MERGED DIRECT`. The fixture
+requests cache eviction of the seeded files, reverses arm order for
+the second pass, appends two 96 KiB blocks with separate syncs,
+then checks every byte. Discard all scratch directories after unmounting.
+
+On the matched VM, two first writable opens of inherited 24 MiB files
+took 217 and 414 ms. At 64 MiB they took 372 and 1,548 ms. Direct
+first opens took at most 32 µs and overlay reopens at most 29 µs.
+The slowest direct sync still took 274 ms. Copy-up is a plausible
+source of first-open stalls. We did not capture the layer or size of
+the WAL in the historical 442 ms event. Retaining a descriptor after
+first open would not avoid that first copy.
+
+### Diagnostic replacement replay on 6d59d3f420
+
+With the server's dense profile enabled on every query, a separate
+32-batch diagnostic reproduced a 57.38 s broad probe. The dense query
+reported 53.75 s inside HBC, including 20.28 s for native leaf lookup
+and 30.52 s for rerank vector loading. Metadata and artifact timings
+overlap that load. Constraints took 2.46 s. The DB wrapper reported
+57.78 s inside locked search. A dense replay window reported 51.35 s
+in apply during the same interval. Overlap cannot determine which
+operation caused the delay. The query requested stored fields and
+declined the independent snapshot path.
+
+The series checker rejected this diagnostic. Preflight reported target
+zero, although the first post-write target was 9110. The sequence later
+reached 9110 and the broad probe returned rank one. Keep the diagnostic
+out of qualification. Use `--expected-initial-target 9078` on this
+retained fixture or pass `expected_initial_target=9078` to `run_http`.
+Read the expected sequence from the source receipt for other fixtures.
+A mismatch records the observation and aborts before dispatch.
+
+One guarded retry passed preflight and all bounded checks. Targeted
+visibility, equality and broad rank one took 0.552, 0.723 and 2.158 s
+from acknowledgement. All 13 scheduled arrivals succeeded. The first
+broad request spent 864 ms mapping 454,569 ordinals and 63 ms in HBC.
+The next spent 639 ms mapping 454,665 ordinals. The local contiguous
+scan result does not establish a gain on these filters. This retry
+did not reproduce the long HBC interval.

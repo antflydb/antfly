@@ -196,6 +196,30 @@ class ProbeTest(unittest.TestCase):
         self.assertNotIn("private page", json.dumps(outer))
         self.assertFalse(outer["match"] or inner["match"])
 
+    def test_unexpected_retained_target_stops_before_writing(self):
+        with TemporaryDirectory() as td:
+            receipt = Path(td) / "events"
+            write = Mock()
+            with self.assertRaisesRegex(ValueError, "unexpected pre-write"):
+                qualify(
+                    LifecycleProbes(receipt, scheduled=True),
+                    active_query=lambda: response(row),
+                    active_row=row,
+                    replacement_row=row,
+                    replacement_targeted=lambda: response(),
+                    replacement_broad=Mock(),
+                    index_status=lambda: {"dense_replay_target_sequence": 0},
+                    expected_initial_target=9078,
+                    write=write,
+                    timeout=1,
+                )
+            write.assert_not_called()
+            events = list(map(json.loads, receipt.read_text().splitlines()))
+            self.assertEqual(
+                [e["target"] for e in events if e["probe"] == "sequence_preflight"], [0]
+            )
+            self.assertNotIn("write_dispatch", [e["probe"] for e in events])
+
     def test_independent_after_ack_milestones(self):
         with TemporaryDirectory() as td:
             p = Path(td) / "events"
