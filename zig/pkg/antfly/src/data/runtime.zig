@@ -6701,6 +6701,7 @@ pub const DataServer = struct {
     listener: ?*DataPublicHttpRuntime = null,
     query_io_impl: ?std.Io.Threaded = null,
     distributed_read_http_executor: ?*antfly.common.http.IoHttpExecutor = null,
+    read_endpoint_backoff: ReadEndpointBackoff = .{},
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
     dense_publication_future: ?std.Io.Future(void) = null,
@@ -14066,6 +14067,7 @@ pub const DataServer = struct {
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
                 .resolve_group_routes = dataReadRouterResolveGroupRoutes,
+                .observe_read_endpoint_failure = observeReadEndpointFailure,
             },
         };
     }
@@ -14549,6 +14551,49 @@ pub const DataServer = struct {
         };
     }
 
+    /// Short-lived, process-local routing hints. The endpoint, rather than
+    /// the node ID, identifies a failure so a new address can serve immediately.
+    /// Keep the cache bounded even when a process sees many retired stores.
+    const ReadEndpointBackoff = struct {
+        const Entry = struct { key: u64 = 0, until_ns: u64 = 0 };
+        const cooldown_ns = 2 * std.time.ns_per_s;
+
+        mutex: std.atomic.Mutex = .unlocked,
+        latest_until_ns: std.atomic.Value(u64) = .init(0),
+        entries: [64]Entry = @splat(.{}),
+
+        fn keyForUri(uri: []const u8) ?u64 {
+            const scheme_end = std.mem.indexOf(u8, uri, "://") orelse return null;
+            const authority_start = scheme_end + 3;
+            const origin_end = std.mem.indexOfAnyPos(u8, uri, authority_start, "/?#") orelse uri.len;
+            if (origin_end == authority_start) return null;
+            return std.hash.Wyhash.hash(0, uri[0..origin_end]);
+        }
+
+        fn observe(self: *@This(), uri: []const u8, now_ns: u64) void {
+            const key = keyForUri(uri) orelse return;
+            lockAtomic(&self.mutex);
+            defer self.mutex.unlock();
+            const until_ns = now_ns +| cooldown_ns;
+            self.entries[key % self.entries.len] = .{ .key = key, .until_ns = until_ns };
+            _ = self.latest_until_ns.fetchMax(until_ns, .release);
+        }
+
+        fn coolingDown(self: *@This(), uri: []const u8, now_ns: u64) bool {
+            if (self.latest_until_ns.load(.acquire) <= now_ns) return false;
+            const key = keyForUri(uri) orelse return false;
+            lockAtomic(&self.mutex);
+            defer self.mutex.unlock();
+            const entry = self.entries[key % self.entries.len];
+            return entry.key == key and now_ns < entry.until_ns;
+        }
+    };
+
+    fn observeReadEndpointFailure(ptr: *anyopaque, uri: []const u8) void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        self.read_endpoint_backoff.observe(uri, self.dataRaftMonotonicNs());
+    }
+
     const PinnedReadPeerRouter = struct {
         server: *DataServer,
         peers: *ControlReadGeneration,
@@ -14589,7 +14634,10 @@ pub const DataServer = struct {
         fn groupUri(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, node_id: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!self.peers.readable(group_id, node_id)) return null;
-            return self.peers.nodeUri(alloc, node_id);
+            const endpoint = self.peers.nodes.get(node_id) orelse return null;
+            if (self.server.read_endpoint_backoff.coolingDown(endpoint, self.server.dataRaftMonotonicNs()))
+                return null;
+            return try alloc.dupe(u8, endpoint);
         }
         fn router(self: *@This()) antfly.public_api.table_router.HostedGroupRouter {
             return .{ .ptr = self, .vtable = &.{

@@ -1026,66 +1026,6 @@ def test_hosted_generated_dag_publication_disjoint(
     )
 
 
-def _report_stopped_graph_voters(cluster, survivors):
-    stopped = {
-        node
-        for index, node in enumerate(cluster.data_node_ids)
-        if index not in survivors
-    }
-
-    def publish_stopped_voters():
-        snapshot = cluster.metadata_snapshot_response(0, request_timeout_s=10)
-        if snapshot.status_code == 503:
-            return False
-        snapshot.raise_for_status()
-        reported = set()
-        for store in snapshot.json()["stores"]:
-            node = int(store["node_id"])
-            if node not in stopped:
-                continue
-            if not store["live"]:
-                reported.add(node)
-                continue
-            store_id = int(store["store_id"])
-            report = {
-                "store_id": store_id,
-                "reporter_incarnation": int(store["reporter_incarnation"]),
-                "status_generation": int(store["status_generation"]),
-                "schema_reader": store["schema_reader"],
-                "group_statuses": store["group_statuses"],
-                "relational_topology_protocol_version": store[
-                    "relational_topology_protocol_version"
-                ],
-                "artifact_sources_protocol_version": store[
-                    "artifact_sources_protocol_version"
-                ],
-                "dense_native_storage_protocol_version": store[
-                    "dense_native_storage_protocol_version"
-                ],
-                "live": False,
-                "health_class": "unhealthy",
-            }
-            response = requests.post(
-                f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{store_id}/status/heartbeat",
-                json=report,
-                headers=internal_service_headers(),
-                timeout=10,
-            )
-            if response.status_code != 202:
-                assert (response.status_code, response.text) in {
-                    (409, "store report generation changed; send a full report"),
-                    (503, "store report outcome unavailable"),
-                }, (response.status_code, response.text)
-                # Observe the current reporter identity and liveness before
-                # attempting another heartbeat with an uncertain outcome.
-                break
-        return stopped <= reported
-
-    assert wait_until(publish_stopped_voters, timeout_s=45, interval_s=0.2), (
-        cluster.debug_logs()
-    )
-
-
 def _exercise_hosted_generated_dag_publication(
     cluster, shard_count, *, disjoint=False, create_with_index=False
 ):
@@ -1269,12 +1209,38 @@ def _exercise_hosted_generated_dag_publication(
         assert wait_until(lambda: visible(0), timeout_s=90), cluster.debug_logs()
         cluster.restart_cold_majority(metadata=False, voters=survivors)
         if disjoint:
-            # Exercise storage recovery with a published health view of the
-            # cold quorum, independently of failure-detector convergence.
-            _report_stopped_graph_voters(cluster, survivors)
+            stopped = {
+                node
+                for voter, node in enumerate(cluster.data_node_ids)
+                if voter not in survivors
+            }
+            catalog = cluster.metadata_snapshot_response(0, request_timeout_s=10)
+            catalog.raise_for_status()
+            advertised = {
+                int(store["node_id"])
+                for store in catalog.json()["stores"]
+                if store["live"] and store["health_class"] == "healthy"
+            }
+            assert stopped <= advertised, (stopped, advertised)
         for voter in survivors:
             assert wait_until(lambda: visible(voter), timeout_s=90), (
                 cluster.debug_logs()
+            )
+
+        if disjoint and create_with_index:
+            # The traversal starts on the second shard. Check that a live
+            # endpoint for that shard cannot serve the query after quorum loss.
+            stopped_voter = cluster.data_procs[rosters[1][1]]
+            stopped_voter.kill()
+            stopped_voter.wait(timeout=10)
+            response = session.post(
+                f"{cluster.data_api_urls[rosters[0][1]]}/tables/{table}/query",
+                json={**query, "execution": {"timeout_ms": 2000}},
+                timeout=10,
+            )
+            assert response.status_code in (503, 504), (
+                response.status_code,
+                response.text,
             )
 
 

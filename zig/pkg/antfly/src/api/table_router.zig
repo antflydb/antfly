@@ -54,6 +54,7 @@ pub const HostedGroupRouter = struct {
         /// Whether this mounted voter can obtain the requested quorum proof
         /// locally, without electing or forwarding to a leader.
         local_quorum_read: ?*const fn (ptr: *anyopaque, group_id: u64) bool = null,
+        observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
 
     pub fn withBudget(self: HostedGroupRouter, budget: RouteBudget) HostedGroupRouter {

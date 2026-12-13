@@ -794,17 +794,19 @@ creating a two-shard table. [Hosted placement test](../../e2e/antfly/test_backup
 The generated graph suite runs on two disjoint three-voter QuePaxa shards
 with the index declared at table creation and with the index added after
 placement. Both cases reject a generated cycle, accept repaired output, and
-recover traversal through cold shard quorums with their surviving voters
-published in metadata. When the public create request enters a data server,
-the existing routed index coordinator sends the catalog-fenced target to
-each shard and waits for resident observations. Mixed local and remote graph
-reads keep the local shard on its mounted voter across query phases.
+recover traversal through cold shard quorums while metadata still advertises
+the stopped voters. On an endpoint connection failure, the data server briefly
+prefers another catalog-admitted voter and can restart the query within its
+original retry budget. The new attempt obtains its own shard read proofs.
+The test also verifies that losing a shard quorum makes the traversal
+unavailable. When a public create request enters a data server, the routed
+index coordinator sends the catalog-fenced target to each shard and waits
+for resident observations. Mixed local and remote graph reads keep the
+local shard on its mounted voter across query phases.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 Identified DAG writes, stale-authority retry across disjoint voter sets,
 and recovery through concurrent placement changes remain release gates.
-Routed reads after a cold restart can still time out while metadata
-advertises a stopped remote voter.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

@@ -7012,6 +7012,7 @@ pub const HostedProvisionedTableReadSource = struct {
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
     router: table_router.HostedGroupRouter,
     executor: http_common.RequestExecutor,
+    retry_failed_endpoint: bool = false,
     io_impl: ?FanoutIo = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -7188,6 +7189,13 @@ pub const HostedProvisionedTableReadSource = struct {
         return consistency == .read_index and @import("antfly_local_sources").api_table_read_source.PrivateLookup.isHandoff(key, opts);
     }
 
+    fn observeReadEndpointFailure(self: *const HostedProvisionedTableReadSource, uri: []const u8, err: anyerror) bool {
+        if (!read_operational_errors.isReadEndpointFailure(err)) return false;
+        const observe = self.router.vtable.observe_read_endpoint_failure orelse return false;
+        observe(self.router.ptr, uri);
+        return true;
+    }
+
     fn executeInternalRequestStream(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -7264,8 +7272,10 @@ pub const HostedProvisionedTableReadSource = struct {
             }
         };
         var fence_writer = FenceWriter{ .downstream = writer, .require_ack = encoded_fence != null };
-        return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err|
-            return normalizeDistributedReadTransportError(err)) orelse false;
+        return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err| {
+            _ = self.observeReadEndpointFailure(request.uri, err);
+            return normalizeDistributedReadTransportError(err);
+        }) orelse false;
     }
 
     fn executeInternalRequest(
@@ -7314,12 +7324,13 @@ pub const HostedProvisionedTableReadSource = struct {
                 routed_request.headers = headers;
             }
         }
-        var response = client.executeRequest(routed_request) catch |err|
-            // Preserve local admission through the authenticated routing
-            // wrapper as well as the outer lookup decoder. Primary prefetch
-            // can drain its siblings before retrying this unsent request;
-            // genuine transport failures remain ordinary unavailability.
+        var response = client.executeRequest(routed_request) catch |err| {
+            if (self.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
+                return error.ReadPeerEndpointUnavailable;
+            // Primary prefetch can drain its siblings before retrying an
+            // unsent request when the local transport lane is saturated.
             return if (err == error.ConcurrencyUnavailable) err else normalizeDistributedReadTransportError(err);
+        };
         errdefer response.deinit(alloc);
         if (encoded_fence != null) {
             const ack = response.header(metadata_api.catalog_route_fence_ack_header) orelse {
@@ -8359,6 +8370,9 @@ pub const HostedProvisionedTableReadSource = struct {
             checkQueryDeadline(req) catch |err| return err;
             return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery) catch |err| switch (err) {
                 error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
+                // Start a fresh attempt so a fallback voter obtains its own
+                // read barrier and identity generation for every phase.
+                error.ReadPeerEndpointUnavailable => if (attempt + 1 < attempt_limit) continue else return error.DistributedQueryUnavailable,
                 else => return err,
             };
         }
@@ -8386,6 +8400,7 @@ pub const HostedProvisionedTableReadSource = struct {
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
+        routed_source.retry_failed_endpoint = req.native_query_cut == null;
         const self = &routed_source;
         var route_snapshot = try requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req));
         defer route_snapshot.deinit(alloc);
