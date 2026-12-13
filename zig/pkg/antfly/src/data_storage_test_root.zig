@@ -51,6 +51,35 @@ test "raft snapshot durability tests are reachable" {
     std.testing.refAllDecls(wal_replica_state);
 }
 
+test "FK retirement worker cold proof refuses schema, user data and mismatched identity" {
+    const local = @import("antfly_local_sources");
+    const publication = local.storage_db_relational_initial_child_publication;
+    const keys = local.storage_internal_keys;
+    const alloc = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try local.storage_docstore.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    var txn = try store.beginWriteTxn();
+    defer txn.abort();
+    const expected: doc_identity.Namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 7 };
+    const user_key = try keys.documentKeyAlloc(alloc, "row");
+    defer alloc.free(user_key);
+
+    try std.testing.expect((try publication.inspectColdRetirement(&txn, expected)) == .unprovisioned);
+    try txn.put(keys.public_schema_json_key, "{}");
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, expected));
+    try txn.delete(keys.public_schema_json_key);
+    try txn.put(user_key, "{}");
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, expected));
+    try txn.delete(user_key);
+    try doc_identity.writeNamespaceTxn(&txn, expected);
+    try std.testing.expect((try publication.inspectColdRetirement(&txn, expected)) == .unprovisioned);
+    var replacement = expected;
+    replacement.range_id += 1;
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, replacement));
+}
+
 test "db merge coordinator reapplies target namespace for persisted reassignment opt-in" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

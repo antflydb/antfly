@@ -594,7 +594,9 @@ def _schema(parent=None):
 
 
 @pytest.mark.parametrize(
-    "owner_link_fault", ["initial_fk_parent_receipt"], indirect=True
+    "owner_link_fault",
+    ["initial_fk_parent_receipt", "initial_fk_child_provision"],
+    indirect=True,
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
@@ -649,7 +651,12 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             publication = backups._check_response(observed)
             return publication if publication["phase"] == phase else None
 
-        staged = wait_until(lambda: publication_at("staging_parents"), timeout_s=30)
+        phase = (
+            "provisioning_child"
+            if owner_link_fault.window == "initial_fk_child_provision"
+            else "staging_parents"
+        )
+        staged = wait_until(lambda: publication_at(phase), timeout_s=30)
         assert staged, cluster.debug_logs()
         (child_range,) = staged["plan"]["child_ranges"]
         group = int(child_range["group_id"])
@@ -659,14 +666,23 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         group_dirs = [root / f"group-{group}" for root in roots]
         assert wait_until(
             lambda: all(
-                any(path.glob(".antfly-quepaxa-initial-fk-v1-*")) for path in group_dirs
+                (path / "table-db").is_dir()
+                and any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                for path in group_dirs
             ),
             timeout_s=20,
         ), cluster.debug_logs()
 
         offline = len(roots) - 1
-        cluster.data_procs[offline].kill()
-        cluster.data_procs[offline].wait(timeout=10)
+        if phase == "provisioning_child":
+            # Initial decoder activation needs every voter. Keep this voter
+            # available for the probe while isolating its application history.
+            owner_link_fault.hold_initial_fk_voter(
+                group, cluster.data_node_ids[offline]
+            )
+        else:
+            cluster.data_procs[offline].kill()
+            cluster.data_procs[offline].wait(timeout=10)
         canceled = catalog_call(
             {
                 "fk_initial_create_mutate": {
@@ -683,8 +699,13 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         assert wait_until(lambda: publication_at("canceled"), timeout_s=60), (
             cluster.debug_logs()
         )
+        if phase == "provisioning_child":
+            assert owner_link_fault.initial_fk_peer_blocked.is_set()
+            cluster.data_procs[offline].kill()
+            cluster.data_procs[offline].wait(timeout=10)
         assert group_dirs[offline].is_dir()
         cluster.restart_crashed_node(metadata=False, index=offline)
+        owner_link_fault.resume_initial_fk_retirement()
 
         def retirement_acknowledged():
             cluster.assert_processes_alive()

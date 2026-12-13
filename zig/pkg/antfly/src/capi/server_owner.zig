@@ -10635,6 +10635,19 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
 }
 
 pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *const kernel_owner_abi.HiddenRestoreRequest, out_result: *kernel_owner_abi.OwnedBytes) !void {
+    if (request.operation == .inspect_initial_child_retirement) {
+        const publication = antfly.capi_dependencies.storage_db_relational_initial_child_publication;
+        const Namespace = @FieldType(publication.Record, "namespace");
+        var parsed = try std.json.parseFromSlice(Namespace, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        if (request.table_id == 0 or request.table_id != parsed.value.table_id) return error.InitialChildPublicationChanged;
+        var txn = try db.core.store.beginReadTxn();
+        defer txn.abort();
+        const observed = try publication.inspectColdRetirement(&txn, parsed.value);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, observed, .{});
+        out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
+        return;
+    }
     if (request.operation == .cancel_initial_child_retirement) {
         const Record = @typeInfo(@typeInfo(@TypeOf(db.readInitialChildPublicationRecord())).error_union.payload).optional.child;
         var parsed = try std.json.parseFromSlice(struct { expected: Record, cancel_revision: u64 }, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
@@ -10677,7 +10690,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
             try captureOwnerSeedSnapshot(alloc, db, request);
         },
         .capture_public_snapshot => unreachable,
-        .read_initial_child => unreachable,
+        .read_initial_child, .inspect_initial_child_retirement => unreachable,
         .inspect_native_root, .replace_native_empty => unreachable,
         .cancel_initial_child_retirement => unreachable,
     }
@@ -10760,19 +10773,21 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         return .ok;
     }
     if (asHandle(owner_ptr)) |handle| {
-        if (handle.storage_owner_lifetime_recovery) return .invalid_argument;
+        if (handle.storage_owner_lifetime_recovery or request.operation == .inspect_initial_child_retirement) return .invalid_argument;
         hiddenRestoreJson(handle.alloc, &handle.db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
         return .ok;
     }
-    if ((request.operation != .read_bootstrap and request.operation != .read_initial_child and request.operation != .cancel_initial_child_retirement) or request.path.len == 0) return .invalid_argument;
+    if ((request.operation != .read_bootstrap and request.operation != .read_initial_child and request.operation != .cancel_initial_child_retirement and
+        request.operation != .inspect_initial_child_retirement) or request.path.len == 0) return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
     const alloc = context.alloc;
     const runtime = context.backend_runtime.ptr();
     const io = runtime.filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    _ = std.Io.Dir.cwd().statFile(io, request.path.slice(), .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const stat = std.Io.Dir.cwd().statFile(io, request.path.slice(), .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .ok,
         else => return storageOwnerStatusFromError(err),
     };
+    if (request.operation == .inspect_initial_child_retirement and stat.kind != .directory) return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
     var db = db_mod.DB.open(alloc, request.path.slice(), .{ .backend_runtime = runtime, .open_mode = if (request.operation == .cancel_initial_child_retirement) .writer else .query_readonly, .primary_only_readonly = request.operation != .cancel_initial_child_retirement, .start_index_workers = false, .start_optional_runtimes = false }) catch |err| return storageOwnerStatusFromError(err);
     defer db.close();
     hiddenRestoreJson(alloc, &db, request, out_result) catch |err| return storageOwnerStatusFromError(err);

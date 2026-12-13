@@ -3853,6 +3853,34 @@ pub const ProvisionedKernelOwnerSource = struct {
         return parsed.value;
     }
 
+    pub fn inspectColdInitialChildRetirementAtPath(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_path: []const u8,
+        expected: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+    ) !@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
+        const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
+        try self.ensureContextConfigured();
+        const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
+        defer alloc.free(path);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, expected, .{});
+        defer alloc.free(encoded);
+        var output: abi.OwnedBytes = .{};
+        try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{
+            .operation = .inspect_initial_child_retirement,
+            .context = self.context.handle,
+            .path = .fromSlice(path),
+            .table_id = expected.table_id,
+            .snapshot_token = .fromSlice(encoded),
+        }, &output));
+        defer abi.antfly_storage_owner_buffer_destroy(&output);
+        // The cold ABI returns no payload only when the table root is absent.
+        if (output.len == 0) return .unprovisioned;
+        var parsed = try std.json.parseFromSlice(publication.ColdRetirementState, alloc, output.slice(), .{});
+        defer parsed.deinit();
+        return parsed.value;
+    }
+
     pub fn captureHotStandbySeedHiddenReplicaSnapshot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, scope: [32]u8, snapshot_token: []const u8, destination_root: []const u8) !void {
         var descriptor = (try self.cachedRestoreDescriptor(alloc, group_id, table_name, scope)) orelse return error.RestoreStagingScopeChanged;
         defer descriptor.deinit(alloc);

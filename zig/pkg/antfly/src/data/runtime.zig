@@ -7302,10 +7302,21 @@ pub const DataServer = struct {
     fn observeInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8) !@import("fk_retirement_worker.zig").Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const worker = @import("fk_retirement_worker.zig");
-        if (try self.hasQuePaxaInitialFkAdmission(ticket, group_path)) return .{
-            .replica = worker.QuePaxaAdmission.fromTicket(ticket).replica,
-            .publication = try self.readColdInitialFkRecord(self.alloc, group_path),
-        };
+        if (comptime linked_storage) {
+            if (try self.hasQuePaxaInitialFkAdmission(ticket, group_path)) {
+                const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                const observed = try owner.inspectColdInitialChildRetirementAtPath(self.alloc, group_path, .{
+                    .table_id = ticket.replica.child_table_id,
+                    .shard_id = ticket.replica.group_id,
+                    .range_id = ticket.replica.range_id,
+                });
+                return .{
+                    .replica = worker.QuePaxaAdmission.fromTicket(ticket).replica,
+                    .publication = if (observed == .publication) observed.publication else null,
+                    .unprovisioned = observed == .unprovisioned,
+                };
+            }
+        }
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var point = blk: {
             lockAtomic(&self.data_raft_mutex);

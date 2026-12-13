@@ -170,6 +170,39 @@ pub fn load(txn: anytype) !?Record {
     return try Record.decode(bytes);
 }
 
+pub const ColdRetirementState = union(enum) {
+    publication: Record,
+    unprovisioned,
+};
+
+/// An absent publication is meaningful only with no schema, integrity
+/// catalog, rows or transaction state. A primed child may have no durable
+/// namespace yet. If present, its namespace must agree with admission.
+/// The caller separately authenticates the terminal ticket and physical root.
+pub fn inspectColdRetirement(txn: anytype, expected: identity.Namespace) !ColdRetirementState {
+    if (try load(txn)) |record| return .{ .publication = record };
+    const keys = @import("../../../internal_keys.zig");
+    if (try @import("../../doc_identity.zig").loadNamespaceTxn(txn)) |namespace| {
+        if (!namespace.eql(expected)) return error.InitialChildPublicationChanged;
+    } else if (txn.get(&keys.identity_live_directory_manifest_key)) |_| {
+        return error.InitialChildPublicationChanged;
+    } else |err| if (err != error.NotFound) return err;
+    const table = @import("../../table_catalog.zig");
+    if (txn.get(table.key)) |raw| {
+        if ((try table.Catalog.decode(raw)).row_count != 0) return error.InitialChildPublicationChanged;
+    } else |err| if (err != error.NotFound) return err;
+    for ([_][]const u8{ keys.public_schema_json_key, @import("catalog.zig").key }) |metadata_key| {
+        if (txn.get(metadata_key)) |_| return error.InitialChildPublicationChanged else |err| if (err != error.NotFound) return err;
+    }
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    if (try cursor.seekAtOrAfter(&.{keys.user_namespace})) |first| {
+        if (keys.isInternalUserKey(first.key)) return error.InitialChildPublicationChanged;
+    }
+    if (try @import("../../../transactions.zig").hasAnyTransactionStateInView(txn)) return error.InitialChildPublicationChanged;
+    return .unprovisioned;
+}
+
 pub fn stagePhase(txn: anytype, expected: Record, phase: Phase, term: u64, index: u64) !Record {
     if (phase == .hidden or term == 0 or index == 0) return error.InvalidInitialChildPublication;
     const prior = (try load(txn)) orelse return error.InitialChildPublicationMissing;

@@ -125,6 +125,10 @@ pub const QuePaxaAdmission = struct {
 pub const Observation = struct {
     replica: ?ReplicaIdentity,
     publication: ?publication.Record,
+    /// An exact durable admission and a cold inspection proved that the
+    /// application never materialized. Absence of the publication alone is
+    /// insufficient.
+    unprovisioned: bool = false,
 };
 pub const Action = struct {
     ptr: *anyopaque,
@@ -501,8 +505,8 @@ pub const Worker = struct {
             const path = try self.replicaPath();
             const observed = try worker.callbacks.observe(worker.callbacks.ptr, self.ticket, path);
             try requireExactPhase(self.ticket, observed, worker.callbacks.cancel_hidden != null);
-            if (observed.publication.?.phase == .hidden) {
-                try worker.callbacks.cancel_hidden.?(worker.callbacks.ptr, self.ticket, path, observed.publication.?);
+            if (observed.publication) |record| {
+                if (record.phase == .hidden) try worker.callbacks.cancel_hidden.?(worker.callbacks.ptr, self.ticket, path, record);
             }
             try requireExact(self.ticket, try worker.callbacks.observe(worker.callbacks.ptr, self.ticket, path));
             try worker.hit(.canceled);
@@ -562,7 +566,10 @@ fn requireExactPhase(ticket: Ticket, observed: Observation, allow_hidden: bool) 
     if (replica.group_id != ticket.replica.group_id or replica.replica_id != ticket.replica.replica_id or
         replica.node_id != ticket.replica.node_id or replica.root_generation != ticket.replica.root_generation)
         return error.InitialFkRetirementWorkChanged;
-    const record = observed.publication orelse return error.InitialFkRetirementProofUnavailable;
+    const record = observed.publication orelse {
+        if (observed.unprovisioned and ticket.replica.retirement_authority == .canceled_plan) return;
+        return error.InitialFkRetirementProofUnavailable;
+    };
     try record.validate();
     const phase_allowed = record.phase == .canceled or (allow_hidden and record.phase == .hidden) or
         (ticket.replica.retirement_authority == .published_obsolete and record.phase == .released);
@@ -710,7 +717,12 @@ const TestOwner = struct {
         try std.testing.expect(self.held);
         const path = try std.fs.path.join(self.worker.alloc, &.{ group_path, "aich.bin" });
         defer self.worker.alloc.free(path);
-        const raw = try std.Io.Dir.cwd().readFileAlloc(self.worker.io, path, self.worker.alloc, .limited(4096));
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.worker.io, path, self.worker.alloc, .limited(4096)) catch |err| {
+            if (err != error.FileNotFound or !self.quepaxa) return err;
+            const admission = QuePaxaAdmission.fromTicket(ticket);
+            if (!try admission.verify(self.worker.io, group_path)) return err;
+            return .{ .replica = admission.replica, .publication = null, .unprovisioned = true };
+        };
         defer self.worker.alloc.free(raw);
         if (self.quepaxa) {
             const admission = QuePaxaAdmission.fromTicket(ticket);
@@ -819,14 +831,25 @@ fn testWorker(alloc: std.mem.Allocator, io: std.Io, root: []const u8, owner: *Te
 }
 
 test "FK retirement worker recovers every durable unlink and ACK crash boundary" {
-    try testCrashBoundaries(false);
+    try testCrashBoundaries(false, true);
 }
 
 test "FK retirement worker recovers QuePaxa genesis admission through every durable unlink and ACK crash boundary" {
-    try testCrashBoundaries(true);
+    try testCrashBoundaries(true, true);
 }
 
-fn testCrashBoundaries(quepaxa: bool) !void {
+test "FK retirement worker recovers a canceled unprovisioned QuePaxa image and rejects the same proof for published work" {
+    var obsolete = testTicket();
+    obsolete.replica.retirement_authority = .published_obsolete;
+    try std.testing.expectError(error.InitialFkRetirementProofUnavailable, requireExact(obsolete, .{
+        .replica = QuePaxaAdmission.fromTicket(obsolete).replica,
+        .publication = null,
+        .unprovisioned = true,
+    }));
+    try testCrashBoundaries(true, false);
+}
+
+fn testCrashBoundaries(quepaxa: bool, provisioned: bool) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -838,7 +861,7 @@ fn testCrashBoundaries(quepaxa: bool) !void {
         var worker: Worker = undefined;
         var owner: TestOwner = .{ .worker = &worker, .ticket = testTicket(), .fail_at = point, .quepaxa = quepaxa };
         worker = try testWorker(alloc, io_impl.io(), root, &owner);
-        try testWritePublication(&worker, .canceled);
+        if (provisioned) try testWritePublication(&worker, .canceled);
         var paths = try Paths.init(alloc, root, testTicket());
         defer paths.deinit(alloc);
         if (quepaxa) {

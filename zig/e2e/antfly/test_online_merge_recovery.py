@@ -240,6 +240,37 @@ class OwnerLinkFault:
         self.previous_data_nodes = set()
         self.owner_timings = {}
         self.status_delay_s = 0.0
+        self.initial_fk_lagging_voter = None
+        self.initial_fk_hold_retirement = False
+        self.initial_fk_peer_blocked = threading.Event()
+
+    def hold_initial_fk_voter(self, group, node):
+        with self.lock:
+            self.initial_fk_lagging_voter = (group, node)
+            self.initial_fk_hold_retirement = True
+
+    def resume_initial_fk_retirement(self):
+        with self.lock:
+            self.initial_fk_hold_retirement = False
+
+    def block_initial_fk_peer(self, path, body):
+        with self.lock:
+            lagging = self.initial_fk_lagging_voter
+        if lagging is None or path != "/quepaxa/v1/peer":
+            return False
+        # QPN1 carries kind, source, destination and group in its header.
+        # Let this voter advertise its decoder but never learn application
+        # state during the cancellation. Paths for other shards stay live.
+        if len(body) < 29 or body[:4] != b"QPN1" or body[4] == 19:
+            return False
+        group, node = lagging
+        blocked = int.from_bytes(body[21:29], "little") == group and node in (
+            int.from_bytes(body[5:13], "little"),
+            int.from_bytes(body[13:21], "little"),
+        )
+        if blocked:
+            self.initial_fk_peer_blocked.set()
+        return blocked
 
     def matches_dag_evidence_read(self, control):
         path = control.get("_fault_path", "")
@@ -440,6 +471,20 @@ class OwnerLinkFault:
                 body.get("_fault_path", "").endswith("/system-catalog")
                 and body.get("fk_initial_create_mutate", {}).get("action")
                 == "parent_staged"
+            )
+        if self.window == "initial_fk_child_provision":
+            page = body.get("fk_initial_retirement_signed_page", {})
+            if (
+                self.initial_fk_hold_retirement
+                and self.initial_fk_lagging_voter is not None
+                and page.get("identity", {}).get("node_id")
+                == self.initial_fk_lagging_voter[1]
+            ):
+                return True
+            return (
+                body.get("_fault_path", "").endswith("/system-catalog")
+                and body.get("fk_initial_child_decision", {}).get("action")
+                == "provision"
             )
         if self.window == "dag_source_seal_reply":
             txn = body.get("_transaction", {})
@@ -1257,13 +1302,18 @@ def owner_link_fault(request, monkeypatch):
     fault_type = CdcUploadFault if request.param.startswith("cdc_") else OwnerLinkFault
     fault = fault_type(request.param)
     params = request.node.callspec.params
-    proxy_raft = params.get("crash") == "raft_quorum"
-    proxy_catalog = request.param == "initial_fk_parent_receipt"
+    proxy_raft = (
+        params.get("crash") == "raft_quorum"
+        or request.param == "initial_fk_child_provision"
+    )
+    proxy_catalog = request.param in (
+        "initial_fk_parent_receipt",
+        "initial_fk_child_provision",
+    )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
-    upstreams = [None] * (
-        3 if proxy_catalog else data_voters * (2 if proxy_raft else 1)
-    )
+    control_endpoints = 3 if proxy_catalog else data_voters
+    upstreams = [None] * (control_endpoints + (data_voters if proxy_raft else 0))
     previous = None
     if request.param == "rolling-release":
         previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
@@ -1276,7 +1326,7 @@ def owner_link_fault(request, monkeypatch):
         fault.previous_data_nodes.update(range(data_voters))
 
     def handler(index):
-        is_owner = proxy_catalog or index < data_voters
+        is_owner = index < control_endpoints
 
         class Proxy(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1303,7 +1353,10 @@ def owner_link_fault(request, monkeypatch):
                             index,
                             self.headers.get("X-Antfly-Catalog-Route-Fence"),
                         )
-                raft_blocked = not is_owner and fault.raft_cut.is_set()
+                raft_blocked = not is_owner and (
+                    fault.raft_cut.is_set()
+                    or fault.block_initial_fk_peer(self.path, body)
+                )
                 if is_owner:
                     fault.observe_request(control)
                 if is_owner and fault.drop_dag_evidence_reply(index, control):
@@ -1428,12 +1481,24 @@ def owner_link_fault(request, monkeypatch):
 
         def command(cluster, index):
             if proxy_catalog:
-                upstreams[:] = cluster.metadata_admin_urls
-                destinations = dict(zip(upstreams, urls, strict=True))
+                upstreams[:control_endpoints] = cluster.metadata_admin_urls
+                destinations = dict(
+                    zip(
+                        cluster.metadata_admin_urls,
+                        urls[:control_endpoints],
+                        strict=True,
+                    )
+                )
                 original_command = original(cluster, index)
                 for i, option in enumerate(original_command[:-1]):
                     if option == "--metadata-api":
                         original_command[i + 1] = destinations[original_command[i + 1]]
+                if proxy_raft:
+                    peer = control_endpoints + index
+                    upstreams[peer] = (
+                        f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
+                    )
+                    original_command.extend(["--raft-advertise-url", urls[peer]])
                 return original_command
             upstreams[index] = cluster.data_urls[index]
             result = [
