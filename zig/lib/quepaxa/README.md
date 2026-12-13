@@ -721,8 +721,13 @@ ownership after a voter reopens and verifies that it can resume the pinned
 scan while rejecting a former owner's release and a competing activation.
 It also checks that an identified row write applies after the protocol
 barrier enables timestamped history entries.
-The hosted activation scheduler and cross-shard cycle enforcement remain
-release gates.
+The hosted scheduler now runs activation attempts for a single QuePaxa
+shard. Each pass carries its original work token through the job checkpoint,
+scan, catalog publication, and source release. The shared graph test
+checks that an existing cycle produces a durable rejection on both engines
+and that both survivors report it after a cold data restart. Publishing the
+backfill for an acyclic existing graph and enforcing cycles across shards
+remain release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

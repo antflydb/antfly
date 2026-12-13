@@ -7604,7 +7604,7 @@ pub const DataServer = struct {
         var probe_dag = true;
         defer if (!server.background_jobs_shutdown.load(.acquire)) {
             if (probe_dag) {
-                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag) catch |err|
+                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = .fromAtomic(&server.background_jobs_shutdown) }) catch |err|
                     std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
             } else _ = server.dag_activation_cursors.remove(job.group_id);
         };
@@ -7616,17 +7616,23 @@ pub const DataServer = struct {
 
     fn runQuePaxaGraphCleanup(job: *GraphCleanupJob, mounted: *@import("quepaxa_table.zig").TableHost) !void {
         const server = job.server;
-        {
+        const pending, const activate = blk: {
             // Idle shards need neither a quorum read nor an ownership claim.
             var hint = (try readGraphCleanupStatus(job, .stale, server.dataRaftBudget(5 * std.time.ns_per_s))) orelse return;
             defer hint.deinit();
-            if (!hint.value.pending) return;
-        }
+            break :blk .{ hint.value.pending, job.declared_dag or hint.value.dag_activation_pending };
+        };
+        if (!pending and !activate) return;
         const token = server.availableShardWork(mounted, job.group_id) catch |err| switch (err) {
             error.NotLeader => return,
             else => return err,
         };
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+        if (activate) {
+            server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = cancellation, .token = token }) catch |err|
+                std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
+        }
+        if (!pending) return;
         const source = server.write_source.catalog;
         var budget = source.budget(null);
         budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
@@ -7655,29 +7661,24 @@ pub const DataServer = struct {
         return try std.json.parseFromSlice(antfly.db.types.GraphEndpointCleanupStatus, server.alloc, response.json, .{ .allocate = .alloc_always });
     }
 
-    fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64, declared_dag: bool) !void {
-        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
+    fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64, declared_dag: bool, work: DagActivationWork) !void {
+        const cancellation = work.cancellation;
         try cancellation.check();
         const catalog = self.write_source.catalog;
         const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
         const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, deadline);
         const fence = snapshot.fence() orelse return error.TopologyChanged;
-        const identity = fence.route.identity_namespace;
-        var namespace: [24]u8 = undefined;
-        std.mem.writeInt(u64, namespace[0..8], identity.table_id, .big);
-        std.mem.writeInt(u64, namespace[8..16], identity.shard_id, .big);
-        std.mem.writeInt(u64, namespace[16..24], identity.range_id, .big);
-        const route: DagActivationRoute = .{ .namespace = namespace, .fence = fence };
+        const route = activationRouteForFence(fence);
         const attempts = try self.pendingDagActivationJobsOnRoute(self.alloc, table_name, route, self.dag_activation_cursors.get(group_id), cancellation);
         defer self.alloc.free(attempts);
         if (attempts.len == 0) {
             const wrapped = self.dag_activation_cursors.remove(group_id);
-            if (declared_dag and !wrapped) try self.startDeclaredDagActivation(table_name, route, cancellation);
+            if (declared_dag and !wrapped) try self.startDeclaredDagActivation(table_name, route, work);
             return;
         }
         // Advance the enumeration even when a job must retry.
         try self.dag_activation_cursors.put(self.alloc, group_id, attempts[0]);
-        _ = try self.resumeDagActivationJob(self.alloc, table_name, route, attempts[0], cancellation);
+        _ = try self.resumeDagActivationJob(self.alloc, table_name, route, attempts[0], work);
     }
 
     const NativeRelationJob = struct { server: *DataServer };
@@ -17516,6 +17517,29 @@ pub const DataServer = struct {
         }
     };
 
+    const DagActivationWork = struct {
+        cancellation: antfly.db.types.CancellationToken = .none,
+        token: ?@import("quepaxa_work.zig").Token = null,
+
+        fn requireRoutes(self: @This(), authority: DagActivationRoute, sources: []const DagActivationRoute) !void {
+            const token = self.token orelse return;
+            // A QuePaxa activation currently owns one physical shard. Check
+            // the whole footprint before publishing any source effect.
+            if (authority.fence.route.group_id != token.group or sources.len != 1 or
+                !std.meta.eql(sources[0].fence.route, authority.fence.route)) return error.GraphConstraintNotReady;
+        }
+    };
+
+    fn submitDagActivationBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, work: DagActivationWork) !void {
+        const token = work.token orelse return localRaftBatchGroupRoutedWithCancellation(self, alloc, fence, table, req, work.cancellation);
+        if (fence.route.group_id != token.group) return error.ShardWorkChanged;
+        const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+        switch (host.route(token.group)) {
+            .mounted => |mounted| try mounted.batchOwned(alloc, fence, table, req, work.cancellation, token),
+            .raft, .unavailable => return error.ShardWorkChanged,
+        }
+    }
+
     /// Acquire the authority and all source cuts for a pinned activation.
     /// Retrying the same manifest reuses acquired cuts. The durable activation
     /// caller owns cleanup if it abandons a partially acquired attempt.
@@ -17526,9 +17550,9 @@ pub const DataServer = struct {
         manifest: DagEffects.ScanManifest,
         authority_route: DagActivationRoute,
         source_routes: []const DagActivationRoute,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !void {
-        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .acquire, null, cancellation);
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .acquire, null, work);
     }
 
     /// Release source cuts after the caller records publication or abandonment.
@@ -17541,9 +17565,9 @@ pub const DataServer = struct {
         manifest: DagEffects.ScanManifest,
         authority_route: DagActivationRoute,
         source_routes: []const DagActivationRoute,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !void {
-        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .release, null, cancellation);
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .release, null, work);
     }
 
     fn setDagActivationFencesOnRoutes(
@@ -17555,22 +17579,24 @@ pub const DataServer = struct {
         source_routes: []const DagActivationRoute,
         action: enum { acquire, release },
         bindings: ?DagAuthority.SourceFenceCommand.RemoteBindings,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !void {
+        const cancellation = work.cancellation;
         try cancellation.check();
+        try work.requireRoutes(authority_route, source_routes);
         const ordered = try planDagActivationRoutes(alloc, manifest, authority_route, source_routes);
         defer alloc.free(ordered);
         for (0..ordered.len) |index| {
             const route = ordered[if (action == .acquire) index else ordered.len - 1 - index];
             try cancellation.check();
-            try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+            try self.submitDagActivationBatch(alloc, route.fence, table_name, .{
                 .dag_source_fence = .{
                     .namespace = route.namespace,
                     .action = if (action == .acquire) .acquire else .release,
                     .fence = manifest.fence,
                     .bindings = if (std.mem.eql(u8, &route.namespace, &authority_route.namespace)) null else bindings,
                 },
-            }, cancellation);
+            }, work);
         }
     }
 
@@ -18237,7 +18263,7 @@ pub const DataServer = struct {
         source_routes: []const DagActivationRoute,
         domain: DagAuthority.Digest,
         owner_epoch: u64,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !bool {
         const Port = struct {
             server: *DataServer,
@@ -18245,10 +18271,10 @@ pub const DataServer = struct {
             table: []const u8,
             target: DagActivationRoute,
             sources: []const DagActivationRoute,
-            cancellation: antfly.db.types.CancellationToken,
+            work: DagActivationWork,
 
             fn read(self_port: @This(), comptime T: type, route: DagActivationRoute, control: anytype) !T {
-                return self_port.server.readDagActivationControl(self_port.alloc, self_port.table, self_port.cancellation, T, route, control);
+                return self_port.server.readDagActivationControl(self_port.alloc, self_port.table, self_port.work.cancellation, T, route, control);
             }
 
             pub fn readSource(self_port: @This(), _: std.mem.Allocator, source: DagEffects.ScanRequest) !DagEffects.ScanPage {
@@ -18262,10 +18288,10 @@ pub const DataServer = struct {
             }
 
             pub fn writePage(self_port: @This(), command: DagAuthority.SourceFenceCommand) !void {
-                try self_port.cancellation.check();
-                try localRaftBatchGroupRoutedWithCancellation(self_port.server, self_port.alloc, self_port.target.fence, self_port.table, .{
+                try self_port.work.cancellation.check();
+                try self_port.server.submitDagActivationBatch(self_port.alloc, self_port.target.fence, self_port.table, .{
                     .dag_source_fence = command,
-                }, self_port.cancellation);
+                }, self_port.work);
             }
         };
         if (!std.mem.eql(u8, &manifest.authority_namespace, &authority_route.namespace))
@@ -18279,7 +18305,7 @@ pub const DataServer = struct {
             .table = table_name,
             .target = authority_route,
             .sources = source_routes,
-            .cancellation = cancellation,
+            .work = work,
         };
         var command = try manifest.beginScanCommand(domain, owner_epoch);
         const checkpoint = (try port.read(?DagAuthority.Contributions.ScanCheckpoint, authority_route, .{
@@ -18311,8 +18337,9 @@ pub const DataServer = struct {
         catalog: DagInventory.Command,
         targets: []const DagInventory.DagActivationTarget,
         owner_epoch: u64,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !void {
+        const cancellation = work.cancellation;
         if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace))
             return error.GraphConstraintRevisionChanged;
         try route.validate();
@@ -18320,14 +18347,15 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const command = try DagInventory.planDagActivationPublication(arena.allocator(), manifest, catalog, targets, owner_epoch);
-        return localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+        return self.submitDagActivationBatch(alloc, route.fence, table_name, .{
             .artifact_catalog = command,
-        }, cancellation);
+        }, work);
     }
 
     /// The leader of the first range owns initial activation. The authority
     /// and all source routes are frozen in the job before acquiring any cut.
-    fn startDeclaredDagActivation(self: *DataServer, table: []const u8, route: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) !void {
+    fn startDeclaredDagActivation(self: *DataServer, table: []const u8, route: DagActivationRoute, work: DagActivationWork) !void {
+        const cancellation = work.cancellation;
         const local = @import("antfly_local_sources");
         const catalog_api = @import("../api/table_catalog.zig");
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -18368,6 +18396,7 @@ pub const DataServer = struct {
             defer snapshot.deinit(a);
             if (!snapshot.has_dag or snapshot.execution != .raft or !snapshot.coversKeyspace() or
                 snapshot.ranges[0].group_id != route.fence.route.group_id) return;
+            if (work.token != null and snapshot.ranges.len != 1) return;
             const authority_route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[0])));
             if (!std.meta.eql(route, authority_route)) return error.TopologyChanged;
             const sources = try a.alloc(DagActivationRoute, snapshot.ranges.len);
@@ -18433,7 +18462,7 @@ pub const DataServer = struct {
                 .catalog_digest = candidate.binding.digest,
                 .catalog_epoch = candidate.binding.epoch,
                 .owner_epoch = 1,
-            }, cancellation);
+            }, work);
             if (progress.phase == .rejected_cycle or progress.phase == .superseded) continue;
             return;
         }
@@ -18474,8 +18503,9 @@ pub const DataServer = struct {
         table_name: []const u8,
         route: DagActivationRoute,
         attempt: DagAuthority.Digest,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !DagEffects.JobProgress {
+        const cancellation = work.cancellation;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -18487,6 +18517,7 @@ pub const DataServer = struct {
         const plan = try std.json.parseFromSliceLeaky(StoredDagActivationPlan, scratch, raw, .{});
         if (!std.mem.eql(u8, &route.namespace, &plan.authority_route.namespace))
             return error.GraphConstraintRevisionChanged;
+        try work.requireRoutes(route, plan.source_routes);
         const progress = (try self.readDagActivationControl(scratch, table_name, cancellation, ?DagEffects.JobProgress, route, .{
             .mode = @as(enum { dag_activation_job_status }, .dag_activation_job_status),
             .dag_job = scope,
@@ -18525,15 +18556,15 @@ pub const DataServer = struct {
             if (!still_declared) {
                 var abandoned = progress;
                 abandoned.phase = .abandon_catalog;
-                try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+                try self.submitDagActivationBatch(alloc, route.fence, table_name, .{
                     .dag_source_fence = .{ .namespace = route.namespace, .action = .activation_job, .fence = manifest.fence, .activation_job = .{ .expected = progress, .next = abandoned } },
-                }, cancellation);
+                }, work);
                 return abandoned;
             }
         }
         const sources = try scratch.dupe(DagActivationRoute, plan.source_routes);
         for (sources) |*source| source.fence.catalog_revision = route.fence.catalog_revision;
-        return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, cancellation);
+        return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, work);
     }
 
     /// Resume from the authority's ordered job record. The caller provides the
@@ -18548,8 +18579,9 @@ pub const DataServer = struct {
         catalog: DagInventory.Command,
         targets: []const DagInventory.DagActivationTarget,
         progress: DagEffects.JobProgress,
-        cancellation: antfly.db.types.CancellationToken,
+        work: DagActivationWork,
     ) !DagEffects.JobProgress {
+        const cancellation = work.cancellation;
         const Port = struct {
             server: *DataServer,
             allocator: std.mem.Allocator,
@@ -18560,23 +18592,23 @@ pub const DataServer = struct {
             catalog: DagInventory.Command,
             targets: []const DagInventory.DagActivationTarget,
             published: bool,
-            cancellation: antfly.db.types.CancellationToken,
+            work: DagActivationWork,
 
             pub fn acquire(p: @This()) !void {
-                try p.server.acquireDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+                try p.server.acquireDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.work);
             }
 
             pub fn scan(p: @This(), domain: DagAuthority.Digest, epoch: u64) !bool {
-                return p.server.advanceDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, domain, epoch, p.cancellation);
+                return p.server.advanceDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, domain, epoch, p.work);
             }
 
             pub fn publish(p: @This(), epoch: u64) !void {
-                try p.server.publishDagActivationOnRoute(p.allocator, p.table, p.manifest, p.route, p.catalog, p.targets, epoch, p.cancellation);
+                try p.server.publishDagActivationOnRoute(p.allocator, p.table, p.manifest, p.route, p.catalog, p.targets, epoch, p.work);
             }
 
             pub fn release(p: @This()) !void {
                 if (!p.published) {
-                    try p.server.releaseDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+                    try p.server.releaseDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.work);
                     return;
                 }
                 var scratch = std.heap.ArenaAllocator.init(p.allocator);
@@ -18603,13 +18635,14 @@ pub const DataServer = struct {
                     const config = try p.catalog.catalogs.graphConfig(target.index_name, generation);
                     producer.* = .{ .config_json = config, .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types, .fields = if (fields.items.len != 0) fields.items else null };
                 }
-                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.cancellation);
+                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.work);
             }
         };
         if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace) or
             !std.meta.eql(progress.fence, manifest.fence)) return error.GraphConstraintRevisionChanged;
         if (!std.mem.eql(u8, &progress.catalog_digest, &catalog.binding.digest) or progress.catalog_epoch != catalog.binding.epoch)
             return error.GraphConstraintRevisionChanged;
+        try work.requireRoutes(route, source_routes);
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const current = try self.readDagActivationControl(arena.allocator(), table_name, cancellation, ?DagEffects.JobProgress, route, .{
@@ -18661,7 +18694,7 @@ pub const DataServer = struct {
                 .catalog = catalog,
                 .targets = targets,
                 .published = previous.phase == .release,
-                .cancellation = cancellation,
+                .work = work,
             })
         else
             progress;
@@ -18673,14 +18706,14 @@ pub const DataServer = struct {
                 .catalog = catalog,
                 .targets = targets,
             }, .{ .emit_strings_as_arrays = true }) else null;
-            try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+            try self.submitDagActivationBatch(alloc, route.fence, table_name, .{
                 .dag_source_fence = .{
                     .namespace = route.namespace,
                     .action = .activation_job,
                     .fence = manifest.fence,
                     .activation_job = .{ .expected = current, .next = next, .plan_json = plan_json },
                 },
-            }, cancellation);
+            }, work);
         }
         return next;
     }
@@ -56852,7 +56885,7 @@ fn consumerTests() type {
                 .{ .namespace = @splat(3), .binding = .{ .epoch = 0, .digest = @splat(0), .semantic_digest = @splat(0) }, .catalogs = .{} },
                 &.{},
                 .{ .fence = manifest.fence, .catalog_digest = @splat(0), .catalog_epoch = 0, .owner_epoch = 1 },
-                .none,
+                .{},
             ));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, server.acquireDagActivationOnRoutes(
                 std.testing.allocator,
@@ -56860,7 +56893,7 @@ fn consumerTests() type {
                 manifest,
                 .{ .namespace = @splat(9), .fence = undefined },
                 &.{},
-                .none,
+                .{},
             ));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, server.publishDagActivationOnRoute(
                 std.testing.allocator,
@@ -56870,7 +56903,7 @@ fn consumerTests() type {
                 undefined,
                 &.{},
                 1,
-                .none,
+                .{},
             ));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, server.releaseDagActivationOnRoutes(
                 std.testing.allocator,
@@ -56878,7 +56911,7 @@ fn consumerTests() type {
                 manifest,
                 .{ .namespace = @splat(9), .fence = undefined },
                 &.{},
-                .none,
+                .{},
             ));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, server.advanceDagActivationOnRoutes(
                 std.testing.allocator,
@@ -56888,7 +56921,7 @@ fn consumerTests() type {
                 &.{},
                 @splat(2),
                 1,
-                .none,
+                .{},
             ));
         }
 

@@ -589,6 +589,56 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
 
 
 @both_replication_backends
+def test_hosted_dag_activation_recovers_cycle_rejection(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "dag_activation_recovery"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"left": {"parents": "right"}, "right": {"parents": "left"}},
+        )
+        path = f"/tables/{table}/indexes/links"
+        added = session.post(
+            f"{cluster.data_api_urls[0]}{path}",
+            json={
+                "type": "graph",
+                "edge_types": [
+                    {"name": "parent", "field": "parents", "topology": "dag"}
+                ],
+            },
+            timeout=30,
+        )
+        assert added.status_code == 201, added.text
+
+        def rejected(voter):
+            result = session.get(f"{cluster.data_api_urls[voter]}{path}", timeout=5)
+            if result.status_code in (404, 503):
+                return False
+            result.raise_for_status()
+            status = result.json()["status"]
+            if status["readiness_state"] != "failed":
+                return False
+            assert "graph_cycle" in status["error"], status
+            assert not status["milestones"]["queryable"]["reached"], status
+            return True
+
+        assert wait_until(lambda: rejected(0), timeout_s=90), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(lambda: rejected(voter), timeout_s=60), (
+                cluster.debug_logs()
+            )
+
+
+@both_replication_backends
 def test_graph_endpoint_cleanup_drains_large_fan_in(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "graph_cleanup_fan_in"
