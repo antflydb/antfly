@@ -4199,6 +4199,23 @@ pub const PersistentIndex = struct {
         );
     }
 
+    pub const TestMergeCommit = struct {
+        fail: bool = false,
+        entered: std.Io.Event = .unset,
+        resume_commit: std.Io.Event = .unset,
+    };
+    pub threadlocal var test_merge_commit: if (builtin.is_test) ?*TestMergeCommit else void = if (builtin.is_test) null else {};
+
+    fn pauseMergeCommitForTest() !void {
+        if (builtin.is_test) {
+            if (test_merge_commit) |pause| {
+                if (pause.fail) return error.PersistentDescriptorAdmissionExhausted;
+                pause.entered.set(std.testing.io);
+                pause.resume_commit.waitUncancelable(std.testing.io);
+            }
+        }
+    }
+
     /// Heap-backed merge publication with caller-budgeted transient staging.
     /// `scratch_alloc` owns the consumed input list and its segment buffers as
     /// well as arrays and serialized tombstones that die before return. The
@@ -4215,6 +4232,7 @@ pub const PersistentIndex = struct {
         metadata_ns: u64 = 0,
         commit_ns: u64 = 0,
         swap_ns: u64 = 0,
+        rejoin_ns: u64 = 0,
 
         fn mark(self: *@This(), field: *u64) void {
             const now = platform_time.monotonicNs();
@@ -4578,6 +4596,7 @@ pub const PersistentIndex = struct {
             }
         }
         if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
         if (profile) |t| t.mark(&t.commit_ns);
@@ -4961,6 +4980,7 @@ pub const PersistentIndex = struct {
             try self.updateActiveSegments(&txn, key_range.seg_id, .add);
         }
         if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
         if (profile) |t| t.mark(&t.commit_ns);

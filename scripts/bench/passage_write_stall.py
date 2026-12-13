@@ -196,6 +196,8 @@ def write_trace(path, batch):
                         )
                 elif fields.get("op", "").isdecimal():
                     publications[fields["lock"], fields["op"]] = line
+                    if fields.get("finish_op", "").isdecimal():
+                        publications[fields["lock"], fields["finish_op"]] = line
                 continue
             if "antfly_stall_reader " in line:
                 # Release logging happens after wakeup, possibly after the
@@ -284,7 +286,8 @@ def write_trace(path, batch):
             lock == key and max(start, queued) < min(end, done)
             for key, queued, done in waits
         ):
-            trace.append(line)
+            if line not in trace:
+                trace.append(line)
     return trace
 
 

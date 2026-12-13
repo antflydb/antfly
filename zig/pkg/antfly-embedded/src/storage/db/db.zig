@@ -144494,6 +144494,94 @@ test "db runUntilIdle drains scheduled text merges after repeated writes" {
     try std.testing.expectEqual(@as(u32, 12), result.total_hits);
 }
 
+fn seedTextMergeAdmission(db: *DB) !void {
+    // Publish enough independent segments to make a merge immediately
+    // schedulable without relying on a background index worker.
+    for (0..12) |i| {
+        var id_buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "doc:{d}", .{i});
+        var stored_buf: [96]u8 = undefined;
+        const stored = try std.fmt.bufPrint(&stored_buf, "{{\"body\":\"admission retry {d}\"}}", .{i});
+        var body_buf: [48]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "admission retry {d}", .{i});
+        const fields = [_]introducer_mod.TextField{.{ .field_name = "body", .text = body }};
+        const docs = [_]introducer_mod.TextDocument{.{
+            .id = id,
+            .stored_data = stored,
+            .text_fields = &fields,
+            .doc_ordinal = @intCast(i + 1),
+        }};
+        _ = try db.indexTextKernelDocuments("ft_v1", &docs);
+    }
+}
+
+test "text merge publication handoff releases index lease before global contention and admits a primary write at commit" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("merge-commit-admission");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
+    try seedTextMergeAdmission(&db);
+    const resources = db.core.batchExecutionResources();
+    var runtime = try text_merge_runtime_mod.TextMergeRuntime.init(a, resources.index_manager, resources.apply_mutex, db.backend_runtime, .{ .enabled = true });
+    defer runtime.deinit();
+    const index = db.core.textIndex("ft_v1").?;
+    const old = index.acquireSnapshot();
+    defer old.release();
+    const original_count = old.liveDocCount();
+    {
+        // Force rollback after staging the new writer view, including the
+        // retry path which enters with a borrowed per-index lease.
+        var failure = persistent_mod.PersistentIndex.TestMergeCommit{ .fail = true };
+        persistent_mod.PersistentIndex.test_merge_commit = &failure;
+        defer persistent_mod.PersistentIndex.test_merge_commit = null;
+        text_merge_runtime_mod.test_finish_lookup_required_remaining.store(3, .release);
+        defer text_merge_runtime_mod.test_finish_lookup_required_remaining.store(0, .release);
+        try std.testing.expect(!try runtime.runOnce());
+        try std.testing.expectEqual(@as(u64, 0), runtime.stats().in_flight_merges);
+        try std.testing.expect(old == index.snapshot());
+    }
+    const Trial = struct {
+        pause: persistent_mod.PersistentIndex.TestMergeCommit = .{},
+        merged: anyerror!bool = undefined,
+        written: anyerror!void = undefined,
+        acknowledged: std.Io.Event = .unset,
+        fn merge(self: *@This(), rt: *text_merge_runtime_mod.TextMergeRuntime) void {
+            persistent_mod.PersistentIndex.test_merge_commit = &self.pause;
+            defer persistent_mod.PersistentIndex.test_merge_commit = null;
+            self.merged = rt.runOnce();
+        }
+        fn write(self: *@This(), owner: *DB) void {
+            self.written = owner.batch(.{ .writes = &.{.{ .key = "foreground", .value = "{}" }}, .sync_level = .write });
+            self.acknowledged.set(std.testing.io);
+        }
+    };
+    var trial = Trial{};
+    const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    {
+        const worker = try std.Thread.spawn(.{}, Trial.merge, .{ &trial, &runtime });
+        defer worker.join();
+        var writer: ?std.Thread = null;
+        defer if (writer) |thread| thread.join();
+        defer trial.pause.resume_commit.set(std.testing.io);
+        try trial.pause.entered.waitTimeout(std.testing.io, deadline);
+        writer = try std.Thread.spawn(.{}, Trial.write, .{ &trial, &db });
+        try trial.acknowledged.waitTimeout(std.testing.io, deadline);
+        try trial.written;
+    }
+    try std.testing.expect(try trial.merged);
+    const current = index.acquireSnapshot();
+    defer current.release();
+    try std.testing.expect(old != current);
+    try std.testing.expectEqual(original_count, old.liveDocCount());
+    try std.testing.expectEqual(original_count, current.liveDocCount());
+    var doc = (try db.lookup(a, "foreground", .{ .include_all_fields = true })) orelse return error.MissingAcknowledgedWrite;
+    defer doc.deinit(a);
+    try std.testing.expectEqualStrings("{}", doc.json);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().in_flight_merges);
+}
+
 test "db text merge descriptor admission failures retry without quarantine" {
     const previous_level = std.testing.log_level;
     if (types.write_stall_trace.enabled()) std.testing.log_level = .info;
@@ -144516,24 +144604,7 @@ test "db text merge descriptor admission failures retry without quarantine" {
         .config_json = "{}",
     });
 
-    // Publish enough independent segments to make a merge immediately
-    // schedulable without relying on a background index worker.
-    for (0..12) |i| {
-        var id_buf: [32]u8 = undefined;
-        const id = try std.fmt.bufPrint(&id_buf, "doc:{d}", .{i});
-        var stored_buf: [96]u8 = undefined;
-        const stored = try std.fmt.bufPrint(&stored_buf, "{{\"body\":\"admission retry {d}\"}}", .{i});
-        var body_buf: [48]u8 = undefined;
-        const body = try std.fmt.bufPrint(&body_buf, "admission retry {d}", .{i});
-        const fields = [_]introducer_mod.TextField{.{ .field_name = "body", .text = body }};
-        const docs = [_]introducer_mod.TextDocument{.{
-            .id = id,
-            .stored_data = stored,
-            .text_fields = &fields,
-            .doc_ordinal = @intCast(i + 1),
-        }};
-        _ = try db.indexTextKernelDocuments("ft_v1", &docs);
-    }
+    try seedTextMergeAdmission(&db);
 
     const resources = db.core.batchExecutionResources();
     var runtime = try text_merge_runtime_mod.TextMergeRuntime.init(

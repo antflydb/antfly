@@ -735,7 +735,7 @@ const PlatformTextMergeRuntime = struct {
             var profile = index_manager_mod.IndexManager.TextMergeResult.PublicationProfile{ .last_ns = started };
             if (trace_lock != 0) result.publication_profile = &profile;
             defer result.publication_profile = null;
-            const applied = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, publication_lease != null) catch |err| {
+            const applied = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, .{ .global = self.apply_mutex, .borrowed = &publication_lease }) catch |err| {
                 if (err == error.TextMergePublicationLookupRequired) {
                     // A post-snapshot deletion needs an output identity map.
                     // Release the database-wide apply lock before the O(n)
@@ -802,10 +802,11 @@ const PlatformTextMergeRuntime = struct {
                 self.signalProducerAdmissionChanged();
                 return err;
             };
+            const finish_op = self.apply_mutex.trace_holder;
             const finished = if (trace_lock != 0) clock.monotonicNs() else 0;
             self.apply_mutex.unlockExclusive();
-            if (trace_lock != 0) std.log.info("antfly_stall_text_publish lock={d} op={d} applied={} validation_ns={d} storage_wait_ns={d} materialize_ns={d} txn_open_validate_ns={d} prepare_writer_ns={d} metadata_ns={d} commit_ns={d} swap_ns={d} remaining_ns={d} total_ns={d}", .{
-                trace_lock, trace_op, applied, profile.validation_ns, profile.storage_wait_ns, profile.materialize_ns, profile.txn_open_validate_ns, profile.prepare_writer_ns, profile.metadata_ns, profile.commit_ns, profile.swap_ns, finished -| profile.last_ns, finished -| started,
+            if (trace_lock != 0) std.log.info("antfly_stall_text_publish lock={d} op={d} applied={} validation_ns={d} storage_wait_ns={d} materialize_ns={d} txn_open_validate_ns={d} prepare_writer_ns={d} metadata_ns={d} commit_ns={d} swap_ns={d} rejoin_ns={d} finish_op={d} remaining_ns={d} total_ns={d}", .{
+                trace_lock, trace_op, applied, profile.validation_ns, profile.storage_wait_ns, profile.materialize_ns, profile.txn_open_validate_ns, profile.prepare_writer_ns, profile.metadata_ns, profile.commit_ns, profile.swap_ns, profile.rejoin_ns, finish_op, finished -| profile.last_ns -| profile.rejoin_ns, finished -| started,
             });
             self.signalProducerAdmissionChanged();
             return true;
@@ -1440,7 +1441,7 @@ fn finishTextMergeTaskForRuntime(
     index_manager: *index_manager_mod.IndexManager,
     task: *const index_manager_mod.IndexManager.TextMergeTask,
     result: *index_manager_mod.IndexManager.TextMergeResult,
-    borrowed_apply_lease: bool,
+    admission: index_manager_mod.IndexManager.MergeAdmission,
 ) !bool {
     if (builtin.is_test and consumeTestFailure(&test_finish_lookup_required_remaining)) {
         return error.TextMergePublicationLookupRequired;
@@ -1448,7 +1449,7 @@ fn finishTextMergeTaskForRuntime(
     if (builtin.is_test and consumeTestFailure(&test_finish_admission_failures_remaining)) {
         return test_task_failure_error;
     }
-    return if (borrowed_apply_lease) try index_manager.finishTextMergeTaskWithPublicationLease(task, result) else try index_manager.finishTextMergeTask(task, result);
+    return index_manager.publishRuntimeTextMerge(task, result, admission);
 }
 
 fn consumeTestFailure(counter: *std.atomic.Value(u32)) bool {
