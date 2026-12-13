@@ -65,10 +65,17 @@ pub const Page = struct {
     /// Pages must be released before closing their stream, whose shared memory
     /// admission owns their backing allocator.
     pub fn deinit(self: *Page) void {
+        if (self.output.native_rows) |rows| eraseNativeRowBytes(rows);
         self.arena.deinit();
         self.* = undefined;
     }
 };
+
+fn eraseNativeRowBytes(rows: []const []const @import("scalar.zig").Datum) void {
+    for (rows) |row| for (row) |cell| {
+        if (cell.bytes()) |bytes| std.crypto.secureZero(u8, @constCast(bytes));
+    };
+}
 
 /// A bounded result lease. Payloads remain in retained execution columns until
 /// the transport has flushed them; consumers release the lease before close.
@@ -100,6 +107,7 @@ const Fixture = struct {
     ordered: bool = false,
     layout: ?[]const catalog.Column = null,
     managed: bool = false,
+    private_payload: ?[]const u8 = null,
     fn backend(self: *Fixture) catalog.Backend {
         return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = scan, .open_scan = openScan, .mutate = mutate, .checkpoint = checkpoint } };
     }
@@ -110,6 +118,7 @@ const Fixture = struct {
             .physical_name = "docs",
             .schema_version = 1,
             .managed_relational = if (self.managed) .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 } else null,
+            .managed_private_projections = if (self.private_payload != null) &.{"notes"} else &.{},
             .columns = self.layout orelse &.{.{ .name = "n", .path = "n", .type = .integer }},
         };
     }
@@ -133,7 +142,16 @@ const Fixture = struct {
         self.calls += 1;
         const count = @min(limit, self.count - self.offset);
         const rows = try alloc.alloc(catalog.Row, count);
+        const layout = if (self.private_payload != null) try catalog.Row.TypedLayout.init(alloc, &.{ "n", "notes" }) else null;
         for (rows, 0..) |*row, i| {
+            if (self.private_payload) |payload| {
+                const binary: @import("bytea_value.zig").Value = .{ .bytes = payload };
+                row.* = try catalog.Row.fromDatums(alloc, "id", layout.?, &.{
+                    catalog.Row.Cell.fromJson(.{ .integer = @intCast(self.offset + i) }),
+                    catalog.Row.Cell.typedBytes(&binary),
+                });
+                continue;
+            }
             var object: std.json.ObjectMap = .empty;
             try object.put(alloc, "n", .{ .integer = @intCast(self.offset + i) });
             row.* = .{ .id = "id", .version = 1, .value = .{ .object = object } };
@@ -501,6 +519,40 @@ test "managed SQL pull stops at a delivered byte boundary without losing shard r
         for (page.output.rows) |row| {
             try std.testing.expectEqual(expected, row[0].integer);
             expected += 1;
+        }
+    }
+}
+
+test "managed SQL batch delivery leases binary projections without formatting JSON" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{
+        .managed = true,
+        .count = 4,
+        .private_payload = "\x00\xffhello",
+        .layout = &.{
+            .{ .name = "n", .path = "n", .type = .integer },
+            .{ .name = "notes", .path = "notes", .type = .bytea },
+        },
+    };
+    var compiled = try compiler.compile(a, "SELECT n, notes FROM docs", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 2, .page_bytes = 1 })).?;
+    defer stream.close();
+    var first = try stream.nextBatch(4);
+    defer first.deinit();
+    try std.testing.expect(first.values == .rows);
+    try std.testing.expectEqual(@as(usize, 2), first.values.len());
+    try std.testing.expect(!first.exhausted);
+    var second = try stream.nextBatch(4);
+    defer second.deinit();
+    try std.testing.expect(second.exhausted);
+    try std.testing.expectEqual(@as(usize, 2), second.values.len());
+    for ([_]*BatchPage{ &first, &second }, 0..) |page, batch_index| {
+        for (0..page.values.len()) |row| {
+            const ordinal = try page.values.cell(a, row, 0);
+            try std.testing.expectEqual(@as(i64, @intCast(batch_index * 2 + row)), ordinal.value.integer);
+            const binary = try page.values.cell(a, row, 1);
+            try std.testing.expectEqualStrings(fixture.private_payload.?, binary.bytes().?);
         }
     }
 }
@@ -1329,8 +1381,19 @@ pub const Stream = struct {
             return .{ .arena = arena, .columns = self.context.binding.columns, .values = lease.values, .exhausted = self.exhausted, .spill_lease = lease };
         }
         if (!(self.pending_columns != null or self.columnsEligible())) {
-            var page = try self.pull(max_rows);
+            const managed_private = if (self.context.binding.table) |table|
+                table.managed_relational != null and table.managed_private_projections.len != 0
+            else
+                false;
+            var page = try self.pullRows(max_rows, managed_private);
             errdefer page.deinit();
+            if (page.output.native_rows) |rows| return .{
+                .arena = arena,
+                .columns = page.output.columns,
+                .values = .{ .rows = rows },
+                .exhausted = page.exhausted,
+                .row_page = page,
+            };
             const output = try arena.allocator().create(runtime.Output);
             output.* = page.output;
             const Rows = struct {
@@ -1757,6 +1820,10 @@ pub const Stream = struct {
         return true;
     }
     fn pull(self: *Stream, max_rows: u32) !Page {
+        return self.pullRows(max_rows, false);
+    }
+
+    fn pullRows(self: *Stream, max_rows: u32, native_delivery: bool) !Page {
         try self.context.checkpoint();
         if (self.spool) |spool| return self.pullSpool(spool, max_rows);
         if (self.delivery_error != null or self.pending_columns != null or self.columnsEligible()) return self.pullColumns(max_rows);
@@ -1765,18 +1832,35 @@ pub const Stream = struct {
         const out = arena.allocator();
         var rows: std.ArrayList([]const Json) = .empty;
         var flags: std.ArrayList([]const bool) = .empty;
+        const Datum = @import("scalar.zig").Datum;
+        var native_rows: std.ArrayList([]const Datum) = .empty;
+        errdefer eraseNativeRowBytes(native_rows.items);
+        var delivered: usize = 0;
         const managed = if (self.context.binding.table) |table| table.managed_relational != null else false;
         var page_bytes: usize = 0;
         var eval = std.heap.ArenaAllocator.init(self.budget.allocator());
         defer eval.deinit();
-        while (!self.exhausted and rows.items.len < max_rows) {
+        const decisions = @import("decision_eval.zig");
+        var external = if (self.context.binding.scalars.predicate) |*program| decisions.hasExternal(program) else false;
+        for (self.context.binding.scalars.projections) |optional| if (optional) |*program| {
+            external = external or decisions.hasExternal(program);
+        };
+        // Stateful effects must follow row order across predicates and outputs.
+        if (self.context.binding.scalars.predicate) |*program| if (decisions.hasOrderedEffects(program)) {
+            external = false;
+        };
+        for (self.context.binding.scalars.projections) |optional| if (optional) |*program| {
+            if (decisions.hasOrderedEffects(program)) external = false;
+        };
+
+        while (!self.exhausted and delivered < max_rows) {
             try self.context.checkpoint();
             self.pages += 1;
             if (self.pages > self.context.limits.scan_pages) return error.SqlProgramLimitExceeded;
             var page_arena = std.heap.ArenaAllocator.init(self.budget.allocator());
             defer page_arena.deinit();
             const native_scratch = page_arena.allocator();
-            const wanted: u32 = @intCast(@min(self.context.limits.page_rows, @min(self.remaining, max_rows - rows.items.len) +| self.skip));
+            const wanted: u32 = @intCast(@min(self.context.limits.page_rows, @min(self.remaining, max_rows - delivered) +| self.skip));
             var request = self.request;
             request.limit = wanted;
             request.after = self.after;
@@ -1789,22 +1873,12 @@ pub const Stream = struct {
                 var decision_page = std.heap.ArenaAllocator.init(self.budget.allocator());
                 defer decision_page.deinit();
                 const scratch = decision_page.allocator();
-                const chunk_cells = try @import("decision_eval.zig").rowPage(scratch, self.context.binding.scalars, page.rows[first..], self.context.limits.page_rows, self.context.limits.page_bytes);
-                const chunk_rows = page.rows[first..][0..chunk_cells.len];
-                const decisions = @import("decision_eval.zig");
-                var external = if (self.context.binding.scalars.predicate) |*p| decisions.hasExternal(p) else false;
-                for (self.context.binding.scalars.projections) |optional| if (optional) |*p| {
-                    external = external or decisions.hasExternal(p);
-                };
-                // Stateful effects must follow row order across predicates and outputs.
-                if (self.context.binding.scalars.predicate) |*p| if (decisions.hasOrderedEffects(p)) {
-                    external = false;
-                };
-                for (self.context.binding.scalars.projections) |optional| if (optional) |*p| if (decisions.hasOrderedEffects(p)) {
-                    external = false;
-                };
-                const page_cells = if (external) chunk_cells else null;
-                const predicate_values = if (page_cells) |values| if (self.context.binding.scalars.predicate) |*p| try decisions.evaluateBatchWithLimits(scratch, self.context.backend.decision_provider, p, values, self.context.parameters, @import("decision_eval.zig").limitsFor(self.context.backend)) else null else null;
+                const page_cells = if (external or !managed)
+                    try decisions.rowPage(scratch, self.context.binding.scalars, page.rows[first..], self.context.limits.page_rows, self.context.limits.page_bytes)
+                else
+                    null;
+                const chunk_rows = if (page_cells) |cells| page.rows[first..][0..cells.len] else page.rows[first..];
+                const predicate_values = if (external) if (self.context.binding.scalars.predicate) |*p| try decisions.evaluateBatchWithLimits(scratch, self.context.backend.decision_provider, p, page_cells.?, self.context.parameters, @import("decision_eval.zig").limitsFor(self.context.backend)) else null else null;
                 var selected_cells: std.ArrayList([]const @import("scalar.zig").Datum) = .empty;
                 const positions: []?usize = if (external) try scratch.alloc(?usize, chunk_rows.len) else @constCast(&.{});
                 if (external) {
@@ -1836,7 +1910,7 @@ pub const Stream = struct {
                     // Reset expression temporaries per row, not once per entire
                     // result, so filters with large discarded values stay bounded.
                     _ = eval.reset(.retain_capacity);
-                    const values = if (page_cells) |cells| cells[row_index] else try self.context.binding.scalars.cells(eval.allocator(), row);
+                    const values = if (external) page_cells.?[row_index] else try self.context.binding.scalars.cells(eval.allocator(), row);
                     if (external) {
                         if (predicate_values) |predicates| if (predicates[row_index].sql_null or !predicates[row_index].value.bool) continue;
                     } else if (!try self.context.matchesRow(eval.allocator(), values)) continue;
@@ -1855,17 +1929,40 @@ pub const Stream = struct {
                         };
                         break :blk fields;
                     } else try self.context.projectValues(eval.allocator(), row, self.fields, values);
-                    const cells = try out.alloc(Json, projected.len);
-                    const nulls = try out.alloc(bool, projected.len);
                     var output_context = self.context;
                     output_context.arena = out;
-                    for (projected, cells, nulls, self.context.binding.columns) |value, *cell, *is_null, column| {
-                        cell.* = try output_context.outputDatum(value, column.type, column.element_type);
-                        is_null.* = value.sql_null;
-                        if (managed) page_bytes +|= try @import("operators.zig").datumBytes(value);
+                    if (native_delivery) {
+                        // The Pgwire transport accepts typed BYTEA cells directly.
+                        // Copy out of the shard page before its private bytes are erased.
+                        try native_rows.ensureUnusedCapacity(out, 1);
+                        const cells = try out.alloc(Datum, projected.len);
+                        var initialized: usize = 0;
+                        errdefer eraseNativeRowBytes(&.{cells[0..initialized]});
+                        for (projected, cells, self.context.binding.columns) |value, *cell, column| {
+                            if (value.bytes() != null) {
+                                if (column.type != .bytea or column.element_type != null) return error.SqlTypeMismatch;
+                                cell.* = try @import("operators.zig").cloneDatum(out, value);
+                            } else {
+                                const wire = try output_context.outputDatum(value, column.type, column.element_type);
+                                cell.* = try outputCellDatum(out, wire, value.sql_null, column);
+                            }
+                            initialized += 1;
+                        }
+                        native_rows.appendAssumeCapacity(cells);
+                    } else {
+                        const cells = try out.alloc(Json, projected.len);
+                        const nulls = try out.alloc(bool, projected.len);
+                        for (projected, cells, nulls, self.context.binding.columns) |value, *cell, *is_null, column| {
+                            cell.* = try output_context.outputDatum(value, column.type, column.element_type);
+                            is_null.* = value.sql_null;
+                        }
+                        try rows.append(out, cells);
+                        try flags.append(out, nulls);
                     }
-                    try rows.append(out, cells);
-                    try flags.append(out, nulls);
+                    if (managed) for (projected) |value| {
+                        page_bytes +|= try @import("operators.zig").datumBytes(value);
+                    };
+                    delivered += 1;
                     self.remaining -= 1;
                     self.emitted += 1;
                     if (self.remaining == 0) break;
@@ -1893,7 +1990,8 @@ pub const Stream = struct {
             .resolved_indexes = self.attribution.value(),
             .columns = self.context.binding.columns,
             .rows = rows.items,
-            .sql_nulls = flags.items,
+            .native_rows = if (native_delivery) native_rows.items else null,
+            .sql_nulls = if (native_delivery) null else flags.items,
             .command_tag = "SELECT",
         } };
     }

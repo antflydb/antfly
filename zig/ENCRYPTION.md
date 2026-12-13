@@ -3487,8 +3487,15 @@ delivery at approximately 31 seconds from the end of seeding. The
 Pgwire statement cap and the shard lease are both 30 seconds. The cause of the
 connection closure remains unverified. Sampled resident memory
 peaked at 223 MiB on one metadata process, including its other server
-allocations. Throughput for the complete 135 MiB result remains open. The populated encrypted test root was preserved for
-follow-up.
+allocations. The populated encrypted test root was preserved for follow-up.
+
+Pgwire leases managed binary results as typed cells and clears the owned
+binary values when releasing each page. On the reopened six-process fixture,
+stripped Debug package `b810981c6844` delivered 1,709 of 2,304 rows before
+the connection closed at 30.04 seconds. It delivered the first row in
+1.17 seconds. The execution watchdog counter stayed at zero. This package
+also passed the clustered protected-range regression, including leader
+replacement and decryption revocation.
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
