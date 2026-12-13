@@ -3476,6 +3476,114 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
 
 
 @both_replication_backends
+@pytest.mark.parametrize("backup_format", ["native", "portable"])
+def test_distributed_partial_backup_reuses_id_after_cold_catalog(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+    backup_format: str,
+) -> None:
+    cluster = three_by_three_backup_cluster
+    first, second = "partial_backup_source", "partial_backup_later"
+    backup_id = "partial-backup-retry"
+    repository = cluster.root / "partial-backup-repository"
+    repository.mkdir()
+    connection = {
+        "location": _file_location(repository),
+        "connection": BACKUP_CONNECTION,
+    }
+    request = {
+        **connection,
+        "backup_id": backup_id,
+        "table_names": [first, second],
+        "format": backup_format,
+    }
+    aggregate_path = repository / f"{backup_id}-cluster-metadata.json"
+
+    with requests.Session() as session:
+
+        def create_and_seed(table, title):
+            _create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology is not None, cluster.debug_logs()
+            _seed_cluster_docs_when_writable(
+                cluster, session, table, {"doc:1": {"title": title}}
+            )
+            return topology
+
+        def submit_backup():
+            # Retry only a response proving the selected coordinator did not
+            # handle the request. A lost reply may already have published it.
+            def submit():
+                url = cluster.backup_url(timeout_s=30)
+                response = session.post(f"{url}/backup", json=request, timeout=30)
+                if _is_metadata_not_leader_response(response):
+                    return None
+                assert response.status_code == 200, (
+                    f"backup status={response.status_code} body={response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                return _check_response(response)
+
+            outcome = wait_until(
+                submit, timeout_s=45, ready_when=lambda value: value is not None
+            )
+            assert outcome is not None, cluster.debug_logs()
+            return outcome
+
+        def published_backups():
+            url = cluster.backup_url(timeout_s=30)
+            response = session.get(f"{url}/backups", params=connection, timeout=30)
+            return [
+                entry
+                for entry in _check_response(response)["backups"]
+                if entry["backup_id"] == backup_id
+            ]
+
+        original = {first: create_and_seed(first, "Before the partial attempt")}
+        partial = submit_backup()
+        assert partial["status"] == "partial", partial
+        tables = {entry["name"]: entry for entry in partial["tables"]}
+        assert tables[first]["status"] == "completed", tables
+        assert tables[second]["status"] == "failed", tables
+        assert "not found" in tables[second]["error"], tables
+        assert published_backups() == []
+        assert not aggregate_path.exists()
+
+        original[second] = create_and_seed(second, "Available for the retry")
+        cluster.restart_cold_majority(metadata=True)
+        assert published_backups() == []
+        retried = submit_backup()
+        assert retried["status"] == "completed", retried
+        assert {entry["name"] for entry in retried["tables"]} == {first, second}
+        assert all(entry["status"] == "completed" for entry in retried["tables"])
+
+        listed = published_backups()
+        assert len(listed) == 1 and set(listed[0]["tables"]) == {first, second}, listed
+        aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
+        assert {_backup_entry_public_name(entry) for entry in aggregate["tables"]} == {
+            first,
+            second,
+        }
+        for entry in aggregate["tables"]:
+            table_id, groups = original[_backup_entry_public_name(entry)]
+            manifest_path = repository / f"{entry['table_backup_id']}-metadata.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            assert manifest["format"] == backup_format, manifest
+            assert int(manifest["table_id"]) == table_id, manifest
+            (shard,) = manifest["shards"]
+            assert {int(shard["group_id"])} == groups, shard
+            snapshot = repository / shard["snapshot_path"]
+            if backup_format == "native":
+                assert snapshot.is_dir() and any(snapshot.iterdir()), shard
+            else:
+                assert snapshot.is_file() and snapshot.stat().st_size > 0, shard
+
+
+@both_replication_backends
 def test_three_by_three_restore_recovers_after_coordinator_crash(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:

@@ -3895,13 +3895,18 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse
             return textResponse(ctx, 400, "invalid backup shard request");
+        var backup_request = operationContext(ctx, null);
+        // Backup storage controls take platform-clock deadlines. Carry the
+        // remaining ingress budget across the HTTP executor boundary.
+        backup_request.deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx);
+        backup_request.deadline_io = null;
         if (ctx.header(@import("antfly_local_sources").api_backup_contract.backup_pin_control_header)) |version| {
             if (!std.mem.eql(u8, version, "v1") or body.len > 4096) return textResponse(ctx, 400, "invalid backup pin control");
             var parsed = std.json.parseFromSlice(@import("antfly_local_sources").storage_db_native_backup_seal.Request, ctx.allocator, body, .{}) catch
                 return textResponse(ctx, 400, "invalid backup pin control");
             defer parsed.deinit();
             const source = self.api_server.table_writes orelse return textResponse(ctx, 503, "backup owner unavailable");
-            const request = self.api_server.boundedBackupRequest(operationContext(ctx, null));
+            const request = self.api_server.boundedBackupRequest(backup_request);
             const response = source.backupPinControl(ctx.allocator, params.table_name, params.group_id, parsed.value, .{ .deadline_ns = request.deadline_ns.?, .cancellation = request.cancellation, .owner_local_only = true }) catch |err| {
                 if (backup_pin_diagnostic_gate.admit(platform_time.monotonicNs()))
                     std.log.warn("backup pin failed phase=owner_dispatch action={s} group_id={d} class={s}", .{ @tagName(parsed.value), params.group_id, @errorName(err) });
@@ -3957,7 +3962,7 @@ pub const AntflyApiHandler = struct {
             format,
             fence,
             &location,
-            operationContext(ctx, null),
+            backup_request,
             cohort,
             if (sealed) |value| &.{value.value} else &.{},
         ) catch |err| return switch (err) {
