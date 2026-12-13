@@ -941,6 +941,12 @@ source and exported a 67,315,333-byte AFE archive. It advanced through
 two shard imports and applied pages on the third. The ten-minute wait
 expired with attempt 27 queued under `RestoreValidationPending` and zero
 published or completed tables. The paired AFB trial did not start.
+The same destination-only mode passed with 192 documents of 64 KiB raw
+input each across three shards. AFE restored in 75.15 seconds and AFB in
+75.25 seconds. Each run verified the stopped voters' protection and checked
+all 576 replica rows after deleting the archive and recovery inputs and
+cold-starting the voters. These are single Debug measurements on encrypted
+APFS.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
