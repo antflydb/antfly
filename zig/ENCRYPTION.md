@@ -6157,7 +6157,10 @@ The combined Raft and QuePaxa branch has packaged evidence for encrypted
 portable recovery in both directions and a cold reopen of all five QuePaxa
 data voters after an encrypted table restore. Separate packaged drills cover
 replacement voters, an online split, and a data-key replacement using a
-native backup. The remaining engine qualification covers the full set of
+native backup. The stripped Debug package `06fcf44cf28f` also passed
+encrypted relational split and merge, indexed document and relational
+cold reopen, restore after voter failure, and document and relational
+data-key replacement. The remaining engine qualification covers the full set of
 secondary indexes, derived artifacts, checkpoint staging, and membership
 changes on the combined build. Use portable restore to move tables between
 the two consensus backends.
@@ -6171,9 +6174,9 @@ authorization across graph, search, snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The local QuePaxa Debug benchmark recovered 768 documents in each
-archive format and verified 2,304 replica reads per format after cold reopen.
-The same workload with engine-level replica protection reached encrypted
-staged import on ReleaseFast and hit the restore deadline before publication.
+archive format with engine encryption on both source and destination
+voters. It verified 2,304 replica reads per format after cold reopen. An
+earlier ReleaseFast build hit the restore deadline before publication.
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.

@@ -701,6 +701,13 @@ timers. The CLI peak RSS comes from the operating system. The
 server RSS figure sums samples from all six server processes every 250 ms
 and can miss shorter spikes. It may count shared pages in multiple processes.
 
+Source seeding reports the median, nearest-rank 95th percentile and maximum
+batch completion time per shard. These times include any reads needed to
+reconcile an uncertain write response, and the report counts those outcomes
+separately. The volume-only and engine-encrypted modes seed the same canary
+values. A 36-document smoke run on `06fcf44cf28f` verified the timing fields
+and all 108 replica reads per archive in both protection modes.
+
 Staged snapshot import targets 1 MiB of logical key and value bytes per
 page for primary rows and artifact and projection scans. A larger supported
 record gets its own page. The durable cursor advances with the page's

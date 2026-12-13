@@ -20,9 +20,11 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -234,14 +236,13 @@ def run(args, root):
             shard_keys[group].append(key)
         assert shard_keys.keys() == groups, shard_keys.keys()
         markers = []
-        if protect_restore:
-            for keys in shard_keys.values():
-                key = keys[0]
-                marker = hashlib.sha256(
-                    f"restore benchmark canary {key}".encode()
-                ).hexdigest()
-                documents[key]["protection_canary"] = marker
-                markers.append(marker.encode())
+        for keys in shard_keys.values():
+            key = keys[0]
+            marker = hashlib.sha256(
+                f"restore benchmark canary {key}".encode()
+            ).hexdigest()
+            documents[key]["protection_canary"] = marker
+            markers.append(marker.encode())
         print(
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
@@ -263,17 +264,27 @@ def run(args, root):
                 api_url = cluster.data_api_urls[leader_store - 4]
             shard_started = time.monotonic()
             verified_uncertain_batches = 0
+            batch_times = []
             for offset in range(0, len(keys), batch_rows):
                 batch = {
                     key: documents[key] for key in keys[offset : offset + batch_rows]
                 }
+                batch_started = time.monotonic()
                 result = _seed_cluster_docs_when_writable(
                     cluster, session, source, batch, timeout_s=120, api_url=api_url
                 )
+                batch_times.append(time.monotonic() - batch_started)
                 verified_uncertain_batches += result is None
+            ordered_times = sorted(batch_times)
             shard_result = {
                 "rows": len(keys),
                 "seconds": time.monotonic() - shard_started,
+                "batches": len(ordered_times),
+                "batch_completion_seconds": {
+                    "median": statistics.median(ordered_times),
+                    "p95": ordered_times[math.ceil(0.95 * len(ordered_times)) - 1],
+                    "max": ordered_times[-1],
+                },
                 "verified_uncertain_batches": verified_uncertain_batches,
             }
             seed_shards.append(shard_result)
