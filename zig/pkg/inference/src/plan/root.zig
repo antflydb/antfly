@@ -274,7 +274,7 @@ pub fn stats_requested() bool {
 
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
-    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames });
+    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission, {d} declined", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.declined_frames });
 }
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {

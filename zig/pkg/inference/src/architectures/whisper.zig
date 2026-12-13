@@ -1974,6 +1974,22 @@ fn stepEmbedding(cb: *const ComputeBackend, profile: *StepProfile, weight: CT, i
         if (rows != ids.len) return error.DenseScheduleOrderChanged;
         return preparedEmbedding(schedule, weight, rows);
     }
+    return deviceLookup(cb, weight, ids, rows, width);
+}
+
+/// Rows of `weight` for `ids`, gathered on the device from uploaded ids
+/// where the backend can (`embeddingLookupTensor`): the upload runs ahead of
+/// a plan segment, so the segment holds no host copy and can be captured.
+/// Otherwise the ids go with the lookup.
+fn deviceLookup(cb: *const ComputeBackend, weight: CT, ids: []const i64, rows: usize, width: usize) !CT {
+    var narrow: [64]i32 = undefined;
+    if (cb.vtable.embeddingLookupTensor != null and ids.len == rows and rows <= narrow.len) {
+        for (narrow[0..rows], ids) |*out, id| out.* = std.math.cast(i32, id) orelse return error.InvalidInputShape;
+        if (try cb.fromInt32Shape(narrow[0..rows], &.{@intCast(rows)})) |device_ids| {
+            defer cb.free(device_ids);
+            if (try cb.embeddingLookupTensor(weight, device_ids, rows, width)) |rows_ct| return rows_ct;
+        }
+    }
     return cb.embeddingLookup(weight, ids, rows, width);
 }
 // An identical CT names the same retained header and therefore the same
@@ -2089,7 +2105,7 @@ fn decodeBlockCached(
         const ids = if (n <= inline_ids.len) inline_ids[0..n] else try allocator.alloc(i64, n);
         defer if (n > inline_ids.len) allocator.free(ids);
         for (ids, start..) |*id, position| id.* = @intCast(position);
-        break :pos try cb.embeddingLookup(weights.positions, ids, n, d_model);
+        break :pos try deviceLookup(cb, weights.positions, ids, n, d_model);
     };
     defer stepRelease(cb, &profile, pos_emb);
     var stream = ResidualStream{ .sum = try stepAdd(cb, &profile, embedded, pos_emb), .assigned = profile.assigned };

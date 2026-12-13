@@ -277,8 +277,14 @@ input (`PlanCompute.beginDynamic`). The cache position and live length are
 dynamic scalars: an operand equal to one enters call signatures as its
 slot, and host slices (token and position ids) by length. So a step
 follows the plan an earlier step recorded, and a step where an unrelated
-operand equals a dynamic value only runs unguided. On CUDA, Whisper tiny
-guides 8 of its 14 steps; decode time is even with eager (51 ms).
+operand equals a dynamic value only runs unguided.
+
+Token and position ids are uploaded as an i32 tensor and gathered with
+`embeddingLookupTensor` where the backend has it. The upload runs ahead of
+the segment, so the step holds no host copy and can be captured. On CUDA,
+Whisper tiny guides 8 of its 14 steps and runs 11 segments as graphs with
+none declined. Decode takes 49.1–49.8 ms planned against 51.2–51.7 ms eager,
+with the same transcript.
 
 | Model | Forwards | Switch |
 |---|---|---|
@@ -370,9 +376,9 @@ On host backends the gain is memory:
   to be rewritten onto them, its region and `kind()` paths replaced by
   rewrite rules, with the decode step as one keyed forward
   (`beginDynamic`). That replaces `regions.replay` and `regions.decoder`.
-- **Decode-step graphs.** Guided Whisper steps on CUDA don't run as graphs
-  yet: the cache slices grow every step, so the device arena's recorded
-  sizes don't hold from one step to the next.
+- **Graph replay without capture.** Each framed segment is captured again
+  and then updates its cached executable. Replaying an executable directly,
+  with only the step's inputs changed, would skip the capture.
 - **TDT.** Parakeet's TDT loop makes a host decision per step: token and
   duration argmax, the LSTM gates and dictionary biasing.
 - **Plan-safe architectures.** None yet on the shared path; each needs its
