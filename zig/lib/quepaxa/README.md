@@ -725,9 +725,13 @@ The hosted scheduler now runs activation attempts for a single QuePaxa
 shard. Each pass carries its original work token through the job checkpoint,
 scan, catalog publication, and source release. The shared graph test
 checks that an existing cycle produces a durable rejection on both engines
-and that both survivors report it after a cold data restart. Publishing the
-backfill for an acyclic existing graph and enforcing cycles across shards
-remain release gates.
+and that both survivors report it after a cold data restart. An active
+field-backed DAG also rebuilds its local graph index from committed rows on
+each voter. The shared acyclic case finds the existing edge before restart
+and on both cold survivors. The replica-local rebuild rejects source
+artifacts that need an ordered generation binding. Generated graph
+publication, ordinary DAG mutations, and cross-shard enforcement remain
+release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

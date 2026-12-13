@@ -588,35 +588,37 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
 
 
+def _add_hosted_dag_index(cluster, session, table, documents):
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1),
+        timeout_s=90,
+    )
+    _seed_cluster_docs_when_writable(cluster, session, table, documents)
+    path = f"/tables/{table}/indexes/links"
+    added = session.post(
+        f"{cluster.data_api_urls[0]}{path}",
+        json={
+            "type": "graph",
+            "edge_types": [{"name": "parent", "field": "parents", "topology": "dag"}],
+        },
+        timeout=30,
+    )
+    assert added.status_code == 201, added.text
+    return path
+
+
 @both_replication_backends
 def test_hosted_dag_activation_recovers_cycle_rejection(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    table = "dag_activation_recovery"
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
-        assert wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
-            timeout_s=90,
-        )
-        _seed_cluster_docs_when_writable(
+        path = _add_hosted_dag_index(
             cluster,
             session,
-            table,
+            "dag_activation_recovery",
             {"left": {"parents": "right"}, "right": {"parents": "left"}},
         )
-        path = f"/tables/{table}/indexes/links"
-        added = session.post(
-            f"{cluster.data_api_urls[0]}{path}",
-            json={
-                "type": "graph",
-                "edge_types": [
-                    {"name": "parent", "field": "parents", "topology": "dag"}
-                ],
-            },
-            timeout=30,
-        )
-        assert added.status_code == 201, added.text
 
         def rejected(voter):
             result = session.get(f"{cluster.data_api_urls[voter]}{path}", timeout=5)
@@ -634,6 +636,54 @@ def test_hosted_dag_activation_recovers_cycle_rejection(three_by_three_backup_cl
         cluster.restart_cold_majority(metadata=False)
         for voter in (1, 2):
             assert wait_until(lambda: rejected(voter), timeout_s=60), (
+                cluster.debug_logs()
+            )
+
+
+@both_replication_backends
+def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "dag_backfill_existing"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _add_hosted_dag_index(
+            cluster,
+            session,
+            table,
+            {"source": {"parents": ["target"]}, "target": {}},
+        )
+        query = {
+            "graph_queries": {
+                "parents": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": ["source"]},
+                        "edge_types": ["parent"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+        def published(voter):
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json=query,
+                timeout=10,
+            )
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            graph = _graph_result(response.json(), "parents")
+            return graph is not None and {
+                node["key"] for node in graph.get("nodes", [])
+            } == {"target"}
+
+        assert wait_until(lambda: published(0), timeout_s=90), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(lambda: published(voter), timeout_s=60), (
                 cluster.debug_logs()
             )
 

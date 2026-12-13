@@ -21702,6 +21702,26 @@ pub const DB = struct {
         return true;
     }
 
+    fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
+        if (config.kind != .graph) return index_manager_mod.isReplicaLocalIndex(alloc, config);
+        var graph = try index_manager_mod.parseGraphConfig(alloc, config.config_json);
+        defer graph.deinit(alloc);
+        if (graph.artifact_sources.len != 0 or graph.shorthand_asset != null or
+            graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
+        for (graph.edge_type_configs) |edge| {
+            if (edge.field_name == null or edge.topology != .dag) return false;
+        }
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        const status = try self.readDagIndexStatus(alloc, &read, .{
+            .table_id = self.core.identity_namespace.table_id,
+            .name = config.name,
+            .generation = config.coverage_generation,
+            .config = config.config_json,
+        });
+        return status == .active;
+    }
+
     /// Executes one repair quantum while `active_index_repairs[index_name]` is
     /// held by the caller. Keeping the lease outside every phase makes pause,
     /// cancel, deletion, rollback, and activation share one ownership domain.
@@ -21725,7 +21745,7 @@ pub const DB = struct {
         if (effective_options.replica_local_only) {
             const config = self.core.index_manager.get(entry.intent.index_name);
             if (entry.intent.source_replay_state != .not_required or config == null or
-                !try index_manager_mod.isReplicaLocalIndex(alloc, config.?.*) or effective_options.activation_check == null)
+                !try self.isReplicaLocalIndexRepair(alloc, config.?.*) or effective_options.activation_check == null)
             {
                 result.deferred = true;
                 return result;
@@ -23959,6 +23979,7 @@ pub const DB = struct {
                         &shadow_ctx,
                         cfg.name,
                         graph_repair_rebuild_batch_size,
+                        effective_options.replica_local_only,
                     )),
                     .full_text => count_blk: {
                         var slice = try shadow_manager.rebuildFullTextIndexFromReadTxnSlice(self.core.store, snapshot_txn, cfg.name, build_resume_key, effective_options);
@@ -75406,6 +75427,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
     ctx: *AsyncContext,
     index_name: []const u8,
     batch_size: usize,
+    replica_local_only: bool,
 ) !usize {
     const graph_entry = ctx.index_manager.graphIndex(index_name) orelse return error.IndexNotFound;
     const store_lower = try documentRangeLowerAlloc(ctx.alloc, "");
@@ -75417,6 +75439,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
         index_name: []const u8,
         batch_size: usize,
         expected_generation: u64,
+        replica_local_only: bool,
         writes: std.ArrayListUnmanaged(types.GraphEdgeWrite) = .empty,
         generation_bindings: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
         mutation_count: usize = 0,
@@ -75520,6 +75543,12 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
                 return .@"continue";
             }
             if (generation_unbound) {
+                // Binding a portable artifact mutates the authoritative store.
+                // Replica-local maintenance may only rebuild the projection.
+                if (state.replica_local_only) {
+                    decoded.deinit(state.ctx.alloc);
+                    return error.RepairSourceCoverageIncomplete;
+                }
                 const bound_value = try enrichment_artifact_codec.bindGraphEdgeGenerationAlloc(
                     state.ctx.alloc,
                     value,
@@ -75559,6 +75588,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
         .index_name = index_name,
         .batch_size = effective_batch_size,
         .expected_generation = graph_entry.config.coverage_generation,
+        .replica_local_only = replica_local_only,
     };
     defer state.deinit();
 
