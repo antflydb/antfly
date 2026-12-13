@@ -778,6 +778,9 @@ Legacy `propose` callers receive the selected engine's earlier acknowledgement.
 Strong reads use `ReadSafetyBarrier`. Both engines select the internal
 `replicated` route kind. Catalog route encoding retains the historical
 `raft` tag where an explicit tag is needed.
+An interrupted DAG evidence lookup returns the retryable graph-read
+response. The hosted lost-reply case checks that a fresh attempt can
+reject a cycle after the data quorum reopens.
 
 The native graph suite verifies that ordered abort discards a sealed upload.
 An unsealed upload survives reopen until its exact abort owner discards it.

@@ -17791,6 +17791,7 @@ pub const DataServer = struct {
             error.ConnectionResetByPeer,
             error.BrokenPipe,
             error.EndOfStream,
+            error.UpstreamResponseTruncated,
             error.HttpConnectionClosing,
             error.NetworkUnreachable,
             error.ReadIndexTimeout,
@@ -57054,6 +57055,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, DataServer.classifyDagEvidenceError(&deadline, error.RaftBatchWriteOutcomeUnknown));
             try std.testing.expectEqual(error.GraphCycle, DataServer.classifyDagEvidenceError(&deadline, error.GraphCycle));
             try std.testing.expectEqual(error.GraphConstraintNotReady, DataServer.dagLookupError(error.ReadUnavailable));
+            try std.testing.expectEqual(error.GraphConstraintNotReady, DataServer.dagLookupError(error.UpstreamResponseTruncated));
             try std.testing.expectEqual(error.Cancelled, DataServer.classifyDagEvidenceError(&deadline, error.Timeout));
             const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
             try std.testing.expectEqual(@as(usize, 0), owners.len);
