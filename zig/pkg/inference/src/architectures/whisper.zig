@@ -747,7 +747,9 @@ const StepProfile = struct {
 const Submission = @import("../execution/submission.zig").Scope;
 
 fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
-    if (cb.kind() != .metal or !whisperMetalFramesEnabled()) return .{ .backend = cb };
+    // Metal's decoder frames: a backend whose frames hold buffers until
+    // submission. A plan's backend has no frames of its own.
+    if (!cb.traits().frames_hold_buffers or cb.vtable.regions.commands.beginFrame == null or !whisperMetalFramesEnabled()) return .{ .backend = cb };
     return Submission.beginDecoder(cb, regime, pipelined, planned_compute);
 }
 
@@ -1791,7 +1793,7 @@ pub const DecodeCache = struct {
         self.* = undefined;
     }
 
-    fn preallocated(self: *const DecodeCache) bool {
+    pub fn preallocated(self: *const DecodeCache) bool {
         return self.capacity > 0;
     }
 };
@@ -2184,8 +2186,8 @@ fn appendSelfCache(
     if (cache.preallocated()) {
         const slab = slot.* orelse return error.InvalidInputShape;
         if (total > cache.capacity) return error.SequenceTooLong;
-        const copied = try cb.copyRows2D(allocator, slab, start, fresh, 0, dec_seq, d_model);
-        if (!copied) return error.UnsupportedOperation;
+        // An in-place cache write, which a plan keeps as an ordered node.
+        try cb.cacheWrite(slab, fresh, start, dec_seq, d_model);
         if (full_capacity) return .{ .tensor = slab, .owned_view = false };
         const view = try cb.sliceRows2D(allocator, slab, 0, total, d_model);
         return .{ .tensor = view, .owned_view = true };
@@ -2496,6 +2498,51 @@ test "incremental resident encoder and real Native KV steps match host reference
 test "incremental resident encoder and real Metal KV steps match Native reference without hidden roundtrip" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkIncrementalResidentEncoder);
+}
+
+test "whisper decode steps through a plan match eager steps over the same cache" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
+}
+
+test "whisper decode steps through a plan on Metal match eager steps" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
+}
+
+fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
+    const config = fixture.config;
+    const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
+    var eager_cache = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer eager_cache.deinit(&cb);
+    var planned_cache = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer planned_cache.deinit(&cb);
+    try std.testing.expect(planned_cache.preallocated());
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward = plan.backend();
+    const steps = [_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3}, &.{1} };
+    for (steps) |tokens| {
+        const want = try decoderStepCachedLogits(&cb, a, config, tokens, &eager_cache);
+        defer a.free(want);
+        plan.begin(plan_mod.key("whisper-step", &.{ tokens.len, planned_cache.positions }));
+        const got = try decoderStepCachedLogits(&forward, a, config, tokens, &planned_cache);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+    }
+    try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
+    // The cache writes stayed inside the segments: one segment per step,
+    // ending at the logits readback.
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, steps.len });
 }
 
 test "incremental canonical cache geometry bounds full encoder constructor and rejects overflow" {

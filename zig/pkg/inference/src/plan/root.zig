@@ -57,6 +57,15 @@ pub fn requested() bool {
     return !std.mem.eql(u8, value, "0");
 }
 
+/// Frames on a backend whose frames hold buffers until submission (Metal).
+/// A segment then is one command buffer, as a Metal encoder frame is; an
+/// entry the frame refuses fails the segment, which reruns unframed.
+/// `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=1`.
+fn holdingFrames() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
 pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
     // A segment is one submission where the backend records it as one (a CUDA
     // graph) or batches command frames (WebGPU). Metal frames restrict which
@@ -64,7 +73,7 @@ pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
     const segments = backend.vtable.regions.plan_segment.begin != null;
     const backend_traits = backend.traits();
     return .{
-        .frames = segments or (backend_traits.command_frames and !backend_traits.frames_hold_buffers),
+        .frames = segments or (backend_traits.command_frames and (!backend_traits.frames_hold_buffers or holdingFrames())),
         .rewrites = rewrites.forBackend(backend),
     };
 }
@@ -258,12 +267,12 @@ pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, gu
 }
 
 /// `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts.
-fn stats_requested() bool {
+pub fn stats_requested() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
     return std.mem.eql(u8, value, "1");
 }
 
-fn logStats(plan: *const PlanCompute) void {
+pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
     std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames });
 }
@@ -709,7 +718,7 @@ test "plan compute frames no segment while the backend records allocations" {
     try std.testing.expect(!Recording.recorded.contains(5));
 }
 
-test "a forward that finds the plan busy runs on the wrapped backend" {
+test "plan compute runs a forward that finds the plan busy on the wrapped backend" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
     defer native.deinit(a);
@@ -724,7 +733,9 @@ test "a forward that finds the plan busy runs on the wrapped backend" {
         /// Set by the outer forward: the forward that overlaps it.
         inner: ?*?[]f32 = null,
         planned: *bool,
-        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+        // Explicit: the forward runs the session again, so an inferred error
+        // set would depend on itself.
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) anyerror![]f32 {
             f.planned.* = f.session.planned(cb);
             if (f.inner) |slot| {
                 // Another caller on the same model while this one holds the plan.

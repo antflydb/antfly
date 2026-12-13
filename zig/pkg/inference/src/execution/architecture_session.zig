@@ -5427,6 +5427,12 @@ pub const WhisperNativeDecoder = struct {
     pending_observation: @import("pending_observation.zig").Span = .{},
     encoded_position_pending: bool = false,
     submitted_step: bool = false,
+    /// Plan execution of host-read steps, made on the first one when plans
+    /// are on and the cache is preallocated without a dense program. The
+    /// cache and weights stay on `cb` and enter as foreign tensors.
+    plan: ?*plan_mod.PlanCompute = null,
+    /// A step needed an entry plans cannot represent: steps run eagerly.
+    plan_off: bool = false,
 
     /// Decoder-private reservations. The caller's encoder lease and shared
     /// model/program residency are reported by their respective owners.
@@ -5503,9 +5509,46 @@ pub const WhisperNativeDecoder = struct {
             const request = base.request orelse return error.MissingRunRequest;
             break :budget request.workspace_bytes - try whisperSelectionWorkspace(self.config, base.session.backend());
         } else null;
-        const result = try whisper_arch.decoderStepCachedWithWorkspace(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
+        const result = (if (output != .pipelined) try self.plannedStep(tokens, output, workspace) else null) orelse
+            try whisper_arch.decoderStepCachedWithWorkspace(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
         self.encoded_position_pending = result == .encoded;
         if (!self.encoded_position_pending) self.retireCompletedInitial();
+        return result;
+    }
+
+    /// One step as a keyed plan forward: the cache writes, attention and
+    /// projections are deferred into segments up to the logits readback.
+    /// Null when plans are off for this decoder; the caller runs it eagerly.
+    /// A failed planned step wrote only the rows a rerun writes again.
+    fn plannedStep(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput, workspace: ?usize) !?whisper_arch.StepResult {
+        if (self.plan_off) return null;
+        const plan = self.plan orelse made: {
+            if (!plan_mod.requested() or !self.cache.preallocated() or self.cache.native_program != null) {
+                if (plan_mod.stats_requested()) std.log.info("whisper plan: off (requested {}, preallocated {}, dense program {})", .{ plan_mod.requested(), self.cache.preallocated(), self.cache.native_program != null });
+                self.plan_off = true;
+                return null;
+            }
+            var options = plan_mod.optionsFor(&self.cb.backend);
+            options.adopt_foreign = true;
+            const made = try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
+            self.plan = made;
+            break :made made;
+        };
+        var forward = plan.backend();
+        forward.execution_control = self.cb.backend.execution_control;
+        plan.begin(plan_mod.key("whisper-step", &.{ tokens.len, self.cache.positions }));
+        const result = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, output, workspace) catch |err| {
+            plan.abandon();
+            if (err == error.PlanUnsupportedOp or err == error.PlanDiverged) {
+                if (err == error.PlanUnsupportedOp) self.plan_off = true;
+                return null;
+            }
+            return err;
+        };
+        plan.end() catch |err| {
+            if (result == .logits) self.allocator.free(result.logits);
+            return err;
+        };
         return result;
     }
 
@@ -5592,6 +5635,12 @@ pub const WhisperNativeDecoder = struct {
     }
 
     pub fn deinit(self: *WhisperNativeDecoder) void {
+        // The plan owns none of the cache: it only held foreign handles.
+        if (self.plan) |plan| {
+            if (plan_mod.stats_requested()) plan_mod.logStats(plan);
+            plan.destroy();
+        }
+        self.plan = null;
         var cleanup = self.receiver_cleanup;
         self.receiver_cleanup = null;
         // Published constructors always own a cold B. A manual raw decoder
