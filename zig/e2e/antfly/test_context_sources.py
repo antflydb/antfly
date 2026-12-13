@@ -32,6 +32,16 @@ from uuid import uuid4
 import pytest
 import requests
 from helpers import start_http_server, wait_until
+from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
+    _create_cluster_table_when_admitted,
+    both_replication_backends,
+)
+from test_backup_restore import (
+    three_by_three_backup_cluster as backup_cluster_fixture,
+)
+
+three_by_three_backup_cluster = backup_cluster_fixture
 
 NUM_SHARDS = 3
 
@@ -174,6 +184,87 @@ def _status(response) -> int:
     if isinstance(response, requests.Response):
         return response.status_code
     return getattr(response, "status_code", 0)
+
+
+@both_replication_backends
+def test_hosted_context_maintenance_rebuilds_from_another_shard(
+    three_by_three_backup_cluster, echo_generator
+):
+    cluster = three_by_three_backup_cluster
+    source = "context_source"
+    dependent = "context_dependent"
+    base = cluster.data_api_urls[0]
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        for table in (source, dependent):
+            _create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            ), cluster.debug_logs()
+        registered = session.put(
+            f"{base}/tables/{dependent}/artifacts/brief/enrichment",
+            json=_enrichment(
+                echo_generator,
+                {
+                    "orgs": {
+                        "query": {
+                            "table": source,
+                            "filter_query": {
+                                "field": "org",
+                                "term": {"$source": "/org"},
+                            },
+                        },
+                        "fields": ["title"],
+                        "max_documents": 10,
+                    }
+                },
+            ),
+            timeout=30,
+        )
+        registered.raise_for_status()
+
+        def write_title(title):
+            _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                source,
+                inserts={"org": {"org": "acme", "title": title}},
+            )
+
+        def output_contains(title, *, excludes=""):
+            response = session.get(
+                f"{base}/tables/{dependent}/documents/person",
+                params={"fields": "_artifacts.brief"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503, 504):
+                return False
+            response.raise_for_status()
+            value = response.json().get("_artifacts", {}).get("brief", {}).get("value")
+            if isinstance(value, str):
+                value = json.loads(value)
+            statement = value.get("statement", "") if isinstance(value, dict) else ""
+            return title in statement and (not excludes or excludes not in statement)
+
+        write_title("Acme Alpha")
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            dependent,
+            inserts={"person": {"org": "acme", "body": "person one"}},
+        )
+        assert wait_until(lambda: output_contains("Acme Alpha"), timeout_s=90), (
+            echo_generator.inputs,
+            echo_generator.errors,
+            cluster.debug_logs(),
+        )
+        write_title("Acme Beta")
+        assert wait_until(
+            lambda: output_contains("Acme Beta", excludes="Acme Alpha"), timeout_s=90
+        ), (echo_generator.inputs, echo_generator.errors, cluster.debug_logs())
 
 
 def test_cross_table_context_sources_follow_source_changes(

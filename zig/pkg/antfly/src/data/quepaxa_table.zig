@@ -1907,6 +1907,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
                 if (install.table_id != fence.table_id or install.owner_group_id != group) return error.TopologyChanged;
+            } else if (req.context_dependency) |command| {
+                if (self.binding.native_first or req.sync_level != .write or identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                    return error.UnsupportedTableCommand;
+                try types.validateContextDependencyCommand(req);
+                if (!command.isInbox() and work_token == null) return error.ShardWorkChanged;
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -3457,7 +3462,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
+    if (req.context_dependency != null or req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
     if (local.api_internal_batch.requiresCompletionProtocol(req))

@@ -833,9 +833,9 @@ pub fn deleteOutboxEntries(alloc: Allocator, primary: *docstore_mod.DocStore, ke
 pub fn ackOutbox(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, keys: []const []const u8, values: []const []const u8, acks: []const []const u8) !void {
     if (keys.len == 0) return;
     const replication = manager.context_replication orelse return deleteOutboxEntries(alloc, primary, keys, values);
-    if (!replication.isOwner()) return error.ContextDependencyNotOwner;
     // Deferred: the host acknowledges after it delivered.
     if (active_collector != null) return;
+    if (!replication.isOwner()) return error.ContextDependencyNotOwner;
     if (acks.len != keys.len) return error.InvalidContextDependencyCommand;
     manager.lockContextProposals();
     defer manager.unlockContextProposals();
@@ -895,6 +895,8 @@ pub const Replication = struct {
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, command: command_mod.Command) anyerror!void,
     /// Whether this replica currently leads the group.
     is_owner_fn: *const fn (ptr: *anyopaque) bool,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, []const u8, command_mod.Command) anyerror!void = null,
 
     pub fn propose(self: Replication, alloc: Allocator, command: command_mod.Command) !void {
         return NativeBoundary.call("propose", self.callback_dispatch, self.propose_fn, .{ self.ptr, alloc, command });
@@ -987,7 +989,6 @@ pub threadlocal var active_collector: ?*Collector = null;
 /// re-plans. Followers never mutate dependency state.
 pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, planner: Planner) !void {
     if (manager.context_replication) |replication| {
-        if (!replication.isOwner()) return error.ContextDependencyNotOwner;
         if (active_collector) |collector| {
             // Deferred: one plan, proposed by the host after the owner call.
             var state = try StoreReader.init(primary);
@@ -1005,6 +1006,9 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             try collector.addCommand(command);
             return;
         }
+        const work: ?[]u8 = if (replication.begin_work_fn) |begin| try begin(replication.ptr, alloc) else null;
+        defer if (work) |scope| alloc.free(scope);
+        if (work == null and !replication.isOwner()) return error.ContextDependencyNotOwner;
         manager.lockContextProposals();
         defer manager.unlockContextProposals();
         var attempt: usize = 0;
@@ -1022,7 +1026,10 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
             if (planner.rebuilds_fn) |rebuilds| command.rebuilds = try command_mod.rebuildsAlloc(rebuilds_arena.allocator(), rebuilds(planner.ptr));
-            try replication.propose(alloc, command);
+            if (work) |scope| {
+                const submit = replication.propose_work_fn orelse return error.ContextDependencyNotOwner;
+                try submit(replication.ptr, alloc, scope, command);
+            } else try replication.propose(alloc, command);
             var check = try StoreReader.init(primary);
             defer check.deinit();
             if (try command_mod.wasApplied(alloc, check.reader(), command)) return;

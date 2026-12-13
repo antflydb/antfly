@@ -51,7 +51,7 @@ pub const Host = struct {
     call: Call,
 
     pub fn replication(self: *Host) context_dependency_db.Replication {
-        return .{ .ptr = self, .propose_fn = propose, .is_owner_fn = isLeader };
+        return .{ .ptr = self, .propose_fn = propose, .is_owner_fn = isLeader, .begin_work_fn = beginWork, .propose_work_fn = proposeWork };
     }
 
     pub fn dispatcher(self: *Host) context_dependency_db.Dispatcher {
@@ -71,6 +71,18 @@ pub const Host = struct {
         const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
         defer alloc.free(encoded);
         alloc.free(try self.call.call(alloc, .propose, encoded));
+    }
+
+    fn beginWork(ptr: *anyopaque, alloc: Allocator) ![]u8 {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        return self.call.call(alloc, .begin_work, "");
+    }
+
+    fn proposeWork(ptr: *anyopaque, alloc: Allocator, scope: []const u8, command: command_mod.Command) !void {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .scope = scope, .command = command }, .{});
+        defer alloc.free(encoded);
+        alloc.free(try self.call.call(alloc, .propose_work, encoded));
     }
 
     fn isLeader(ptr: *anyopaque) bool {
@@ -195,11 +207,12 @@ test "json host adapter round trips pages and lookups" {
         fn call(ptr: *anyopaque, a: Allocator, op: Op, req: []const u8) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return switch (op) {
-                .propose => blk: {
+                .propose, .propose_work => blk: {
                     self.proposed += 1;
                     break :blk a.dupe(u8, "");
                 },
                 .is_leader => a.dupe(u8, "1"),
+                .begin_work => a.dupe(u8, "scope"),
                 .lookup => if (std.mem.indexOf(u8, req, "\"k1\"") != null) a.dupe(u8, "{\"value\":\"{\\\"x\\\":1}\"}") else a.dupe(u8, "{\"value\":null}"),
                 .query, .request, .scan => encodePageAlloc(a, &.{.{ .key = @constCast("r1"), .value = @constCast("{\"t\":\"a\"}") }}, true),
                 .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true}]"),

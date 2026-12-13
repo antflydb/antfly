@@ -14956,7 +14956,9 @@ pub const DB = struct {
     /// followers. Returns whether more work remains.
     pub fn runContextMaintenance(self: *DB) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("runContextMaintenance", .{self});
-        if (self.core.index_manager.contextFollower()) return false;
+        // The server collects plans outside the apply path. Publication
+        // checks the authority held by the host for this maintenance round.
+        if (context_dependency_db.active_collector == null and self.core.index_manager.contextFollower()) return false;
         if (self.core.index_manager.context_replication != null) try self.refreshContextTopology();
         if (!self.core.index_manager.hasContextDependents() and !self.contextInboxPending()) {
             // Staged outbox entries (e.g. topology catch-up) still deliver.

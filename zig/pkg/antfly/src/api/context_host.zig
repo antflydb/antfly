@@ -302,6 +302,8 @@ pub const Primitives = struct {
     /// on another node (cross-group delivery).
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command) anyerror!void = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -425,6 +427,16 @@ pub const Host = struct {
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
+            .begin_work => {
+                const begin = p.begin_work_fn orelse return error.ContextDependencyNotOwner;
+                return begin(p.ptr, alloc, group_id);
+            },
+            .propose_work => {
+                const submit = p.propose_work_fn orelse return error.ContextDependencyNotOwner;
+                const body = try std.json.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
+                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command);
+                return alloc.dupe(u8, "");
+            },
             .deliver => {
                 // One call carries a batch of notices for one dependent table
                 // (`notices`, at most one inbox command's worth) or a single

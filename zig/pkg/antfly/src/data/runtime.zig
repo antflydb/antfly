@@ -9050,29 +9050,97 @@ pub const DataServer = struct {
     /// only, like graph endpoint cleanup.
     // ---- Context-source host primitives (#1634) ----
 
+    const ContextWork = union(enum) {
+        standalone,
+        raft: RaftLocalWork,
+        quepaxa: @import("quepaxa_table.zig").WorkToken,
+    };
+
+    fn contextWork(self: *DataServer, group: u64) !ContextWork {
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| return .{ .quepaxa = try self.availableShardWork(mounted, group) },
+            .unavailable => return error.NotLeader,
+            .raft => {},
+        };
+        if (self.data_raft == null) return if (self.quepaxa_shards == null) .standalone else error.NotLeader;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        return .{ .raft = self.localRaftWorkLocked(group) orelse return error.NotLeader };
+    }
+
+    fn beginContextWork(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64) ![]u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return std.json.Stringify.valueAlloc(alloc, try self.contextWork(group), .{});
+    }
+
+    fn proposeContextWork(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, scope: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var parsed = try std.json.parseFromSlice(ContextWork, alloc, scope, .{});
+        defer parsed.deinit();
+        if (command.isInbox()) return error.InvalidBatchRequest;
+        return self.submitContextCommand(alloc, group, table, command, parsed.value);
+    }
+
     fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, remote: bool) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (remote != command.isInbox()) return error.InvalidBatchRequest;
+        // Hosted planning collects effects and returns them to the worker.
+        // The callback delivers inbox notices only on replicated QuePaxa.
+        if (!remote and self.quepaxa_shards != null and self.quepaxa_shards.?.route(group_id) != .raft) return error.NotLeader;
+        const work = if (remote) null else try self.contextWork(group_id);
+        return self.submitContextCommand(alloc, group_id, table_name, command, work);
+    }
+
+    fn submitContextCommand(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, work: ?ContextWork) !void {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
+        const timeout = 5 * std.time.ns_per_s;
+        if (self.quepaxa_shards) |host| {
+            const route = host.route(group_id);
+            if (route != .raft or self.data_raft == null) {
+                const catalog = self.write_source.catalog;
+                var budget = catalog.budget(null);
+                budget.deadline_ns = budget.nowNs() +| timeout;
+                budget.cancellation = cancellation;
+                var fence = try captureQuePaxaWriteFence(alloc, catalog, group_id, table_name, budget);
+                antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
+                if (work) |authority| {
+                    if (route != .mounted or authority != .quepaxa) return error.NotLeader;
+                    return route.mounted.batchOwned(alloc, fence, table_name, req, cancellation, authority.quepaxa);
+                }
+                // The destination deduplicates notices by digest. Only the
+                // source's eventual acknowledgement requires its work token.
+                _ = (try writeRoutedParticipantBatch(self, alloc, .{ .catalog = fence }, group_id, table_name, req, .{
+                    .remaining_ms = timeout / std.time.ns_per_ms,
+                    .forwards_remaining = 2,
+                    .campaign_allowed = false,
+                }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
+                return;
+            }
+        }
+        if (work) |authority| if (authority == .quepaxa) return error.NotLeader;
         if (self.data_raft == null) {
+            if (work != null and work.? != .standalone) return error.NotLeader;
             const applied = try self.write_source.source().batchGroupLocal(alloc, group_id, table_name, req);
             if (applied == null) return error.StorageKernelOwnerUnavailable;
             return;
         }
-        // Returns once the entry applied on the local leader (owner plans) or
-        // on the forwarded group's leader (cross-group inbox delivery).
-        try self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
+        if (work) |authority| if (authority != .raft) return error.NotLeader;
+        return self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
             .discovery = .cached,
-            .allow_remote_forward = remote,
-            .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown),
-            .admission_deadline_ns = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-        }, 5 * std.time.ns_per_s);
+            .allow_remote_forward = work == null,
+            .required_local_work = if (work) |authority| authority.raft else null,
+            .visibility_cancellation = cancellation,
+            .admission_deadline_ns = self.dataRaftMonotonicNs() +| timeout,
+        }, timeout);
     }
 
     fn contextIsLeader(ptr: *anyopaque, group_id: u64) bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.data_raft == null) return true;
+        if (self.quepaxa_shards) |host| if (host.route(group_id) != .raft) return false;
+        if (self.data_raft == null) return self.quepaxa_shards == null;
         const leadership = self.group_leadership_source orelse return false;
         return leadership.isLocalLeader(group_id);
     }
@@ -9170,11 +9238,12 @@ pub const DataServer = struct {
             if (self.context_maintenance_sweep.cursor == 1) {
                 self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true);
             }
-            if (self.data_raft) |raft| {
-                lockAtomic(&self.data_raft_mutex);
-                const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
-                self.data_raft_mutex.unlock();
-                if (!leader) continue;
+            const group = visit.range.group_id;
+            const route = if (self.quepaxa_shards) |host| host.route(group) else .raft;
+            switch (route) {
+                .unavailable => continue,
+                .mounted => {},
+                .raft => if (!contextIsLeader(self, group)) continue,
             }
             const table = visit.table orelse continue;
             // Only tables taking part in context dependencies (declaring
@@ -9204,12 +9273,15 @@ pub const DataServer = struct {
     fn runContextMaintenanceJob(ptr: *anyopaque) !void {
         const job: *ContextMaintenanceJob = @ptrCast(@alignCast(ptr));
         const server = job.server;
+        const work = server.contextWork(job.group_id) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
         const budget_end = server.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
         const command_mod = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;
         for (0..64) |_| {
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (server.hotStandbyWriteGate()) |gate| try gate.check();
-            if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
             var arena = std.heap.ArenaAllocator.init(server.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -9217,7 +9289,7 @@ pub const DataServer = struct {
             // outside the owner call, so no proposal ever waits on an owner
             // the caller holds.
             const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
-            var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"context_maintenance\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return;
+            var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"context_maintenance\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, if (work == .quepaxa) .read_index else .leader_lease)) orelse return;
             defer response.deinit(server.alloc);
             const status = try std.json.parseFromSliceLeaky(struct {
                 more: bool = false,
@@ -9226,7 +9298,7 @@ pub const DataServer = struct {
             }, a, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             for (status.proposals) |encoded| {
                 const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, encoded, .{ .allocate = .alloc_always });
-                try contextPropose(server, a, job.group_id, job.table, command, false);
+                try server.submitContextCommand(a, job.group_id, job.table, command, work);
             }
             if (status.deliveries.len != 0) {
                 const host = if (server.context_host) |*value| value else return;
@@ -9250,7 +9322,7 @@ pub const DataServer = struct {
                     };
                     for (batch) |d| try acks.append(a, d.ack);
                 }
-                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, false);
+                if (acks.items.len != 0) try server.submitContextCommand(a, job.group_id, job.table, .{ .acks = acks.items }, work);
             }
             if (!status.more) return;
             if (server.dataRaftMonotonicNs() >= budget_end) return;
@@ -9787,6 +9859,8 @@ pub const DataServer = struct {
             .ptr = self,
             .propose_fn = contextPropose,
             .is_leader_fn = contextIsLeader,
+            .begin_work_fn = beginContextWork,
+            .propose_work_fn = proposeContextWork,
             .groups_fn = contextGroups,
             .group_for_key_fn = contextGroupForKey,
             .tables_fn = contextTables,
