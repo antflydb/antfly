@@ -1122,7 +1122,10 @@ repair at the current catalog cut. Cold metadata and data majorities
 must recover the placement and the original write receipt.
 
 Use `--split-after-voter-replacement` to continue from that recovered
-placement. The fixture grows the successor shard past the split threshold,
+placement. The fixture captures a real work token before replacement. The
+cold successor serves an authenticated merge status request with its current
+token and rejects the predecessor token even when paired with the current
+placement. The fixture then grows the successor shard past the split threshold,
 checks that both ranges use the successor voters, and reads all seeded
 documents after cold restarts of the metadata and data majorities.
 

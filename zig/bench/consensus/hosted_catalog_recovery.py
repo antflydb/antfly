@@ -4087,6 +4087,57 @@ def assert_initial_placement(
             "successor": [physical_root(i) for i in successor],
         }
 
+        def work_placement(voter, version):
+            return {
+                "metadata_group": plan["metadata_group"],
+                "metadata_incarnation": plan["metadata_incarnation"],
+                "table_id": table_id,
+                "node": voter,
+                "placement_version": version,
+            }
+
+        def decode_work_token(payload):
+            encoded = json.loads(payload)
+            token = encoded.encode() if isinstance(encoded, str) else bytes(encoded)
+            assert len(token) == 104 and int.from_bytes(token[:8], "big") == group
+            assert int.from_bytes(token[8:16], "big") == application
+            return token
+
+        previous_work = None
+        if split_after_replacement:
+            deadline = time.monotonic() + 25
+            while previous_work is None and time.monotonic() < deadline:
+                for intent in placed:
+                    record = intent["record"]
+                    voter = record["local_node_id"]
+                    query = work_placement(voter, record["metadata_version"])
+                    status, payload = json_request(
+                        stores[voter]["api_url"]
+                        + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                        "POST",
+                        query,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Antfly-Trusted-Principal": service_token(
+                                cluster.credentials
+                            ),
+                        },
+                        timeout=4,
+                    )
+                    if status in (503, 504):
+                        continue
+                    assert status == 200, (status, payload)
+                    token = decode_work_token(payload)
+                    assert int.from_bytes(token[48:56], "big") == 1
+                    assert int.from_bytes(token[56:64], "big") == voter
+                    previous_work = {"placement": query, "token": list(token)}
+                    break
+                if previous_work is None:
+                    time.sleep(0.2)
+            assert previous_work is not None, (
+                "Could not capture the predecessor's work assignment"
+            )
+
         def catalog_repair_plan(retiring_voter, expected):
             shutdown = f"/internal/v1/nodes/{retiring_voter}/shutdown"
             status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
@@ -4591,7 +4642,6 @@ def assert_initial_placement(
             owner = None
             while owner is None and time.monotonic() < deadline:
                 current = catalog_snapshot()
-                authority = current["status"]
                 placements = {
                     intent["record"]["local_node_id"]: intent["record"]
                     for intent in current["placement_intents"]
@@ -4602,13 +4652,7 @@ def assert_initial_placement(
                         restarted[voter]["api_url"]
                         + f"/internal/v1/groups/{group}/quepaxa/work-owner"
                     )
-                    query = {
-                        "metadata_group": authority["metadata_group_id"],
-                        "metadata_incarnation": authority["metadata_incarnation"],
-                        "table_id": table["table_id"],
-                        "node": voter,
-                        "placement_version": placements[voter]["metadata_version"],
-                    }
+                    query = work_placement(voter, placements[voter]["metadata_version"])
                     headers = {
                         "Content-Type": "application/json",
                         "X-Antfly-Trusted-Principal": service_token(
@@ -4621,13 +4665,7 @@ def assert_initial_placement(
                     if status in (503, 504):
                         continue
                     assert status == 200, (status, payload)
-                    encoded = json.loads(payload)
-                    token = (
-                        encoded.encode() if isinstance(encoded, str) else bytes(encoded)
-                    )
-                    assert len(token) == 104
-                    assert int.from_bytes(token[:8], "big") == group
-                    assert int.from_bytes(token[8:16], "big") == application
+                    token = decode_work_token(payload)
                     assert int.from_bytes(token[48:56], "big") == 2
                     assert int.from_bytes(token[56:64], "big") == voter
                     assert int.from_bytes(token[64:72], "big") > 0
@@ -4697,6 +4735,30 @@ def assert_initial_placement(
                     observed = json.loads(payload)
                     assert observed["scope"]["fence"]["owner_group_id"] == group
                     assert observed.get("progress") is None
+                    # Retry with the actual previous assignment, then bind
+                    # its token to the current placement as a negative control.
+                    for stale in (
+                        previous_work,
+                        {"placement": query, "token": previous_work["token"]},
+                    ):
+                        status, payload = json_request(
+                            observe_uri,
+                            "POST",
+                            observe,
+                            headers={
+                                **headers,
+                                "X-Antfly-Shard-Work": json.dumps(stale),
+                            },
+                            timeout=6,
+                        )
+                        assert (
+                            status == 409
+                            and payload == b"online merge scope or receipt changed"
+                        ), (
+                            stale["placement"],
+                            status,
+                            payload,
+                        )
                     status, payload = json_request(
                         observe_uri, "POST", observe, headers=headers
                     )
@@ -4720,7 +4782,7 @@ def assert_initial_placement(
                 "No shard work owner responded on the cold majority"
             )
             print(
-                "Discovered authenticated shard work and read the donor on the cold quorum",
+                "The cold quorum accepted current work authority and rejected the predecessor token",
                 flush=True,
             )
             start_data(witness)
