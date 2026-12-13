@@ -9321,10 +9321,7 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const job_id = std.fmt.parseUnsigned(u64, job_id_raw, 10) catch return try textResponse(ctx, 400, "invalid job id");
-        if (authenticated_identity) |identity| {
-            if (!(try self.api_server.restoreJobAllowed(ctx.allocator, identity, job_id))) return try textResponse(ctx, 404, "not found");
-        }
-        var resp = try self.api_server.handlePublicRestoreJob(job_id, cancel);
+        var resp = try self.api_server.handlePublicRestoreJob(job_id, cancel, authenticated_identity);
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
 

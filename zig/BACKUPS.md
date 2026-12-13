@@ -799,6 +799,10 @@ verification.
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
   string so every SDK can round-trip it without numeric precision loss.
+- Restore status uses one authoritative job record for both authorization and
+  the response. If the replicated job store is temporarily unavailable,
+  status returns `503` with `Retry-After`. Continue observing the same job ID
+  when authority returns.
 - `expires_at_ms` is absent while work is queued or running and is assigned only
   when the job reaches a terminal phase.
 - Explicit idempotency keys are scoped by authenticated principal and restore

@@ -32149,42 +32149,55 @@ pub const ApiHttpServer = struct {
         self.alloc.free(finished);
     }
 
-    pub fn handlePublicRestoreJob(self: *ApiHttpServer, job_id: u64, cancel: bool) !contextual_operations.OwnedResponse {
-        const encoded = if (cancel) blk: {
-            const cancelled = (self.restore_job_store.cancel(self.alloc, job_id) catch |err| settled: {
-                if (err != error.RestoreJobFenced and err != error.RestoreJobCommitNotApplied and err != error.RestoreJobPersistenceUnavailable)
-                    return err;
-                const current = (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return err;
-                errdefer self.alloc.free(current);
-                if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, current)) return err;
-                break :settled current;
-            }) orelse
-                return try contextualJsonErrorResponse(self.alloc, 404, "not found");
-            self.signalRestoreRetryWakeup();
-            self.releaseTerminalNativeRestoreRetention(cancelled);
-            break :blk cancelled;
-        } else (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return try contextualJsonErrorResponse(self.alloc, 404, "not found");
+    pub fn handlePublicRestoreJob(
+        self: *ApiHttpServer,
+        job_id: u64,
+        cancel: bool,
+        identity: ?AuthenticatedIdentity,
+    ) !contextual_operations.OwnedResponse {
+        if (!cancel) return self.observePublicRestoreJob(job_id, identity);
+        if (identity) |principal| {
+            if (!try self.restoreJobAllowed(principal, job_id)) return contextualJsonErrorResponse(self.alloc, 404, "not found");
+        }
+        const cancelled = (self.restore_job_store.cancel(self.alloc, job_id) catch |err| settled: {
+            if (err != error.RestoreJobFenced and err != error.RestoreJobCommitNotApplied and err != error.RestoreJobPersistenceUnavailable)
+                return err;
+            const current = (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return err;
+            errdefer self.alloc.free(current);
+            if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, current)) return err;
+            break :settled current;
+        }) orelse return contextualJsonErrorResponse(self.alloc, 404, "not found");
+        defer self.alloc.free(cancelled);
+        self.signalRestoreRetryWakeup();
+        self.releaseTerminalNativeRestoreRetention(cancelled);
+        return self.restoreJobResponse(200, cancelled);
+    }
+
+    fn observePublicRestoreJob(self: *ApiHttpServer, job_id: u64, identity: ?AuthenticatedIdentity) !contextual_operations.OwnedResponse {
+        const encoded = (self.restore_job_store.loadRecord(self.alloc, job_id) catch |err| {
+            if (err == error.RestoreJobPersistenceUnavailable or metadata_authority.isRetryableError(err))
+                return contextualRetryableJsonErrorResponse(self.alloc, 503, "durable restore store unavailable");
+            return err;
+        }) orelse return contextualJsonErrorResponse(self.alloc, 404, "not found");
         defer self.alloc.free(encoded);
-        if (!cancel) {
-            var state = try std.json.parseFromSlice(restore_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
-            defer state.deinit();
-            // Pending polls need only the compact job reference. The original
-            // accepted response already owns BEFORE notices; do not fetch and
-            // decode the potentially large immutable Plan at polling cadence.
-            const terminal = switch (state.value.phase) {
-                .queued, .running => false,
-                .succeeded, .failed, .cancelled => true,
-            };
-            if (!terminal and state.value.staging_resolution != .published) return self.restoreJobResponse(200, encoded);
-            if (try @import("../metadata/query_population_job.zig").projectRetainedTruncateResult(self.alloc, self.source, .{ .setting_admin = true }, state.value, state.value.result_json, true)) |projected| {
-                defer self.alloc.free(projected);
-                state.value.result_json = projected;
-                const observed = try std.json.Stringify.valueAlloc(self.alloc, state.value, .{ .emit_null_optional_fields = false });
-                defer self.alloc.free(observed);
-                return self.restoreJobResponse(200, observed);
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var state = try std.json.parseFromSliceLeaky(restore_jobs.JobState, arena, encoded, .{ .ignore_unknown_fields = true });
+        var names = RestoreCatalogNames{ .source = self.source, .arena = arena };
+        if (identity) |principal| {
+            if (!try restoreJobStateAllowed(principal, state, &names)) return contextualJsonErrorResponse(self.alloc, 404, "not found");
+        }
+
+        // Pending polls use the compact record. The original accepted response
+        // already includes BEFORE notices from the immutable plan.
+        if (restore_jobs.isTerminal(state.phase) or state.staging_resolution == .published) {
+            if (try @import("../metadata/query_population_job.zig").projectRetainedTruncateResult(arena, self.source, .{ .setting_admin = true }, state, state.result_json, true)) |projected| {
+                state.result_json = projected;
             }
         }
-        return try self.restoreJobResponse(200, encoded);
+        const view = try restoreJobViewFromStateAlloc(arena, state, &names);
+        return contextualJsonResponseOmitNullOptionals(self.alloc, 200, view);
     }
 
     pub const RestoreJobListOptions = struct {
@@ -32357,7 +32370,8 @@ pub const ApiHttpServer = struct {
         }
     };
 
-    pub fn restoreJobAllowed(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: AuthenticatedIdentity, job_id: u64) !bool {
+    fn restoreJobAllowed(self: *ApiHttpServer, identity: AuthenticatedIdentity, job_id: u64) !bool {
+        const alloc = self.alloc;
         const encoded = (try self.restore_job_store.loadRecord(alloc, job_id)) orelse return false;
         defer alloc.free(encoded);
         var parsed = try std.json.parseFromSlice(restore_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true });
@@ -61687,6 +61701,93 @@ test "configured api http server attaches durable restore job persistence" {
     defer server.deinit();
 
     try std.testing.expect(server.restore_job_store.hasPersistence());
+}
+
+test "restore job observation authorizes one replicated record and retries authority loss" {
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        record: []const u8,
+        reads: usize = 0,
+        unavailable: bool = false,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+        fn load(_: *anyopaque, a: std.mem.Allocator) ![]restore_jobs.ReplicatedPersistence.OwnedRow {
+            return a.alloc(restore_jobs.ReplicatedPersistence.OwnedRow, 0);
+        }
+        fn get(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            if (self.unavailable) return error.QuorumUnavailable;
+            return try a.dupe(u8, self.record);
+        }
+        fn put(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {
+            return error.TestUnexpectedResult;
+        }
+        fn delete(_: *anyopaque, _: []const u8, _: u64) !void {
+            return error.TestUnexpectedResult;
+        }
+        fn deleteMany(_: *anyopaque, _: []const []const u8, _: u64) !void {
+            return error.TestUnexpectedResult;
+        }
+        fn reportFailure(_: *anyopaque, _: restore_jobs.ReplicatedPersistence.LocalFailure) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: Fixture = .{ .record = &.{} };
+    var server = ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status } }, null, null);
+    defer server.deinit();
+    try attachTestRestoreJobStore(alloc, &server, &tmp.sub_path, "restore-job-observation");
+    server.restore_job_store.io = std.testing.io;
+    const record = try server.restore_job_store.start(alloc, .{
+        .scope = .table,
+        .table_name = "docs",
+        .backup_id = "protected-docs",
+        .location = "file:///backups",
+        .connection = "archive",
+        .idempotency_namespace = "principal:operator:table:docs",
+    });
+    defer alloc.free(record);
+    const state = try std.json.parseFromSlice(restore_jobs.JobState, alloc, record, .{ .ignore_unknown_fields = true });
+    defer state.deinit();
+    const job_id = state.value.job_id;
+    fixture.record = record;
+    server.restore_job_store.deinit();
+    server.restore_job_store = restore_jobs.Store.initWithIo(alloc, std.testing.io);
+    try server.restore_job_store.attachReplicated(restore_jobs.ReplicatedPersistence.fromLocal(&fixture, .{
+        .load = Fixture.load,
+        .get = Fixture.get,
+        .put = Fixture.put,
+        .delete = Fixture.delete,
+        .delete_many = Fixture.deleteMany,
+        .report_failure = Fixture.reportFailure,
+    }));
+
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(alloc, .table, "docs", .admin)};
+    defer permissions[0].deinit(alloc);
+    var identity = AuthenticatedIdentity{ .username = @constCast("operator"), .permissions = &permissions };
+    var observed = try server.handlePublicRestoreJob(job_id, false, identity);
+    defer observed.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), observed.status);
+    try std.testing.expect(std.mem.indexOf(u8, observed.body, "protected-docs") != null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+
+    const original_permissions = identity.permissions;
+    identity.permissions = &.{};
+    var denied = try server.handlePublicRestoreJob(job_id, false, identity);
+    defer denied.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 404), denied.status);
+    try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+
+    fixture.unavailable = true;
+    identity.permissions = original_permissions;
+    var unavailable = try server.handlePublicRestoreJob(job_id, false, identity);
+    defer unavailable.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), unavailable.status);
+    try std.testing.expectEqualStrings("Retry-After", unavailable.headers[0].name);
+    try std.testing.expectEqualStrings("1", unavailable.headers[0].value);
+    try std.testing.expectEqual(@as(usize, 3), fixture.reads);
 }
 
 test "restore job list paginates after authorization filtering" {
