@@ -35,6 +35,7 @@ const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const tokenizer_mod = @import("inference_tokenizer");
 const gpt_arch = @import("../architectures/gpt.zig");
+const plan_mod = @import("../plan/root.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
@@ -2552,12 +2553,36 @@ pub const DecoderStepPublication = NativeGenerationPipeline.StepPublication;
 const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
 pub const selectPjrtDecoderCache = @import("../execution/resident_decoder.zig").select;
 
+/// Plain-cache decode state of a pipeline (`plainKvLogits`).
+const PlainKvDecode = struct {
+    cache: gpt_arch.PlainKvCache,
+    plan: ?*plan_mod.PlanCompute = null,
+    /// The tokens the cache holds.
+    history: std.ArrayListUnmanaged(i64) = .empty,
+
+    fn mode() enum { off, eager, plan } {
+        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse return .off;
+        if (std.mem.eql(u8, value, "1")) return .eager;
+        if (std.mem.eql(u8, value, "plan")) return .plan;
+        return .off;
+    }
+
+    fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        if (self.plan) |plan| plan.destroy();
+        self.history.deinit(self.cache.allocator);
+        self.cache.deinit(cb);
+    }
+};
+
 pub const NativeGenerationPipeline = struct {
     /// Token publication is bounded; GPU steps reuse two frame/logit banks.
     pub const max_gpu_token_burst_width: usize = pending_step.AcceptedTokens.max_count;
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     cb: ComputeBackend,
+    /// Batch-1 decode over a plain per-layer KV cache instead of paged KV
+    /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
+    plain_kv: ?*PlainKvDecode = null,
     memory_trace_plan: ?runtime.tier.memory.AdmissionAmounts = null,
     session: ?backends.Session = null,
     pjrt_decoder_cache: ?bool = null,
@@ -5466,6 +5491,11 @@ pub const NativeGenerationPipeline = struct {
                         break :logits_blk try @import("../execution/media_prefix.zig").runStep(self.session.?, self.compiled_decoder, self.compiled_media_prefix, .decode, token_ids[0..seq_len.*], self.allocator, self.execution_control);
                     }
 
+                    if (PlainKvDecode.mode() != .off and self.gpt_config.sliding_window == 0) {
+                        owns_last_logits = true;
+                        break :logits_blk try self.plainKvLogits(allocator, token_ids[0..seq_len.*]);
+                    }
+
                     if (self.scheduler) |scheduler| {
                         if (self.scheduler_lease) |lease| {
                             if (self.io) |io| {
@@ -6161,6 +6191,55 @@ pub const NativeGenerationPipeline = struct {
             };
         };
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
+    }
+
+    /// The last row of logits for `ids` from the plain KV cache: the tokens
+    /// it has not seen run as one forward (all of them on a new sequence),
+    /// eagerly or through a plan keyed by their count with the cache
+    /// position and length as dynamic inputs.
+    fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64) ![]f32 {
+        const plain = self.plain_kv orelse made: {
+            const made = try self.allocator.create(PlainKvDecode);
+            errdefer self.allocator.destroy(made);
+            const capacity = @min(@as(usize, @intCast(self.gpt_config.max_position_embeddings)), 8192);
+            const kv_width = @as(usize, self.gpt_config.effectiveKVHeads()) * @as(usize, self.gpt_config.headDim());
+            made.* = .{ .cache = try gpt_arch.PlainKvCache.init(&self.cb, self.allocator, @intCast(self.gpt_config.num_hidden_layers), capacity, kv_width) };
+            if (PlainKvDecode.mode() == .plan) {
+                var options = plan_mod.optionsFor(&self.cb);
+                options.adopt_foreign = true;
+                made.plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options);
+            }
+            self.plain_kv = made;
+            break :made made;
+        };
+        var start = plain.cache.positions;
+        // A sequence that does not continue the cached one starts over; the
+        // last token always runs, so its logits come out.
+        if (start > ids.len or !std.mem.eql(i64, plain.history.items[0..start], ids[0..start])) start = 0;
+        if (start == ids.len) start -= 1;
+        plain.cache.positions = start;
+        plain.history.shrinkRetainingCapacity(start);
+        const rows = ids.len - start;
+        if (ids.len > plain.cache.capacity) return error.SequenceTooLong;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = rows, .kv_sequence_len = ids.len, .plain_kv = &plain.cache };
+        const vocab: usize = @intCast(self.gpt_config.vocab_size);
+        const all = if (plain.plan) |plan| planned: {
+            var forward = plan.backend();
+            plan.beginDynamic(plan_mod.key("gpt-plain-step", &.{rows}), &.{ start, ids.len });
+            const out = gpt_arch.forward(&forward, allocator, self.gpt_config, ids[start..], 1, rows, &ctx) catch |err| {
+                plan.abandon();
+                return err;
+            };
+            plan.end() catch |err| {
+                allocator.free(out);
+                return err;
+            };
+            break :planned out;
+        } else try gpt_arch.forward(&self.cb, allocator, self.gpt_config, ids[start..], 1, rows, &ctx);
+        defer allocator.free(all);
+        plain.cache.positions = ids.len;
+        try plain.history.appendSlice(self.allocator, ids[start..]);
+        return allocator.dupe(f32, all[(rows - 1) * vocab ..][0..vocab]);
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -7614,6 +7693,11 @@ pub const NativeGenerationPipeline = struct {
     }
 
     pub fn deinit(self: *NativeGenerationPipeline) void {
+        if (self.plain_kv) |plain| {
+            plain.deinit(&self.cb);
+            self.allocator.destroy(plain);
+            self.plain_kv = null;
+        }
         decoder_step_executor.endDecodeEpoch(&self.cb, self.lighton_cuda_execution_id, self.lighton_graph_attempts, self.lighton_graph_declines);
         // ComputeBackend and tokenizer are borrowed — caller manages their lifetime.
     }
