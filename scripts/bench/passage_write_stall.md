@@ -2192,9 +2192,35 @@ requests fell from 588 to 21 for the same 2,408,448 bytes. Wider
 grouping alone lost to both controls and narrow grouping issued no
 grouped hints. The single text trial falls between the combined trials.
 
-On Linux, `ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC=1` enables the same bounded
-read-ahead for mapped sections that still need a complete checksum.
-It operates independently of page verification. Both are off by default.
+Linux now uses bounded read-ahead by default when checksumming a local
+mapped text section. Set `ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC=0` to disable it.
+For the historical baseline and grouping-only arms in the table above,
+set `ANTFLY_BENCH_TEXT_CRC_HINTS=0` explicitly. The test-only setting takes
+precedence. Selective page verification remains opt-in.
+
+### Isolated default decision on a855b54750
+
+The standalone Linux DB fixture rebuilt the 4-bit generation for each
+trial. It used neither payload aliases, directory priming, covering fields
+nor adjacent-leaf grouping. The two treatments differed only in bounded
+text checksum hints. At 300 read IOPS, the order was off, on, on, off
+for each caller count. All cold and warm results matched the eight
+independent scope and cosine digests for their respective query slots.
+
+| Callers | Hints | Cold wave (s) | Physical reads | MB read | Warm slowest request (ms) |
+| --- | --- | --- | --- | --- | --- |
+| 8 | Off | 19.01–21.07 | 4,893–5,142 | 166.1–170.0 | 57.6–59.6 |
+| 8 | On | 17.20–17.53 | 4,281–4,319 | 165.5–165.6 | 56.3–58.0 |
+| 1 | Off | 7.64–7.87 | 2,234–2,235 | 133.0 | 14.3 |
+| 1 | On | 5.79–6.23 | 1,666–1,719 | 133.0–138.2 | 14.2–14.7 |
+
+Preparation took 170–186 s and opening took 37–39 s outside the wave.
+Peak process RSS ranged from 2.8 to 5.7 GiB in both treatments, including
+generation construction. Warm waves issued zero physical reads. Each
+eight-caller treatment supplied just 16 warm observations, insufficient
+for a sustained p95 claim. One single-caller trial read 3.9% more bytes
+with hints. The checksum winner still verifies every byte and releases
+each hint reservation before advancing to the next 256 KiB window.
 
 ### Whole-section and selective checks on the same scheduled queries
 
@@ -4019,6 +4045,36 @@ history where supported, certificates, reference epoch, session preparation,
 capacity and decoding. Measure source lock acquisition from
 `source_admission` to `source_locked` within the same attempt. A retry
 can repeat phases, so retain each occurrence.
+
+### Matched write diagnostics on a855b54750
+
+ReleaseFast Linux binary SHA-256
+`d34bdc061d25660f964d687f67c6e33a6bef21ac31a5eab61cb981970881ae6a`.
+Four disposable overlays retained their original codec. Each ran
+32 batches of 32 supplied vectors at `sync_level=write`. Active reads
+used tenant API keys. The writer used administrator Basic authentication.
+No source metadata was retrofitted. Only the two trace arms set
+`ANTFLY_BENCH_WRITE_STALL_TRACE=1`. The two uninstrumented containers
+had no Antfly benchmark, experiment or DB open profile overrides.
+
+| Trace | Rows/s | Write p95 / max (ms) | Served / scheduled | Catch-up (s) | Rank one (s) | Restart (s) |
+| --- | --- | --- | --- | --- | --- | --- |
+| On | 200.8 | 376 / 427 | 15 / 15 | 2.669 | 1.980 | 1.299 |
+| Off | 179.8 | 474 / 639 | 16 / 16 | 1.938 | 2.440 | 1.382 |
+| Off | 175.7 | 583 / 855 | 15 / 15 | 1.848 | 1.392 | 2.023 |
+| On | 224.3 | 248 / 326 | 14 / 14 | 2.538 | 2.350 | 1.685 |
+
+Catch-up and rank one are independent samples after acknowledgement.
+All four processes reached sequence 9110 before restart. The 1,044
+post-readiness probes verified own, foreign and absent keys for two
+tenants in default and stale modes. One uninstrumented trial missed
+both write and restart targets. Its internal cause is unknown.
+
+The first traced run spent up to 264 ms staging the primary batch before
+replay staging. The two traced runs recorded writer waits of 104 and
+30 ms respectively behind applied-sequence checkpoint publication.
+The longest traced WAL syncs were 224 and 161 ms. These trials do not
+establish a speedup from tracing or isolate a payload-sharing effect.
 
 ### Release comparison
 
