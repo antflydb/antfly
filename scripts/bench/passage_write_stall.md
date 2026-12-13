@@ -2250,6 +2250,40 @@ reads improved cold single-query latency at a cost of 6.5% more bytes.
 Two warm observations per arm cannot establish a 5% regression bound.
 Keep the planner opt-in pending sustained warm and sparse controls.
 
+### Sustained warm control on b8620120c6
+
+Set `ANTFLY_BENCH_PASSAGE_WARM_ROUNDS=125` with the rebuilt 4-bit
+eight-query manifest. After the scheduled cold and warm waves, the
+standalone Zig DB fixture runs each query once per round in manifest
+order, sequentially without per-request profiling or arrival delays.
+Each request checks all 100 IDs and projected pages against its verified
+cold digest and repeats the tenant, eligibility and uniqueness checks.
+Latency covers the DB request. Device counters span the entire loop,
+including result checks. The separate `passage_sustained` record reports
+nearest-rank percentiles in nanoseconds. The scheduled wave measures
+concurrent latency separately.
+
+The Linux binary SHA-256 was
+`016e5440778052fba7aeb4ce8690a12265edd7df854abb82ac7dde3bc7c377aa`.
+The 300-IOPS VM used the default bounded checksum path without payload
+aliasing, priming or covering projections. Each arm rebuilt its own
+generation. Set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS` explicitly to
+0 or 1 for each run. Check every cold digest against the independent
+scope oracle before accepting the warm measurements.
+
+| Ordered | Cold reads | Cold MB | Wave (s) | Slowest service (s) | Warm p50 / p95 / p99 / max (ms) |
+| --- | --- | --- | --- | --- | --- |
+| Off | 4,082 | 165.6 | 13.86 | 13.84 | 18.25 / 19.14 / 19.70 / 26.23 |
+| On | 3,167 | 168.4 | 10.60 | 10.42 | 14.24 / 15.10 / 15.49 / 20.23 |
+| On | 3,128 | 169.5 | 10.51 | 10.41 | 18.18 / 19.01 / 19.52 / 25.58 |
+| Off | 4,150 | 166.0 | 14.02 | 14.02 | 14.32 / 15.20 / 15.64 / 20.48 |
+
+All 4,000 warm responses matched and issued zero physical reads. Cold
+ordered reads reduced the request count while transferring up to 2.4%
+more bytes. Both warm configurations showed comparable run-to-run
+variation. This experiment measures the isolated DB path on a single
+serving shard without concurrent recovery or HTTP.
+
 ### Whole-section and selective checks on the same scheduled queries
 
 The ABBA trial used the same VM, 4-bit reference and shared exact
