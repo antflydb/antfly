@@ -181,6 +181,28 @@ The default input limit is 64 GiB and the default combined manifest and
 payload limit is 128 GiB. Use `--max-input-bytes` and `--max-expanded-bytes`
 to select limits for the archive being checked.
 
+### Resume observation of an admitted restore
+
+Use a stable `--idempotency-key` for retries of the same restore request.
+For automation, submit without `--wait` and save the returned `job_id`
+alongside the verified archive identity. Pass the ID as a string without
+converting it to a number. Query the job or wait for its terminal state by
+adding `--wait` or `--wait-timeout`.
+
+```sh
+antfly --no-agent --output json restore --job-id "$JOB_ID" --url "$CLUSTER_URL"
+```
+
+This command reads the existing job. It needs access to the cluster API.
+A wait timeout after admission exits with an error and prints the job
+record known at the start of the wait. Fetch the job again to get current
+progress. For an isolated drill, check `phase`, the expected
+`published_table_count` and `completed_table_count`, and that
+`durability_pending_table_count` is zero before recording recovery as
+verified. Staged restores report their final counts after the generation
+is durably published and the job succeeds. Keep each job associated with
+the immutable archive version or ciphertext digest verified separately.
+
 ### Check a retention inventory before retiring a wrapping key
 
 Export the list of surviving versions from your retention catalog, including

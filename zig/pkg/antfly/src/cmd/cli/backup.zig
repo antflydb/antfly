@@ -379,6 +379,7 @@ fn validateInspectArgs(opts: InspectArgs) !void {
 }
 
 const RestoreArgs = struct {
+    job_id: ?[]const u8 = null,
     help: bool = false,
     table_name: ?[]const u8 = null,
     tables_str: ?[]const u8 = null,
@@ -688,9 +689,10 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         printRestoreUsage();
         return;
     }
-    const connection = opts.connection orelse cli.argumentError("--connection is required", .{});
-
+    if (opts.job_id == null and opts.connection == null) cli.argumentError("--connection is required", .{});
     validateRestoreArgs(opts) catch |err| switch (err) {
+        error.RestoreJobLookupConflict => cli.argumentError("--job-id cannot be combined with restore submission options", .{}),
+        error.InvalidRestoreJobId => cli.argumentError("--job-id must be an opaque restore job ID of 1 to 19 digits with no leading zero", .{}),
         error.RestoreLocationRequired => cli.argumentError("--location is required", .{}),
         error.RestoreInputModeUnsupported => cli.argumentError("--input restore targets one table; omit --mode", .{}),
         error.RestoreDestinationKeyPolicyRequiresTable => cli.argumentError("--destination-primary-key-policy-id requires --table and a published backup", .{}),
@@ -700,6 +702,17 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
 
     if (opts.url) |value| try client.setBaseUrl(value);
 
+    if (opts.job_id) |job_id| {
+        var response = try client.getRestoreJobResponse(job_id);
+        defer response.deinit();
+        if (response.data) |data| {
+            if (!std.mem.eql(u8, data.value.job_id, job_id)) return error.InvalidRestoreResponse;
+        }
+        try writeRestoreResponse(allocator, io, client, &response, opts.wait, opts.wait_timeout_ms);
+        return;
+    }
+
+    const connection = opts.connection.?;
     if (opts.input_path) |input| {
         if (opts.tables_str != null) cli.argumentError("--input restore supports exactly one --table", .{});
         const tbl = opts.table_name orelse cli.argumentError("--table is required with --input", .{});
@@ -761,8 +774,13 @@ fn writeRestoreResponse(
         return restorePhaseResult(initial.phase);
     }
 
-    var terminal = try waitForRestoreJob(client, io, initial.job_id, timeout_ms);
+    var terminal = waitForRestoreJob(client, io, initial.job_id, timeout_ms) catch |err| {
+        try cli.writeJson(allocator, io, initial);
+        return err;
+    };
     defer terminal.deinit();
+    if (terminal.data == null) try cli.writeJson(allocator, io, initial);
+    cli.expectHttpSuccess(terminal);
     const job = if (terminal.data) |*data| data.value else return error.InvalidRestoreResponse;
     try cli.writeJson(allocator, io, job);
     return restorePhaseResult(job.phase);
@@ -862,6 +880,9 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help")) {
             out.help = true;
+        } else if (std.mem.eql(u8, arg, "--job-id")) {
+            if (out.job_id != null) return error.DuplicateArgument;
+            out.job_id = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--table") or std.mem.eql(u8, arg, "-t")) {
             out.table_name = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--tables")) {
@@ -939,6 +960,15 @@ fn validateBackupCursor(cursor: []const u8) !void {
 }
 
 fn validateRestoreArgs(opts: RestoreArgs) !void {
+    if (opts.job_id) |job_id| {
+        if (opts.table_name != null or opts.tables_str != null or opts.backup_id != null or opts.location_explicit or
+            opts.restore_mode != null or opts.input_path != null or opts.keyring != null or opts.staging_dir != null or
+            opts.connection != null or opts.idempotency_key != null or opts.destination_primary_key_policy_id != null)
+            return error.RestoreJobLookupConflict;
+        if (job_id.len == 0 or job_id.len > 19 or job_id[0] == '0') return error.InvalidRestoreJobId;
+        for (job_id) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidRestoreJobId;
+        return;
+    }
     if (opts.input_path == null and (opts.keyring != null or opts.staging_dir != null)) return error.RestoreInputRequired;
     if (opts.table_name != null and opts.tables_str != null) return error.ConflictingTableSelection;
     if (opts.input_path) |input| {
@@ -1022,11 +1052,14 @@ fn printBackupUsage() void {
 
 pub const restore_usage =
     \\usage:
+    \\  antfly restore --job-id <id> [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--destination-primary-key-policy-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--mode <mode>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--keyring FILE] [--staging-dir DIR] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\
     \\notes:
+    \\  --job-id reads an existing restore without submitting a new request.
+    \\  If waiting fails after admission, the known job is printed before exit.
     \\  `--input` auto-detects AFB1 portable, AFB2 portable, or AFB2 native.
     \\  Native input must be a self-contained full bundle.
     \\  Input restore requires a location writable by this client and readable

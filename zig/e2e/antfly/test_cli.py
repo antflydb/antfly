@@ -169,6 +169,108 @@ def parse_json(output: str) -> dict | list:
     return json.loads(output.strip())
 
 
+def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    job_id = "9007199254740993"
+    request_key = "encrypted-drill-1"
+    job = {
+        "job_id": job_id,
+        "idempotency_key": request_key,
+        "attempt_id": 1,
+        "scope": "cluster",
+        "backup_id": "retained-copy",
+        "phase": "running",
+        "cancel_requested": False,
+        "durability_pending_table_count": 0,
+        "published_table_count": 0,
+        "completed_table_count": 0,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def send_job(self, status):
+            body = json.dumps(job).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append((self.command, self.path, self.headers.get("Idempotency-Key")))
+            self.send_job(202)
+
+        def do_GET(self):
+            calls.append((self.command, self.path, None))
+            self.send_job(200)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def restore(*args):
+            return subprocess.run(
+                [
+                    binary,
+                    "--no-agent",
+                    "--output",
+                    "json",
+                    "restore",
+                    "--url",
+                    url,
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+
+        try:
+            submission = restore(
+                "--backup-id",
+                "retained-copy",
+                "--connection",
+                "recovery",
+                "--location",
+                "file:///backups",
+                "--idempotency-key",
+                request_key,
+                "--wait-timeout",
+                "0",
+            )
+            assert submission.returncode != 0
+            assert "RestoreWaitTimeout" in submission.stderr
+            assert parse_json(submission.stdout)["job_id"] == job_id
+            assert parse_json(submission.stdout)["idempotency_key"] == request_key
+
+            invalid = restore("--job-id", job_id, "--backup-id", "another-copy")
+            assert invalid.returncode != 0
+            assert "cannot be combined" in invalid.stderr
+
+            job.update(
+                phase="succeeded", published_table_count=1, completed_table_count=1
+            )
+            resumed = restore("--job-id", job_id, "--wait")
+            assert resumed.returncode == 0, resumed.stderr
+            result = parse_json(resumed.stdout)
+            assert result["phase"] == "succeeded"
+            assert result["completed_table_count"] == 1
+            assert result["job_id"] == job_id
+            assert calls == [
+                ("POST", "/db/v1/restore", request_key),
+                ("GET", f"/db/v1/restore/jobs/{job_id}", None),
+                ("GET", f"/db/v1/restore/jobs/{job_id}", None),
+            ]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
 def assert_no_unexpected_semantic_warning(
     result: subprocess.CompletedProcess[str], index_name: str
 ) -> None:

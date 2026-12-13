@@ -5230,6 +5230,9 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         )
         assert completed["result"]["committed_table_count"] == 2, completed
         assert completed["result"]["failed_table_count"] == 0, completed
+        assert completed["published_table_count"] == 2, completed
+        assert completed["completed_table_count"] == 2, completed
+        assert completed["durability_pending_table_count"] == 0, completed
         for table in tables:
             assert wait_until(
                 lambda table=table: cluster.refresh_table_identity(table), timeout_s=30
@@ -5540,9 +5543,8 @@ def _cross_backend_table_recovery(
                     repository["location"],
                     "--url",
                     owner,
-                    "--wait",
-                    "--wait-timeout",
-                    "180",
+                    "--idempotency-key",
+                    "recover-encrypted-portable",
                 )
                 wrong = work / "wrong.json"
                 keyring(wrong, "recovery")
@@ -5550,12 +5552,32 @@ def _cross_backend_table_recovery(
                 assert refused.returncode != 0, refused.stdout
                 assert not list(backup_dir.iterdir())
                 assert not target.refresh_table_identity(table)
-                restored = cli(*restore, "--keyring", recovery, check=False)
+                admitted = json.loads(
+                    cli("--output", "json", *restore, "--keyring", recovery).stdout
+                )
+                restored = cli(
+                    "--output",
+                    "json",
+                    "restore",
+                    "--job-id",
+                    admitted["job_id"],
+                    "--url",
+                    owner,
+                    "--wait-timeout",
+                    "180",
+                    check=False,
+                )
                 assert restored.returncode == 0, (
                     restored.stdout.decode(errors="replace"),
                     restored.stderr.decode(errors="replace"),
                     target.debug_logs(),
                 )
+                terminal = json.loads(restored.stdout)
+                assert terminal["job_id"] == admitted["job_id"], terminal
+                assert terminal["phase"] == "succeeded", terminal
+                assert terminal["published_table_count"] == 1, terminal
+                assert terminal["completed_table_count"] == 1, terminal
+                assert terminal["durability_pending_table_count"] == 0, terminal
                 assert staging.read_bytes() == b"reserved"
                 archive.unlink()
                 recovery.unlink()

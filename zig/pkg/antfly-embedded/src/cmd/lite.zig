@@ -942,6 +942,7 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
 
     var response = try cli.backup.waitForRestoreJob(&client, io, submission.restore_job_id, opts.wait_timeout_ms);
     defer response.deinit();
+    cli.expectHttpSuccess(response);
     const job = if (response.data) |*data| data.value else return error.InvalidRestoreResponse;
     try cli.writeJson(allocator, io, job);
     try cli.backup.restorePhaseResult(job.phase);

@@ -6130,7 +6130,17 @@ drill as verified, require durable publication and completed replica
 recovery for every table intended for the drill. Record a key wait as a
 recoverable condition while the Antfly job is still pending.
 [Colony restore controller](https://github.com/antflydb/colony/blob/2d9f74b25c612e23fc2e89f951e8a636583e5a18/go/pkg/operator/controllers/antfly/antflyrestore_controller.go) ·
-[Antfly restore job status](../specs/openapi/antfly/metadata.yaml#L8616)
+[Observe an Antfly restore job](../docs/reference/backup-preflight.md#resume-observation-of-an-admitted-restore)
+
+The stripped macOS arm64 package `1358df97f31e` passed 13 restore
+cases. A CLI timeout preserved the admitted job ID for read-only
+observation. Encrypted portable recovery reported the same job's durable
+publication and completion for document and relational tables in both
+directions between Raft and QuePaxa and when migrating plaintext QuePaxa
+tables to fresh encrypted QuePaxa clusters. The Raft recipients used
+encrypted APFS. Mixed-table portable, native, and legacy-tree restores
+reported both tables complete after coordinator and voter crashes.
+[CLI timeout test](e2e/antfly/test_cli.py) · [Cluster restore tests](e2e/antfly/test_backup_restore.py)
 
 Retain the captured directory owner for every protected shard alongside
 the immutable archive identity in the trusted recovery catalog. The

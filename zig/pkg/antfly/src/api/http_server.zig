@@ -32417,6 +32417,16 @@ pub const ApiHttpServer = struct {
         const result: ?std.json.Value = if (state.result_json) |raw| blk: {
             break :blk try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .allocate = .alloc_always });
         } else null;
+        // Staging records publication atomically after the target owners
+        // confirm recovery. It has no per-table checkpoint ranges.
+        const staged_completed_count: usize = blk: {
+            if (state.staging_resolution != .published or state.phase != .succeeded) break :blk 0;
+            if (state.scope == .table) break :blk 1;
+            const summary = result orelse break :blk 0;
+            if (summary != .object) break :blk 0;
+            const count = summary.object.get("committed_table_count") orelse break :blk 0;
+            break :blk if (count == .integer) std.math.cast(usize, count.integer) orelse 0 else 0;
+        };
         return .{
             .job_id = try std.fmt.allocPrint(arena, "{d}", .{state.job_id}),
             .idempotency_key = try arena.dupe(u8, state.idempotency_key),
@@ -32427,8 +32437,8 @@ pub const ApiHttpServer = struct {
             .phase = state.phase,
             .cancel_requested = state.cancel_requested,
             .durability_pending_table_count = restore_jobs.tableIndexRangeCount(state.durability_pending_table_ranges orelse &.{}),
-            .published_table_count = restore_jobs.tableIndexRangeCount(state.published_table_ranges orelse &.{}),
-            .completed_table_count = restore_jobs.tableIndexRangeCount(state.completed_table_ranges orelse &.{}),
+            .published_table_count = @max(staged_completed_count, restore_jobs.tableIndexRangeCount(state.published_table_ranges orelse &.{})),
+            .completed_table_count = @max(staged_completed_count, restore_jobs.tableIndexRangeCount(state.completed_table_ranges orelse &.{})),
             .total_table_count = if (state.scope == .table) @as(usize, 1) else if (state.table_names) |table_names| table_names.len else null,
             .result = result,
             .@"error" = if (state.last_error) |last_error| try arena.dupe(u8, last_error) else null,
