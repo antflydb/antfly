@@ -802,6 +802,14 @@ Raft data voters. The combined branch assigns distinct decoder versions
 to the new QuePaxa capabilities and the encryption capabilities.
 Rolling upgrades from the separate draft builds remain unqualified.
 
+The 768-document rerun on `68bd71465c4c` verified the source and exported
+a 67,309,294-byte plaintext archive. The restore CLI reached its five-minute
+wait limit during staged import. The logs recorded `QuorumUnavailable`
+on restore metadata reads and writes and `RaftBatchWriteOutcomeUnknown`
+on import pages. Other local builds and cluster tests were active. The
+benchmark stopped before the encrypted trial, so this run produced no
+paired timings.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
