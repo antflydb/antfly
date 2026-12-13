@@ -104,6 +104,12 @@ pub const Plan = struct {
         return rebindWithBinding(alloc, key, value, try self.bindingFor(key));
     }
 
+    /// Validate the pinned source without allocating a second copy of a value.
+    pub fn validateSource(self: *const Plan, alloc: Allocator, key: []const u8, raw: []const u8) !void {
+        const binding = try self.bindingFor(key);
+        _ = try valueGenerationOffsets(alloc, key, raw, binding.name, binding.source);
+    }
+
     /// Compare a receiver postimage to a digest from the immutable donor
     /// proof. Reversing the same transfer preserves every byte except the
     /// authenticated generation, including generations inside contenders.
@@ -181,13 +187,17 @@ fn sameOwner(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a[1..left_end], b[1..right_end]);
 }
 
-fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
+const GenerationOffsets = struct {
+    primary: usize,
+    endian: std.builtin.Endian = .big,
+    nested_edge: ?usize = null,
+};
+
+fn valueGenerationOffsets(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64) !GenerationOffsets {
     try validate(key, raw);
     if (keys.isGraphEdgeArtifactKey(key)) {
         if (try edgeGeneration(raw) != source_generation) return error.GraphGenerationMismatch;
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[codec.header_len..][0..8], receiver_generation, .little);
-        return result;
+        return .{ .primary = codec.header_len, .endian = .little };
     }
     if (keys.isGraphAssetStateKey(key)) {
         const segment = !keys.isGraphAssetStateRootKey(key);
@@ -204,9 +214,7 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
                 offset += len;
             }
         }
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-        return result;
+        return .{ .primary = 4 };
     }
     if (std.mem.readInt(u64, raw[4..12], .big) != source_generation) return error.GraphGenerationMismatch;
     if (raw.len == 20 and keys.isGraphEdgeContenderKey(key)) {
@@ -215,9 +223,7 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
         const expected = try keys.graphEdgeContenderCountKeyAlloc(alloc, document, name);
         defer alloc.free(expected);
         if (!std.mem.eql(u8, expected, key)) return error.InvalidGraphTransfer;
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-        return result;
+        return .{ .primary = 4 };
     }
     const entry = (try contenders.decode(raw, source_generation)) orelse return error.GraphGenerationMismatch;
     if (!keys.matchesGraphEdgeIndexName(entry.edge_key, name) or !keys.matchesGraphAssetStateIndexName(entry.state_key, name) or
@@ -230,9 +236,14 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
         try keys.graphEdgeContenderKeyAlloc(alloc, document, name, entry.edge_key, entry.state_key);
     defer alloc.free(expected);
     if (!std.mem.eql(u8, expected, key)) return error.InvalidGraphTransfer;
+    return .{ .primary = 4, .nested_edge = if (entry.payload.len != 0) raw.len - entry.payload.len + codec.header_len else null };
+}
+
+fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
+    const offsets = try valueGenerationOffsets(alloc, key, raw, name, source_generation);
     const result = try alloc.dupe(u8, raw);
-    std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-    if (entry.payload.len != 0) std.mem.writeInt(u64, result[result.len - entry.payload.len + codec.header_len ..][0..8], receiver_generation, .little);
+    std.mem.writeInt(u64, result[offsets.primary..][0..8], receiver_generation, offsets.endian);
+    if (offsets.nested_edge) |offset| std.mem.writeInt(u64, result[offset..][0..8], receiver_generation, .little);
     return result;
 }
 

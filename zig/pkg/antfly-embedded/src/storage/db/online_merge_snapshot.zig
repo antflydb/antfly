@@ -194,17 +194,17 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     var last_row_position: ?pages.SnapshotPosition = null;
     var bytes: usize = 0;
     var work: usize = 0;
-    const vector_copy = vector_mode: {
-        if (!@import("online_vector_artifacts.zig").isEnabled() or receipt.source.artifact_catalog == null) break :vector_mode false;
+    const retained_language = language: {
+        if (!@import("online_vector_artifacts.zig").isEnabled() or receipt.source.artifact_catalog == null) break :language null;
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
-        const retention = (try @import("../retained_effects.zig").load(&read)) orelse return error.SourceSnapshotCutMismatch;
-        // Snapshot and tail must preserve the exact same effect language,
-        // including historical names absent from the current index catalog.
-        break :vector_mode retention.direct_vectors;
+        break :language (try @import("../retained_effects.zig").load(&read)) orelse return error.SourceSnapshotCutMismatch;
     };
+    // Snapshot and tail must preserve the exact same effect language,
+    // including historical vector names absent from the current catalog.
+    const vector_copy = if (retained_language) |retention| retention.direct_vectors else false;
     const effect_protocol = if (receipt.source.artifact_catalog) |binding| binding.effect_protocol else 0;
-    const graph_copy = vector_copy and effect_protocol >= 15;
+    const graph_copy = vector_copy and retained_language.?.graph_artifacts and effect_protocol >= 15;
     // Even a row-only receiver must inspect the certified object kinds: a
     // protocol-14 source cannot silently discard private graph ownership.
     while (receipt.phase == .artifacts and position.object < reader.objectCount() and integrity.items.len + vectors.items.len + proofs.items.len < pages.max_rows and work < pages.max_rows) : (work += 1) {

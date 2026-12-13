@@ -1936,6 +1936,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable backup native resolver authority",
             "portable backup refuses retained retirement and topology authority without a catalog",
             "online merge certificate is independent of the replica enrichment execution overlay",
+            "online merge graph export requires the exact pinned catalog and tail capability",
             "portable accepted-generation proof requires a sealed v3 reader and canonical unique scope",
             "portable standalone import detaches informational cohort without granting authority",
             "public catalog translation preserves runtime config and incarnation",

@@ -859,6 +859,19 @@ fn exportSourceProofs(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutpu
     }
 }
 
+fn prepareSourceGraphTransfer(alloc: Allocator, scan: *DocStore.Txn, proof: SourceCopyProof) !@import("db/online_graph_artifacts.zig").Plan {
+    const inventory = @import("db/artifact_inventory.zig");
+    const progress = try @import("db/online_source.zig").status(scan, proof.scope);
+    if (progress.admitted_applied_index != proof.applied_index or progress.start != proof.retained_start)
+        return error.SourceSnapshotCutMismatch;
+    const binding = progress.artifact_catalog orelse return error.OnlineMergeArtifactTailsUnsupported;
+    const retention = (try @import("retained_effects.zig").load(scan)) orelse return error.SourceSnapshotCutMismatch;
+    if (binding.effect_protocol < 15 or !retention.graph_artifacts) return error.OnlineMergeArtifactTailsUnsupported;
+    try inventory.requireReady(alloc, scan, proof.scope.namespace(), binding);
+    const catalog = try inventory.catalogs(scan);
+    return @import("db/online_graph_artifacts.zig").Plan.init(alloc, catalog, binding, catalog, binding);
+}
+
 fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutput, cohort: ?CohortProof, source_copy: ?SourceCopyProof) !void {
     // The relational cohort and source-copy proofs enroll different state.
     // No portable format carries the table-wide DAG ledger or pending votes.
@@ -1017,6 +1030,8 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     var source_artifact_batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
     defer deinitKeyValueBatch(alloc, &source_artifact_batch);
     var source_artifact_bytes: usize = 0;
+    var source_graph_plan: ?@import("db/online_graph_artifacts.zig").Plan = null;
+    defer if (source_graph_plan) |*plan| plan.deinit();
 
     var relationship_batch = std.ArrayListUnmanaged(backup_codec.KeyValueEntry).empty;
     defer deinitKeyValueBatch(alloc, &relationship_batch);
@@ -1232,15 +1247,20 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     while (scan_entry) |kv| : (scan_entry = try nextPortableDataEntry(&cursor, try cursor.next(), out.stats)) {
         try out.cancellation.check();
         if (isPortableMetadataKey(kv.key)) continue;
-        if (source_copy != null and (@import("db/online_graph_artifacts.zig").isKey(kv.key) or @import("db/group_source_transfer.zig").isKey(kv.key))) {
+        const source_graph = source_copy != null and @import("artifact_footprint.zig").classify(kv.key) == .graph;
+        const source_group = source_copy != null and @import("db/group_source_transfer.zig").isKey(kv.key);
+        if (source_graph or source_group) {
             const owner = (try internal_keys.decodeDocumentComponentAlloc(alloc, kv.key)) orelse return error.InvalidGraphTransfer;
             defer alloc.free(owner);
             if (source_range) |range| if (!range.contains(owner)) continue;
-            if (@import("db/group_source_transfer.zig").isKey(kv.key)) {
+            if (source_group) {
                 var group_arena = std.heap.ArenaAllocator.init(alloc);
                 defer group_arena.deinit();
                 try @import("db/group_source_transfer.zig").validate(group_arena.allocator(), kv.key, kv.value);
-            } else try @import("db/online_graph_artifacts.zig").validate(kv.key, kv.value);
+            } else {
+                if (source_graph_plan == null) source_graph_plan = try prepareSourceGraphTransfer(alloc, scan, source_copy.?);
+                try source_graph_plan.?.validateSource(alloc, kv.key, kv.value);
+            }
             const source_batch = @import("db/source_artifact_batch.zig");
             if (kv.key.len > source_batch.max_key_bytes or kv.value.len +| kv.key.len +| 12 > source_batch.max_bytes)
                 return error.ResourceLimitExceeded;
@@ -4557,6 +4577,73 @@ test "relational index system portable empty catalog admits no retired claims or
     defer read.abort();
     try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, requireUncoordinatedIntegrityState(alloc, &read, empty.value));
     try std.testing.expect(!isPortableMetadataKey(catalog_mod.key));
+}
+
+test "online merge graph export requires the exact pinned catalog and tail capability" {
+    const alloc = std.testing.allocator;
+    const inventory = @import("db/artifact_inventory.zig");
+    const table = @import("db/table_catalog.zig");
+    const source = @import("db/online_source.zig");
+    const graph = @import("db/enrichment/artifact_codec.zig");
+    const namespace: doc_identity.Namespace = .{ .table_id = 7, .shard_id = 8, .range_id = 9 };
+    var catalog_digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("", &catalog_digest, .{});
+    const scope: @import("db/online_source_contract.zig").Scope = .{
+        .fence = .{ .role = .merge_source, .transition_id = 12, .attempt = 1, .admission_epoch = 1, .owner_group_id = 8, .peer_group_id = 10, .namespace = namespace, .catalog_digest = catalog_digest },
+        .receiver_namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 11 },
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 2, .sequence = 1 },
+    };
+    const indexes = "AIDX\x02\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x01\x00\x00\x00g\x03\x02\x00\x00\x00{}\x07\x00\x00\x00\x00\x00\x00\x00";
+    const key = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, "doc", "g", "links", "target");
+    defer alloc.free(key);
+    const stale = try graph.encodeGraphEdgeAlloc(alloc, 1, 6, 1, 10, 11, "{}");
+    defer alloc.free(stale);
+    const current = try graph.encodeGraphEdgeAlloc(alloc, 1, 7, 1, 10, 11, "{}");
+    defer alloc.free(current);
+    var certificate: ?source_snapshot.Certificate = null;
+    const options: ExportOptions = .{
+        .source_copy = .{ .scope = scope, .applied_index = 11, .retained_start = 0 },
+        .source_certificate = .{ .cut = .{ .namespace = namespace, .applied_index = 11, .retained_start = 0 }, .output = &certificate },
+    };
+    const invalid = try std.mem.concat(alloc, u8, &.{ key, "malformed" });
+    defer alloc.free(invalid);
+    const cases = [_]struct { protocol: u16, key: []const u8, value: []const u8, outcome: ?anyerror }{
+        .{ .protocol = 14, .key = key, .value = current, .outcome = error.OnlineMergeArtifactTailsUnsupported },
+        .{ .protocol = 16, .key = key, .value = stale, .outcome = error.GraphGenerationMismatch },
+        .{ .protocol = 16, .key = key, .value = current, .outcome = null },
+        .{ .protocol = 16, .key = invalid, .value = current, .outcome = error.InvalidGraphTransfer },
+    };
+    for (cases) |case| {
+        var directory = std.testing.tmpDir(.{});
+        defer directory.cleanup();
+        var store = try openTestStore(alloc, &directory);
+        defer store.close();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            const facts: table.Catalog = .{ .mode_initialized = true };
+            try txn.put(table.key, &facts.encode());
+            try txn.put(inventory.index_key, indexes);
+            try txn.put(case.key, case.value);
+            try doc_identity.writeNamespaceTxn(&txn, namespace);
+            const catalog = try inventory.catalogs(&txn);
+            const desired = try inventory.desiredCommand(alloc, &txn, scope.namespace(), catalog, try inventory.status(alloc, &txn, scope.namespace()), case.protocol);
+            try inventory.stageOrdered(alloc, &txn, desired, 10);
+            try source.stage(&txn, .{ .admit = .{ .scope = scope, .limit = @import("retained_effects.zig").default_limit, .artifact_catalog = desired.binding } }, 11);
+            try txn.commit();
+        }
+        var sink = std.Io.Writer.Discarding.init(&.{});
+        const result = exportPortableToWriterWithOptions(alloc, &store, &sink.writer, options);
+        if (case.outcome) |expected| {
+            try std.testing.expectError(expected, result);
+            try std.testing.expect(certificate == null);
+        } else {
+            try result;
+            try std.testing.expect(certificate != null);
+        }
+    }
 }
 
 test "online merge certificate is independent of the replica enrichment execution overlay" {

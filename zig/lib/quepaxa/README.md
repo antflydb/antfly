@@ -736,9 +736,11 @@ retained admissions are gone after a cold restart of both quorums. A retry
 returns the original DAG mutation receipt and rejects a changed payload.
 [Graph merge recovery test](../../e2e/antfly/test_graph.py)
 
-For graph evidence already imported by a certified transfer, the receiver
-rebinds artifact keys to its own graph generation and checks the postimage
-against the donor proof before adopting it. The ordered apply test covers
+A pinned graph export checks each in-range artifact against the ordered
+catalog generation and the retained-effect capability at the same cut before
+issuing its certificate. The receiver rebinds artifacts from a certified
+transfer to its own graph generation and checks the postimage against the
+donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
 using the adopted proof. Enabled DAG cohorts still require a handoff for
 their shared cycle and visibility state, and active graph catalogs remain
