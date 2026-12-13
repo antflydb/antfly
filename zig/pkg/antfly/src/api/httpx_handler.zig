@@ -8748,6 +8748,7 @@ pub const AntflyApiHandler = struct {
         diagnostic: sql_compiler.Diagnostic = .{},
         diagnostic_message_buffer: [256]u8 = undefined,
         compile_diagnostic_valid: bool = false,
+        execution_admission_rejected: bool = false,
         execution_entered: bool = false,
         failure_published: bool = false,
         is_write: bool = false,
@@ -9216,6 +9217,9 @@ pub const AntflyApiHandler = struct {
             }
             self.is_write = compiled.requiresWriteAdmission();
             var execution = self.adapter.server.acquireSqlExecution(self.is_write) catch |err| {
+                self.execution_admission_rejected = err == error.SqlWriteCapacityUnavailable and
+                    self.prepared_mode == .statement and
+                    self.adapter.session_id == null and self.adapter.connection_id == null;
                 self.failure = err;
                 return;
             };
@@ -10100,6 +10104,15 @@ pub const AntflyApiHandler = struct {
         completion.unknown = job.observation_unavailable;
         if (job.failure) |err| {
             if (err == error.SqlSessionExecutionBudgetUnsupported) return sqlSessionExecutionBudgetUnsupported(ctx);
+            if (job.execution_admission_rejected) {
+                try ctx.setHeader("Retry-After", "1");
+                return ctx.status(503).json(sql_wire.SQLDiagnostic{
+                    .code = "53300",
+                    .message = "SQL execution capacity is temporarily exhausted. No statement was admitted.",
+                    .retryable = true,
+                    .transaction_status = .idle,
+                });
+            }
             const captured_notices = try noticeWire(ctx.allocator, job.notice_buffer);
             defer if (captured_notices) |notices| ctx.allocator.free(notices);
             if (job.adapter.reports_existing_commit) {
@@ -18227,6 +18240,35 @@ test "httpx SQL dispatch preserves imported executor authority including unavail
         try std.testing.expectEqual(@as(usize, 0), raw_probe.attempts);
         try std.testing.expectEqual(i, imported_probe.attempts);
     }
+}
+
+test "httpx SQL reports definite one-shot write nonadmission when execution is full" {
+    const alloc = std.testing.allocator;
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(alloc, .{
+        .write_max_concurrent_requests = 1,
+        .imported_runtime_io = .{ .durable = std.testing.io },
+    }, source.iface(), null, null);
+    defer server.deinit();
+    var blocked_slot = try server.acquireSqlExecution(true);
+    defer blocked_slot.release();
+
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var request = try httpx.Request.init(alloc, .POST, "http://localhost/db/v1/sql");
+    defer request.deinit();
+    request.body = "{\"statement\":\"CREATE SEQUENCE saturated_catalog\"}";
+    var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try handler.executeSQL(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 503), response.status.code);
+    try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
+    const body = try std.json.parseFromSlice(sql_wire.SQLDiagnostic, alloc, response.body.?, .{});
+    defer body.deinit();
+    try std.testing.expectEqualStrings("53300", body.value.code);
+    try std.testing.expectEqualStrings("SQL execution capacity is temporarily exhausted. No statement was admitted.", body.value.message);
+    try std.testing.expect(body.value.retryable == true and body.value.transaction_status == .idle);
+    try std.testing.expect(body.value.transaction_id == null);
 }
 
 test "httpx SQL rejects unsupported shapes and releases dynamic admission" {

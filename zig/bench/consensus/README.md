@@ -265,6 +265,14 @@ reads within eight seconds and honors `Retry-After` for writes rejected by the
 public admission gate within a 35-second write budget. It also retries the
 HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` response within the same budget. This
 response identifies transport rejection before the application handler ran.
+For concurrent catalog creates, the harness retries SQL execution capacity
+rejections when the server explicitly reports that the one-shot statement
+was never admitted. It honors `Retry-After` within the original request
+budget. If SQL instead returns an unknown mutation outcome with a receipt,
+the harness looks up that receipt.
+With a write-admission limit of two, stripped Raft and QuePaxa stacks
+both recovered 12 catalog creates after a cold restart. The QuePaxa run
+counted two definite SQL execution capacity rejections and their retries.
 The JSON report counts each retry class and includes its time in latency and
 throughput. An ambiguous write outcome, expired deadline, unexpected response,
 or mismatched value fails the run.

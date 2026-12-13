@@ -44,6 +44,9 @@ PREPARED_DATABASE_RETIREMENT = (
 FORCED_DATABASE_RETIREMENT = ("database-force", *PREPARED_DATABASE_RETIREMENT)
 DATABASE_RETIREMENT = ("database", *FORCED_DATABASE_RETIREMENT)
 SCOPE_RETIREMENT = ("schema", *DATABASE_RETIREMENT)
+SQL_EXECUTION_NOT_ADMITTED = (
+    "SQL execution capacity is temporarily exhausted. No statement was admitted."
+)
 
 
 def service_token(credentials):
@@ -651,7 +654,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
         while True:
             remaining = deadline - time.monotonic()
             assert remaining > 0, name
-            status, body = json_request(
+            status, body, headers = json_response(
                 endpoint,
                 "POST",
                 {"statement": f"CREATE SEQUENCE {name} START 100 CACHE 1"},
@@ -667,7 +670,11 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
             outcomes["admission_retries"] += 1
             if reply["code"] == "55P03":
                 outcomes["not_applied_retries"] += 1
-            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            if reply.get("message", "").startswith(SQL_EXECUTION_NOT_ADMITTED):
+                outcomes["execution_capacity_retries"] += 1
+            retry_after = headers.get("Retry-After", "")
+            delay = int(retry_after) if retry_after.isdecimal() else 0.5
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
             recover_sql_catalog_create(
@@ -1114,6 +1121,9 @@ def measure_public_mixed_rows(
             "committed_during_data": completed,
             "admission_retries": catalog_outcomes["admission_retries"],
             "not_applied_retries": catalog_outcomes["not_applied_retries"],
+            "execution_capacity_retries": catalog_outcomes[
+                "execution_capacity_retries"
+            ],
             "dispatch_retries": catalog_outcomes["dispatch_retries"],
             "recovered_commit_receipts": catalog_outcomes["recovered_commit_receipts"],
             "verified_exact_receipt": True,
@@ -1422,6 +1432,7 @@ def ddl_not_admitted(status, reply):
     before_catalog_submission = reply.get("code") == "53300" and message.startswith(
         (
             "A consistent SQL statement read is temporarily unavailable.",
+            SQL_EXECUTION_NOT_ADMITTED,
             "The relation catalog publication is not ready to authorize this DDL. No schema change was admitted.",
             "The metadata cluster is not yet ready for coordinated catalog publication. No schema change was admitted.",
         )
