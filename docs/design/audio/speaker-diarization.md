@@ -305,6 +305,20 @@ labels it already gets today.
 Offline processing uses the model's chunked inference with its speaker cache,
 so identities stay stable across the whole recording without a length limit.
 
+Audio is read the same way, so memory doesn't grow with the recording either.
+`speaker_analysis.Analyzer` takes a step of spectrogram frames at a time.
+`speaker_analysis.readStep` reads just the source audio that step needs from
+a `media_chunking_audio.Provider`:
+
+- WAV by byte range;
+- compressed formats through the streaming decoder;
+- formats with no streaming decoder decoded whole.
+
+It then resamples that window to 16 kHz exactly as a whole-recording
+`copyOrResample` would. The server's media pass and `antfly-inference
+diarize` both run this loop. The CLI maps its input file instead of reading
+it. Streamed probabilities equal a whole-recording pass exactly.
+
 A media-pass checkpoint (`media_speaker_state.zig`) stores the speaker cache,
 the FIFO state and the sample cursor instead of CAM++ centroids. The snapshot
 encoding gets a new format version with no reader for the old one, since no

@@ -78,19 +78,23 @@ const BackendOwner = union(Backend) {
 pub const ModelOptions = struct {
     /// Run forwards through plan execution (`plan/compute.zig`): calls are
     /// deferred into segments between readbacks and rewritten per backend.
-    /// Off runs every call eagerly, as written.
-    plan: bool = false,
+    /// Off runs every call eagerly, as written. Null follows
+    /// `plan.requested()` (on unless `ANTFLY_INFERENCE_PLAN=0`).
+    plan: ?bool = null,
 };
 
 pub const Model = struct {
     allocator: std.mem.Allocator,
     backend_owner: BackendOwner,
     compute: ops.ComputeBackend,
-    /// Plan execution over `compute`, when enabled.
-    plan: ?*plan_mod.PlanCompute = null,
-    /// The backend forwards run on: the plan backend, or `compute`.
-    forward: ops.ComputeBackend,
+    /// Plan execution over `compute`, when enabled. A window that finds the
+    /// plan busy with another runs on `compute`, so one loaded model serves
+    /// concurrent requests.
+    session: plan_mod.Session,
+    /// The network's tensors on `compute`, and the same tensors as the
+    /// plan sees them.
     resident: arch.Resident,
+    planned_resident: ?arch.Resident = null,
     weight_bytes: usize,
 
     /// Load `path` (the ONNX export, or a directory holding
@@ -129,30 +133,39 @@ pub const Model = struct {
             .allocator = allocator,
             .backend_owner = opened.owner,
             .compute = opened.compute,
-            .forward = opened.compute,
-            .resident = undefined,
+            .session = undefined,
+            .resident = try arch.Resident.init(&opened.compute, allocator, weights),
             .weight_bytes = weights.byteSize(),
         };
-        if (options.plan) planned: {
-            const plan = try plan_mod.PlanCompute.create(allocator, opened.compute, .{});
-            errdefer plan.destroy();
-            self.forward = plan.backend();
-            self.resident = arch.Resident.init(&self.forward, allocator, weights) catch |err| switch (err) {
-                // The backend has an entry plans cannot represent: run eagerly.
-                error.PlanUnsupportedOp => {
-                    plan.destroy();
-                    self.forward = opened.compute;
-                    break :planned;
-                },
-                else => return err,
-            };
-            errdefer self.resident.deinit(&self.forward, allocator);
-            try plan.flush();
-            self.plan = plan;
-            return self;
-        }
-        self.resident = try arch.Resident.init(&self.forward, allocator, weights);
+        errdefer self.resident.deinit(&self.compute, allocator);
+        self.session = plan_mod.Session.init(allocator, opened.compute, options.plan orelse plan_mod.requested(), null);
+        errdefer self.session.deinit();
+        if (self.session.plan != null) self.planned_resident = try viewResident(&self.session, &self.resident);
         return self;
+    }
+
+    /// `resident` with every tensor adopted by the session's plan. The
+    /// session owns the views.
+    fn viewResident(session: *plan_mod.Session, resident: *const arch.Resident) !arch.Resident {
+        var out = resident.*;
+        out.made = .empty;
+        inline for (@typeInfo(arch.Resident).@"struct".field_names) |name| {
+            if (comptime !std.mem.eql(u8, name, "made")) try viewTensors(session, &@field(out, name));
+        }
+        return out;
+    }
+
+    fn viewTensors(session: *plan_mod.Session, value: anytype) !void {
+        const T = @TypeOf(value.*);
+        if (T == ops.CT) {
+            value.* = try session.view(value.*);
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .array => for (value) |*item| try viewTensors(session, item),
+            .@"struct" => |info| inline for (info.field_names) |name| try viewTensors(session, &@field(value.*, name)),
+            else => @compileError("unexpected resident field type " ++ @typeName(T)),
+        }
     }
 
     const OpenedBackend = struct { owner: BackendOwner, compute: ops.ComputeBackend };
@@ -190,29 +203,30 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
-        self.resident.deinit(&self.forward, self.allocator);
-        if (self.plan) |plan| plan.destroy();
+        self.session.deinit();
+        self.resident.deinit(&self.compute, self.allocator);
         self.backend_owner.deinit(self.allocator, self.compute);
     }
 
     /// Probabilities `[frames][2]` of one window of 48x27 RGB frames.
     pub fn window(self: *Model, allocator: std.mem.Allocator, pixels: []const u8, frames: usize) ![][2]f32 {
-        const plan = self.plan orelse return arch.window(&self.forward, allocator, &self.resident, pixels, frames);
+        const Forward = struct {
+            model: *Model,
+            allocator: std.mem.Allocator,
+            pixels: []const u8,
+            frames: usize,
+
+            pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![][2]f32 {
+                const resident = if (f.model.session.planned(cb)) &f.model.planned_resident.? else &f.model.resident;
+                return arch.window(cb, f.allocator, resident, f.pixels, f.frames);
+            }
+
+            pub fn discard(f: @This(), result: [][2]f32) void {
+                f.allocator.free(result);
+            }
+        };
         // One plan per window length: the forward's calls depend on nothing else.
-        const key = plan_mod.key("transnetv2", &.{frames});
-        var attempt: usize = 0;
-        while (true) : (attempt += 1) {
-            plan.begin(key);
-            const result = arch.window(&self.forward, allocator, &self.resident, pixels, frames) catch |err| {
-                plan.abandon();
-                // A recorded outcome no longer holds; the plan was dropped.
-                if (err == error.PlanDiverged and attempt == 0) continue;
-                return err;
-            };
-            errdefer allocator.free(result);
-            try plan.end();
-            return result;
-        }
+        return self.session.run(plan_mod.key("transnetv2", &.{frames}), Forward, Forward{ .model = self, .allocator = allocator, .pixels = pixels, .frames = frames });
     }
 
     fn runWindow(context: *anyopaque, allocator: std.mem.Allocator, pixels: []const u8, frames: usize) anyerror![][2]f32 {
@@ -496,7 +510,7 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             try out.print("[{d:.3},{d:.3}]", .{ seconds(interval[0]), seconds(interval[1]) });
         }
         try out.writeAll("]");
-        if (model.plan) |plan| {
+        if (model.session.active()) |plan| {
             const stats = plan.stats;
             try out.print(",\"plan\":{{\"forwards\":{d},\"guided\":{d},\"segments\":{d},\"nodes\":{d},\"eager_calls\":{d},\"dead_nodes\":{d},\"fused_nodes\":{d},\"early_frees\":{d},\"peak_live_bytes\":{d},\"arena_bytes\":{d},\"total_bytes\":{d}}}", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.dead_nodes, stats.fused_nodes, stats.early_frees, stats.peak_live_bytes, stats.arena_bytes, stats.total_bytes });
         }
@@ -604,7 +618,7 @@ test "transnetv2 accelerated backends match native" {
                     try std.testing.expect(worst < 1e-3);
                 }
                 if (planned) {
-                    const plan = model.plan orelse return error.TestUnexpectedResult;
+                    const plan = model.session.plan orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
                 }
                 checked += 1;
@@ -689,13 +703,13 @@ test "transnetv2 plan execution matches eager calls" {
     defer a.free(pixels);
     var eager = try Model.loadWith(a, null, path, .native, .{ .plan = false });
     defer eager.deinit();
-    try std.testing.expect(eager.plan == null);
+    try std.testing.expect(eager.session.plan == null);
     const expected = try eager.window(a, pixels, model_weights.window_frames);
     defer a.free(expected);
 
     var planned = try Model.loadWith(a, null, path, .native, .{ .plan = true });
     defer planned.deinit();
-    const plan = planned.plan.?;
+    const plan = planned.session.plan.?;
     const loaded = plan.stats;
     const first = try planned.window(a, pixels, model_weights.window_frames);
     defer a.free(first);

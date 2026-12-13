@@ -344,10 +344,12 @@ pub const Model = struct {
                     // The front end's constants live on the wrapped backend.
                     const session = &f.model.session;
                     var local = f.model.frontend.?;
-                    local.dft = try session.view(local.dft);
-                    local.dft_bias = try session.view(local.dft_bias);
-                    local.mel = try session.view(local.mel);
-                    local.guard = try session.view(local.guard);
+                    if (session.planned(cb)) {
+                        local.dft = try session.view(local.dft);
+                        local.dft_bias = try session.view(local.dft_bias);
+                        local.mel = try session.view(local.mel);
+                        local.guard = try session.view(local.guard);
+                    }
                     const features = try local.features(cb, f.allocator, f.samples);
                     defer cb.free(features);
                     return arch.embedTensor(cb, f.allocator, f.model.config, features, f.frames);

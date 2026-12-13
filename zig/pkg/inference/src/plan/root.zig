@@ -77,6 +77,12 @@ pub const Session = struct {
     views: std.AutoHashMapUnmanaged(ops.CT, ops.CT) = .empty,
     /// A forward needed an entry plans cannot represent.
     disabled: bool = false,
+    /// Held by the forward running through the plan. A plan runs one
+    /// forward at a time; a concurrent forward on the same model runs on the
+    /// wrapped backend instead of waiting.
+    lock: std.atomic.Mutex = .unlocked,
+    /// Forwards that found the plan busy and ran on the wrapped backend.
+    concurrent_eager: std.atomic.Value(u64) = .init(0),
 
     /// `host_arena` is the arena `backend` allocates from, when it was
     /// built on one.
@@ -120,12 +126,24 @@ pub const Session = struct {
         self.forward = self.eager;
     }
 
+    /// Whether `backend`, as handed to `Forward.run`, is the plan's.
+    pub fn planned(self: *const Session, backend: *const ops.ComputeBackend) bool {
+        return self.plan != null and backend.ptr == self.forward.ptr and backend.vtable == self.forward.vtable;
+    }
+
     /// Run `Forward.run(context, backend)` as the forward named `plan_key`.
     /// `Forward.discard(context, result)` drops a result whose plan failed
     /// to finish. A dropped plan is rerun once; a forward that needs an
     /// entry plans cannot represent turns the plan off for later forwards
-    /// and runs on the wrapped backend.
+    /// and runs on the wrapped backend. So does a forward that finds another
+    /// one in the plan, so concurrent callers never wait for each other.
     pub fn run(self: *Session, plan_key: u64, comptime Forward: type, context: anytype) !@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+        if (self.active() == null) return Forward.run(context, &self.eager);
+        if (!self.lock.tryLock()) {
+            _ = self.concurrent_eager.fetchAdd(1, .monotonic);
+            return Forward.run(context, &self.eager);
+        }
+        defer self.lock.unlock();
         var attempt: usize = 0;
         while (self.active()) |plan| : (attempt += 1) {
             plan.begin(plan_key);
@@ -594,6 +612,51 @@ test "plan compute frames no segment while the backend records allocations" {
     plan.forget(5);
     try std.testing.expectEqual(@as(usize, 1), Recording.forgotten);
     try std.testing.expect(!Recording.recorded.contains(5));
+}
+
+test "a forward that finds the plan busy runs on the wrapped backend" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var session = Session.init(a, native.cb, true, null);
+    defer session.deinit();
+    const Forward = struct {
+        session: *Session,
+        input: []const f32,
+        /// Set by the outer forward: the forward that overlaps it.
+        inner: ?*?[]f32 = null,
+        planned: *bool,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            f.planned.* = f.session.planned(cb);
+            if (f.inner) |slot| {
+                // Another caller on the same model while this one holds the plan.
+                var inner_planned = true;
+                slot.* = try f.session.run(2, @This(), @This(){ .session = f.session, .input = f.input, .planned = &inner_planned });
+                try std.testing.expect(!inner_planned);
+            }
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    var inner: ?[]f32 = null;
+    defer if (inner) |result| a.free(result);
+    var outer_planned = false;
+    const outer = try session.run(1, Forward, Forward{ .session = &session, .input = &input, .inner = &inner, .planned = &outer_planned });
+    defer a.free(outer);
+    try std.testing.expect(outer_planned);
+    try std.testing.expectEqualSlices(f32, expected, outer);
+    try std.testing.expectEqualSlices(f32, expected, inner.?);
+    try std.testing.expectEqual(@as(u64, 1), session.concurrent_eager.load(.monotonic));
+    // Released: the next forward runs through the plan again.
+    var next_planned = false;
+    const next = try session.run(1, Forward, Forward{ .session = &session, .input = &input, .planned = &next_planned });
+    defer a.free(next);
+    try std.testing.expect(next_planned);
 }
 
 test "plan compute defers request structs and outlives the caller's copy" {

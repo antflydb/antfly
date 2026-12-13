@@ -68,7 +68,7 @@ pub const Model = struct {
 
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
             const model = f.model;
-            const planned = if (model.session) |*session| session.active() != null and cb.ptr == session.forward.ptr else false;
+            const planned = if (model.session) |*session| session.planned(cb) else false;
             if (planned) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.features }, f.frames, &model.planned_positions.?, &model.planned_convolutions, null);
             return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.features }, f.frames, &model.positions, &model.convolutions, null);
         }

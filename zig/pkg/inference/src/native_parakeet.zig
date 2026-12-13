@@ -489,7 +489,7 @@ pub const Model = struct {
 
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
             const model = f.model;
-            const planned = model.session.active() != null and cb.ptr == model.session.forward.ptr;
+            const planned = model.session.planned(cb);
             const positions = if (planned) &model.planned_positions else &model.positions;
             const convolutions = if (planned) &model.planned_convolutions else &model.convolutions;
             if (!f.pcm) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.input }, f.frames, positions, convolutions, f.control);
@@ -514,6 +514,10 @@ pub const Model = struct {
     /// Fill the planned encoder's caches before its forward is recorded.
     fn warm(self: *Model, allocator: std.mem.Allocator, frames: usize) !void {
         if (self.session.active() == null) return;
+        // The caches belong to the plan: a forward running through it
+        // leaves warming to the next caller.
+        if (!self.session.lock.tryLock()) return;
+        defer self.session.lock.unlock();
         try parakeet_arch.warmCaches(&self.session.forward, allocator, self.config, frames, &self.planned_positions, &self.planned_convolutions);
     }
 
