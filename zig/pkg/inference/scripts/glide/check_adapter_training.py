@@ -35,7 +35,7 @@ from check_readout_training import (
     records,
     serving_prompts,
 )
-from merge_adapter import checkpoint_index, merge, nf4_base
+from merge_reference import checkpoint_index, merge, nf4_base
 
 
 def publisher_gradient(

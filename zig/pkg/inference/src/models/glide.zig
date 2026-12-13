@@ -35,6 +35,12 @@ const safetensors = @import("safetensors.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const c_file = @import("../util/c_file.zig");
 
+/// CUDA packing and QLoRA export must select the same decoder matrices.
+pub fn isProjectionWeight(name: []const u8, rank: usize) bool {
+    return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
+        std.mem.startsWith(u8, name, "model.language_model.layers.")) and std.mem.endsWith(u8, name, ".weight");
+}
+
 /// Opt-in per-phase wall-clock trace on stderr (`ANTFLY_GLIDE_TRACE=1`).
 /// Process-global and unsynchronized: a diagnostic for one request at a time.
 pub const trace = struct {

@@ -1300,12 +1300,7 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
 }
 
-/// Keep one compact projection copy. F16 operands retain more activation
-/// mantissa than BF16 while the residual stream and readout remain F32.
-pub fn isGlideProjectionWeight(name: []const u8, rank: usize) bool {
-    return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
-        std.mem.startsWith(u8, name, "model.language_model.layers.")) and std.mem.endsWith(u8, name, ".weight");
-}
+pub const isGlideProjectionWeight = @import("glide.zig").isProjectionWeight;
 
 const TensorDType = @import("../backends/tensor.zig").DType;
 
