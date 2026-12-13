@@ -428,11 +428,23 @@ const LocalWriteObservation = struct {
     result: ?replicated_write.CommandResult = null,
 };
 
+const RaftLocalWork = struct {
+    term: u64,
+    replica_epoch: u64,
+
+    fn requireCurrent(self: @This(), current: ?@This()) !void {
+        const active = current orelse return error.GroupLeaderUnavailable;
+        if (!std.meta.eql(self, active)) return error.GroupLeaderUnavailable;
+    }
+};
+
 const DataRaftBatchRoute = struct {
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
     /// Local structural commands must not be forwarded into a successor term.
     required_local_term: ?u64 = null,
+    /// Captured before local background work reads or plans an effect.
+    required_local_work: ?RaftLocalWork = null,
     allow_remote_forward: bool = true,
     fail_on_remote_leader: bool = false,
     /// Borrowed only by local publication jobs. Once Raft assigns an index,
@@ -7679,7 +7691,11 @@ pub const DataServer = struct {
             .unavailable => return,
             .raft => {},
         };
-        if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return;
+        const authority = blk: {
+            lockAtomic(&server.data_raft_mutex);
+            defer server.data_raft_mutex.unlock();
+            break :blk server.localRaftWorkLocked(job.group_id) orelse return;
+        };
         // The leader-local cleanup read also discovers unfinished activation
         // after a declaration is removed. On a failed cleanup read preserve
         // independent recovery; only a successful negative hint skips the RPC.
@@ -7693,7 +7709,22 @@ pub const DataServer = struct {
         var status = (try readGraphCleanupStatus(job, .leader_lease, server.dataRaftBudget(5 * std.time.ns_per_s))) orelse return;
         defer status.deinit();
         probe_dag = job.declared_dag or status.value.dag_activation_pending;
-        if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
+        if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{
+            .discovery = .cached,
+            .required_local_work = authority,
+            .allow_remote_forward = false,
+            .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown),
+            .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
+        }, 5 * std.time.ns_per_s);
+    }
+
+    fn localRaftWorkLocked(self: *DataServer, group_id: u64) ?RaftLocalWork {
+        const raft = self.data_raft orelse return null;
+        const host = raft.host.http_host.host;
+        if (!host.isLocalLeader(group_id)) return null;
+        const status = host.raftStatus(group_id) orelse return null;
+        const replica_epoch = host.runtime_host.group_incarnations.get(group_id) orelse return null;
+        return .{ .term = status.hard.current_term, .replica_epoch = replica_epoch };
     }
 
     fn runQuePaxaGraphCleanup(job: *GraphCleanupJob, mounted: *@import("quepaxa_table.zig").TableHost) !void {
@@ -21804,7 +21835,7 @@ pub const DataServer = struct {
     ) !void {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                if (route.required_local_term != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
+                if (route.required_local_term != null or route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
                 const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
@@ -22332,6 +22363,9 @@ pub const DataServer = struct {
                 defer self.data_raft_mutex.unlock();
 
                 local_node_id = raft.host.http_host.host.cfg.local_node_id;
+                if (route.required_local_work) |expected| {
+                    try expected.requireCurrent(self.localRaftWorkLocked(group_id));
+                }
                 if (route.required_local_term) |expected| {
                     const status = raft.host.http_host.host.raftStatus(group_id) orelse
                         return error.GroupLeaderUnavailable;
@@ -65821,9 +65855,18 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
-        test "graph endpoint cleanup routing worker requires an attached Raft owner and generation protocol" {
+        test "raft graph endpoint cleanup rejects an obsolete local work authority" {
+            const planned: RaftLocalWork = .{ .term = 4, .replica_epoch = 6 };
+            try planned.requireCurrent(planned);
+            try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(null));
+            try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 5, .replica_epoch = 6 }));
+            try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 4, .replica_epoch = 7 }));
+        }
+
+        test "graph endpoint cleanup routing worker requires an attached replication owner and Raft generation protocol" {
             var server: DataServer = undefined;
             server.data_raft = null;
+            server.quepaxa_shards = null;
             try server.runGraphEndpointCleanupRound();
             const version = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_generation_protocol_version;
             // Main's neutral cleanup semantics require the newer decoder even

@@ -730,10 +730,12 @@ release build, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
 
-The data server runs graph endpoint cleanup on both engines. A QuePaxa
-worker uses a local read to discover pending work, obtains the shard work
-token, then plans and publishes a bounded cleanup page against the current
-quorum and catalog route. The linked test rejects a former owner's page and
+The data server runs graph endpoint cleanup on both engines. Raft binds the
+cleanup plan to the local replica incarnation and election term and checks
+both before accepting the proposal. A QuePaxa worker uses a local read to
+discover pending work, obtains the shard work token, and plans and publishes
+a bounded cleanup page against the current quorum and catalog route. The
+linked test rejects a former owner's page and
 an ordinary document deletion carried as cleanup. The shared process fixture
 deletes an endpoint with 520 incoming edges, then recreates it and checks
 that retired edges stay gone on a cold data quorum.
