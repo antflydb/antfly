@@ -3459,9 +3459,8 @@ streaming route across two separately enrolled data shards. It verified
 public filtering and ordering, binary private values, and recovered reads
 after data leader replacement. The same prepared connection lost access
 after revocation. A scan of the replica directories found neither the
-private markers nor their base64 encodings. Sustained large-result delivery,
-cursor lease duration under slow-client workloads, and derived search
-authorization remain open.
+private markers nor their base64 encodings. Larger result sets, sustained
+slow-client workloads, and derived search authorization remain open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
 
 Set `ANTFLY_MANAGED_RANGE_LOAD_ROWS=2304` when running
@@ -3470,7 +3469,10 @@ binary projection across two shards. The fixture seeds each shard with
 conditional inserts and measures time to the first Pgwire row and time
 to consume and check the entire result with a 16 MiB Pgwire retained-memory
 limit. It also delays a retained page by five seconds and checks that an
-abandoned cursor can no longer be used after its lease expires.
+abandoned cursor rejects both page reads and close requests after its lease
+expires. Set `ANTFLY_MANAGED_RANGE_PAUSE_SECONDS=8` together with a row
+count to pause Pgwire consumption after the first binary row and verify
+the result after resuming. The reported total includes the pause.
 
 On the same fixture with 256 rows, stripped macOS arm64 package
 `390675cb9b0f` reached the retained-memory limit before the first Pgwire
@@ -3511,6 +3513,12 @@ On a fresh encrypted APFS fixture, the same package delivered all 256
 rows and 15 MiB in 2.96 seconds (5.06 MiB/s), with the first row in
 0.82 seconds. That regression also passed the delayed-page, lease expiry,
 leader replacement, and decryption revocation checks.
+With the eight-second client pause on a separate fresh fixture, the same
+Debug package delivered all 256 binary rows in 10.25 seconds. The first row
+arrived in 0.87 seconds, and the test passed lease expiry, leader replacement,
+and decryption grant revocation. A fresh repeat delivered all rows in
+10.33 seconds and confirmed that an expired cursor rejects a page read
+before the test attempts to close it.
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They

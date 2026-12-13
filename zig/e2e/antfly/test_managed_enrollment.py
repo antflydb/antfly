@@ -4900,6 +4900,7 @@ def test_clustered_relational_column_replacement(
 def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     load_rows = int(os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0"))
+    pause_seconds = int(os.environ.get("ANTFLY_MANAGED_RANGE_PAUSE_SECONDS", "0"))
     cluster = managed_enrollment_cluster
     origin = cluster.current_metadata_leader()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -5280,6 +5281,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     if first_row is None:
                         first_row = time.monotonic() - started
                         print(f"First protected Pgwire row in {first_row:.3f}s")
+                        if pause_seconds:
+                            print(
+                                f"Pausing protected Pgwire consumption for {pause_seconds}s"
+                            )
+                            time.sleep(pause_seconds)
                     index = -visits - 1
                     assert 0 <= index < load_rows and key == load_key(index)
                     assert index not in seen and notes == payload
@@ -5294,6 +5300,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 )
             load_marker = payload[:33]
             time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
+            expired_page = retained(
+                {"page": {"token": abandoned, "sequence": 0, "rows": 1}}
+            )
+            assert expired_page.status_code == 409, expired_page.text
             expired = retained({"close": abandoned})
             assert expired.status_code == 409, expired.text
             assert private_rows() == rows
