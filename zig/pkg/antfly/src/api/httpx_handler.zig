@@ -3823,6 +3823,7 @@ pub const AntflyApiHandler = struct {
         @import("restore_owner_contract.zig").validateRequestSize(body.len) catch return textResponse(ctx, 413, "restore owner request too large");
         var parsed = std.json.parseFromSlice(@import("restore_owner.zig").Request, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return textResponse(ctx, 400, "invalid restore owner request");
         defer parsed.deinit();
+        if (parsed.value.published_receipt_only) return textResponse(ctx, 400, "invalid restore owner request");
         const port = self.api_server.cfg.restore_owner orelse return textResponse(ctx, 503, "restore owner unavailable");
         const result = port.execute(ctx.allocator, params.table_name, params.group_id, parsed.value, operationContext(ctx, null)) catch |err| {
             if (restore_owner_diagnostic_gate.admit(platform_time.monotonicNs()))

@@ -545,6 +545,10 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
     var before = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
     defer before.deinit();
     if (!std.mem.eql(u8, &before.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
+    if (input.published_receipt_only) {
+        if (before.value.phase != .published) return error.RestoreStagingInProgress;
+        return .{ .phase = .published, .rows = before.value.rows, .receipt = before.value.receipt() };
+    }
     if (input.action == .capture_initial) {
         // The request declares no output handle. Only this accepting writer's
         // actual sealed row cursor can mint the physical initial-image receipt.
@@ -1231,8 +1235,19 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
 
     const validated = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .validate }, .{});
     try std.testing.expectEqual(staging.Phase.validated, validated.phase);
+    const publication_probe: Request = .{ .scope = scope, .action = .status, .published_receipt_only = true };
+    try std.testing.expectError(error.RestoreStagingInProgress, executeResident(alloc, &target, env, publication_probe, .{}));
+
     const published = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
+    const proposal_count = apply.index;
+    const observed = try executeResident(alloc, &target, env, publication_probe, .{});
+    try std.testing.expectEqual(published.receipt, observed.receipt);
+    try std.testing.expectEqual(published.rows, observed.rows);
+    var wrong_scope = publication_probe;
+    wrong_scope.scope.plan_digest[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, executeResident(alloc, &target, env, wrong_scope, .{}));
+    try std.testing.expectEqual(proposal_count, apply.index);
     const effects = local.storage_db_replication_effects;
     const ingress = local.storage_db_replication_ingress;
     var replayed_lineage_pages: usize = 0;

@@ -5688,15 +5688,19 @@ def _cross_backend_table_recovery(
                     "limit": 1,
                 }
                 if index is not None:
-                    payload["indexes"] = [index]
-                response = session.post(
-                    f"{base}/tables/{table}/query", json=payload, timeout=3
-                )
+                    payload["full_text_index"] = index
+                try:
+                    response = session.post(
+                        f"{base}/tables/{table}/query", json=payload, timeout=3
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return False
                 if response.status_code in (404, 409, 503):
                     return False
                 return any(
                     hit["_id"] == key
                     for result in _check_response(response)["responses"]
+                    if index is None or index in result.get("resolved_indexes", ())
                     for hit in result.get("hits", {}).get("hits", [])
                 )
 
@@ -5802,14 +5806,17 @@ def _cross_backend_table_recovery(
                     assert_created_index(
                         detail["config"], post_restore_index, "full_text"
                     )
-                return
 
             def read_row(base, key, body):
                 if storage_mode == "document":
                     row = _lookup_doc_from_url(session, base, table, key)
                     if not encrypted_export or row is None:
                         return row
-                    return row if text_index_contains(base, key, body) else None
+                    return (
+                        row
+                        if text_index_contains(base, key, body, post_restore_index)
+                        else None
+                    )
                 response = session.post(
                     f"{base}/tables/{table}/rows/query",
                     json={
@@ -5844,6 +5851,9 @@ def _cross_backend_table_recovery(
                         )
                         == expected
                     ), target.debug_logs()
+        except requests.RequestException as exc:
+            exc.add_note(target.debug_logs())
+            raise
         finally:
             target.stop()
 

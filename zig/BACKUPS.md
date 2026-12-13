@@ -776,8 +776,17 @@ and adding a full-text index. The test confirms the new index serves
 before shutdown, removes the input archive and staging repository,
 and checks every restored row by shard-local reads and the index
 definition after restart. A pending index check keeps the replica off
-the voting route until a reconciliation retry succeeds. Public lookup
-and search after that index change remain open qualification gates.
+the voting route until a reconciliation retry succeeds.
+
+The stripped macOS arm64 Debug package `833e0b55e852` verifies the exact
+durable publication receipt on the current owner when the original
+restore descriptor is stale or index validation is pending. This lets
+an already published voter resume quorum participation while later
+index work follows ordinary query readiness. The encrypted cold-reopen
+test verified strong public document lookups and searches explicitly
+resolved to the newly added index from each data endpoint. The native
+restore-owner tests rejected a mismatched scope and an unpublished
+receipt and verified that receipt observation proposed no write.
 [Cold recovery cases](e2e/antfly/test_backup_restore.py)
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed

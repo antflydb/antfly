@@ -6435,15 +6435,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
     }
 
-    /// Check the exact published restore on the existing root without
-    /// reconciling its current schema or indexes to the original restore plan.
+    /// Resolve the current public descriptor and authenticate the original
+    /// restore receipt on the existing owner.
     pub fn verifyPublishedRestoreOwner(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !void {
-        var lease = try self.acquireWithControls(group, table, .{ .durable_catalog = true, .allow_deferred_catalog = true });
+        var lease = try self.acquireWithControls(group, table, .{ .allow_deferred_catalog = true });
         defer lease.deinit();
         const target = scope.target_namespace;
         if (!lease.entry.identity.eql(.{ .table_id = target.table_id, .shard_id = target.shard_id, .range_id = target.range_id }))
             return error.RestoreStagingScopeChanged;
-        var state = try prepareRestoreOwnerControlOnLease(alloc, &lease, table, .{ .scope = scope, .action = .status }, .{}, .{});
+        var state = try prepareRestoreOwnerControlOnLease(alloc, &lease, table, .{ .scope = scope, .action = .status, .published_receipt_only = true }, .{}, .{});
         defer state.deinit();
         if (state.value.response.phase != .published or state.value.batch_json != null)
             return error.ApplicationSnapshotRecoveryRequired;

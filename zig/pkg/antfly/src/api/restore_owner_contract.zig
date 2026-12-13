@@ -42,6 +42,9 @@ pub const Request = struct {
     native_execution: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     /// Read-only fixed capability projection under this exact owner scope.
     native_empty_identity: bool = false,
+    /// Local cold mount may verify the durable publication without completing
+    /// unrelated index work added after that publication.
+    published_receipt_only: bool = false,
     scope: staging.Scope,
     action: enum { begin, import_page, status, validate, install_generation_admissions, publish, cancel, install_native_empty, capture_initial },
     generation_admissions: ?staging.InstallGenerationAdmissions = null,
@@ -56,6 +59,7 @@ pub const Request = struct {
     max_rows: u16 = 128,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         return ((comptime std.mem.eql(u8, field, "native_empty_identity")) and !self.native_empty_identity) or
+            ((comptime std.mem.eql(u8, field, "published_receipt_only")) and !self.published_receipt_only) or
             ((comptime std.mem.eql(u8, field, "native_execution")) and self.native_execution == null) or
             ((comptime std.mem.eql(u8, field, "native_empty_install")) and self.native_empty_install == null);
     }
@@ -69,6 +73,8 @@ pub const Request = struct {
     }
     pub fn validate(self: Request, group_id: u64) !void {
         try self.scope.validate();
+        if (self.published_receipt_only and (self.action != .status or self.native_empty_identity or self.native_execution != null))
+            return error.InvalidRestoreStagingCommand;
         if (self.native_empty_identity and (self.action != .status or !self.scope.empty_generation or self.scope.native_empty_origin == null or self.source != null or self.source_chunk != null or self.rewrite != null or self.rewrite_tail != null or self.rewrite_finish != null or self.generation_admissions != null or self.native_empty_install != null or self.population_page != null or self.population_complete != null)) return error.InvalidRestoreStagingCommand;
         if (self.native_execution) |native| try native.validate();
         if (self.action == .capture_initial) {

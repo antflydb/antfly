@@ -536,10 +536,13 @@ pub fn Replica(comptime voters: usize) type {
                     .scope = bootstrap.value.scope,
                     .action = .status,
                 }, null, .{}, .{}) catch |err| {
-                    if (err != error.StorageKernelOwnerStaleDescriptor or !admitted.published) return err;
-                    // The published owner can already have a newer catalog
-                    // schema than the immutable restore bootstrap.
-                    return native.verifyPublishedRestoreOwner(a, group, admitted.table_name, bootstrap.value.scope);
+                    if (!admitted.published or (err != error.StorageKernelOwnerStaleDescriptor and err != error.RestoreValidationPending)) return err;
+                    // Verify the persisted publication on the existing root.
+                    // A later index build must not keep the group from voting.
+                    return native.verifyPublishedRestoreOwner(a, group, admitted.table_name, bootstrap.value.scope) catch |verify_err| switch (verify_err) {
+                        error.RestoreStagingInProgress => error.RestoreValidationPending,
+                        else => verify_err,
+                    };
                 };
                 if (status.phase == .reserved) return error.ApplicationSnapshotRecoveryRequired;
             } else {
