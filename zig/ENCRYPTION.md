@@ -6161,16 +6161,16 @@ The combined Raft and QuePaxa branch has packaged evidence for encrypted
 portable recovery in both directions and a cold reopen of all five QuePaxa
 data voters after an encrypted table restore. Separate packaged drills cover
 replacement voters, an online split, and a data-key replacement using a
-native backup. The stripped Debug package `06fcf44cf28f` also passed
+native backup. The stripped ReleaseFast package `8f292bb2cca3` passed
 encrypted relational split and merge, indexed document and relational
-cold reopen, restore after voter failure, and document and relational
-data-key replacement. The remaining engine qualification covers the full set of
-secondary indexes, derived artifacts, checkpoint staging, and membership
-changes on the combined build. Use portable restore to move tables between
-the two consensus backends. The same package passed six document and
-relational recovery cases covering encrypted archives in both consensus
-directions and migration from plaintext QuePaxa to a fresh protected
-QuePaxa cluster.
+cold reopen, restore after voter failure, data-key replacement for both
+table types, and cold reopen after an index change. The remaining engine
+qualification covers the full set of secondary indexes, derived artifacts,
+checkpoint staging, and membership changes on the combined build. Use
+portable restore to move tables between the two consensus backends. The
+same ReleaseFast package passed six document and relational recovery cases
+covering encrypted archives in both consensus directions and migration
+from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 [Combined restore tests](BACKUPS.md#clustered-portable-archive-benchmark) ·
 [Encrypted voter replacement](#replacing-an-encrypted-quepaxa-data-voter) ·
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
