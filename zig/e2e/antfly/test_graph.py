@@ -25,7 +25,11 @@ from threading import Barrier
 
 import pytest
 import requests
-from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    internal_service_headers,
+    ready_index_status,
+)
 from helpers import (
     assert_created_index,
     json_doc,
@@ -486,7 +490,8 @@ def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fa
 
 
 @pytest.mark.slow
-def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
+@both_replication_backends
+def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "dag_leader_loss"
     with requests.Session() as session:
@@ -495,13 +500,55 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
             "type": "graph",
             "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
         }
-        _create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 3, "indexes": {"taxonomy": index}}
-        )
+        config = {"num_shards": 3}
+        if cluster.backend == "raft":
+            config["indexes"] = {"taxonomy": index}
+        _create_cluster_table_when_admitted(cluster, session, table, config)
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table), timeout_s=90
-        )
+        ), cluster.debug_logs()
         path = f"/tables/{table}"
+        if cluster.backend == "quepaxa":
+            placed = cluster.metadata_snapshot(0, request_timeout_s=10)
+            table_id = cluster.table_ids[table]
+            groups = [
+                int(shard["group_id"])
+                for shard in sorted(placed["ranges"], key=lambda r: r["start_key"])
+                if int(shard["table_id"]) == table_id
+            ]
+            # Commit distinct work owners while the table has no graph jobs.
+            # The authority must reach the other voters during activation.
+            for voter, group in enumerate(groups):
+                node = cluster.data_node_ids[voter]
+                placement = next(
+                    intent["record"]
+                    for intent in placed["placement_intents"]
+                    if int(intent["record"]["group_id"]) == group
+                    and int(intent["record"]["local_node_id"]) == node
+                )
+                assignment = session.post(
+                    f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
+                    headers=internal_service_headers(),
+                    json={
+                        "metadata_group": int(placed["status"]["metadata_group_id"]),
+                        "metadata_incarnation": placed["status"][
+                            "metadata_incarnation"
+                        ],
+                        "table_id": table_id,
+                        "node": node,
+                        "placement_version": int(placement["metadata_version"]),
+                    },
+                    timeout=10,
+                )
+                assert assignment.status_code == 200, (
+                    f"{assignment.text}\n{cluster.debug_logs()}"
+                )
+            added = session.post(
+                f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy",
+                json=index,
+                timeout=30,
+            )
+            assert added.status_code == 201, added.text
 
         def ready():
             cluster.assert_processes_alive()
@@ -531,11 +578,14 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         _seed_cluster_docs_when_writable(
             cluster, session, table, {last: {}, middle: {"parents": last}}
         )
-        metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert metadata_leader
+        metadata_node = 0
+        if cluster.backend == "raft":
+            metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert metadata_leader
+            metadata_node = metadata_leader - 1
 
         def snapshot():
-            return cluster.metadata_snapshot(metadata_leader - 1)
+            return cluster.metadata_snapshot(metadata_node)
 
         ranges = sorted(
             (
@@ -549,33 +599,42 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
             assert key >= shard["start_key"] and (
                 shard["end_key"] is None or key < shard["end_key"]
             )
-        group = int(ranges[0]["group_id"])
-        old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
-        process = cluster.data_procs[old - 4]
-        process.kill()
-        process.wait(timeout=10)
+        if cluster.backend == "quepaxa":
+            cluster.restart_cold_majority(metadata=False)
+            new = 5
+        else:
+            group = int(ranges[0]["group_id"])
+            old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+            process = cluster.data_procs[old - 4]
+            process.kill()
+            process.wait(timeout=10)
 
-        def successor():
-            return next(
-                (
-                    int(s["leader_store_id"])
-                    for s in snapshot()["merged_group_statuses"]
-                    if int(s["group_id"]) == group
-                    and s["leader_known"]
-                    and int(s["leader_store_id"]) not in (0, old)
-                ),
-                None,
-            )
+            def successor():
+                return next(
+                    (
+                        int(s["leader_store_id"])
+                        for s in snapshot()["merged_group_statuses"]
+                        if int(s["group_id"]) == group
+                        and s["leader_known"]
+                        and int(s["leader_store_id"]) not in (0, old)
+                    ),
+                    None,
+                )
 
-        new = wait_until(successor, timeout_s=60)
-        assert new, cluster.debug_logs()
+            new = wait_until(successor, timeout_s=60)
+            assert new, cluster.debug_logs()
         url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
 
         def write(documents):
             def attempt():
                 response = session.post(url, json={"inserts": documents}, timeout=15)
                 if response.status_code == 503:
-                    response.raise_for_status()
+                    outcome = response.json()
+                    if outcome.get("retryable") and outcome.get("code") in {
+                        "graph_constraint_not_ready",
+                        "transaction_precommit_aborted",
+                    }:
+                        return None
                 return response
 
             result = wait_until(

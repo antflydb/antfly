@@ -721,9 +721,9 @@ ownership after a voter reopens and verifies that it can resume the pinned
 scan while rejecting a former owner's release and a competing activation.
 It also checks that an identified row write applies after the protocol
 barrier enables timestamped history entries.
-The hosted scheduler now runs activation attempts for a single QuePaxa
-shard. Each pass carries its original work token through the job checkpoint,
-scan, catalog publication, and source release. The shared graph test
+For single-shard activation, the hosted scheduler carries its work token
+through the job checkpoint, scan, catalog publication, and source release.
+The shared graph test
 checks that an existing cycle produces a durable rejection on both engines
 and that both survivors report it after a cold data restart. An active
 field-backed DAG also rebuilds its local graph index from committed rows on
@@ -743,8 +743,21 @@ upload. The recovery worker validates the durable upload incarnation under
 the current assignment and the ordered writer enforces cycle constraints.
 The shared hosted test observes rejection of a generated cycle, acceptance
 of a corrected edge, and traversal on both survivors after a cold data
-restart. Identified DAG writes and cross-shard enforcement remain release
-gates.
+restart.
+
+Cross-shard activation sends each source fence change through authenticated
+group batch delivery. The source owner verifies its namespace, the
+authority's committed activation phase and pinned plan, then orders the
+change with its own shard work token. It reconstructs release bindings
+from that plan, and the applied release prevents a delayed acquire from
+reopening the same attempt. The shared three-shard test preassigns three
+different QuePaxa work owners. It exercises a cycle across all three shards
+and accepts an atomic batch that removes the conflicting edge, after a
+cold QuePaxa data restart or Raft authority leader loss.
+
+Identified DAG writes, generated effects whose authority is on another
+shard, and transaction recovery with different replica placements remain
+release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

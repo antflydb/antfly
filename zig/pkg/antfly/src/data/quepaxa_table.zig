@@ -2760,10 +2760,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag and !isDagActivationCommand(req)) {
-                // Admit the shared DAG transaction workflow for a single
-                // complete shard, where source and authority are co-located.
-                if (routing.ranges.len != 1 or !routing.coversKeyspace() or
-                    (req.transaction == null and !isLocalDagPublication(req)))
+                // The shared transaction coordinator proves the source and
+                // authority effects. The local publication path needs both
+                // effects to belong to the same physical shard.
+                if (!routing.coversKeyspace() or
+                    (req.transaction == null and (routing.ranges.len != 1 or !isLocalDagPublication(req))))
                     return error.UnsupportedTableCommand;
             }
             if (record.sql_persistence != null or record.sql_materialized_view_id != null or

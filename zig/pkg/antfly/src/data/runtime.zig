@@ -17531,21 +17531,138 @@ pub const DataServer = struct {
 
         fn requireRoutes(self: @This(), authority: DagActivationRoute, sources: []const DagActivationRoute) !void {
             const token = self.token orelse return;
-            // A QuePaxa activation currently owns one physical shard. Check
-            // the whole footprint before publishing any source effect.
-            if (authority.fence.route.group_id != token.group or sources.len != 1 or
-                !std.meta.eql(sources[0].fence.route, authority.fence.route)) return error.GraphConstraintNotReady;
+            if (authority.fence.route.group_id != token.group or sources.len == 0)
+                return error.GraphConstraintNotReady;
         }
     };
 
     fn submitDagActivationBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, work: DagActivationWork) !void {
         const token = work.token orelse return localRaftBatchGroupRoutedWithCancellation(self, alloc, fence, table, req, work.cancellation);
-        if (fence.route.group_id != token.group) return error.ShardWorkChanged;
+        if (fence.route.group_id != token.group)
+            return self.submitRemoteDagSourceFence(alloc, table, fence, req, work.cancellation);
         const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
         switch (host.route(token.group)) {
             .mounted => |mounted| try mounted.batchOwned(alloc, fence, table, req, work.cancellation, token),
             .raft, .unavailable => return error.ShardWorkChanged,
         }
+    }
+
+    fn submitRemoteDagSourceFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
+        const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+        const group = fence.route.group_id;
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            .cancellation = cancellation,
+        };
+        const command = req.dag_source_fence orelse return error.InvalidBatchRequest;
+        switch (host.route(group)) {
+            .mounted => |mounted| {
+                return self.applyDagSourceFenceAtOwner(alloc, table, fence, req, mounted, context) catch |err| switch (err) {
+                    error.NotLeader, error.ShardWorkChanged => self.forwardDagSourceFence(alloc, table, fence, command, context),
+                    else => err,
+                };
+            },
+            // The local mount directory can omit a remotely placed shard.
+            // Discovery still requires an authoritative QuePaxa placement.
+            .unavailable, .raft => return self.forwardDagSourceFence(alloc, table, fence, command, context),
+        }
+    }
+
+    fn forwardDagSourceFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, source_command: DagAuthority.SourceFenceCommand, context: antfly.public_api.operation.RequestContext) !void {
+        if (self.api_server_cfg.internal_service_secret == null) return error.GraphConstraintNotReady;
+        var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.status_source.freeAdminSnapshot(&snapshot);
+        if (snapshot.status.metadata_group_id != fence.metadata_group_id or
+            !std.meta.eql(snapshot.status.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
+        var lane = try self.acquireDataRaftForwardLane();
+        defer lane.release();
+        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        defer executor.deinit();
+        var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        const route = (try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, fence.table_id, fence.route.group_id, &client, context)) orelse
+            return error.GraphConstraintOwnerChanged;
+        defer alloc.free(route.uri);
+        // The source constructs any release bindings from its read of the
+        // committed authority plan. They do not need to travel in this RPC.
+        var command = source_command;
+        command.bindings = null;
+        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, .{ .dag_source_fence = command, .sync_level = .write });
+        defer alloc.free(body);
+        const encoded_fence = try std.json.Stringify.valueAlloc(alloc, fence, .{});
+        defer alloc.free(encoded_fence);
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
+        const remaining = (try context.remainingTimeoutMs()) orelse 5_000;
+        var response = try client.fetchGroupBatchWithForwarding(route.uri, fence.route.group_id, table, body, remaining, .{
+            .remaining_ms = remaining,
+            .forwards_remaining = 0,
+            .campaign_allowed = false,
+        }, &signal, encoded_fence);
+        defer response.deinit(alloc);
+    }
+
+    fn applyDagSourceFenceAtOwner(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, mounted: *@import("quepaxa_table.zig").TableHost, context: antfly.public_api.operation.RequestContext) !void {
+        const command = req.dag_source_fence orelse return error.InvalidBatchRequest;
+        if (command.action != .acquire and command.action != .release) return error.InvalidBatchRequest;
+        try DagAuthority.SourceFenceCommand.validateRequest(req);
+        try context.ensureActive();
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        const token = try self.availableShardWork(mounted, fence.route.group_id);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const catalog = self.write_source.catalog;
+        const table_catalog = antfly.public_api.table_catalog;
+        var budget = catalog.budget(catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
+        budget.cancellation = context.cancellation;
+        var cut = (try table_catalog.captureTableRouting(a, catalog, table, budget, true)) orelse return error.TopologyChanged;
+        defer cut.deinit(a);
+        if (cut.execution != .raft or cut.ranges.len < 2 or !cut.coversKeyspace()) return error.TopologyChanged;
+        const authority = activationRouteForFence(cut.fenceForRoute(cut.routeForRange(cut.ranges[0])));
+        const source = for (cut.ranges[1..]) |range| {
+            const candidate = activationRouteForFence(cut.fenceForRoute(cut.routeForRange(range)));
+            if (std.meta.eql(candidate.fence.route, fence.route)) break candidate;
+        } else return error.TopologyChanged;
+        if (!std.mem.eql(u8, &command.namespace, &source.namespace) or
+            source.fence.catalog_revision != fence.catalog_revision or source.fence.topology_epoch != fence.topology_epoch or
+            source.fence.metadata_group_id != fence.metadata_group_id or !std.meta.eql(source.fence.metadata_incarnation, fence.metadata_incarnation))
+            return error.TopologyChanged;
+        const scope = .{ .namespace = authority.namespace, .attempt = command.fence.activation };
+        const progress = (try self.readDagActivationControl(a, table, context.cancellation, ?DagEffects.JobProgress, authority, .{
+            .mode = @as(enum { dag_activation_job_status }, .dag_activation_job_status),
+            .dag_job = scope,
+        })) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(progress.fence, command.fence)) return error.GraphConstraintRevisionChanged;
+        const authorized = switch (command.action) {
+            .acquire => progress.phase == .acquire,
+            .release => progress.phase == .release or progress.phase == .abandon_cycle or progress.phase == .abandon_catalog,
+            else => unreachable,
+        };
+        if (!authorized) return error.GraphConstraintRevisionChanged;
+        const plan_json = (try self.readDagActivationControl(a, table, context.cancellation, ?[]const u8, authority, .{
+            .mode = @as(enum { dag_activation_job_plan }, .dag_activation_job_plan),
+            .dag_job = scope,
+        })) orelse return error.GraphConstraintNotReady;
+        const plan = try std.json.parseFromSliceLeaky(StoredDagActivationPlan, a, plan_json, .{});
+        if (!std.mem.eql(u8, &plan.authority_route.namespace, &authority.namespace) or
+            plan.authority_route.fence.topology_epoch != authority.fence.topology_epoch or
+            plan.authority_route.fence.metadata_group_id != authority.fence.metadata_group_id or
+            !std.meta.eql(plan.authority_route.fence.metadata_incarnation, authority.fence.metadata_incarnation))
+            return error.GraphConstraintOwnerChanged;
+        const manifest = try DagEffects.ScanManifest.init(plan.domains, authority.namespace, command.fence.activation);
+        if (!std.meta.eql(manifest.fence, command.fence) or !std.mem.eql(u8, &progress.catalog_digest, &plan.catalog.binding.digest) or
+            progress.catalog_epoch != plan.catalog.binding.epoch) return error.GraphConstraintRevisionChanged;
+        for (manifest.domains) |domain| {
+            for (domain.roots) |root| {
+                if (std.mem.eql(u8, &root.namespace, &source.namespace)) break;
+            } else return error.GraphConstraintOwnerChanged;
+        }
+        var admitted = req;
+        admitted.dag_source_fence.?.bindings = if (progress.phase == .release) try dagRemoteBindings(a, manifest, plan.catalog, plan.targets) else null;
+        var current_fence = source.fence;
+        table_catalog.narrowRouteFenceBudget(&current_fence, budget);
+        try mounted.batchOwned(alloc, current_fence, table, admitted, context.cancellation, token);
     }
 
     /// Acquire the authority and all source cuts for a pinned activation.
@@ -17667,6 +17784,7 @@ pub const DataServer = struct {
             error.NotLeader,
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
+            error.ReadUnavailable,
             error.StorageReadTemporarilyUnavailable,
             error.GenerationTransitionActive,
             error.ConnectionRefused,
@@ -18404,7 +18522,6 @@ pub const DataServer = struct {
             defer snapshot.deinit(a);
             if (!snapshot.has_dag or snapshot.execution != .raft or !snapshot.coversKeyspace() or
                 snapshot.ranges[0].group_id != route.fence.route.group_id) return;
-            if (work.token != null and snapshot.ranges.len != 1) return;
             const authority_route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[0])));
             if (!std.meta.eql(route, authority_route)) return error.TopologyChanged;
             const sources = try a.alloc(DagActivationRoute, snapshot.ranges.len);
@@ -18575,6 +18692,31 @@ pub const DataServer = struct {
         return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, work);
     }
 
+    fn dagRemoteBindings(a: std.mem.Allocator, manifest: DagEffects.ScanManifest, catalog: DagInventory.Command, targets: []const DagInventory.DagActivationTarget) !DagAuthority.SourceFenceCommand.RemoteBindings {
+        const producers = try a.alloc(DagAuthority.SourceFenceCommand.Producer, targets.len);
+        for (targets, producers) |target, *producer| {
+            const generation = for (manifest.domains) |domain| {
+                if (std.mem.eql(u8, domain.roots[0].index_name, target.index_name)) break domain.roots[0].generation;
+            } else return error.InvalidDagDomain;
+            const types = try a.dupe([]const u8, target.edge_types);
+            std.mem.sort([]const u8, types, {}, struct {
+                fn less(_: void, left: []const u8, right: []const u8) bool {
+                    return std.mem.lessThan(u8, left, right);
+                }
+            }.less);
+            var fields: std.ArrayList(DagAuthority.SourceFenceCommand.Field) = .empty;
+            for (manifest.domains) |domain| {
+                const root = domain.roots[0];
+                if (!std.mem.eql(u8, root.index_name, target.index_name)) continue;
+                if (root.field_name) |field| try fields.append(a, .{ .edge_type = root.edge_type, .field_name = field });
+            }
+            std.mem.sort(DagAuthority.SourceFenceCommand.Field, fields.items, {}, DagAuthority.SourceFenceCommand.Field.before);
+            const config = try catalog.catalogs.graphConfig(target.index_name, generation);
+            producer.* = .{ .config_json = config, .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types, .fields = if (fields.items.len != 0) fields.items else null };
+        }
+        return .{ .authority_namespace = manifest.authority_namespace, .producers = producers };
+    }
+
     /// Resume from the authority's ordered job record. The caller provides the
     /// pinned plan and an initial progress value for a new attempt.
     pub fn advanceDagActivationJob(
@@ -18622,28 +18764,8 @@ pub const DataServer = struct {
                 var scratch = std.heap.ArenaAllocator.init(p.allocator);
                 defer scratch.deinit();
                 const a = scratch.allocator();
-                const producers = try a.alloc(DagAuthority.SourceFenceCommand.Producer, p.targets.len);
-                for (p.targets, producers) |target, *producer| {
-                    const generation = for (p.manifest.domains) |domain| {
-                        if (std.mem.eql(u8, domain.roots[0].index_name, target.index_name)) break domain.roots[0].generation;
-                    } else return error.InvalidDagDomain;
-                    const types = try a.dupe([]const u8, target.edge_types);
-                    std.mem.sort([]const u8, types, {}, struct {
-                        fn less(_: void, left: []const u8, right: []const u8) bool {
-                            return std.mem.lessThan(u8, left, right);
-                        }
-                    }.less);
-                    var fields: std.ArrayList(DagAuthority.SourceFenceCommand.Field) = .empty;
-                    for (p.manifest.domains) |domain| {
-                        const root = domain.roots[0];
-                        if (!std.mem.eql(u8, root.index_name, target.index_name)) continue;
-                        if (root.field_name) |field| try fields.append(a, .{ .edge_type = root.edge_type, .field_name = field });
-                    }
-                    std.mem.sort(DagAuthority.SourceFenceCommand.Field, fields.items, {}, DagAuthority.SourceFenceCommand.Field.before);
-                    const config = try p.catalog.catalogs.graphConfig(target.index_name, generation);
-                    producer.* = .{ .config_json = config, .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types, .fields = if (fields.items.len != 0) fields.items else null };
-                }
-                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.work);
+                const bindings = try dagRemoteBindings(a, p.manifest, p.catalog, p.targets);
+                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, bindings, p.work);
             }
         };
         if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace) or
@@ -19283,6 +19405,14 @@ pub const DataServer = struct {
                     const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
                     bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
                     try self.submitQuePaxaCompletion(table_host, alloc, fence, table_name, req, bounded, null);
+                    return {};
+                }
+                if (req.dag_source_fence != null) {
+                    const fence = switch (authority) {
+                        .catalog => |value| value,
+                        else => return error.InvalidCatalogRouteFence,
+                    };
+                    try self.applyDagSourceFenceAtOwner(alloc, table_name, fence, req, table_host, request);
                     return {};
                 }
                 if (!forwarded_backup_control)
@@ -56833,6 +56963,7 @@ fn consumerTests() type {
             const deadline = DataServer.GraphReadDeadline.init(&server, cancellation, null);
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, DataServer.classifyDagEvidenceError(&deadline, error.RaftBatchWriteOutcomeUnknown));
             try std.testing.expectEqual(error.GraphCycle, DataServer.classifyDagEvidenceError(&deadline, error.GraphCycle));
+            try std.testing.expectEqual(error.GraphConstraintNotReady, DataServer.dagLookupError(error.ReadUnavailable));
             try std.testing.expectEqual(error.Cancelled, DataServer.classifyDagEvidenceError(&deadline, error.Timeout));
             const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
             try std.testing.expectEqual(@as(usize, 0), owners.len);
