@@ -47,7 +47,9 @@ from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
     UPDATED_ROWS,
+    assert_recovery_index,
     assert_workload_state,
+    create_recovery_index,
 )
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
@@ -1388,10 +1390,18 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             canonical_node.close()
 
 
-def _bootstrap_table_standby(ha_cluster: HACluster, table_name: str) -> int:
+def _bootstrap_table_standby(
+    ha_cluster: HACluster, table_name: str, *, indexed: bool = False
+) -> int:
     ha_cluster.primary.start()
     created = ha_cluster.primary.create_table(table_name)
     assert created["name"] == table_name
+    if indexed:
+        # Seed the catalog with the explicit index before enabling HA.
+        with requests.Session() as session:
+            create_recovery_index(
+                session, f"{ha_cluster.primary.url}{DB_API_ROOT}", table_name
+            )
     shard_id, table_id = _table_identity_from_catalog(ha_cluster.primary, table_name)
     ha_cluster.primary.reset_ha_state()
     ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
@@ -1863,7 +1873,7 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
     ha_cluster: HACluster,
 ):
     table_name = "ha_standby_pending"
-    table_id = _bootstrap_table_standby(ha_cluster, table_name)
+    table_id = _bootstrap_table_standby(ha_cluster, table_name, indexed=True)
     _submit_recovery_batch(ha_cluster, table_name, INITIAL_ROWS)
     with requests.Session() as session:
         assert_workload_state(
@@ -1872,6 +1882,12 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
             table_name,
             table_id,
             rows=INITIAL_ROWS,
+        )
+        assert_recovery_index(
+            session,
+            f"{ha_cluster.primary.url}{DB_API_ROOT}",
+            table_name,
+            expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
     applied_lsn, _ = _submit_recovery_batch(
         ha_cluster, table_name, UPDATED_ROWS, deletes=DELETED_KEYS
@@ -1921,6 +1937,12 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
             table_id,
             rows=UPDATED_ROWS,
             deleted_keys=(*DELETED_KEYS, tail_key),
+        )
+        assert_recovery_index(
+            session,
+            f"{ha_cluster.standby.url}{DB_API_ROOT}",
+            table_name,
+            expected={"updated": ["doc:first"], "delete": []},
         )
 
 

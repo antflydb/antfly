@@ -28,6 +28,72 @@ UPDATED_ROWS = {
     "doc:second": {"title": "second"},
 }
 DELETED_KEYS = ("doc:deleted",)
+RECOVERY_INDEX = "recovery_text"
+
+
+def create_recovery_index(session: requests.Session, api_url: str, table: str) -> None:
+    response = session.post(
+        f"{api_url}/tables/{table}/indexes/{RECOVERY_INDEX}",
+        json={"type": "full_text"},
+        timeout=30,
+    )
+    assert response.status_code == 201, (response.url, response.text)
+
+
+def assert_recovery_index(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    *,
+    expected: dict[str, list[str]],
+) -> None:
+    index_url = f"{api_url}/tables/{table}/indexes/{RECOVERY_INDEX}"
+    query_url = f"{api_url}/tables/{table}/query"
+    last = None
+
+    def searchable():
+        nonlocal last
+        try:
+            detail = session.get(index_url, timeout=5)
+            last = (detail.status_code, detail.text)
+            if detail.status_code in (503, 504):
+                return False
+            assert detail.status_code == 200, last
+            index = detail.json()
+            config = index["config"]
+            assert config["name"] == RECOVERY_INDEX and config["type"] == "full_text", (
+                config
+            )
+            if not index["status"]["milestones"]["queryable"]["reached"]:
+                return False
+
+            for term, keys in expected.items():
+                query = session.post(
+                    query_url,
+                    json={
+                        "full_text_index": RECOVERY_INDEX,
+                        "full_text_search": {"field": "title", "match": term},
+                        "limit": 10,
+                    },
+                    timeout=5,
+                )
+                last = (term, query.status_code, query.text)
+                if query.status_code in (503, 504):
+                    return False
+                assert query.status_code == 200, last
+                result = query.json()["responses"][0]
+                if result["status"] in (503, 504):
+                    return False
+                assert result["status"] == 200, last
+                hits = (result.get("hits") or {}).get("hits", [])
+                if sorted(hit["_id"] for hit in hits) != sorted(keys):
+                    return False
+            return True
+        except (requests.ConnectionError, requests.Timeout) as err:
+            last = str(err)
+            return False
+
+    assert wait_until(searchable, timeout_s=60), (index_url, last)
 
 
 def assert_workload_state(

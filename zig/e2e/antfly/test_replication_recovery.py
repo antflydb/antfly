@@ -22,7 +22,9 @@ from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
     UPDATED_ROWS,
+    assert_recovery_index,
     assert_workload_state,
+    create_recovery_index,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -52,6 +54,13 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         assert_workload_state(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
+        create_recovery_index(session, cluster.data_api_urls[0], table)
+        assert_recovery_index(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
+        )
         receipt = backups._batch_cluster_docs_when_writable(
             cluster, session, table, inserts=UPDATED_ROWS, deletes=DELETED_KEYS
         )
@@ -67,4 +76,10 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
                 table_id,
                 rows=UPDATED_ROWS,
                 deleted_keys=DELETED_KEYS,
+            )
+            assert_recovery_index(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                expected={"updated": ["doc:first"], "delete": []},
             )
