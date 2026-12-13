@@ -18,6 +18,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import random
@@ -43,6 +44,7 @@ from test_backup_restore import (  # noqa: E402
     BACKUP_CONNECTION,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
+    _assert_quepaxa_table_protection,
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
 )
@@ -50,8 +52,13 @@ from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 
 @contextmanager
-def running_cluster(binary, root, backend):
-    cluster = ThreeByThreeBackupCluster(str(binary), root_parent=root, backend=backend)
+def running_cluster(args, root):
+    cluster = ThreeByThreeBackupCluster(
+        str(args.binary),
+        root_parent=root,
+        backend=args.backend,
+        protect_quepaxa_replica=args.protect_quepaxa_replicas,
+    )
     try:
         yield cluster
     except BaseException as exc:
@@ -205,7 +212,7 @@ def run(args, root):
 
     with (
         requests.Session() as session,
-        running_cluster(args.binary, root, args.backend) as cluster,
+        running_cluster(args, root) as cluster,
     ):
         _create_cluster_table_when_admitted(cluster, session, source, {"num_shards": 3})
         table_id, groups = replicated(cluster, source)
@@ -224,6 +231,15 @@ def run(args, root):
             )
             shard_keys[group].append(key)
         assert shard_keys.keys() == groups, shard_keys.keys()
+        markers = []
+        if args.protect_quepaxa_replicas:
+            for keys in shard_keys.values():
+                key = keys[0]
+                marker = hashlib.sha256(
+                    f"restore benchmark canary {key}".encode()
+                ).hexdigest()
+                documents[key]["protection_canary"] = marker
+                markers.append(marker.encode())
         print(
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
@@ -265,6 +281,9 @@ def run(args, root):
             "--url",
             coordinator_url(cluster),
         )
+        if markers:
+            stop_data_voters(cluster)
+            _assert_quepaxa_table_protection(cluster, groups, markers)
 
     samples = {"afb": [], "afe": []}
     first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
@@ -305,7 +324,7 @@ def run(args, root):
                 size = archive.stat().st_size
                 digest = archive_sha256(archive)
                 restore_repository = sample_root / "restored"
-                with running_cluster(args.binary, sample_root, args.backend) as cluster:
+                with running_cluster(args, sample_root) as cluster:
                     url = coordinator_url(cluster, restore=True)
                     with (
                         tempfile.TemporaryFile(dir=sample_root) as receipt,
@@ -352,10 +371,9 @@ def run(args, root):
                     assert staging.read_bytes() == b"reserved"
                     assert scratch == staging or not any(scratch.iterdir()), scratch
                     assert archive_sha256(archive) == digest
-                    for process in cluster.data_procs:
-                        process.kill()
-                    for process in cluster.data_procs:
-                        process.wait(timeout=30)
+                    stop_data_voters(cluster)
+                    if markers:
+                        _assert_quepaxa_table_protection(cluster, topology[1], markers)
                     archive.unlink()
                     if recovery_key is not None:
                         recovery_key.unlink()
@@ -386,10 +404,18 @@ def run(args, root):
         "rows_per_shard": sorted(map(len, shard_keys.values())),
         "raw_value_bytes_per_row": args.value_bytes,
         "replicas_per_shard": 3,
+        "protected_quepaxa_replicas": args.protect_quepaxa_replicas,
         "shards": 3,
         "snapshot": snapshot,
         "samples": samples,
     }
+
+
+def stop_data_voters(cluster):
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=30)
 
 
 def main():
@@ -408,6 +434,11 @@ def main():
     parser.add_argument("--first-archive", choices=("afb", "afe"), default="afb")
     parser.add_argument("--restore-wait-seconds", type=int, default=300)
     parser.add_argument(
+        "--protect-quepaxa-replicas",
+        action="store_true",
+        help="Enroll and audit engine-level storage encryption on QuePaxa voters",
+    )
+    parser.add_argument(
         "--scratchless-plaintext",
         action="store_true",
         help="Require the CLI to restore plaintext bundles without scratch as well",
@@ -420,6 +451,8 @@ def main():
         parser.error(
             "provide at least three rows and positive value bytes, trials, and restore wait"
         )
+    if args.protect_quepaxa_replicas and args.backend != "quepaxa":
+        parser.error("--protect-quepaxa-replicas requires --backend quepaxa")
     args.binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(
         dir=args.work_dir.resolve(strict=True)

@@ -675,6 +675,13 @@ is also written to standard error,
 so its measurements survive a failure in a later sample. A timed-out sample
 still fails qualification.
 
+With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
+engine-level storage encryption on the source and destination voters. The
+benchmark authenticates the primary, change-journal, and projection
+envelopes and checks the stopped data roots for a plaintext value canary
+per shard. It checks the journal's enrollment files and verifies every
+restored row after cold reopen. The storage audit runs outside the timers.
+
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
 
