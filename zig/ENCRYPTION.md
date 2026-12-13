@@ -4423,14 +4423,21 @@ created with simple or salted S2K (modes 0 and 1). The packaged pgwire
 test read text and binary values from PostgreSQL 18.7 in both modes,
 including messages with an independently wrapped session key. New
 encryption uses iterated and salted S2K with message integrity protection.
+For new encryption, the passphrase derivation options include SHA-1
+(`sha1` or `sha-1`), SHA-256, SHA-384 and SHA-512. Antfly can decrypt
+existing integrity-protected AES messages that use MD5 for passphrase
+derivation so callers can migrate them to a supported SHA profile.
 Clients can state these PostgreSQL defaults explicitly with
 `s2k-mode=3,disable-mdc=0`. Encryption rejects `s2k-mode=0`, `s2k-mode=1`
 and `disable-mdc=1`.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
-The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
-passed the PostgreSQL 18.7 interoperability test and standalone encrypted
-Lite recovery through pgwire. Both tests passed in 7.85 seconds.
+The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
+exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through
+pgwire, including SHA-512 with a separately wrapped session key. It
+recovered integrity-protected MD5 S2K messages using simple, salted
+and iterated modes. The interoperability test and both fresh and
+migrated encrypted Lite recovery tests passed in 18.86 seconds.
 [Encrypted Lite pgwire test](e2e/antfly/test_lite_schema_handoff.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.

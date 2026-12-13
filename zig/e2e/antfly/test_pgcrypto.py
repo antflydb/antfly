@@ -73,25 +73,33 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
-            for mode in (0, 1):
-                for session_key in (0, 1):
-                    options = (
-                        f"s2k-mode={mode},sess-key={session_key},"
-                        "cipher-algo=aes256,s2k-cipher-algo=aes128"
-                    )
-                    for suffix, data in (("", text), ("_bytea", b"\x00\xff\x7f")):
-                        ciphertext = reference.execute(
-                            f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
-                            (data, password, options),
-                        ).fetchone()[0]
-                        assert (
-                            antfly.execute(
-                                f"SELECT pgp_sym_decrypt{suffix}(%s, %s)",
-                                (ciphertext, password),
-                            ).fetchone()[0]
-                            == data
+            for digest, modes in (("sha1", (0, 1)), ("md5", (0, 1, 3))):
+                for mode in modes:
+                    for session_key in (0, 1):
+                        options = (
+                            f"s2k-mode={mode},sess-key={session_key},s2k-digest-algo={digest},"
+                            "cipher-algo=aes256,s2k-cipher-algo=aes128"
                         )
-            for weaker in ("s2k-mode=0", "s2k-mode=1", "disable-mdc=1"):
+                        if mode == 3:
+                            options += ",s2k-count=1024"
+                        for suffix, data in (("", text), ("_bytea", b"\x00\xff\x7f")):
+                            ciphertext = reference.execute(
+                                f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
+                                (data, password, options),
+                            ).fetchone()[0]
+                            assert (
+                                antfly.execute(
+                                    f"SELECT pgp_sym_decrypt{suffix}(%s, %s)",
+                                    (ciphertext, password),
+                                ).fetchone()[0]
+                                == data
+                            )
+            for weaker in (
+                "s2k-mode=0",
+                "s2k-mode=1",
+                "disable-mdc=1",
+                "s2k-digest-algo=md5",
+            ):
                 with pytest.raises(psycopg.Error) as rejected:
                     antfly.execute(
                         "SELECT pgp_sym_encrypt(%s, %s, %s)", (text, password, weaker)
@@ -131,6 +139,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         ("CIPHER-ALGO = AES256 ", 9, 2),
                         ("cipher-algo=aes128,s2k-digest-algo=sha256", 7, 8),
                         ("cipher-algo=aes256,s2k-digest-algo=sha256", 9, 8),
+                        ("cipher-algo=aes128,s2k-digest-algo=sha-1", 7, 2),
+                        ("cipher-algo=aes256,s2k-digest-algo=sha384", 9, 9),
+                        ("cipher-algo=aes256,s2k-digest-algo=SHA512", 9, 10),
                     ):
                         msg = src.execute(encrypt, (data, password, option)).fetchone()[
                             0
@@ -142,13 +153,14 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
-                    for payload_cipher, wrapping_cipher, packet_size in (
-                        ("aes128", "aes256", 30),
-                        ("aes256", "aes128", 46),
+                    for payload_cipher, wrapping_cipher, packet_size, digest in (
+                        ("aes128", "aes256", 30, "sha1"),
+                        ("aes256", "aes128", 46, "sha1"),
+                        ("aes256", "aes128", 46, "sha512"),
                     ):
                         options = (
                             f"cipher-algo={payload_cipher},sess-key=1,"
-                            f"s2k-cipher-algo={wrapping_cipher}"
+                            f"s2k-cipher-algo={wrapping_cipher},s2k-digest-algo={digest}"
                         )
                         msg = src.execute(
                             encrypt, (data, password, options)

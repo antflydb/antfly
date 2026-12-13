@@ -43,7 +43,21 @@ pub const Cipher = enum(u8) {
     }
 };
 
-pub const S2kHash = enum(u8) { sha1 = 2, sha256 = 8 };
+pub const S2kHash = enum(u8) {
+    md5 = 1,
+    sha1 = 2,
+    sha256 = 8,
+    sha384 = 9,
+    sha512 = 10,
+
+    fn parse(value: []const u8) !S2kHash {
+        if (std.ascii.eqlIgnoreCase(value, "sha-1")) return .sha1;
+        inline for (std.meta.tags(S2kHash)) |hash| {
+            if (std.ascii.eqlIgnoreCase(value, @tagName(hash))) return hash;
+        }
+        return error.PgpUnsupportedDigest;
+    }
+};
 const Compression = enum(u8) {
     none = 0,
     zip = 1,
@@ -118,7 +132,7 @@ pub fn parseOptions(options: []const u8) !Options {
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-cipher-algo")) {
             result.s2k_cipher = try Cipher.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-digest-algo")) {
-            result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
+            result.s2k_hash = try S2kHash.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
             result.s2k_count_code = try parseS2kCount(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-mode")) {
@@ -412,7 +426,13 @@ fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []c
             defer std.crypto.secureZero(u8, &key);
             switch (options.s2k_hash) {
                 inline else => |hash| {
-                    const Hash = if (hash == .sha1) Sha1 else std.crypto.hash.sha2.Sha256;
+                    const Hash = switch (hash) {
+                        .md5 => std.crypto.hash.Md5,
+                        .sha1 => Sha1,
+                        .sha256 => std.crypto.hash.sha2.Sha256,
+                        .sha384 => std.crypto.hash.sha2.Sha384,
+                        .sha512 => std.crypto.hash.sha2.Sha512,
+                    };
                     const n = Hash.digest_length;
                     // RFC 4880 prefixes the second digest with one zero byte
                     // when the first digest is shorter than the cipher key.
@@ -534,6 +554,8 @@ fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kin
 pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
+    // MD5 S2K is accepted only when recovering an existing authenticated message.
+    if (options.s2k_hash == .md5) return error.PgpUnsupportedDigest;
     if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     const newlines = if (kind == .text and options.convert_crlf) try lineEndingCount(true, data, work) else 0;
     const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
@@ -964,7 +986,13 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpInvalidOption, parseOptions(" "));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("x=y"));
     try std.testing.expectEqual(S2kHash.sha1, (try parseOptions("s2k-digest-algo=sha1")).s2k_hash);
+    try std.testing.expectEqual(S2kHash.sha1, (try parseOptions("s2k-digest-algo=SHA-1")).s2k_hash);
     try std.testing.expectEqual(S2kHash.sha256, (try parseOptions("s2k-digest-algo=SHA256")).s2k_hash);
+    try std.testing.expectEqual(S2kHash.sha384, (try parseOptions("s2k-digest-algo=SHA384")).s2k_hash);
+    try std.testing.expectEqual(S2kHash.sha512, (try parseOptions("s2k-digest-algo=SHA512")).s2k_hash);
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const legacy = try parseOptions("s2k-digest-algo=md5");
+    try std.testing.expectError(error.PgpUnsupportedDigest, encrypt(work.alloc, legacy, .binary, "data", "password", &@as([entropy_size]u8, @splat(0)), 4096, &work));
     try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
