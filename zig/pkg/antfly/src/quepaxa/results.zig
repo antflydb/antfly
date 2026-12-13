@@ -103,24 +103,82 @@ pub const Results = struct {
         return std.math.cast(usize, try self.endOffset(index)) orelse error.SnapshotTooLarge;
     }
 
-    pub fn validatePrefix(self: Results, log: anytype, index: u64, bytes: []const u8) !void {
+    fn requireScope(self: Results, log: anytype) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (self.base_index != base or self.group != log.config.group or self.application != log.config.application)
             return error.WrongApplicationHistory;
-        return verifySnapshot(log, index, bytes, self.observer.rejection);
+    }
+
+    pub fn validatePrefix(self: Results, log: anytype, index: u64, bytes: []const u8) !void {
+        try self.requireScope(log);
+        try verifySnapshot(log, index, bytes, self.observer.rejection);
+    }
+
+    pub const SnapshotPrefix = struct {
+        io: std.Io,
+        file: std.Io.File,
+        len: usize,
+        digest: [32]u8,
+
+        pub fn deinit(self: SnapshotPrefix) void {
+            self.file.close(self.io);
+        }
+
+        pub fn writeTo(self: SnapshotPrefix, writer: *std.Io.Writer) !void {
+            var buffer: [64 * 1024]u8 = undefined;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            var position: usize = 0;
+            while (position < self.len) {
+                const chunk = buffer[0..@min(buffer.len, self.len - position)];
+                if (try self.file.readPositionalAll(self.io, chunk, position) != chunk.len)
+                    return error.InvalidApplicationResultsLength;
+                hash.update(chunk);
+                try writer.writeAll(chunk);
+                position += chunk.len;
+            }
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            if (!std.mem.eql(u8, &self.digest, &digest)) return error.InvalidApplicationResult;
+        }
+    };
+
+    /// Call with the checkpoint pinned. Later appends can extend this inode,
+    /// but neither those bytes nor a change to this prefix can be signed.
+    pub fn pinSnapshotPrefix(self: Results, dir: std.Io.Dir, log: anytype, index: u64) !SnapshotPrefix {
+        try self.requireScope(log);
+        const len = try self.prefixBytes(index);
+        const file = try dir.openFile(self.io, filename, .{ .follow_symlinks = false });
+        errdefer file.close(self.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.reader(self.io, &buffer);
+        var digest = std.crypto.hash.Blake3.init(.{});
+        verifySnapshotReader(log, index, len, &reader.interface, self.observer.rejection, &digest) catch |err| switch (err) {
+            error.ReadFailed => return reader.err orelse err,
+            else => return err,
+        };
+        var validated: [32]u8 = undefined;
+        digest.final(&validated);
+        return .{ .io = self.io, .file = file, .len = len, .digest = validated };
     }
 
     /// Verify a stored package without opening or mutating a result journal.
     pub fn verifySnapshot(log: anytype, index: u64, bytes: []const u8, rejection: *const fn ([]const u8) anyerror) !void {
+        var reader = std.Io.Reader.fixed(bytes);
+        try verifySnapshotReader(log, index, bytes.len, &reader, rejection, null);
+    }
+
+    fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, digest: ?*std.crypto.hash.Blake3) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
-        if (index < base or bytes.len != try std.math.mul(u64, index - base, @sizeOf(Frame)))
+        if (index < base or len != try std.math.mul(u64, index - base, @sizeOf(Frame)))
             return error.InvalidApplicationResultsLength;
         var hash = try log.prefixHash(base);
-        var frames = std.mem.window(u8, bytes, @sizeOf(Frame), @sizeOf(Frame));
         var slot = base;
-        while (frames.next()) |raw| {
+        while (slot < index) {
             slot += 1;
-            const frame: *const Frame = raw[0..@sizeOf(Frame)];
+            const frame = reader.takeArray(@sizeOf(Frame)) catch |err| switch (err) {
+                error.EndOfStream => return error.InvalidApplicationResultsLength,
+                else => return err,
+            };
             if (!valid(frame) or !matchesScope(log.config.group, log.config.application, slot, frame))
                 return error.InvalidApplicationResult;
             const committed = try log.extendCommittedPrefix(slot, hash);
@@ -128,6 +186,7 @@ pub const Results = struct {
                 !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
             if (frame[92] != 0 and rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
                 return error.UnsupportedApplicationResult;
+            if (digest) |state| state.update(frame);
             hash = committed.hash;
         }
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;

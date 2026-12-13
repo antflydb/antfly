@@ -3681,6 +3681,10 @@ def assert_initial_placement(
                 time.sleep(0.1)
             raise AssertionError(f"Data voter {voter} did not report {message}")
 
+        # A scheduled run must have more than 256 receipt frames from seed
+        # commands alone so snapshot streaming crosses a 64 KiB boundary.
+        seed_count = 264 if scheduled else 128
+        seed_batch = 1 if scheduled else 16
         documents = {
             f"compaction-seed-{index:03d}": {
                 "count": 0,
@@ -3688,11 +3692,11 @@ def assert_initial_placement(
                     hashlib.shake_256(f"compaction-seed-{index}".encode()).digest(8192)
                 ).decode(),
             }
-            for index in range(128)
+            for index in range(seed_count)
         }
         seed = list(documents.items())
-        for offset in range(0, len(seed), 16):
-            inserts = dict(seed[offset : offset + 16])
+        for offset in range(0, len(seed), seed_batch):
+            inserts = dict(seed[offset : offset + seed_batch])
             status, body = json_request(
                 stores[local]["api_url"] + batch_path,
                 "POST",
@@ -3752,7 +3756,7 @@ def assert_initial_placement(
             api,
             cutover,
             operation="compaction",
-            clients=8,
+            clients=4 if scheduled else 8,
             warm_seconds=1,
         )
         for candidate in candidates:
@@ -3789,6 +3793,19 @@ def assert_initial_placement(
         recovered = cold_open_data_majority(
             restarted, (local, cold_peer), read_path, expected
         )
+        if scheduled:
+            (selector,) = selectors(local)
+            generation = selector.read_bytes()
+            snapshot_dir = selector.parent / f"quepaxa-wal-{generation[4:20].hex()}"
+            with (snapshot_dir / "quepaxa-compaction-snapshot.v1").open("rb") as file:
+                header = file.read(88)
+            assert len(header) == 88 and header[:8] == b"AFQASNP2", header[:8]
+            receipt_bytes = int.from_bytes(header[80:88], "big")
+            assert receipt_bytes > 64 * 1024, receipt_bytes
+            print(
+                json.dumps({"phase": "receipt_prefix", "receipt_bytes": receipt_bytes}),
+                flush=True,
+            )
         status, body = json_request(
             recovered[local]["api_url"] + batch_path, "POST", increment, headers=headers
         )

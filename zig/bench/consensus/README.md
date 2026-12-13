@@ -926,12 +926,16 @@ the original seeded documents.
 Use `--scheduled-mounted-compaction` to exercise automatic scheduling with
 an eight-slot threshold. The data voter defers while one peer is offline.
 It compacts under identified writes and strong reads after the peer returns,
-then builds a second generation after more applied writes. A cold majority
-checks the final counters, exact retry outcomes, and seeded documents.
-Two stripped loopback trials recovered 1,798 acknowledged traffic increments
-and 32 subsequent increments. The eight-client workloads recorded longest
-acknowledgment gaps of 213 and 121 ms during the first cutover observation
-window. Both trials completed the follow-up compaction automatically.
+then builds a second generation after more applied writes. The scenario seeds
+264 separate commands so the receipt prefix spans multiple 64 KiB chunks.
+A cold majority checks the selected package, final counters, exact retry
+outcomes, and seeded documents. A stripped four-client run recovered a
+661-frame receipt prefix after two scheduled compactions.
+
+Two earlier stripped loopback trials with eight clients recovered 1,798
+acknowledged traffic increments and 32 subsequent increments. They recorded
+longest acknowledgment gaps of 213 and 121 ms during the first cutover
+observation window and completed the follow-up compaction automatically.
 
 A larger trial used 128 documents with 256 KiB of generated payload each.
 With two clients, both the buffered and streaming builds compacted roughly

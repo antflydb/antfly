@@ -206,9 +206,11 @@ staging slot and retries after a per-shard backoff. An explicit request can
 retain its staged WAL. Live compaction writes the pinned native image
 directly to the staging file. Stage verification and local reopen
 authenticate the complete file in 64 KiB chunks and check its cut against
-the WAL. The receipt prefix stays buffered while the snapshot is pinned.
-The application snapshot package is capped at 256 MiB. The server logs
-the time from drain to reopen as `cutover_ms`.
+the WAL. A native snapshot owns a read handle to the validated receipt
+prefix. It streams only the bytes through the pinned cut and checks their
+digest before signing the package, even if later writes have advanced the
+journal. The application snapshot package is capped at 256 MiB. The server
+logs the time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

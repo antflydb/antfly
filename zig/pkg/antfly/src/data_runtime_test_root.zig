@@ -2582,6 +2582,13 @@ const QuePaxaWorkHandoff = struct {
         const image = try lagging.replica.captureApplicationSnapshot(a, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes);
         defer a.free(image);
         const image_cut = try lagging.replica.appliedIndex();
+        const snapshot_limit = @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes;
+        const pin = pinned: {
+            try lagging.replica.peer.mutex.lock(io);
+            defer lagging.replica.peer.mutex.unlock(io);
+            break :pinned try lagging.replica.checkpoint.pinNativeSnapshot(a, &lagging.replica.log, image_cut, snapshot_limit);
+        };
+        defer pin.deinit();
         var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
         reopened_options.mode = .recover;
 
@@ -2608,6 +2615,28 @@ const QuePaxaWorkHandoff = struct {
         try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
         const recompaction_cut = try lagging.replica.appliedIndex();
         try std.testing.expectEqual(image_cut + 2, recompaction_cut);
+        {
+            const key = lagging.replica.peer.config.key;
+            const incarnation = lagging.replica.log.config.incarnation;
+            const Snapshot = @import("quepaxa/application_snapshot.zig").Snapshot;
+            const pinned_image = try pin.materialize(key, snapshot_limit);
+            defer a.free(pinned_image);
+            const pinned_snapshot = try Snapshot.open(pinned_image, key, incarnation, snapshot_limit);
+            const original_snapshot = try Snapshot.open(image, key, incarnation, snapshot_limit);
+            try std.testing.expectEqual(image_cut, pinned_snapshot.cut.index);
+            try std.testing.expectEqualSlices(u8, original_snapshot.results, pinned_snapshot.results);
+
+            // The pin must fail if its previously validated prefix changes,
+            // even if the file retains its original length.
+            const journal = lagging.replica.checkpoint.results.?.file;
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, 64));
+            try journal.writePositionalAll(io, &.{byte[0] ^ 1}, 64);
+            var discarded = std.Io.Writer.Discarding.init(&.{});
+            try std.testing.expectError(error.InvalidApplicationResult, pin.results.writeTo(&discarded.writer));
+            try journal.writePositionalAll(io, &byte, 64);
+            try journal.sync(io);
+        }
         try std.testing.expect(staged_cut < recompaction_cut);
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
 

@@ -17,6 +17,8 @@
 //! The receiver must independently have the matching retained consensus log.
 const std = @import("std");
 const storage = @import("raft_engine").runtime.storage_iface;
+const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
+const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
 pub const Snapshot = struct {
     const magic = "AFQASNP1";
@@ -53,28 +55,31 @@ pub const Snapshot = struct {
         if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0 or results.len == 0)
             return error.InvalidApplicationSnapshot;
         if (images.native_manifest != null) return error.InvalidApplicationSnapshot;
-        const parts = try encode(a, magic, cut, images.projection, images.native.len, results, std.math.maxInt(usize));
+        const parts = try encode(a, magic, cut, images.projection, images.native.len, results.len, std.math.maxInt(usize));
         @memcpy(parts.native, images.native);
+        @memcpy(parts.results, results);
         return parts.finish(key, incarnation);
     }
 
-    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: storage.SnapshotArtifact, results: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
+    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: storage.SnapshotArtifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
         const manifest = image.applicationManifest();
         if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
-        const parts = try encode(a, native_magic, cut, manifest, size, results, limit);
+        const parts = try encode(a, native_magic, cut, manifest, size, results.len, limit);
         errdefer a.free(parts.all);
         var writer = std.Io.Writer.fixed(parts.native);
         try image.writeTo(&writer);
         if (writer.buffered().len != size or !@import("../replication/native_snapshot_delegate.zig").isNative(parts.native))
             return error.InvalidApplicationSnapshot;
+        var receipts = std.Io.Writer.fixed(parts.results);
+        try results.writeTo(&receipts);
         return parts.finish(key, incarnation);
     }
 
     /// Write a byte-identical native package without allocating the physical
     /// image. The caller owns publication and durability of the fresh spool.
-    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: storage.SnapshotArtifact, results: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
+    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: storage.SnapshotArtifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
         const manifest = image.applicationManifest();
         if (manifest.len > storage.SnapshotArtifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
@@ -83,11 +88,13 @@ pub const Snapshot = struct {
         if (total > limit) return error.SnapshotTooLarge;
         const header = try encodeHeader(native_magic, cut, manifest.len, size, results.len);
         var buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(io, &buffer);
-        try writer.interface.writeAll(&header);
-        try writer.interface.writeAll(manifest);
-        try image.writeTo(&writer.interface);
-        try writer.interface.writeAll(results);
+        var writer = file.writer(io, &.{});
+        var hashing = std.Io.Writer.Hashed(Mac).initHasher(&writer.interface, snapshotMac(key, incarnation), &buffer);
+        try hashing.writer.writeAll(&header);
+        try hashing.writer.writeAll(manifest);
+        try image.writeTo(&hashing.writer);
+        try results.writeTo(&hashing.writer);
+        try hashing.writer.flush();
         try writer.interface.flush();
 
         const payload_size = total - tag_len;
@@ -97,13 +104,13 @@ pub const Snapshot = struct {
             !@import("../replication/native_snapshot_delegate.zig").isNative(&native_header))
             return error.InvalidApplicationSnapshot;
 
-        const tag = try authenticateFile(io, file, &buffer, payload_size, key, incarnation);
-        try file.writePositionalAll(io, &tag, payload_size);
+        try file.writePositionalAll(io, &hashing.hasher.finalResult(), payload_size);
     }
 
     const Parts = struct {
         all: []u8,
         native: []u8,
+        results: []u8,
 
         fn finish(self: Parts, key: [32]u8, incarnation: ?[32]u8) []u8 {
             const tag_at = self.all.len - tag_len;
@@ -112,17 +119,16 @@ pub const Snapshot = struct {
         }
     };
 
-    fn encode(a: std.mem.Allocator, version: *const [8]u8, cut: Cut, first: []const u8, native_len: usize, results: []const u8, limit: usize) !Parts {
-        const header = try encodeHeader(version, cut, first.len, native_len, results.len);
-        const total = try encodedSize(first.len, native_len, results.len);
+    fn encode(a: std.mem.Allocator, version: *const [8]u8, cut: Cut, first: []const u8, native_len: usize, results_len: usize, limit: usize) !Parts {
+        const header = try encodeHeader(version, cut, first.len, native_len, results_len);
+        const total = try encodedSize(first.len, native_len, results_len);
         if (total > limit) return error.SnapshotTooLarge;
         const bytes = try a.alloc(u8, total);
         @memcpy(bytes[0..header_len], &header);
         const native_at = header_len + first.len;
         const results_at = native_at + native_len;
         @memcpy(bytes[header_len..native_at], first);
-        @memcpy(bytes[results_at .. total - tag_len], results);
-        return .{ .all = bytes, .native = bytes[native_at..results_at] };
+        return .{ .all = bytes, .native = bytes[native_at..results_at], .results = bytes[results_at .. total - tag_len] };
     }
 
     fn encodeHeader(version: *const [8]u8, cut: Cut, first_len: usize, native_len: usize, results_len: usize) ![header_len]u8 {
@@ -242,8 +248,8 @@ pub const Snapshot = struct {
         return mac.finalResult();
     }
 
-    fn snapshotMac(key: [32]u8, incarnation: ?[32]u8) std.crypto.auth.hmac.sha2.HmacSha256 {
-        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
+    fn snapshotMac(key: [32]u8, incarnation: ?[32]u8) Mac {
+        var mac = Mac.init(&key);
         if (incarnation) |id| {
             // The command prefix can match across incarnations. Use the
             // locally configured incarnation, stable across voter replacements.

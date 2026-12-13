@@ -193,12 +193,12 @@ pub const CheckpointedApply = struct {
         alloc: std.mem.Allocator,
         cut: Snapshot.Cut,
         incarnation: ?[32]u8,
-        results: []u8,
+        results: results_mod.Results.SnapshotPrefix,
         source: raft.runtime.storage_iface.SnapshotSource,
 
         pub fn deinit(self: NativeSnapshotPin) void {
             self.source.deinit();
-            self.alloc.free(self.results);
+            self.results.deinit();
         }
 
         pub fn writeFile(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize) !void {
@@ -224,8 +224,12 @@ pub const CheckpointedApply = struct {
     pub fn pinNativeSnapshot(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, index: u64, limit: usize) !NativeSnapshotPin {
         if (index != try self.appliedIndex(log.config.group)) return error.InvalidApplicationSnapshot;
         const cut = try self.snapshotCut(log, index);
-        const receipts = try self.readSnapshotResults(alloc, log, cut, 0, limit);
-        errdefer alloc.free(receipts);
+        const journal = self.results orelse return error.ApplicationResultsUnavailable;
+        const count = try journal.prefixBytes(index);
+        if (count == 0) return error.InvalidApplicationSnapshot;
+        if (try Snapshot.encodedSize(0, 0, count) > limit) return error.SnapshotTooLarge;
+        const receipts = try journal.pinSnapshotPrefix(self.dir, log, index);
+        errdefer receipts.deinit();
         const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
         return .{ .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
     }
