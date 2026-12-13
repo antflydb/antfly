@@ -563,9 +563,10 @@ the first catalog commit and first acknowledged update whose requests started
 after the crash. Both stacks must recover all indexed counters on a cold data
 majority and the exact sequence identities on a cold metadata majority. The
 killed metadata voter stays offline throughout verification. After the cold
-metadata restart, a data voter queries the public SQL status endpoint for
-each original receipt and checks the complete response. It also checks that
-an unsubmitted nonce for an existing sequence still has an unknown outcome.
+metadata restart, the fixture queries the public SQL status endpoint on each
+surviving data voter and checks the complete response for every original
+receipt. Each endpoint must also report an unknown outcome for an
+unsubmitted nonce for an existing sequence.
 
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400

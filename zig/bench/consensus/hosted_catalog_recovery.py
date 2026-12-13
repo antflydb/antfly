@@ -5589,11 +5589,11 @@ def assert_initial_placement(
         )
         return restarted
 
-    def verify_mixed_catalog(api_url, catalog_receipts):
+    def verify_mixed_catalog(api_urls, catalog_receipts):
         if catalog_receipts:
             verify_cold_catalog_objects(
                 cluster,
-                api_url,
+                api_urls,
                 catalog_receipts,
                 metadata_backend,
                 "quepaxa" if quepaxa_data else "raft",
@@ -5909,7 +5909,7 @@ def assert_initial_placement(
                         )
                         status, body = json_request(right + read_path, "GET")
                         assert status == 404, (status, body)
-                        verify_mixed_catalog(right, catalog_receipts)
+                        verify_mixed_catalog((left, right), catalog_receipts)
                         processes[102].kill()
                         processes[102].wait(timeout=15)
                         status, body = json_request(left + read_path, "GET")
@@ -6047,7 +6047,10 @@ def assert_initial_placement(
                     assert_public_index_lifecycle(
                         stores[leader]["api_url"], stores[follower]["api_url"], 1
                     )
-                    verify_mixed_catalog(stores[follower]["api_url"], catalog_receipts)
+                    verify_mixed_catalog(
+                        (stores[leader]["api_url"], stores[follower]["api_url"]),
+                        catalog_receipts,
+                    )
                     return intents
             time.sleep(0.2)
         observed = None if last is None else last["placement_intents"]
@@ -6709,7 +6712,7 @@ def catalog_enum_identities(cluster, voter, names):
 
 
 def verify_cold_catalog_objects(
-    cluster, api_url, receipts, metadata_backend, placement_backend, *, crashed, kind
+    cluster, api_urls, receipts, metadata_backend, placement_backend, *, crashed, kind
 ):
     names = [receipt["name"] for receipt in receipts]
     live = (
@@ -6739,12 +6742,13 @@ def verify_cold_catalog_objects(
     )
     assert read_identities(cluster, voter, names) == identities
     catalog_verified = time.monotonic_ns()
-    endpoint = api_url + "/db/v1/sql"
-    for original in receipts:
-        recovered = observe_sql_catalog_operation(endpoint, original)
-        assert recovered == original, (original["name"], recovered["state"])
-    # A new nonce for an existing object must still yield an unknown outcome.
-    assert_exact_sql_catalog_receipt(api_url, receipts[0])
+    for api_url in api_urls:
+        endpoint = api_url + "/db/v1/sql"
+        for original in receipts:
+            recovered = observe_sql_catalog_operation(endpoint, original)
+            assert recovered == original, (api_url, original["name"], recovered)
+        # A new nonce for an existing object must still yield an unknown outcome.
+        assert_exact_sql_catalog_receipt(api_url, receipts[0])
     print(
         json.dumps(
             {
@@ -6753,6 +6757,7 @@ def verify_cold_catalog_objects(
                 "catalog_kind": kind,
                 "verified_catalog_creates": len(identities),
                 "verified_catalog_receipts": len(receipts),
+                "verified_receipt_endpoints": len(api_urls),
                 "catalog_verified_ms": round(
                     (catalog_verified - cold_started) / 1e6, 3
                 ),
