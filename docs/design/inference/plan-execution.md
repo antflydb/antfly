@@ -248,13 +248,14 @@ On devices, against native eager:
 | CUDA (GB10) | 0/6400 | 0/3200 | same transcript, hidden max diff 4.8e-6 | max diff 4.2e-7 |
 | WebGPU (Chrome, Apple silicon) | 100% of frames agree | — | same transcript | — |
 
-On CUDA, once a forward replays its allocations:
+On CUDA, once a forward replays its allocations (Nemotron 3 from the 800-frame
+bench, the others from the parity tests):
 
 | Model | Segments as CUDA graphs | Declined |
 |---|---|---|
 | Nemotron 3 | 20 of 24 | none |
-| Sortformer | 19 | none |
-| Parakeet | 122 of 165 | 8 (early forwards) |
+| Sortformer | 19 of 63 | none |
+| Parakeet | 75 of 156 | none |
 
 Speed is neutral where it was measured. The Nemotron 3 embed and step
 forwards over 800 frames, best of 8:
