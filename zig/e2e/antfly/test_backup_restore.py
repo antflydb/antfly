@@ -1285,6 +1285,7 @@ class ThreeByThreeBackupCluster:
         data_binary: str | None = None,
         cli_binary: str | None = None,
         protect_primary: bool = False,
+        protect_quepaxa_replica: bool = False,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1307,23 +1308,30 @@ class ThreeByThreeBackupCluster:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
-            primary_env = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
-            if (
-                backend == "quepaxa"
-                and protect_primary
-                and not self.process_env.get(primary_env)
-            ):
-                keyring = self.root / "primary-keyring.json"
-                keyring.touch(mode=0o600)
-                keyring.write_text(
-                    json.dumps(
-                        {
-                            "active": "test",
-                            "keys": [{"id": "test", "key": secrets.token_hex(32)}],
-                        }
+            if backend == "quepaxa":
+                roles = []
+                if protect_primary or protect_quepaxa_replica:
+                    roles.append("PRIMARY")
+                if protect_quepaxa_replica:
+                    roles.extend(("WAL", "METADATA", "DATA", "DATA_SNAPSHOT"))
+                    self.process_env.setdefault(
+                        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16)
                     )
-                )
-                self.process_env[primary_env] = str(keyring)
+                for role in roles:
+                    setting = f"ANTFLY_QUEPAXA_{role}_KEYRING"
+                    if self.process_env.get(setting):
+                        continue
+                    keyring = self.root / f"{role.lower()}-keyring.json"
+                    keyring.touch(mode=0o600)
+                    keyring.write_text(
+                        json.dumps(
+                            {
+                                "active": "test",
+                                "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                            }
+                        )
+                    )
+                    self.process_env[setting] = str(keyring)
             self.data_volumes = data_volumes or (self.root, self.root, self.root)
             self.port_reservations = LoopbackPortReservations(self.host)
             setup.callback(self.port_reservations.close)
@@ -3205,11 +3213,22 @@ both_replication_backends = _replication_backends()
 def _assert_quepaxa_table_protection(cluster, groups, markers):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
+    projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
+    projection_key_id = json.loads(projection_keyring.read_text())["active"]
     stores = set()
+    overlap = max(map(len, markers)) - 1
     for node, volume in enumerate(cluster.data_volumes, start=4):
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
         assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        projection_owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+        _verify_directory_key(
+            cluster.cli_binary,
+            root / "data-apply-store",
+            f"{projection_owner}/root",
+            projection_keyring,
+            expected_id=projection_key_id,
+        )
         for group in groups:
             table_stores = _quepaxa_table_stores(root, group, identity)
             for path, owner in table_stores:
@@ -3218,13 +3237,29 @@ def _assert_quepaxa_table_protection(cluster, groups, markers):
                 )
                 assert verified["store_id"] not in stores, path
                 stores.add(verified["store_id"])
-            for path in table_stores[0][0].rglob("*"):
-                if path.is_file():
-                    contents = path.read_bytes()
-                    assert all(marker not in contents for marker in markers), path
+            journal = root / f"group-{group}" / f"node-{node}" / "wal"
+            assert (journal / "wal.protection").is_file()
+            assert (journal / "directory.key").is_file()
+            projection = root / "data-apply-groups" / f"group-{group}"
+            _verify_directory_key(
+                cluster.cli_binary,
+                projection,
+                f"{projection_owner}/group-{group}",
+                projection_keyring,
+                expected_id=projection_key_id,
+            )
+        for path in root.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as file:
+                tail = b""
+                while block := file.read(256 * 1024):
+                    window = tail + block
+                    assert all(marker not in window for marker in markers), path
+                    tail = window[-overlap:]
 
 
-@_replication_backends(protect_primary=True)
+@_replication_backends(protect_quepaxa_replica=True)
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3317,7 +3352,7 @@ def test_three_by_three_explicitly_enables_online_merge(
     _exercise_online_document_merge(three_by_three_backup_cluster)
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024, protect_primary=True)
+@_replication_backends(automatic_split_bytes=32 * 1024, protect_quepaxa_replica=True)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3365,20 +3400,10 @@ def test_three_by_three_automatically_splits_oversized_shard(
         for process in cluster.data_procs:
             process.wait(timeout=10)
         if cluster.backend == "quepaxa":
-            sentinels = [
+            sentinels = tuple(
                 rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
-            ]
-            for node, volume in enumerate(cluster.data_volumes, start=4):
-                for group in split[1]:
-                    group_root = volume / f"data-{node}-replicas" / f"group-{group}"
-                    primary = group_root / "table-db"
-                    assert (group_root / "table-directory-key.enrolled").is_file()
-                    assert (primary / "directory.key").is_file()
-                    assert (primary / "change_journal" / "directory.key").is_file()
-                    for path in primary.rglob("*"):
-                        if path.is_file():
-                            contents = path.read_bytes()
-                            assert all(term not in contents for term in sentinels), path
+            )
+            _assert_quepaxa_table_protection(cluster, split[1], sentinels)
         for index in range(2):
             cluster.restart_crashed_node(metadata=False, index=index)
 
@@ -3537,7 +3562,7 @@ def _assert_indexed_relational_rows(cluster, session, table, schema_version, row
             {
                 "backend": "quepaxa",
                 "automatic_split_bytes": 32 * 1024,
-                "protect_primary": True,
+                "protect_quepaxa_replica": True,
             },
             id="quepaxa",
             marks=pytest.mark.skipif(
@@ -3615,7 +3640,7 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
     "three_by_three_backup_cluster",
     [
         pytest.param(
-            {"backend": "quepaxa", "protect_primary": True},
+            {"backend": "quepaxa", "protect_quepaxa_replica": True},
             id="quepaxa",
             marks=pytest.mark.skipif(
                 os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",

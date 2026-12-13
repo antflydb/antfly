@@ -134,6 +134,14 @@ all four rows and their payloads through every data endpoint before and
 after a cold restart. With all voters stopped, the drill authenticated the
 surviving ranges' primary and change-journal key envelopes and found none
 of the sampled indexed values or payload markers in their primary trees.
+On stripped package `8b5d0e26392b`, QuePaxa split and merge passed for both
+document and indexed relational tables with independent keyrings for the
+consensus journal, metadata and data apply stores, snapshot transfer, and
+table primaries. The drills authenticated the root and per-range data apply
+envelopes and the table primary and change journal envelopes. With the data
+voters stopped, they scanned each replica root for sampled row and index
+values, then verified recovery after restart. The six-case run included
+Raft document split and merge controls and passed in 113.26 seconds.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.
