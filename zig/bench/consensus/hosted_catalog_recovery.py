@@ -146,13 +146,17 @@ def mixed_index_label(count):
 
 
 MIXED_EPHEMERAL_LABEL = "queuedindexephemeral"
+MIXED_FULL_TEXT_INDEXES = {
+    "default_full_text": ("full_text_index_v0",),
+    "named_full_text": ("full_text_index_v0", "mixed_text"),
+}
 
 
 def mixed_ephemeral_key(key):
     return f"{key}-ephemeral"
 
 
-def assert_mixed_index(reader, keys, count, *, row_lifecycle=False):
+def assert_mixed_index(reader, keys, count, index_name, *, row_lifecycle=False):
     expected = {mixed_index_label(count): set(keys)}
     for stale in (mixed_index_label(0), mixed_index_label(count + 1)):
         expected[stale] = set()
@@ -167,7 +171,7 @@ def assert_mixed_index(reader, keys, count, *, row_lifecycle=False):
                 reader + "/db/v1/tables/placed/query",
                 "POST",
                 {
-                    "full_text_index": "full_text_index_v0",
+                    "full_text_index": index_name,
                     "full_text_search": {"match": label, "field": "label"},
                     "fields": ["label"],
                     "limit": len(keys),
@@ -887,7 +891,8 @@ def measure_public_mixed_rows(
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
     keys = [f"mixed-{index:06d}" for index in range(clients)]
-    indexed = profile == "default_full_text"
+    index_names = MIXED_FULL_TEXT_INDEXES.get(profile, ())
+    indexed = bool(index_names)
     assignments = [(key, index % len(readers)) for index, key in enumerate(keys)]
     admissions = [
         BoundedSemaphore(read_concurrency) if read_concurrency is not None else None
@@ -1053,9 +1058,11 @@ def measure_public_mixed_rows(
         read_retries.update(result["read_retries"])
         write_retries.update(result["write_retries"])
 
-    if indexed:
-        for reader in readers:
-            assert_mixed_index(reader, keys, iterations, row_lifecycle=row_lifecycle)
+    for reader in readers:
+        for index_name in index_names:
+            assert_mixed_index(
+                reader, keys, iterations, index_name, row_lifecycle=row_lifecycle
+            )
     for key, voter in assignments:
         assert_mixed_document(readers[voter], key, iterations, indexed)
     latencies = {
@@ -1110,7 +1117,8 @@ def measure_public_mixed_rows(
                 "data_backend": protocol,
                 "metadata_backend": metadata_backend,
                 "default_schema": profile != "custom_schema",
-                "default_full_text": indexed,
+                "default_full_text": profile == "default_full_text",
+                "full_text_indexes": index_names,
                 "clients": clients,
                 "pairs_per_client": iterations,
                 "write_admission_limit_override": write_admission_limit,
@@ -3286,7 +3294,7 @@ def assert_initial_placement(
     def assert_public_voter_crash(stores, writer_id, group):
         survivor_ids = tuple(voter for voter in ids if voter != writer_id)
         endpoints = [stores[voter]["api_url"] for voter in survivor_ids]
-        indexed = mixed_profile == "default_full_text"
+        indexed = mixed_profile in MIXED_FULL_TEXT_INDEXES
         receipts, timings = measure_public_voter_crash(
             stores[writer_id]["api_url"],
             endpoints,
@@ -3303,6 +3311,8 @@ def assert_initial_placement(
                     "stopped_node": writer_id,
                     "shard": group,
                     **timings,
+                    "default_full_text": mixed_profile == "default_full_text",
+                    "full_text_indexes": MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()),
                 }
             ),
             flush=True,
@@ -5545,7 +5555,7 @@ def assert_initial_placement(
                     api_url,
                     key,
                     mixed_rows[1],
-                    mixed_profile == "default_full_text",
+                    mixed_profile in MIXED_FULL_TEXT_INDEXES,
                     cold=True,
                 )
                 if mixed_row_lifecycle:
@@ -5565,9 +5575,13 @@ def assert_initial_placement(
                 ) from err
         if checkpoint is not None:
             assert quepaxa_applied_index(checkpoint) >= acknowledged_cut
-        if mixed_profile == "default_full_text":
+        for index_name in MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()):
             assert_mixed_index(
-                api_url, keys, mixed_rows[1], row_lifecycle=mixed_row_lifecycle
+                api_url,
+                keys,
+                mixed_rows[1],
+                index_name,
+                row_lifecycle=mixed_row_lifecycle,
             )
 
     def recover_mixed_rows(stores, survivors, read_path, keys, acknowledged_cut=None):
@@ -5613,6 +5627,7 @@ def assert_initial_placement(
                     ),
                     "verified_voters": len(survivors),
                     "default_full_text": mixed_profile == "default_full_text",
+                    "full_text_indexes": MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()),
                 }
             ),
             flush=True,
@@ -5717,6 +5732,14 @@ def assert_initial_placement(
                             "custom_schema": {"schema": schema},
                             "default_no_indexes": {"indexes": {}},
                             "default_full_text": {},
+                            "named_full_text": {
+                                "indexes": {
+                                    "mixed_text": {
+                                        "name": "mixed_text",
+                                        "type": "full_text",
+                                    }
+                                }
+                            },
                         }[mixed_profile],
                     )
                 if status == 426:
@@ -5734,11 +5757,7 @@ def assert_initial_placement(
                 if mixed_profile != "custom_schema":
                     placed = next(t for t in last["tables"] if t["name"] == "placed")
                     indexes = json.loads(placed["indexes_json"])
-                    expected = (
-                        {"full_text_index_v0"}
-                        if mixed_profile == "default_full_text"
-                        else set()
-                    )
+                    expected = set(MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()))
                     assert set(indexes) == expected, placed
                 assert len(intents) == data_voters, intents
                 assert {intent["record"]["local_node_id"] for intent in intents} == set(
@@ -7608,6 +7627,13 @@ if __name__ == "__main__":
         action="store_const",
         const="default_full_text",
         help="Exercise text updates and recovery with the built-in schema and full-text index",
+    )
+    profiles.add_argument(
+        "--mixed-named-full-text",
+        dest="mixed_profile",
+        action="store_const",
+        const="named_full_text",
+        help="Verify updates and recovery with a named, uncustomized full-text index",
     )
     parser.add_argument(
         "--mixed-write-admission-limit",

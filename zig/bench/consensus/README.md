@@ -307,6 +307,27 @@ cycles per client and the lifecycle flag omitted. All 12 update/read
 trials passed. QuePaxa's paired throughput gains were 12% and 29%.
 At 32 clients its median update p99 was 414 ms versus 360 ms for Raft.
 
+For a user-created full-text index, run the same workload with
+`--mixed-named-full-text`. The catalog installs both the system index and
+`mixed_text`. The harness checks current postings and absence of stale or
+deleted postings on both indexes before and after cold restart.
+
+On December 13, 2026, one run per variant used stripped arm64 macOS
+executables and 32 clients completing 18 cycles each. All variants used
+`sync_level=write`, two strong-read voters, a write admission limit of 32,
+and a per-voter read concurrency limit of 16.
+
+| Stack | Mixed ops/s | Update p99 | Insert p99 | Delete p99 | QuePaxa applied slots |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| QuePaxa before named-index batching | 181 | 782 ms | 622 ms | 389 ms | 1,728 |
+| QuePaxa with named-index batching | 562 | 114 ms | 134 ms | 105 ms | 333 |
+| Raft | 330 | 224 ms | 272 ms | 207 ms | |
+
+All three runs recovered 32 counters and 32 verified document deletions on
+both cold survivors. The QuePaxa slot count covers the 1,728 acknowledged
+mutations in each run.
+[Trial results and executable digests](results/hosted-named-full-text-2026-12-13-macos-arm64.jsonl)
+
 #### Catalog writes during indexed updates
 
 Add `--mixed-catalog-creates 32` to schedule 32 public SQL
