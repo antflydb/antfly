@@ -642,6 +642,7 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
 
 def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
     samples = []
+    receipts = []
     outcomes = Counter()
     endpoint = api + "/db/v1/sql"
     fault = None
@@ -677,7 +678,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
             time.sleep(min(delay, max(0, deadline - time.monotonic())))
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
-            recover_sql_catalog_create(
+            receipt = recover_sql_catalog_create(
                 observer + "/db/v1/sql", receipt, time.monotonic() + 25
             )
             outcomes["recovered_commit_receipts"] += 1
@@ -688,7 +689,9 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
                 reply,
             )
         samples.append((begin, time.monotonic_ns()))
-    return samples, outcomes, receipt, fault
+        assert receipt["name"] == name, receipt
+        receipts.append(receipt)
+    return samples, outcomes, receipts, fault
 
 
 def assert_exact_sql_catalog_receipt(api, receipt):
@@ -1053,13 +1056,13 @@ def measure_public_mixed_rows(
         ready.wait()
         results = [future.result() for future in futures]
         data_finished = time.monotonic_ns()
-        catalog_samples, catalog_outcomes, catalog_receipt, catalog_fault = (
+        catalog_samples, catalog_outcomes, catalog_receipts, catalog_fault = (
             catalog_future.result()
             if catalog_future is not None
-            else ([], Counter(), None, None)
+            else ([], Counter(), [], None)
         )
-    if catalog_receipt is not None:
-        assert_exact_sql_catalog_receipt(readers[0], catalog_receipt)
+    if catalog_receipts:
+        assert_exact_sql_catalog_receipt(readers[0], catalog_receipts[-1])
     elapsed = data_finished - begin
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
@@ -1159,7 +1162,7 @@ def measure_public_mixed_rows(
         ),
         flush=True,
     )
-    return keys
+    return keys, catalog_receipts
 
 
 def await_ready(cluster, nodes, expected=200):
@@ -2965,7 +2968,7 @@ def assert_initial_placement(
         # Keep the other endpoints available across metadata failure.
         metadata_endpoints = [metadata_seed]
         if (
-            mixed_catalog_crash is not None
+            mixed_catalog_creates
             or voter_replacement == "coordinator"
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
@@ -5472,6 +5475,17 @@ def assert_initial_placement(
         )
         return restarted
 
+    def verify_mixed_catalog(api_url, catalog_receipts):
+        if catalog_receipts:
+            verify_cold_catalog_sequences(
+                cluster,
+                api_url,
+                catalog_receipts,
+                metadata_backend,
+                "quepaxa" if quepaxa_data else "raft",
+                crashed=mixed_catalog_crash is not None,
+            )
+
     try:
         if data_voters == 5:
             tablespace = catalog_call(
@@ -5681,12 +5695,13 @@ def assert_initial_placement(
                             return intents
                         peer = stores[101]["api_url"]
                         mixed_keys = []
+                        catalog_receipts = []
                         if mixed_rows is not None:
                             checkpoints = list(
                                 (cluster.root / "data-100").rglob("quepaxa-applied.v1")
                             )
                             assert len(checkpoints) == 1, checkpoints
-                            mixed_keys = measure_public_mixed_rows(
+                            mixed_keys, catalog_receipts = measure_public_mixed_rows(
                                 writer,
                                 [
                                     stores[voter]["api_url"]
@@ -5777,6 +5792,7 @@ def assert_initial_placement(
                         )
                         status, body = json_request(right + read_path, "GET")
                         assert status == 404, (status, body)
+                        verify_mixed_catalog(right, catalog_receipts)
                         processes[102].kill()
                         processes[102].wait(timeout=15)
                         status, body = json_request(left + read_path, "GET")
@@ -5861,8 +5877,9 @@ def assert_initial_placement(
                         return intents
                     followers = [i for i in ids if i != leader]
                     follower = followers[0]
+                    catalog_receipts = []
                     if mixed_rows is not None:
-                        mixed_keys = measure_public_mixed_rows(
+                        mixed_keys, catalog_receipts = measure_public_mixed_rows(
                             stores[leader]["api_url"],
                             [
                                 stores[voter]["api_url"]
@@ -5911,6 +5928,7 @@ def assert_initial_placement(
                     assert_public_index_lifecycle(
                         stores[leader]["api_url"], stores[follower]["api_url"], 1
                     )
+                    verify_mixed_catalog(stores[follower]["api_url"], catalog_receipts)
                     return intents
             time.sleep(0.2)
         observed = None if last is None else last["placement_intents"]
@@ -6559,6 +6577,59 @@ def catalog_sequence_identities(cluster, voter, names):
     return identities
 
 
+def verify_cold_catalog_sequences(
+    cluster, api_url, receipts, metadata_backend, placement_backend, *, crashed
+):
+    names = [receipt["name"] for receipt in receipts]
+    live = (
+        await_raft_metadata_leader(cluster)
+        if metadata_backend == "raft"
+        else min(cluster.processes)
+    )
+    identities = catalog_sequence_identities(cluster, live, names)
+    assert identities == {
+        receipt["name"]: int(receipt["object_id"]) for receipt in receipts
+    }, identities
+    cold_started = time.monotonic_ns()
+    if not crashed:
+        cluster.stop(1)
+    survivors = tuple(sorted(cluster.processes))
+    assert len(survivors) == 2, survivors
+    restart_catalog_majority(
+        cluster, placement_backend, metadata_backend=metadata_backend, voters=survivors
+    )
+    voter = (
+        await_raft_metadata_leader(cluster)
+        if metadata_backend == "raft"
+        else survivors[0]
+    )
+    assert catalog_sequence_identities(cluster, voter, names) == identities
+    catalog_verified = time.monotonic_ns()
+    endpoint = api_url + "/db/v1/sql"
+    for original in receipts:
+        recovered = observe_sql_catalog_operation(endpoint, original)
+        assert recovered == original, (original["name"], recovered["state"])
+    # A new nonce for an existing sequence must still yield an unknown outcome.
+    assert_exact_sql_catalog_receipt(api_url, receipts[0])
+    print(
+        json.dumps(
+            {
+                "phase": "cold_metadata_majority",
+                "metadata_backend": metadata_backend,
+                "verified_catalog_creates": len(identities),
+                "verified_catalog_receipts": len(receipts),
+                "catalog_verified_ms": round(
+                    (catalog_verified - cold_started) / 1e6, 3
+                ),
+                "receipts_verified_ms": round(
+                    (time.monotonic_ns() - cold_started) / 1e6, 3
+                ),
+            }
+        ),
+        flush=True,
+    )
+
+
 def exercise_placed(
     binary,
     root,
@@ -6634,48 +6705,6 @@ def exercise_placed(
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
-        catalog_names = mixed_catalog_sequences(
-            workload.get("mixed_catalog_creates", 0)
-        )
-        if catalog_names:
-            live = (
-                await_raft_metadata_leader(cluster)
-                if metadata_backend == "raft"
-                else min(cluster.processes)
-            )
-            identities = catalog_sequence_identities(cluster, live, catalog_names)
-            cold_started = time.monotonic_ns()
-            if not mixed_metadata_crash:
-                cluster.stop(1)
-            survivors = tuple(sorted(cluster.processes))
-            assert len(survivors) == 2, survivors
-            restart_catalog_majority(
-                cluster,
-                placement_backend,
-                metadata_backend=metadata_backend,
-                voters=survivors,
-            )
-            voter = (
-                await_raft_metadata_leader(cluster)
-                if metadata_backend == "raft"
-                else survivors[0]
-            )
-            assert (
-                catalog_sequence_identities(cluster, voter, catalog_names) == identities
-            )
-            print(
-                json.dumps(
-                    {
-                        "phase": "cold_metadata_majority",
-                        "metadata_backend": metadata_backend,
-                        "verified_catalog_creates": len(identities),
-                        "catalog_verified_ms": round(
-                            (time.monotonic_ns() - cold_started) / 1e6, 3
-                        ),
-                    }
-                ),
-                flush=True,
-            )
 
 
 def exercise_restore_coordinator(binary, root, metadata_backend, previous_binary):

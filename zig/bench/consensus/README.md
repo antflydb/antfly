@@ -443,7 +443,10 @@ QuePaxa catalog worker while the 16 data clients are still running. It times
 the first catalog commit and first acknowledged update whose requests started
 after the crash. Both stacks must recover all indexed counters on a cold data
 majority and the exact sequence identities on a cold metadata majority. The
-killed metadata voter stays offline throughout verification.
+killed metadata voter stays offline throughout verification. After the cold
+metadata restart, a data voter queries the public SQL status endpoint for
+each original receipt and checks the complete response. It also checks that
+an unsubmitted nonce for an existing sequence still has an unknown outcome.
 
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400
@@ -462,6 +465,12 @@ Early runs also exposed an index deletion error after a metadata voter
 was lost. The surviving authority returned index-not-found, which generic
 endpoint failover replaced with a later connection error. Index mutations
 now use the metadata mutation router and preserve definitive responses.
+
+A subsequent stripped pair used the same client counts with
+`--mixed-named-full-text --mixed-row-lifecycle`. Both stacks recovered
+all 16 receipts and counters and verified that all 16 deleted documents
+remained absent. The first new catalog commit after the crash took 65 ms
+on QuePaxa and 5,383 ms on Raft in this pair.
 
 #### Indexed inserts during a data writer crash
 
