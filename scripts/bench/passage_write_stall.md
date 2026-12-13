@@ -4786,3 +4786,18 @@ does not apply to initial base creation, forced publication, or WAL
 pressure. Measure the same four arms before attributing a benefit.
 Run `zig test pkg/antfly-embedded/src/storage/posting_refresh_progress.zig`
 and `zig build antfly-cold-split-test` from `zig/`.
+
+### Dense ordinal range lookup
+
+Run `ANTFLY_BENCH_ORDINAL_RANGE=1 zig build antfly-cold-split-test`
+from `zig/`. In the Debug fixture, 32,768 contiguous current-format
+mappings took 67–84 ms per streaming pass across both branches. Repeated
+batched probes took 303–307 ms after the first pass (335 and 1,765 ms).
+Each pass checked the returned bytes for every key. These are local
+read-transaction costs and exclude cache installation and HTTP handling.
+
+Only sorted and deduplicated primary mappings with at least 1,024
+uncached ordinals and a span at most 1.125 times the requested count
+use the cursor. Copy values before advancing the cursor. Ignore unrequested
+ordinals, preserve missing slots for legacy fallback and retain the
+existing revision check on cache fills. No new cache is populated at open.

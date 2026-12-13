@@ -35693,6 +35693,40 @@ pub const IndexManager = struct {
         return try out.toOwnedSlice(alloc);
     }
 
+    // Filter ordinals are strictly increasing here. Stream only a dense
+    // interval, so tenant filters with large gaps retain point lookup I/O.
+    fn useDenseOrdinalRange(ordinals: []const doc_identity.DocOrdinal) bool {
+        if (ordinals.len < 1024) return false;
+        const span = @as(u64, ordinals[ordinals.len - 1]) - ordinals[0] + 1;
+        return span <= ordinals.len + ordinals.len / 8;
+    }
+
+    fn readDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8) !void {
+        std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
+        @memset(values, null);
+        const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
+        defer alloc.free(first);
+        const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(first);
+        var pos: usize = 0;
+        while (row) |kv| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            if (kv.key.len != first.len) continue;
+            const ordinal = std.mem.readInt(doc_identity.DocOrdinal, kv.key[prefix.len..][0..@sizeOf(doc_identity.DocOrdinal)], .big);
+            while (pos < ordinals.len and ordinals[pos] < ordinal) pos += 1;
+            if (pos == ordinals.len) break;
+            if (ordinals[pos] != ordinal) continue;
+            if (kv.value.len != 8) return error.InvalidDenseVectorMetadata;
+            // Cursor storage can be invalidated by next() or close().
+            @memcpy(&storage[pos], kv.value);
+            values[pos] = &storage[pos];
+            pos += 1;
+            if (pos == ordinals.len) break;
+        }
+    }
+
     fn readDenseOrdinalMappings(alloc: Allocator, txn: anytype, index_name: []const u8, lookup_ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8) !void {
         // Every current-format probe has one encoded prefix and a fixed-width,
         // big-endian ordinal. Keep all borrowed key slices in one allocation.
@@ -35757,7 +35791,13 @@ pub const IndexManager = struct {
         const lookup_ordinals = missing.items;
         const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
         defer alloc.free(values);
-        try readDenseOrdinalMappings(alloc, txn, index_name, lookup_ordinals, values);
+        const range_storage = if (useDenseOrdinalRange(lookup_ordinals)) try alloc.alloc([8]u8, lookup_ordinals.len) else null;
+        defer if (range_storage) |storage| alloc.free(storage);
+        if (range_storage) |storage| {
+            try readDenseOrdinalRange(alloc, txn, index_name, lookup_ordinals, values, storage);
+        } else {
+            try readDenseOrdinalMappings(alloc, txn, index_name, lookup_ordinals, values);
+        }
 
         var out = cached_out;
         cached_out = .empty;
@@ -46184,6 +46224,61 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{ 3, 1, 1, 2 });
         defer alloc.free(ids);
         try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
+    }
+
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_ORDINAL_RANGE")) {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rows = 32768;
+        const ordinals = try a.alloc(doc_identity.DocOrdinal, rows);
+        const probe_rows = try a.alloc(docstore_mod.KVPair, rows);
+        for (ordinals, probe_rows, 0..) |*ordinal, *write, i| {
+            ordinal.* = @intCast(i + 1);
+            const bytes = try a.create([8]u8);
+            std.mem.writeInt(u64, bytes, @intCast(i * 7 + 1), .little);
+            write.* = .{ .key = try denseOrdinalMappingKey(a, "bench", ordinal.*), .value = bytes };
+        }
+        try store.putBatchWithReplay(null, probe_rows, &.{}, null);
+        const values = try a.alloc(?[]const u8, rows);
+        const storage = try a.alloc([8]u8, rows);
+        var runtime_store = try initRuntimeStore(alloc, &store);
+        defer runtime_store.deinit();
+        for ([_]bool{ false, true, true, false, false, true }) |stream| {
+            var txn = try runtime_store.store.beginRead();
+            defer txn.abort();
+            const start = platform_time.monotonicNs();
+            if (stream) {
+                try IndexManager.readDenseOrdinalRange(a, &txn, "bench", ordinals, values, storage);
+            } else {
+                try IndexManager.readDenseOrdinalMappings(a, &txn, "bench", ordinals, values);
+            }
+            const elapsed = platform_time.monotonicNs() -| start;
+            for (probe_rows, values) |write, value| try std.testing.expectEqualSlices(u8, write.value, value orelse return error.MissingMapping);
+            std.debug.print("ordinal_range stream={} rows={} ns={}\n", .{ stream, rows, elapsed });
+        }
+    }
+
+    // Compare the range cursor to independent point reads across a gap
+    // and missing endpoints, including keys beyond the last mapping.
+    {
+        var runtime_store = try initRuntimeStore(alloc, &store);
+        defer runtime_store.deinit();
+        var txn = try runtime_store.store.beginRead();
+        defer txn.abort();
+        const ordinals = [_]doc_identity.DocOrdinal{ 0, 1, 3, 4 };
+        var streamed: [ordinals.len]?[]const u8 = undefined;
+        var points: [ordinals.len]?[]const u8 = undefined;
+        var storage: [ordinals.len][8]u8 = undefined;
+        try IndexManager.readDenseOrdinalRange(alloc, &txn, "dv_v1", &ordinals, &streamed, &storage);
+        try IndexManager.readDenseOrdinalMappings(alloc, &txn, "dv_v1", &ordinals, &points);
+        try std.testing.expect(streamed[1] != null and streamed[2] != null);
+        for (points, streamed) |expected, actual| try std.testing.expectEqualDeep(expected, actual);
+        var selection: [1024]doc_identity.DocOrdinal = undefined;
+        for (&selection, 0..) |*v, i| v.* = @intCast(i);
+        try std.testing.expect(IndexManager.useDenseOrdinalRange(&selection));
+        selection[1023] = 5000;
+        try std.testing.expect(!IndexManager.useDenseOrdinalRange(&selection));
     }
 
     // A cache hit published after beginRead must not override the snapshot.
