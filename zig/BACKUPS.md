@@ -864,6 +864,23 @@ after creating an index, and portable, native, and legacy-tree recovery
 through coordinator and data-owner crashes on Raft and QuePaxa. The same
 package recovered exact DAG receipts and lost metadata handoff replies.
 
+On `7b4ad1fcf736`, the encrypted-first QuePaxa pair completed for 768
+documents with 64 KiB of seeded input each. The local encrypted APFS
+fixture captured the snapshot in 11.65 seconds. Each sample durably
+published the restored table and verified all 2,304 replica reads after
+cold reopen with the archive, staging repository, and archive key when
+present removed.
+
+| Archive | Bytes | Export | Restore | Cold reopen | Peak CLI RSS | Sampled peak server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AES-256-GCM AFE | 67,315,081 | 5.94 s | 249.41 s | 1.38 s | 37.8 MiB | 5,627 MiB |
+| Plaintext AFB | 67,309,290 | 2.02 s | 260.75 s | 1.08 s | 43.7 MiB | 5,955 MiB |
+
+Both trials logged peer wait expirations on import proposals around slots
+15 and 24. Subsequent attempts advanced the durable import and completed.
+The single Debug pair measures total local recovery latency. Release
+builds, repeated trials, and a larger corpus remain to be measured.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed

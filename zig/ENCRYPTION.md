@@ -6151,7 +6151,9 @@ directory enrollments, general SQL over protected values, and inherited
 authorization across graph, search, snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
-tests. Antfly owns the remaining Ed25519 proof migrations and must verify that
+tests. The local QuePaxa Debug benchmark recovered 768 documents in each
+archive format and verified 2,304 replica reads per format after cold reopen.
+Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
 
