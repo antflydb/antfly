@@ -33,6 +33,7 @@ const Session = @import("../backends/session.zig").Session;
 const ResidentOutputs = @import("../backends/session.zig").ResidentOutputs;
 const ResidentTextEmbeddingRequest = @import("../backends/session.zig").ResidentTextEmbeddingRequest;
 const Tensor = @import("../backends/tensor.zig").Tensor;
+const plan_mod = @import("../plan/root.zig");
 const TensorInfo = @import("../backends/tensor.zig").TensorInfo;
 const BackendType = @import("../backends/backends.zig").BackendType;
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
@@ -2941,6 +2942,13 @@ const BackendData = union {
 
 const ArchSession = struct {
     diagnostics: @import("diagnostics.zig").Diagnostics = .{},
+    /// Recorded plans shared by this model's planned requests, made by the
+    /// first one (`planGuides`).
+    plan_guides: ?*plan_mod.Guides = null,
+    plan_guides_lock: std.atomic.Mutex = .unlocked,
+    /// A planned forward needed an entry plans cannot represent: this
+    /// model's requests run eagerly from then on.
+    plans_unsupported: std.atomic.Value(bool) = .init(false),
     model_lifetime: Session.ModelLifetime = .{ .owner = undefined, .destroy_fn = archClose, .destroy_with_boundary_fn = archCloseWithBoundary, .quiesce_fn = archQuiesce },
     // Independent of the model execution lane: preparation can overlap model
     // work. Session close follows worker shutdown, like the borrowed device.
@@ -9101,6 +9109,82 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
+    if (planEnabled(self)) {
+        if (try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session)) |result| return result;
+    }
+    return archDispatch(self, &cb, allocator, inputs, control, debug_cuda_session);
+}
+
+/// Architectures whose request forwards run through a plan made per request
+/// (`plan.runOnce`): they keep no tensor of a request past it and take their
+/// fast paths through backend rewrites (`plan/rewrites.zig`), not regions or
+/// `kind()` branches. Every other architecture runs eagerly.
+/// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
+/// for trials; `ANTFLY_INFERENCE_PLAN=0` turns plans off.
+const plan_safe_architectures = [_][]const u8{};
+
+fn planEnabled(self: *ArchSession) bool {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
+    const name = @tagName(self.arch_config);
+    for (plan_safe_architectures) |safe| if (std.mem.eql(u8, safe, name)) return true;
+    const trial = platform.env.getenv("ANTFLY_INFERENCE_PLAN_ARCHITECTURES") orelse return false;
+    var it = std.mem.tokenizeScalar(u8, trial, ',');
+    while (it.next()) |entry| if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
+    return false;
+}
+
+/// This model's recorded plans, shared by its planned requests.
+fn planGuides(self: *ArchSession) !*plan_mod.Guides {
+    platform.sync.lockYielding(&self.plan_guides_lock);
+    defer self.plan_guides_lock.unlock();
+    if (self.plan_guides) |guides| return guides;
+    const guides = try self.allocator.create(plan_mod.Guides);
+    guides.* = .init(self.allocator);
+    self.plan_guides = guides;
+    return guides;
+}
+
+/// A forward is named by the architecture, the task and its inputs' shapes.
+fn planKey(self: *const ArchSession, inputs: []const Tensor) u64 {
+    var hasher = std.hash.Wyhash.init(0x706c616e);
+    hasher.update(@tagName(self.arch_config));
+    hasher.update(@tagName(self.task));
+    for (inputs) |input| {
+        hasher.update(input.name);
+        hasher.update(std.mem.sliceAsBytes(input.shape));
+    }
+    return hasher.final();
+}
+
+/// Run the architecture's forward through a plan made for this request.
+/// Null when the forward needs an entry plans cannot represent: later
+/// requests of this model run eagerly.
+fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) !?[]Tensor {
+    const guides = try planGuides(self);
+    const Forward = struct {
+        session: *ArchSession,
+        allocator: std.mem.Allocator,
+        inputs: []const Tensor,
+        control: ?InferenceExecutionControl,
+        debug: bool,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]Tensor {
+            return archDispatch(f.session, backend, f.allocator, f.inputs, f.control, f.debug);
+        }
+
+        pub fn discard(f: @This(), result: []Tensor) void {
+            for (result) |*tensor| tensor.deinit();
+            f.allocator.free(result);
+        }
+    };
+    const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
+    if (try plan_mod.runOnce(allocator, cb.*, guides, planKey(self, inputs), Forward, forward)) |result| return result;
+    self.plans_unsupported.store(true, .monotonic);
+    return null;
+}
+
+/// The architecture's forward on `cb`, which may be a plan's backend.
+fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) ![]Tensor {
     // Dispatch based on architecture
     switch (self.arch_config) {
         .bert => |cfg| {
@@ -9108,7 +9192,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             const batch = bert_inputs.batch;
             const seq_len = bert_inputs.seq_len;
             const hidden = try bert_arch.forwardCtWithControl(
-                &cb,
+                cb,
                 allocator,
                 cfg,
                 bert_inputs.input_ids,
@@ -9124,7 +9208,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             if (control) |active| try active.check();
 
             if (self.task == .classifier) {
-                const logits = try runBertSequenceClassifier(&cb, allocator, cfg, hidden, batch, seq_len);
+                const logits = try runBertSequenceClassifier(cb, allocator, cfg, hidden, batch, seq_len);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(cfg.num_labels) };
@@ -9136,7 +9220,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 return result;
             }
             if (self.task == .extractor) {
-                const logits = try runTokenClassifier(&cb, allocator, hidden, batch, seq_len, cfg.hidden_size, cfg.num_labels);
+                const logits = try runTokenClassifier(cb, allocator, hidden, batch, seq_len, cfg.hidden_size, cfg.num_labels);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(cfg.num_labels) };
@@ -9192,7 +9276,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 return outputs;
             }
             const bi = try parseBertRunInputs(inputs);
-            const result_ct = try embedding_gemma2_arch.forwardCT(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
+            const result_ct = try embedding_gemma2_arch.forwardCT(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
             defer cb.free(result_ct);
             const values = try cb.toFloat32(result_ct, allocator);
             defer allocator.free(values);
@@ -9207,10 +9291,10 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 if (laya.packing.enabled()) {
                     const cache = layaTrunkCache(self);
                     if (self.backend_type == .native) if (cb.call_context) |receiving_context| if (receiving_context.native_weights) |loan| {
-                        if (try @import("../backends/session.zig").PreparedSource.borrowNativeMatrixScratchCall(loan, &cb, &self.backend_data.native)) |call|
-                            return @import("../architectures/laya_packed.zig").runWithPrepared(&cb, allocator, cfg, inputs, cache, call);
+                        if (try @import("../backends/session.zig").PreparedSource.borrowNativeMatrixScratchCall(loan, cb, &self.backend_data.native)) |call|
+                            return @import("../architectures/laya_packed.zig").runWithPrepared(cb, allocator, cfg, inputs, cache, call);
                     };
-                    return @import("../architectures/laya_packed.zig").run(&cb, allocator, cfg, inputs, cache);
+                    return @import("../architectures/laya_packed.zig").run(cb, allocator, cfg, inputs, cache);
                 }
                 if (inputs.len != 4) return error.InvalidLayaInputs;
                 const bi = try parseBertRunInputs(inputs[0..2]);
@@ -9219,19 +9303,19 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 if (markers.shape[0] != bi.batch) return error.InvalidLayaInputs;
                 if (comptime build_options.enable_metal) {
                     if (self.backend_type == .metal and @import("../ops/metal/families/laya.zig").enabledFor(cfg.laya.?)) {
-                        return @import("../ops/metal/families/laya.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
+                        return @import("../ops/metal/families/laya.zig").run(cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
                     }
                 }
-                const hidden = try modern_bert_arch.forwardCT(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
+                const hidden = try modern_bert_arch.forwardCT(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
                 defer cb.free(hidden);
-                return @import("../architectures/laya_head.zig").forward(&cb, allocator, laya, hidden, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], cfg.hidden_size);
+                return @import("../architectures/laya_head.zig").forward(cb, allocator, laya, hidden, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], cfg.hidden_size);
             }
             if (self.task == .extractor and self.gliner_span_encoder_family == .modern_bert)
-                return runModernBertGlinerDecision(&cb, allocator, cfg, inputs);
+                return runModernBertGlinerDecision(cb, allocator, cfg, inputs);
             if (self.task != .generic) return error.UnsupportedArchitectureTask;
             const bert_inputs = try parseBertRunInputs(inputs);
             const hidden = try modern_bert_arch.forward(
-                &cb,
+                cb,
                 allocator,
                 cfg,
                 bert_inputs.input_ids,
@@ -9252,7 +9336,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             if (self.task != .generic) return error.UnsupportedArchitectureTask;
             const bert_inputs = try parseBertRunInputs(inputs);
             const hidden = try nomic_bert_arch.forward(
-                &cb,
+                cb,
                 allocator,
                 cfg,
                 bert_inputs.input_ids,
@@ -9289,7 +9373,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 }
                 break :blk null;
             };
-            const forward_out = try layoutlmv3_arch.forwardTensor(&cb, allocator, cfg, input_ids, attention_mask, token_type_ids, bbox, pixel_values, batch, seq_len);
+            const forward_out = try layoutlmv3_arch.forwardTensor(cb, allocator, cfg, input_ids, attention_mask, token_type_ids, bbox, pixel_values, batch, seq_len);
             defer cb.free(forward_out.hidden);
             const total_seq_len = forward_out.seq_len;
 
@@ -9306,7 +9390,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                     .type_vocab_size = cfg.type_vocab_size,
                     .num_labels = cfg.num_labels,
                 };
-                const logits = try runBertSequenceClassifier(&cb, allocator, bert_cfg, forward_out.hidden, batch, total_seq_len);
+                const logits = try runBertSequenceClassifier(cb, allocator, bert_cfg, forward_out.hidden, batch, total_seq_len);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(cfg.num_labels) };
@@ -9318,7 +9402,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 return result;
             }
             if (self.task == .extractor) {
-                const logits = try runTokenClassifier(&cb, allocator, forward_out.hidden, batch, total_seq_len, cfg.hidden_size, cfg.num_labels);
+                const logits = try runTokenClassifier(cb, allocator, forward_out.hidden, batch, total_seq_len, cfg.hidden_size, cfg.num_labels);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(total_seq_len), @intCast(cfg.num_labels) };
@@ -9360,10 +9444,10 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                     batch,
                     seq_len,
                 );
-                const hidden_ct = try deberta_arch.forwardCt(&cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, prefer_weight_mirrors);
+                const hidden_ct = try deberta_arch.forwardCt(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, prefer_weight_mirrors);
                 defer cb.free(hidden_ct);
 
-                const logits = try runDebertaSequenceClassifierCt(&cb, allocator, cfg, hidden_ct, batch, seq_len);
+                const logits = try runDebertaSequenceClassifierCt(cb, allocator, cfg, hidden_ct, batch, seq_len);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(cfg.num_labels) };
@@ -9376,9 +9460,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             }
 
             if (self.task == .extractor) {
-                const hidden_ct = try deberta_arch.forwardCt(&cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, false);
+                const hidden_ct = try deberta_arch.forwardCt(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, false);
                 defer cb.free(hidden_ct);
-                const logits = try runTokenClassifier(&cb, allocator, hidden_ct, batch, seq_len, cfg.hidden_size, cfg.num_labels);
+                const logits = try runTokenClassifier(cb, allocator, hidden_ct, batch, seq_len, cfg.hidden_size, cfg.num_labels);
                 defer allocator.free(logits);
 
                 const logits_shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(cfg.num_labels) };
@@ -9390,7 +9474,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 return result;
             }
 
-            const hidden = try deberta_arch.forward(&cb, allocator, cfg, input_ids, attention_mask, batch, seq_len);
+            const hidden = try deberta_arch.forward(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len);
             defer allocator.free(hidden);
             const H = cfg.hidden_size;
             const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };
@@ -9411,7 +9495,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             const attention_mask = inputs[1].asInt64();
             // For T5, the session factory creates separate encoder and decoder sessions.
             // When called as a single session, run the encoder.
-            const hidden = try t5_arch.encoderForward(&cb, allocator, cfg, input_ids, attention_mask, batch, seq_len);
+            const hidden = try t5_arch.encoderForward(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len);
             defer allocator.free(hidden);
 
             const d_model = cfg.d_model;
@@ -9437,7 +9521,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 }
                 const attention_mask = inputs[1].asInt64();
                 const logits = try gpt_arch.qwen3RerankerLogits(
-                    &cb,
+                    cb,
                     allocator,
                     cfg,
                     input_ids,
@@ -9455,7 +9539,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             }
 
             // Return hidden states (not logits) — used for embedding extraction.
-            const hidden = try gpt_arch.hiddenForward(&cb, allocator, cfg, input_ids, batch, seq_len, null);
+            const hidden = try gpt_arch.hiddenForward(cb, allocator, cfg, input_ids, batch, seq_len, null);
             defer allocator.free(hidden);
 
             const H = cfg.hidden_size;
@@ -9486,7 +9570,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 const mel_ct = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
                 defer cb.free(mel_ct);
 
-                const hidden = try whisper_arch.encoderForward(&cb, allocator, cfg, mel_ct, batch, time_steps);
+                const hidden = try whisper_arch.encoderForward(cb, allocator, cfg, mel_ct, batch, time_steps);
                 defer allocator.free(hidden);
 
                 const enc_seq = (time_steps + 2 * 1 - 3) / 2 + 1;
@@ -9525,7 +9609,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             @memset(encoder_mask, 1);
 
             const logits = try whisper_arch.decoderForward(
-                &cb,
+                cb,
                 allocator,
                 cfg,
                 input_ids_tensor.asInt64(),
@@ -9571,7 +9655,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
                 if (debug_cuda_session) std.log.info("arch-run: florence encoder start batch={d} prompt_seq={d}", .{ batch, prompt_seq_len });
                 const encoder = try florence_arch.encoderForward(
-                    &cb,
+                    cb,
                     allocator,
                     cfg,
                     first.asFloat32(),
@@ -9635,7 +9719,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 defer allocator.free(encoder_mask);
 
                 const logits = try florence_arch.decoderForward(
-                    &cb,
+                    cb,
                     allocator,
                     cfg,
                     input_ids,
@@ -9658,7 +9742,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
             // When called as a text-only session, run the BART decoder in
             // hidden-state mode for embedding-style use.
-            const hidden = try florence_arch.decoderHiddenForward(&cb, allocator, cfg, input_ids, batch, seq_len);
+            const hidden = try florence_arch.decoderHiddenForward(cb, allocator, cfg, input_ids, batch, seq_len);
             defer allocator.free(hidden);
 
             const d_model = cfg.d_model;
@@ -9679,9 +9763,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 const batch: usize = @intCast(first.shape[0]);
                 const use_graph_runtime = graphRuntimeStrategyEnabled(self.graph_runtime_strategy);
                 const embeddings = if (use_graph_runtime)
-                    try clip_graph.runVisionGraph(&cb, allocator, cfg, first.asFloat32(), batch, self.graph_runtime_strategy.?)
+                    try clip_graph.runVisionGraph(cb, allocator, cfg, first.asFloat32(), batch, self.graph_runtime_strategy.?)
                 else
-                    try clip_arch.visionEncoderForward(&cb, allocator, cfg, first.asFloat32(), batch);
+                    try clip_arch.visionEncoderForward(cb, allocator, cfg, first.asFloat32(), batch);
                 defer allocator.free(embeddings);
 
                 const proj_dim = cfg.projection_dim;
@@ -9703,9 +9787,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
             const use_graph_runtime = graphRuntimeStrategyEnabled(self.graph_runtime_strategy);
             const embeddings = if (use_graph_runtime)
-                try clip_graph.runTextGraph(&cb, allocator, cfg, input_ids, batch, seq_len, self.graph_runtime_strategy.?)
+                try clip_graph.runTextGraph(cb, allocator, cfg, input_ids, batch, seq_len, self.graph_runtime_strategy.?)
             else
-                try clip_arch.textEncoderForward(&cb, allocator, cfg, input_ids, batch, seq_len);
+                try clip_arch.textEncoderForward(cb, allocator, cfg, input_ids, batch, seq_len);
             defer allocator.free(embeddings);
 
             const proj_dim = cfg.projection_dim;
@@ -9730,9 +9814,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
                 const use_graph_runtime = graphRuntimeStrategyEnabled(self.graph_runtime_strategy);
                 const embeddings = if (use_graph_runtime)
-                    try clap_arch.audioEncoderForwardGraphTail(&cb, allocator, cfg, first.asFloat32(), batch, channels, time_frames, mel_bins, is_longer, self.graph_runtime_strategy.?)
+                    try clap_arch.audioEncoderForwardGraphTail(cb, allocator, cfg, first.asFloat32(), batch, channels, time_frames, mel_bins, is_longer, self.graph_runtime_strategy.?)
                 else
-                    try clap_arch.audioEncoderForward(&cb, allocator, cfg, first.asFloat32(), batch, channels, time_frames, mel_bins, is_longer);
+                    try clap_arch.audioEncoderForward(cb, allocator, cfg, first.asFloat32(), batch, channels, time_frames, mel_bins, is_longer);
                 defer allocator.free(embeddings);
 
                 const shape = [_]i64{ @intCast(batch), @intCast(cfg.projection_dim) };
@@ -9752,7 +9836,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             const attention_mask = inputs[1].asInt64();
             const token_type_ids: ?[]const i64 = if (inputs.len > 2) inputs[2].asInt64() else null;
 
-            const embeddings = try clap_arch.textEncoderForward(&cb, allocator, cfg, input_ids, attention_mask, token_type_ids, batch, seq_len);
+            const embeddings = try clap_arch.textEncoderForward(cb, allocator, cfg, input_ids, attention_mask, token_type_ids, batch, seq_len);
             defer allocator.free(embeddings);
 
             const shape = [_]i64{ @intCast(batch), @intCast(cfg.projection_dim) };
@@ -9764,7 +9848,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             return result;
         },
         .gliner_boundary => return error.BoundaryExtractionRequiresSchema,
-        .gliner_modern_bert => |cfg| return runGlinerDecision(&cb, allocator, .{ .modern_bert = cfg }, inputs),
+        .gliner_modern_bert => |cfg| return runGlinerDecision(cb, allocator, .{ .modern_bert = cfg }, inputs),
         .gliner => |cfg| {
             var decision_positions_tensor: ?Tensor = null;
             var decision_mask_tensor: ?Tensor = null;
@@ -9782,7 +9866,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 return error.MissingInputs;
             if (decision_positions_tensor != null) {
                 if (!cfg.label_marker_decision_head) return error.UnsupportedGlinerDecisionHead;
-                return runGlinerDecision(&cb, allocator, .{ .deberta = cfg }, inputs);
+                return runGlinerDecision(cb, allocator, .{ .deberta = cfg }, inputs);
             }
             // GLiNER2: DeBERTa encoder + span classification head
             // Inputs: input_ids, attention_mask, words_mask, span_idx
@@ -9807,7 +9891,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                     .relation_token_id = cfg.relation_token_id,
                 };
                 const graph_result = try gliner_head_graph.runFullGraph(
-                    &cb,
+                    cb,
                     allocator,
                     cfg,
                     head_cfg,
@@ -9848,7 +9932,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             // quantized GEMMs. Bounded f16 mirrors avoid per-row quantized
             // setup while leaving other model sessions unchanged.
             cb.preferEagerQuantMirrors(true);
-            const hidden = try deberta_arch.forwardCt(&cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, deberta_mod.glinerPrefersWeightMirrors(cfg));
+            const hidden = try deberta_arch.forwardCt(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, deberta_mod.glinerPrefersWeightMirrors(cfg));
             defer cb.free(hidden);
 
             // Eager head path -- keeps the encoder/head boundary on the
@@ -9858,11 +9942,11 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             // host-reading ops such as the label GRU drain and reopen it.
             const Submission = @import("submission.zig").Scope;
             var head_frame: Submission = if (cb.kind() == .metal)
-                Submission.begin(&cb) catch .{ .backend = &cb }
+                Submission.begin(cb) catch .{ .backend = cb }
             else
-                .{ .backend = &cb };
+                .{ .backend = cb };
             defer head_frame.deinit();
-            const head_result = try gliner_head.forwardCtWithLabelMarkers(&cb, allocator, hidden, input_ids, words_mask, span_idx, batch, seq_len, cfg.hidden_size, .{
+            const head_result = try gliner_head.forwardCtWithLabelMarkers(cb, allocator, hidden, input_ids, words_mask, span_idx, batch, seq_len, cfg.hidden_size, .{
                 .classification = cfg.classification_token_id,
                 .entity = cfg.entity_token_id,
                 .relation = cfg.relation_token_id,
@@ -10797,6 +10881,10 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
             }
         },
         .wasm => {},
+    }
+    if (self.plan_guides) |guides| {
+        guides.deinit();
+        self.allocator.destroy(guides);
     }
     self.allocator.destroy(self);
 }
@@ -15033,7 +15121,7 @@ pub const StagedExecution = struct {
         self.hook = .{ .ptr = self, .pause_fn = if (schedule) pause else noScheduledYield, .resume_fn = if (schedule) acquire else noScheduledYield, .yield_ready_fn = if (schedule) yieldReady else noScheduledYield, .cleanup_fn = if (schedule) cleanup else noScheduledCleanup, .workspace_fn = if (schedule and self.video_phases) workspace else null, .copy_fn = if (schedule and self.timings != null) copied else null, .image_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) imageCache else null else null, .vision_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) visionCache else null else null, .cache_inputs_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheInputs else null else null, .cache_handoff_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheHandoff else null else null, .audio_scratch_fn = if (metal_audio) metalAudioScratch else null, .audio_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) audioCache else null else null, .video_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoCache else null else null, .video_consumer_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoConsumer else null else null };
         self.cb.embedding_stage = &self.hook;
     }
-    fn nativeWeightCache(raw: *anyopaque, cb: *const ComputeBackend, request: ops.NativeWeightCachePreparation) !ops.EmbeddingCacheScope {
+    fn nativeWeightCache(raw: *anyopaque, cb: *const ops.ComputeBackend, request: ops.NativeWeightCachePreparation) !ops.EmbeddingCacheScope {
         const self: *StagedExecution = @ptrCast(@alignCast(raw));
         if (!self.cold_prepared or !self.active or self.managed == null or cb != self.cb or self.gate == null) return error.UnsupportedEmbeddingStage;
         const loan = cb.native_weight_cache orelse return error.UnsupportedEmbeddingStage;

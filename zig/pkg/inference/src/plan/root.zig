@@ -28,6 +28,7 @@ pub const Arena = arena.Arena;
 pub const traits = @import("traits.zig");
 
 pub const PlanCompute = compute.PlanCompute;
+pub const Guides = compute.Guides;
 pub const Options = compute.Options;
 pub const Executor = compute.Executor;
 pub const Stats = compute.Stats;
@@ -176,6 +177,40 @@ pub const Session = struct {
         return Forward.run(context, &self.eager);
     }
 };
+
+/// Run `Forward.run(context, backend)` as the forward named `plan_key`
+/// through a plan made for this call over `backend`, guided by what earlier
+/// calls recorded in `guides`. For a backend made per request, where a
+/// long-lived `Session` cannot hold the plan. Reruns follow `Session.run`.
+/// Null when the forward needs an entry plans cannot represent: nothing of
+/// it is kept, and the caller runs it eagerly.
+pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    var options = optionsFor(&backend);
+    options.guides = guides;
+    const plan = try PlanCompute.create(allocator, backend, options);
+    defer plan.destroy();
+    var forward = plan.backend();
+    forward.execution_control = backend.execution_control;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.begin(plan_key);
+        const failure: anyerror = blk: {
+            const result = Forward.run(context, &forward) catch |err| break :blk err;
+            plan.end() catch |err| {
+                Forward.discard(context, result);
+                break :blk err;
+            };
+            return result;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
+        switch (failure) {
+            error.PlanDiverged => if (attempt != 0) return failure,
+            error.PlanUnsupportedOp => return null,
+            else => return failure,
+        }
+    }
+}
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {
     var hasher = std.hash.Wyhash.init(0);
@@ -864,6 +899,32 @@ test "plan compute keeps cache writes in order and leaves adopted caches to thei
     defer a.free(k_rows);
     try std.testing.expectEqual(@as(f32, 0.75), k_rows[2 * 4]);
     try std.testing.expectEqual(@as(f32, 0), k_rows[3 * 4]);
+}
+
+test "plan compute shares recorded plans across plans made per call" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    const Forward = struct {
+        input: []const f32,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    for (0..3) |_| {
+        const out = (try runOnce(a, native.cb, &guides, 4, Forward, Forward{ .input = &input })).?;
+        defer a.free(out);
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqual(@as(usize, 1), guides.count());
+    }
 }
 
 test "plan compute defers request structs and outlives the caller's copy" {

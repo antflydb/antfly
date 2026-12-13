@@ -44,6 +44,7 @@
 //! and fusion tables in `traits.zig`.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const traits = @import("traits.zig");
 const memory = @import("memory.zig");
@@ -158,6 +159,63 @@ pub const Match = struct {
 
 const CallRecord = struct { sig: u64, null_result: bool };
 
+/// Recorded call sequences shared by every plan over one model, so plans
+/// made per request (`plan.runOnce`) are guided by what earlier requests
+/// recorded. A replaced or forgotten sequence is retired, not freed, since
+/// a plan may still be following it; retired ones go at `deinit`.
+pub const Guides = struct {
+    allocator: std.mem.Allocator,
+    lock: std.atomic.Mutex = .unlocked,
+    plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
+    retired: std.ArrayListUnmanaged([]CallRecord) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Guides {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Guides) void {
+        var it = self.plans.valueIterator();
+        while (it.next()) |records| self.allocator.free(records.*);
+        self.plans.deinit(self.allocator);
+        for (self.retired.items) |records| self.allocator.free(records);
+        self.retired.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn count(self: *Guides) usize {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        return self.plans.count();
+    }
+
+    fn get(self: *Guides, key: u64) ?[]CallRecord {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        return self.plans.get(key);
+    }
+
+    fn put(self: *Guides, key: u64, records: []const CallRecord) !void {
+        const copy = try self.allocator.dupe(CallRecord, records);
+        errdefer self.allocator.free(copy);
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        try self.retired.ensureUnusedCapacity(self.allocator, 1);
+        const entry = try self.plans.getOrPut(self.allocator, key);
+        if (entry.found_existing) self.retired.appendAssumeCapacity(entry.value_ptr.*);
+        entry.value_ptr.* = copy;
+    }
+
+    fn forget(self: *Guides, key: u64) void {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        const old = self.plans.fetchRemove(key) orelse return;
+        self.retired.append(self.allocator, old.value) catch {
+            // Without room to retire it, keep it reachable instead.
+            self.plans.putAssumeCapacity(key, old.value);
+        };
+    }
+};
+
 pub const Stats = struct {
     forwards: u64 = 0,
     /// Forwards that matched their recorded call sequence to the end.
@@ -227,6 +285,9 @@ pub const Options = struct {
     /// The backend's rewrites, tried before the shared fusion rules
     /// (`rewrites.forBackend`).
     rewrites: []const Rewrite = &.{},
+    /// Recorded plans shared with other plans over the same model; the
+    /// plan keeps its own when null.
+    guides: ?*Guides = null,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -370,7 +431,7 @@ pub const PlanCompute = struct {
     pub fn begin(self: *PlanCompute, key: u64) void {
         self.key = key;
         self.trace.clearRetainingCapacity();
-        self.guide = self.plans.get(key);
+        self.guide = self.getPlan(key);
         self.guide_ok = self.guide != null;
         self.epoch_base = self.next_id;
         self.segment_ordinal = 0;
@@ -400,11 +461,7 @@ pub const PlanCompute = struct {
             self.stats.guided_forwards += 1;
             return;
         }
-        const copy = try self.allocator.dupe(CallRecord, self.trace.items);
-        errdefer self.allocator.free(copy);
-        const entry = try self.plans.getOrPut(self.allocator, key);
-        if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
-        entry.value_ptr.* = copy;
+        try self.putPlan(key, self.trace.items);
         if (self.guide != null) return;
         const plan = self.lifetimes.plan(self.allocator) catch return;
         self.stats.measured_values = plan.values;
@@ -435,7 +492,7 @@ pub const PlanCompute = struct {
 
     /// Forget the recorded call sequence of `key`.
     pub fn forget(self: *PlanCompute, key: u64) void {
-        if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
+        if (self.options.guides) |guides| guides.forget(key) else if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
         if (self.options.arena) |arena| arena.forget(key);
         if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, key);
         if (self.key == key) {
@@ -710,7 +767,7 @@ pub const PlanCompute = struct {
     /// The recorded plan of `key` as bytes: a header, then one record per
     /// call. Null when nothing is recorded. The caller frees the slice.
     pub fn exportPlan(self: *const PlanCompute, allocator: std.mem.Allocator, key: u64) !?[]u8 {
-        const records = self.plans.get(key) orelse return null;
+        const records = self.getPlan(key) orelse return null;
         const out = try allocator.alloc(u8, plan_header_len + records.len * plan_record_len);
         @memcpy(out[0..8], plan_magic);
         std.mem.writeInt(u32, out[8..12], plan_version, .little);
@@ -743,13 +800,32 @@ pub const PlanCompute = struct {
             if (bytes[at + 8] > 1) return error.PlanFormat;
             record.* = .{ .sig = std.mem.readInt(u64, bytes[at..][0..8], .little), .null_result = bytes[at + 8] == 1 };
         }
-        const entry = try self.plans.getOrPut(self.allocator, key);
-        if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
-        entry.value_ptr.* = records;
+        if (self.options.guides) |guides| {
+            defer self.allocator.free(records);
+            try guides.put(key, records);
+        } else {
+            const entry = try self.plans.getOrPut(self.allocator, key);
+            if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
+            entry.value_ptr.* = records;
+        }
         self.stats.imported_plans += 1;
     }
 
     // ----- internals -----
+
+    fn getPlan(self: *const PlanCompute, key: u64) ?[]CallRecord {
+        if (self.options.guides) |guides| return guides.get(key);
+        return self.plans.get(key);
+    }
+
+    fn putPlan(self: *PlanCompute, key: u64, records: []const CallRecord) !void {
+        if (self.options.guides) |guides| return guides.put(key, records);
+        const copy = try self.allocator.dupe(CallRecord, records);
+        errdefer self.allocator.free(copy);
+        const entry = try self.plans.getOrPut(self.allocator, key);
+        if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
+        entry.value_ptr.* = copy;
+    }
 
     /// A node's result exists now.
     fn produced(self: *PlanCompute, handle: *Handle, early: bool) void {
