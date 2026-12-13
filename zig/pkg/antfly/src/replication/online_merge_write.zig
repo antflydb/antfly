@@ -217,6 +217,11 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
     if (state.phase != .snapshot and state.phase != .tail and state.phase != .final_tail) return error.InvalidOnlineMergeCommand;
     if (!std.meta.eql(transfer.copy_attempt, scope.copy_attempt) or !page.source.eql(try state.sourceIdentity()))
         return error.InvalidOnlineMergeCommand;
+    if (page.tail) |tail| if (tail == .finish) {
+        if (state.phase != .final_tail or state.final_sequence != tail.finish.through_sequence or
+            state.final_applied_index != tail.finish.applied_index or !std.mem.eql(u8, &state.final_cut_digest, &tail.finish.cut_digest) or
+            page.source.provenance_required != (tail.finish.adoption_end != null)) return error.InvalidOnlineMergeCommand;
+    };
     try local.storage_db_merge_page_contract.validateRequest(req);
     return validateFields(req, &.{ "merge_replication", "merge_page", "writes", "deletes" });
 }

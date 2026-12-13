@@ -133,12 +133,20 @@ pub const Tail = union(enum) {
         /// SHA-256 of the complete immutable retained frame, not its fragment.
         frame_digest: Digest,
     },
-    finish: struct {
+    finish: Finish,
+
+    pub const Finish = struct {
         through_sequence: u64,
         applied_index: u64,
-        /// Authenticated source cut/barrier proof. This contract never issues it.
+        /// The final cut observed at the donor's ordered fence.
         cut_digest: Digest,
-    },
+        /// The receiver's proof that no imported witness remains unadopted.
+        adoption_end: ?Digest = null,
+
+        pub fn nativeJsonSkipField(self: Finish, comptime field: []const u8) bool {
+            return (comptime std.mem.eql(u8, field, "adoption_end")) and self.adoption_end == null;
+        }
+    };
 };
 
 pub const Command = struct {
@@ -209,6 +217,11 @@ pub const Progress = struct {
     /// Historic donor evidence is present but has no receiver-local
     /// certificate yet. It cannot be treated as completed producer work.
     provenance_pending: bool = false,
+    adoption_end: ?Digest = null,
+
+    pub fn nativeJsonSkipField(self: Progress, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "adoption_end")) and self.adoption_end == null;
+    }
 
     pub fn jsonStringify(self: @This(), stream: anytype) !void {
         try @import("relational/integrity/json.zig").write(self, stream);
@@ -226,7 +239,8 @@ pub const Progress = struct {
         if (self.assembly) |assembly| if ((self.version != 3 and self.version != 4) or assembly.next_offset == 0 or assembly.next_offset % chunk_bytes != 0 or
             assembly.next_offset >= max_row_bytes or std.mem.allEqual(u8, &assembly.transfer_digest, 0) or (self.phase != .rows and self.phase != .tail and self.phase != .artifacts)) return error.InvalidMergePage;
         if (self.provenance_pending and (!self.source.provenance_required or self.phase == .complete)) return error.InvalidMergePage;
-        if (self.source.provenance_required and !self.provenance_pending) return error.InvalidMergePage;
+        if (self.source.provenance_required != (self.provenance_pending or self.adoption_end != null)) return error.InvalidMergePage;
+        if (self.adoption_end) |proof| if (self.phase != .complete or std.mem.allEqual(u8, &proof, 0)) return error.InvalidMergePage;
         try self.source.validate();
         if (self.source.retention) |retention| {
             if (self.tail_sequence < retention.after_sequence or self.tail_offset > self.tail_total_effects or
@@ -320,6 +334,10 @@ pub fn commandDigest(request: anytype) Digest {
             hashCount(&hash, finish.through_sequence);
             hashCount(&hash, finish.applied_index);
             hash.update(&finish.cut_digest);
+            if (finish.adoption_end) |proof| {
+                bytes(&hash, "adoption-end-v1");
+                hash.update(&proof);
+            }
         },
     };
     if (command.chunk) |chunk| {
@@ -553,7 +571,8 @@ pub fn validateRequest(request: anytype) !void {
                 std.mem.allEqual(u8, &fragment.frame_digest, 0)) return error.InvalidMergePage;
         },
         .finish => |finish| if (!command.exhausted or count != 0 or finish.applied_index < command.source.applied_index or
-            std.mem.allEqual(u8, &finish.cut_digest, 0)) return error.InvalidMergePage,
+            std.mem.allEqual(u8, &finish.cut_digest, 0) or
+            (if (finish.adoption_end) |proof| !command.source.provenance_required or std.mem.allEqual(u8, &proof, 0) else false)) return error.InvalidMergePage,
     };
     var size: usize = 0;
     var previous = command.after;
@@ -775,7 +794,10 @@ pub fn plan(progress: Progress, request: anytype) !Plan {
                 }
             },
             .finish => |finish| {
-                if (next.provenance_pending) return error.OnlineMergeProvenanceAdoptionRequired;
+                if (next.provenance_pending and finish.adoption_end == null)
+                    return error.OnlineMergeProvenanceAdoptionRequired;
+                next.provenance_pending = false;
+                next.adoption_end = finish.adoption_end;
                 if (progress.tail_offset != 0 or finish.through_sequence != progress.tail_sequence) return error.MergePageSequenceGap;
                 next.final_applied_index = finish.applied_index;
                 next.final_cut_digest = finish.cut_digest;

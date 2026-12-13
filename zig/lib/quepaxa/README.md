@@ -723,15 +723,14 @@ original outcome and leaves the later update intact. Changing the payload
 conflicts, and the retired donor's shard-scoped key fails on the new route.
 [Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
 
-The graph-index retirement case reaches the final tail after reclaiming the
-retired artifacts and copying the donor's catalog. Successful adoption of an
-individual producer proof records a receipt bound to the merge attempt,
-source pin and receiver catalog. After applying the donor's final tail, the
-hosted driver requests one proof at a time from the receiver. The receiver
-advances its durable scan cursor only after recording the matching adoption
-receipt. Unsupported evidence and full-cut certification still prevent final
-tail completion. Recovery of the original DAG write receipt after donor
-retirement remains open.
+The graph-index retirement case reclaims the retired artifacts and copies the
+donor's catalog. After applying the donor's final tail, the hosted driver
+requests one proof at a time from the receiver. Each successful adoption
+records a receipt bound to the merge attempt, source pin, and receiver
+catalog. The receiver certifies the final page when its witness set is empty
+or it has durable coverage for every witness. Native apply verifies that
+proof before publishing the completed page. Unsupported evidence keeps
+the receiver in the final tail until it can account for that evidence.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

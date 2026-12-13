@@ -20138,6 +20138,8 @@ pub const DataServer = struct {
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         // Establish the apply contract before a new split narrows its source.
         // Finalize must also fence attempts started by an older proposer.
+        if (req.merge_page) |page| if (page.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null)
+            return @import("../common/data_raft_protocol.zig").batch_merge_proof_completion_protocol_version;
         if (req.split_transition) |transition| if (transition.kind == .prepare or transition.kind == .finalize)
             return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
         // The destination will serve transactions as soon as the split is

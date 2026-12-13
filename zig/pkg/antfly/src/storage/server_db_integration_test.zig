@@ -1061,7 +1061,7 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     const authority: publication.Authority = .{ .namespace = receiver_bytes, .epoch = receiver_binding.epoch, .catalog_digest = receiver_binding.digest };
     const merge_io = @import("antfly_local_sources").storage_db_online_merge_io;
     const wire = @import("antfly_local_sources").storage_db_online_merge_io_contract;
-    const request: wire.Request = .{
+    var request: wire.Request = .{
         .scope = .{
             .fence = .{
                 .transition_id = progress.transition_id,
@@ -1077,13 +1077,26 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
             .consumer_epoch = progress.source.retention.?.epoch,
             .copy_attempt = progress.attempt,
         },
-        .operation = .{ .proof_adoption = progress },
+        .operation = .{ .proof_adoption = .{
+            .receipt = progress,
+            .finish = .{ .through_sequence = progress.tail_sequence, .applied_index = progress.source.applied_index, .cut_digest = undefined },
+        } },
     };
+    request.operation.proof_adoption.finish.cut_digest = @import("antfly_local_sources").storage_db_online_source_contract.finalCutDigest(
+        request.scope,
+        progress.tail_sequence,
+        progress.source.applied_index,
+    );
     const pending_json = try merge_io.executeJson(&db, alloc, request, .none);
     defer alloc.free(pending_json);
     const pending = try std.json.parseFromSlice(wire.Prepared, alloc, pending_json, .{});
     defer pending.deinit();
     try std.testing.expectEqualDeep(command, pending.value.request.?.merge_proof_adoption.?);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect((try adoption.completion(&read, progress, request.operation.proof_adoption.finish.cut_digest)) == null);
+    }
     try server_test_adapter.applyOrdered(&db, pending.value.request.?, .{ .term = 4, .index = 7 });
     const receipt = receipt: {
         var read = try db.core.store.beginReadTxn();
@@ -1110,22 +1123,51 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     defer alloc.free(exhausted_json);
     const exhausted = try std.json.parseFromSlice(wire.Prepared, alloc, exhausted_json, .{});
     defer exhausted.deinit();
-    try std.testing.expect(exhausted.value.request == null);
+    const completion = exhausted.value.request.?;
+    const finish = completion.merge_page.?.tail.?.finish;
+    try std.testing.expect(finish.adoption_end != null);
     var stale_request = request;
-    stale_request.operation.proof_adoption.sequence += 1;
+    stale_request.operation.proof_adoption.receipt.sequence += 1;
     try std.testing.expectError(error.MergeCopyFenced, merge_io.executeJson(&db, alloc, stale_request, .none));
     // Resend after losing the first reply and reopening the replica. The
     // ordered watermark advances, while the original adoption stays stable.
     try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = command }, .{ .term = 5, .index = 9 });
-    var read = try db.core.store.beginReadTxn();
-    defer read.abort();
-    try std.testing.expectEqualDeep(receipt, (try adoption.Receipt.read(&read, command, authority)).?);
-    try std.testing.expect((try adoption.Receipt.read(&read, wrong, authority)) == null);
-    var later_authority = authority;
-    later_authority.epoch += 1;
-    try std.testing.expect((try adoption.Receipt.read(&read, command, later_authority)) == null);
-    try std.testing.expectEqualDeep(publication.Position{ .raft = .{ .term = 4, .index = 7 } }, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualDeep(receipt, (try adoption.Receipt.read(&read, command, authority)).?);
+        try std.testing.expect((try adoption.Receipt.read(&read, wrong, authority)) == null);
+        var later_authority = authority;
+        later_authority.epoch += 1;
+        try std.testing.expect((try adoption.Receipt.read(&read, command, later_authority)) == null);
+        try std.testing.expectEqualDeep(publication.Position{ .raft = .{ .term = 4, .index = 7 } }, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
+        try std.testing.expectEqual(@as(u64, 9), (try db.orderedApplyReceipt()).?.index);
+        try adoption.validateCompletion(&read, progress, finish);
+        var forged = finish;
+        forged.adoption_end.?[0] ^= 1;
+        try std.testing.expectError(error.OnlineMergeProvenanceAdoptionRequired, adoption.validateCompletion(&read, progress, forged));
+        const planned = try pages.plan(progress, completion);
+        try std.testing.expect(planned == .apply);
+        try planned.apply.validate();
+        try std.testing.expectEqual(pages.Phase.complete, planned.apply.phase);
+        try std.testing.expect(!planned.apply.provenance_pending);
+    }
+    var forged_batch = completion;
+    forged_batch.merge_page.?.tail.?.finish.adoption_end.?[0] ^= 1;
+    forged_batch.merge_page.?.digest = pages.commandDigest(forged_batch);
+    try std.testing.expectError(error.OnlineMergeProvenanceAdoptionRequired, server_test_adapter.applyOrdered(&db, forged_batch, .{ .term = 5, .index = 10 }));
     try std.testing.expectEqual(@as(u64, 9), (try db.orderedApplyReceipt()).?.index);
+    try server_test_adapter.applyOrdered(&db, completion, .{ .term = 5, .index = 10 });
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const stored = try pages.decode(alloc, try read.get(pages.key));
+        defer stored.deinit();
+        try std.testing.expectEqual(pages.Phase.complete, stored.value.phase);
+        try std.testing.expectEqualDeep(finish.adoption_end, stored.value.adoption_end);
+    }
+    try server_test_adapter.applyOrdered(&db, completion, .{ .term = 5, .index = 10 });
+    try std.testing.expectEqual(@as(u64, 10), (try db.orderedApplyReceipt()).?.index);
 }
 
 test "storage.hot_standby stale merge proof adoption advances only its ordered watermark" {

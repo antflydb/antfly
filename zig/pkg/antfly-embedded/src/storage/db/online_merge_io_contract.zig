@@ -43,7 +43,7 @@ pub const Request = struct {
         snapshot: SnapshotRequest,
         integrity: SnapshotRequest,
         cleanup: pages.Progress,
-        proof_adoption: pages.Progress,
+        proof_adoption: struct { receipt: pages.Progress, finish: pages.Tail.Finish },
         checkpoint: @import("types.zig").MergeReplicationCheckpoint,
         publication: void,
         revoke: void,
@@ -94,15 +94,20 @@ pub const Request = struct {
         }
         if (self.operation == .tail or self.operation == .snapshot or self.operation == .integrity or self.operation == .cleanup or self.operation == .proof_adoption) {
             const receipt = switch (self.operation) {
-                .tail, .cleanup, .proof_adoption => |value| value,
+                .tail, .cleanup => |value| value,
+                .proof_adoption => |value| value.receipt,
                 .snapshot, .integrity => |value| value.receipt,
                 else => unreachable,
             };
             try validateReceiptScope(self.scope, receipt);
             if (self.operation == .tail and (receipt.phase != .tail or receipt.cursor.len != 0)) return error.InvalidMergePage;
-            if (self.operation == .proof_adoption and
-                (receipt.phase != .tail or receipt.tail_offset != 0 or receipt.assembly != null or !receipt.provenance_pending))
-                return error.InvalidMergePage;
+            if (self.operation == .proof_adoption) {
+                const finish = self.operation.proof_adoption.finish;
+                if (receipt.phase != .tail or receipt.tail_offset != 0 or receipt.assembly != null or !receipt.provenance_pending or
+                    finish.through_sequence != receipt.tail_sequence or finish.applied_index < receipt.source.applied_index or
+                    finish.adoption_end != null or !std.mem.eql(u8, &finish.cut_digest, &source.finalCutDigest(self.scope, finish.through_sequence, finish.applied_index)))
+                    return error.InvalidMergePage;
+            }
             if (self.operation == .cleanup and ((receipt.phase != .cleanup and receipt.phase != .cleanup_integrity) or receipt.assembly != null)) return error.InvalidMergePage;
             if (self.operation == .snapshot or self.operation == .integrity) {
                 const certificate = if (self.operation == .snapshot) self.operation.snapshot.certificate else self.operation.integrity.certificate;

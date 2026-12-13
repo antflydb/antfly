@@ -169,21 +169,34 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
 pub fn proofAdoptionJson(db: *DB, alloc: Allocator, request: wire.Request, cancellation: types.CancellationToken) ![]u8 {
     const adoption = @import("merge_proof_adoption.zig");
     const publication = @import("artifact_publication.zig");
-    const receipt = request.operation.proof_adoption;
+    const target = request.operation.proof_adoption;
+    const receipt = target.receipt;
     var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
     defer read.abort();
-    const authority = (try publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+    var fence = (try adoption.loadFence(alloc, &read, db.core.identity_namespace, receipt.transition_id, receipt.attempt, receipt.source.pin_digest)) orelse return error.MergeCopyFenced;
+    defer fence.deinit(alloc);
     const expected = try pages.encode(alloc, receipt);
     defer alloc.free(expected);
-    const actual = read.get(pages.key) catch |err| switch (err) {
-        error.NotFound => return error.MergeCopyFenced,
-        else => return err,
-    };
-    if (!std.mem.eql(u8, actual, expected)) return error.MergeCopyFenced;
+    if (!std.mem.eql(u8, fence.progress_raw, expected)) return error.MergeCopyFenced;
+    if (try adoption.completion(&read, receipt, target.finish.cut_digest)) |end| {
+        try cancellation.check();
+        var finish = target.finish;
+        finish.adoption_end = end;
+        var batch: types.BatchRequest = .{ .merge_replication = context(request.scope), .merge_page = .{
+            .source = receipt.source,
+            .sequence = try std.math.add(u64, receipt.sequence, 1),
+            .phase = .tail,
+            .exhausted = true,
+            .digest = @splat(0),
+            .tail = .{ .finish = finish },
+        } };
+        batch.merge_page.?.digest = pages.commandDigest(batch);
+        try pages.validateRequest(batch);
+        return encoded(alloc, request, batch);
+    }
+    const authority = (try publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
     const frontier = try adoption.Frontier.read(&read, receipt, authority);
-    const command = frontier.next orelse return encoded(alloc, request, null);
-    var fence = (try adoption.loadFence(alloc, &read, db.core.identity_namespace, command)) orelse return error.MergeCopyFenced;
-    defer fence.deinit(alloc);
+    const command = frontier.next orelse return error.ArtifactCatalogCorrupt;
     if (try adoption.Receipt.read(&read, command, authority) == null) {
         try cancellation.check();
         const resources = @import("../resource_manager.zig");

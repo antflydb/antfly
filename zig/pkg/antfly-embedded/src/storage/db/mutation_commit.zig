@@ -1391,6 +1391,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 return;
                             },
                             .apply => |next| {
+                                if (req.merge_page.?.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null) {
+                                    var read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                                    defer read.abort();
+                                    try @import("merge_proof_adoption.zig").validateCompletion(&read, progress.value, tail.finish);
+                                };
                                 if (req.merge_page.?.chunk != null) {
                                     const expected = opts.merge_chunk_expected_progress orelse return error.InvalidMergePage;
                                     if (!std.mem.eql(u8, &expected, &@import("merge_page_chunks.zig").checksum(page_raw.?))) return error.MergePageSequenceGap;

@@ -37454,7 +37454,7 @@ pub const DB = struct {
         prepare: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
-            fence = adoption.loadFence(preparation_alloc, &read, self.core.identity_namespace, command) catch |err| {
+            fence = adoption.loadFence(preparation_alloc, &read, self.core.identity_namespace, command.transition_id, command.attempt, command.source_pin) catch |err| {
                 if (err == error.OutOfMemory) if (preparation_budget) |*budget| if (budget.denied()) return error.ResourceBudgetExceeded;
                 return err;
             };
@@ -37510,7 +37510,7 @@ pub const DB = struct {
             }
         };
         if (frontier) |observed| {
-            if (try fence.?.matchesStored(&txn)) try observed.advance(&txn, command, authority.?);
+            if (try fence.?.matchesStored(&txn)) try observed.advance(&txn, fence.?.progress.value, command, authority.?);
         }
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_buf);

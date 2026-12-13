@@ -3344,6 +3344,10 @@ pub const ApplyStore = struct {
         };
         const fenced_copy = decoded.batch.req.merge_replication != null and decoded.batch.req.merge_checkpoint == null;
         if (decoded.batch.req.merge_page != null) {
+            if (decoded.batch.req.merge_page.?.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null) {
+                if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
+                try operations.append(alloc, .{ .require_batch_protocol = protocol.batch_merge_proof_completion_protocol_version });
+            };
             try @import("antfly_local_sources").storage_db_merge_page_contract.validateRequest(decoded.batch.req);
             const payload = try std.json.Stringify.valueAlloc(alloc, decoded.batch.req, .{});
             errdefer alloc.free(payload);
