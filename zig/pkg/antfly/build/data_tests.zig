@@ -304,6 +304,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "native index claims data receiver",
         "boundary dispatcher preserves native index claim",
         "remote repair routing ",
+        "QuePaxa coalesces document writes",
+        "QuePaxa rechecks write coalescing",
     };
     const lib_data_runtime_tests = @import("linked_tests.zig").add(b, .{
         .name = "data-runtime-tests",

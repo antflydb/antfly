@@ -31,6 +31,7 @@ test {
     _ = runtime;
     _ = @import("data/runtime_status_group_index_test.zig");
     _ = @import("quepaxa/follower.zig");
+    _ = @import("data/quepaxa_table.zig");
     _ = raft_batch;
     _ = runtime_status;
     _ = indexes;

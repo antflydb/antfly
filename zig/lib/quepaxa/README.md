@@ -822,6 +822,12 @@ Identified writes first admitted through the DAG coordinator, stale-authority
 retry across disjoint voter sets, and recovery through concurrent placement
 changes remain release gates.
 
+The routed writer can coalesce distinct ordinary document mutations on
+default-schema tables with uncustomized full-text indexes, including
+user-created ones. The
+queue owner caches this admission check for the observed catalog revision.
+[Named full-text workload](../../bench/consensus/README.md#indexed-document-lifecycles)
+
 The shared public recovery workload verifies a named full-text index and its
 search results after cold Raft and QuePaxa metadata and data quorum restarts.
 Both engines create the index on populated data before the fault. The hot

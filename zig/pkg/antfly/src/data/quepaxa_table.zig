@@ -2059,7 +2059,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    try self.checkRouting(a, table, fence, &routing, req, shared, online_merge, work.history_control != null);
+                    const record = try self.checkRouting(table, fence, &routing, req, online_merge, work.history_control != null);
+                    if (self.binding.native_first) {
+                        if (!plainDocumentProfile(record, true) or !std.mem.eql(u8, record.indexes_json, "{}"))
+                            return error.UnsupportedTableCommand;
+                    } else if (self.max_local_batch > 1) {
+                        const compatible = self.write_queue.supportsCoalescing(a, routing.snapshot.value.catalog_revision, record);
+                        if (shared and !compatible) return error.IncompatibleQueuedRows;
+                    }
                     if (work.control) |private| switch (private.*) {
                         .merge => |*merge| try self.checkMergeAuthority(fence, &routing, req, merge, deadline, cancellation),
                         .rewrite => |rewrite| {
@@ -2370,7 +2377,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            try self.checkRouting(a, table, fence, &routing, .{}, false, false, false);
+            _ = try self.checkRouting(table, fence, &routing, .{}, false, false);
             const source_range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .bootstrap = record.table_contract });
             const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
             if (cursor) |after| {
@@ -2492,7 +2499,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            try self.checkRouting(a, table, fence, &routing, .{}, false, false, false);
+            _ = try self.checkRouting(table, fence, &routing, .{}, false, false);
             const range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .replay = record.table_contract });
             const Capture = struct {
                 work: WorkObservation,
@@ -2762,7 +2769,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool, online_merge: bool, history_control: bool) !void {
+        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, online_merge: bool, history_control: bool) !*const table_manager.TableRecord {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag and !isDagActivationCommand(req)) {
@@ -2774,20 +2781,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             if (record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
-            const custom_schema = record.schema_json.len != 0 and
-                (self.binding.native_first or !std.mem.eql(u8, record.schema_json, local.api_local_tables.default_schema_json));
-            const index_free = std.mem.eql(u8, record.indexes_json, "{}");
-            if (custom_schema or record.read_schema_json.len != 0 or
-                !std.mem.eql(u8, record.replication_sources_json, "[]") or record.restore_backup_id.len != 0 or
-                (!index_free and (self.binding.native_first or !hasOnlyDefaultFullText(a, record.indexes_json))))
-            {
-                // The queue owner already fetched this catalog cut while
-                // admitting the write. Reuse it to skip futile grouping at
-                // the same revision, and check the profile on the next cut.
-                self.write_queue.incompatible_revision = routing.snapshot.value.catalog_revision;
-                if (grouped) return error.IncompatibleQueuedRows;
-                if (self.binding.native_first) return error.UnsupportedTableCommand;
-            }
             try checkRouteScope(fence, routing);
             if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
@@ -2795,8 +2788,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 } else return error.TopologyChanged;
             }
             // Cleanup keys address the shard's guarded internal retirement queue.
-            if (online_merge or req.graph_endpoint_cleanup) return;
-            try checkRowKeys(routing, fence, req);
+            if (!online_merge and !req.graph_endpoint_cleanup) try checkRowKeys(routing, fence, req);
+            return record;
         }
 
         fn checkRouteScope(fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot) !void {
@@ -2814,34 +2807,61 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     };
 }
 
-/// The system full-text index derives per-document effects from the same
-/// ordered row commit. Admit only its uncustomized definition here.
-fn hasOnlyDefaultFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
+fn plainDocumentProfile(record: *const table_manager.TableRecord, require_empty_schema: bool) bool {
+    const custom_schema = record.schema_json.len != 0 and
+        (require_empty_schema or !std.mem.eql(u8, record.schema_json, local.api_local_tables.default_schema_json));
+    return !custom_schema and record.read_schema_json.len == 0 and
+        std.mem.eql(u8, record.replication_sources_json, "[]") and record.restore_backup_id.len == 0;
+}
+
+/// Plain full-text indexes derive per-document effects from the ordered row
+/// commit. Unknown options may add work outside that commit and need individual
+/// admission.
+fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
+    if (std.mem.eql(u8, indexes_json, "{}")) return true;
     const Index = struct {
         name: []const u8,
         type: []const u8,
         _index_incarnation: ?u64 = null,
     };
-    const Indexes = struct { full_text_index_v0: Index };
-    const parsed = std.json.parseFromSlice(Indexes, a, indexes_json, .{}) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.ArrayHashMap(Index), a, indexes_json, .{}) catch return false;
     defer parsed.deinit();
-    const index = parsed.value.full_text_index_v0;
-    return std.mem.eql(u8, index.name, local.api_local_tables.default_full_text_index_name) and
-        std.mem.eql(u8, index.type, "full_text") and index._index_incarnation != 0;
+    for (parsed.value.map.keys(), parsed.value.map.values()) |name, index| {
+        if (!std.mem.eql(u8, name, index.name) or !std.mem.eql(u8, index.type, "full_text") or index._index_incarnation == 0)
+            return false;
+    }
+    return true;
 }
 
-test "QuePaxa coalesces only the uncustomized system full-text index" {
+test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
     const a = std.testing.allocator;
-    try std.testing.expect(hasOnlyDefaultFullText(a, local.api_local_tables.default_indexes_json));
-    try std.testing.expect(hasOnlyDefaultFullText(a,
-        \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text","_index_incarnation":7}}
+    try std.testing.expect(hasOnlyPlainFullText(a, "{}"));
+    try std.testing.expect(hasOnlyPlainFullText(a, local.api_local_tables.default_indexes_json));
+    try std.testing.expect(hasOnlyPlainFullText(a,
+        \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text","_index_incarnation":7},"another":{"name":"another","type":"full_text","_index_incarnation":8}}
     ));
-    try std.testing.expect(!hasOnlyDefaultFullText(a,
-        \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text","field":"label","_index_incarnation":7}}
+    try std.testing.expect(!hasOnlyPlainFullText(a,
+        \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
     ));
-    try std.testing.expect(!hasOnlyDefaultFullText(a,
-        \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text"},"another":{"type":"full_text"}}
+    try std.testing.expect(!hasOnlyPlainFullText(a,
+        \\{"another":{"name":"another","type":"embeddings","_index_incarnation":7}}
     ));
+    try std.testing.expect(!hasOnlyPlainFullText(a,
+        \\{"another":{"name":"other","type":"full_text","_index_incarnation":7}}
+    ));
+}
+
+test "QuePaxa rechecks write coalescing after a catalog revision changes" {
+    var queue: WriteQueue = .{};
+    var table: table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };
+    const a = std.testing.allocator;
+    try std.testing.expect(queue.supportsCoalescing(a, 7, &table));
+    table.indexes_json =
+        \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
+    ;
+    try std.testing.expect(!queue.supportsCoalescing(a, 8, &table));
+    table.indexes_json = "{}";
+    try std.testing.expect(queue.supportsCoalescing(a, 9, &table));
 }
 
 /// Keep competing local callers out of the optimistic predecessor path until
@@ -2852,7 +2872,14 @@ const WriteQueue = struct {
     pending: std.DoublyLinkedList = .{},
     held: bool = false,
     /// Accessed only by the current queue owner.
-    incompatible_revision: ?u64 = null,
+    profile: ?struct { revision: u64, compatible: bool } = null,
+
+    fn supportsCoalescing(self: *WriteQueue, a: std.mem.Allocator, revision: u64, record: *const table_manager.TableRecord) bool {
+        if (self.profile) |cached| if (revision != 0 and cached.revision == revision) return cached.compatible;
+        const compatible = plainDocumentProfile(record, false) and hasOnlyPlainFullText(a, record.indexes_json);
+        self.profile = .{ .revision = revision, .compatible = compatible };
+        return compatible;
+    }
 
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
@@ -2907,7 +2934,8 @@ const WriteQueue = struct {
     }
 
     fn collect(self: *WriteQueue, io: std.Io, batch: *RowBatch, limit: usize) void {
-        if (limit <= 1 or self.incompatible_revision == batch.first.fence.catalog_revision or batch.first.singleKey() == null) return;
+        if (limit <= 1 or batch.first.singleKey() == null) return;
+        if (self.profile) |cached| if (cached.revision != 0 and cached.revision == batch.first.fence.catalog_revision and !cached.compatible) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (batch.count + 1 < limit) {
