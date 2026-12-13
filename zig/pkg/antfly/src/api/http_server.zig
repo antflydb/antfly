@@ -23656,6 +23656,7 @@ pub const ApiHttpServer = struct {
     }
 
     const RewriteScope = @import("antfly_local_sources").storage_db_online_source_contract.Scope;
+    const RestoreDonorFence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
     const ShardWork = @import("../metadata/quepaxa_shard_work.zig");
 
     fn rewriteDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
@@ -23664,31 +23665,35 @@ pub const ApiHttpServer = struct {
         return client;
     }
 
-    fn resolveRewriteShardWork(self: *ApiHttpServer, alloc: std.mem.Allocator, scope: RewriteScope, context: api_operation.RequestContext) !?ShardWork.Route {
+    fn resolveRewriteShardWork(self: *ApiHttpServer, alloc: std.mem.Allocator, fence: RestoreDonorFence, context: api_operation.RequestContext) !?ShardWork.Route {
         if (self.cfg.deployment_mode == .standalone) return null;
         var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
         defer self.source.freeAdminSnapshot(&snapshot);
         for (snapshot.placement_intents) |intent| {
-            if (intent.record.group_id == scope.fence.owner_group_id and intent.record.bootstrap_mode == .quepaxa_genesis) {
+            if (intent.record.group_id == fence.owner_group_id and intent.record.bootstrap_mode == .quepaxa_genesis) {
                 var client = try self.rewriteDataClient(alloc);
-                return ShardWork.resolvePublicOwner(alloc, &snapshot, scope.fence.namespace.table_id, scope.fence.owner_group_id, &client, context);
+                return ShardWork.resolvePublicOwner(alloc, &snapshot, fence.namespace.table_id, fence.owner_group_id, &client, context);
             }
         }
         return null;
     }
 
     pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, scope: RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
+        return self.submitRestoreDonor(table, scope.fence, scope, request, input_context);
+    }
+
+    fn submitRestoreDonor(self: *ApiHttpServer, table: []const u8, fence: RestoreDonorFence, scope: ?RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
         const context = try input_context.platformDeadline();
         try context.ensureActive();
-        if (try self.resolveRewriteShardWork(self.alloc, scope, context)) |route| {
+        if (try self.resolveRewriteShardWork(self.alloc, fence, context)) |route| {
             defer self.alloc.free(route.uri);
             const worker = context.restore_work orelse return error.RestoreJobFenced;
             const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(self.alloc, request);
             defer self.alloc.free(body);
             var client = try self.rewriteDataClient(self.alloc);
-            return client.submitOnlineMergeWrite(route.uri, scope.fence.owner_group_id, table, .{
+            return client.submitOnlineMergeWrite(route.uri, fence.owner_group_id, table, .{
                 .owner = route.work,
-                .rewrite = .{ .scope = scope, .worker = worker },
+                .rewrite = .{ .scope = scope, .replacement_fence = if (scope == null) fence else null, .worker = worker },
                 .batch_json = body,
             }, context);
         }
@@ -23699,16 +23704,18 @@ pub const ApiHttpServer = struct {
     const RewriteTopologyWrites = struct {
         server: *ApiHttpServer,
         scope: ?RewriteScope,
+        replacement_fence: ?RestoreDonorFence = null,
         context: api_operation.RequestContext,
 
         fn source(self: *RewriteTopologyWrites) !table_writes.TableWriteSource {
-            if (self.scope == null) return self.server.table_writes orelse error.UnsupportedOperation;
+            if (self.scope == null and self.replacement_fence == null) return self.server.table_writes orelse error.UnsupportedOperation;
             return .{ .ptr = self, .vtable = &.{ .batch = batch } };
         }
 
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *RewriteTopologyWrites = @ptrCast(@alignCast(ptr));
-            try self.server.submitRewriteSource(table, self.scope.?, req, self.context);
+            const fence = if (self.scope) |scope| scope.fence else self.replacement_fence.?;
+            try self.server.submitRestoreDonor(table, fence, self.scope, req, self.context);
             return {};
         }
     };
@@ -23721,7 +23728,7 @@ pub const ApiHttpServer = struct {
         try request.validate();
         const group = request.ownerGroup();
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.online_merge_io orelse return error.RestoreValidationPending).execute(alloc, group, table, request, context);
-        if (try self.resolveRewriteShardWork(alloc, request.scope, context)) |route| {
+        if (try self.resolveRewriteShardWork(alloc, request.scope.fence, context)) |route| {
             defer alloc.free(route.uri);
             var client = try self.rewriteDataClient(alloc);
             var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
@@ -24525,7 +24532,7 @@ pub const ApiHttpServer = struct {
                     }
                     var old_index = range_index - validation_owners.parents.items.len;
                     if (phase == .activating) old_index = std.math.maxInt(usize);
-                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?@import("antfly_local_sources").storage_db_online_source_contract.Scope, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
+                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
                         if (target.native_reset != null) continue;
                         if (target.replace) |old| {
                             if (old.fences.len != old.ranges.len) return zig017_failure: {
@@ -24543,7 +24550,7 @@ pub const ApiHttpServer = struct {
                                 const rewrite_source = for (target.rewrite_sources) |source_scope| {
                                     if (source_scope.fence.owner_group_id == range.group_id) break source_scope;
                                 } else null;
-                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
+                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .replacement_fence = if (target.materialized_view != null and target.materialized_view.?.refresh_identity != null) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
                                     zig017_return_error = zig017_err;
                                     return zig017_err;
                                 }) else null, .handoff = (stages.generationHandoffForOldRange(target, range) catch |zig017_err| {
@@ -24563,7 +24570,7 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
-                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .context = context };
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .replacement_fence = old.replacement_fence, .context = context };
                         const topology_writes = topology.source() catch |err| {
                             zig017_return_error = err;
                             return err;
@@ -25040,6 +25047,15 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext) anyerror!@import("restore_owner.zig").Response {
+        return self.executeRestoreOwnerRouted(alloc, table_name, group_id, request, context, .discover_native);
+    }
+
+    pub fn executePopulationOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext) anyerror!@import("restore_owner.zig").Response {
+        // The admitted population target already supplies its execution kind.
+        return self.executeRestoreOwnerRouted(alloc, table_name, group_id, request, context, .known);
+    }
+
+    fn executeRestoreOwnerRouted(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext, placement: enum { known, discover_native }) anyerror!@import("restore_owner.zig").Response {
         try context.ensureActive();
         // Standalone has no replicated placement catalog. The local owner
         // receiver independently verifies the durable plan and exact scope.
@@ -25061,6 +25077,7 @@ pub const ApiHttpServer = struct {
         // No route means no owner request was sent. Preserve that readiness
         // classification instead of conflating it with an unknown owner write.
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse {
+            if (placement == .known) return error.GroupLeaderUnavailable;
             // Cold recovery may not retain the process-local routing hint.
             // Decode the existing immutable plan once, without invoking its
             // query producer or changing the captured target identity.

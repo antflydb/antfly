@@ -44,25 +44,28 @@ const staging = @import("../metadata/restore_staging.zig");
 const topology = local.storage_db_relational_integrity_topology_contract;
 
 pub const Rewrite = struct {
-    scope: local.storage_db_online_source_contract.Scope,
+    scope: ?local.storage_db_online_source_contract.Scope = null,
+    replacement_fence: ?topology.Fence = null,
     worker: local.api_operation.GroupWorkToken,
 
     pub fn authority(self: Rewrite, req: types.BatchRequest, placement: routing.Request, group: u64) !staging.AuthorityRequest {
-        const fence = self.scope.fence;
-        if (req.sync_level != .write or fence.owner_group_id != group or fence.namespace.table_id != placement.table_id or
-            placement.retained_merge != null or self.worker.group != placement.metadata_group or
-            !std.mem.eql(u8, &self.worker.incarnation, &placement.metadata_incarnation)) return error.InvalidOnlineMergeCommand;
-        const plan_id = try staging.idForAttempt(fence.transition_id, fence.attempt);
         var donor: staging.RewriteDonorAuthority = .{
             .scope = self.scope,
+            .replacement_fence = self.replacement_fence,
             .worker = self.worker,
             .placement_version = placement.placement_version,
             .action = undefined,
         };
+        const fence = try donor.fence();
+        if (req.sync_level != .write or fence.owner_group_id != group or fence.namespace.table_id != placement.table_id or
+            placement.retained_merge != null or self.worker.group != placement.metadata_group or
+            !std.mem.eql(u8, &self.worker.incarnation, &placement.metadata_incarnation)) return error.InvalidOnlineMergeCommand;
+        const plan_id = try staging.idForAttempt(fence.transition_id, fence.attempt);
         if (req.online_source) |command| {
+            const scope = self.scope orelse return error.InvalidOnlineMergeCommand;
             try validateFields(req, &.{"online_source"});
             try local.storage_db_online_source_contract.validateRequest(req);
-            if (!std.meta.eql(command.scope(), self.scope)) return error.InvalidOnlineMergeCommand;
+            if (!std.meta.eql(command.scope(), scope)) return error.InvalidOnlineMergeCommand;
             donor.action = switch (command) {
                 .admit => |admit| blk: {
                     if (admit.artifact_catalog != null or admit.ttl_sources) return error.InvalidOnlineMergeCommand;

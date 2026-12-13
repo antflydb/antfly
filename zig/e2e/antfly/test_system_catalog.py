@@ -1410,6 +1410,153 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
         assert absent.json().get("code") == "42703", absent.text
 
 
+@_replication_backends(metadata_auth_enabled=False)
+def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
+
+        def population(statement):
+            def submit():
+                response = session.post(
+                    writer + "/sql",
+                    json={"statement": statement},
+                    headers={"X-Antfly-Timeout-Ms": "45000"},
+                    timeout=50,
+                )
+                result = response.json()
+                if (
+                    response.status_code == 503
+                    and result.get("code") == "53300"
+                    and result.get("retryable") is True
+                    and result.get("transaction_status") == "idle"
+                    and (
+                        "No schema change was admitted." in result.get("message", "")
+                        or result.get("message", "").startswith(
+                            "A consistent SQL statement read is temporarily unavailable."
+                        )
+                    )
+                    and all(
+                        result.get(key) is None
+                        for key in (
+                            "transaction_id",
+                            "mutation_outcome",
+                            "admission_outcome",
+                            "ddl_receipt",
+                            "catalog_receipt",
+                        )
+                    )
+                ):
+                    return None
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                return result
+
+            result = wait_until(submit, timeout_s=15)
+            assert result, cluster.debug_logs()
+            receipt = result["ddl_receipt"]
+            job_id = receipt["restore_job_id"]
+
+            last_job = None
+
+            def published():
+                nonlocal last_job
+                for origin in cluster.metadata_public_urls:
+                    try:
+                        response = session.get(
+                            f"{origin}/restore/jobs/{job_id}", timeout=5
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                    if response.status_code in (404, 503, 504):
+                        continue
+                    response.raise_for_status()
+                    job = response.json()
+                    last_job = job
+                    assert job["idempotency_key"] == receipt["idempotency_key"], job
+                    assert job["phase"] not in ("failed", "cancelled"), (
+                        f"{json.dumps({'receipt': receipt, 'job': job})}\n"
+                        f"{cluster.debug_logs()}"
+                    )
+                    if job["phase"] == "succeeded":
+                        return job
+                return None
+
+            assert wait_until(published, timeout_s=45), (
+                f"{statement}: {json.dumps({'receipt': receipt, 'job': last_job})}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return receipt
+
+        created = sql(
+            writer,
+            "CREATE TABLE materialized_source(id BIGINT PRIMARY KEY, label TEXT)",
+        )
+        cluster.table_ids["materialized_source"] = int(
+            created["ddl_receipt"]["table_id"]
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                "materialized_source", shard_count=1
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+
+        sql(writer, "INSERT INTO materialized_source VALUES (1, 'original')")
+        original = population(
+            "CREATE MATERIALIZED VIEW materialized_report AS "
+            "SELECT id, label FROM materialized_source",
+        )
+        assert sql(writer, "SELECT label FROM materialized_report")["rows"] == [
+            ["original"]
+        ]
+
+        sql(writer, "UPDATE materialized_source SET label = 'refreshed' WHERE id = 1")
+        assert sql(writer, "SELECT label FROM materialized_report")["rows"] == [
+            ["original"]
+        ]
+        refreshed = population("REFRESH MATERIALIZED VIEW materialized_report")
+        assert refreshed["table_id"] == original["table_id"]
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            assert sql(
+                cluster.data_api_urls[voter], "SELECT label FROM materialized_report"
+            )["rows"] == [["refreshed"]]
+
+        observer = cluster.data_api_urls[survivors[0]]
+        sql(observer, "DROP MATERIALIZED VIEW materialized_report")
+        assert sql(observer, "SELECT label FROM materialized_source")["rows"] == [
+            ["refreshed"]
+        ]
+        not_found = session.post(
+            observer + "/sql",
+            json={"statement": "SELECT label FROM materialized_report"},
+            timeout=15,
+        )
+        assert not_found.json().get("code") == "42P01", not_found.text
+
+
 @both_replication_backends
 def test_distributed_sql_view_cascade_survives_cold_majority(
     three_by_three_backup_cluster,

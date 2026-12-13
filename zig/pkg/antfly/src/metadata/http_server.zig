@@ -2202,7 +2202,6 @@ pub const MetadataHttpServer = struct {
         try self.registerSystemCatalog(server);
         try self.registerSchemaValidation(server);
         try self.registerTableRetirement(server);
-        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
         try self.registerScopeRetirement(server);
         try self.registerCatalogPublicationChecks(server);
         try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
@@ -2816,6 +2815,9 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerSystemCatalog(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
+        // Population plans use the same catalog authority with a larger body
+        // budget than the ordinary catalog envelope.
+        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
     }
 
     pub fn registerSchemaValidation(self: *MetadataHttpServer, server: *httpx.Server) !void {

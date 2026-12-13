@@ -17404,7 +17404,22 @@ pub const DataServer = struct {
                 try proposal.server.proposeRaftBatchGroup(proposal.alloc, proposal.group_id, proposal.table_name, batch, .{ .discovery = .cached, .required_local_term = proposal.term, .visibility_cancellation = request.cancellation });
             }
         };
-        const predecessor = if (quepaxa) |host| try host.restore(alloc, group_id, table_name, null, descriptor, context) else 0;
+        const predecessor = if (quepaxa) |host|
+            host.restore(alloc, group_id, table_name, null, descriptor, context) catch |err| switch (err) {
+                // This read runs before the scoped mutation. A newly mounted
+                // owner may still be catching up or assembling its quorum.
+                error.QuorumUnavailable,
+                error.ReadSlotUnavailable,
+                error.ReadApplyBudgetExhausted,
+                error.ProposalBudgetExhausted,
+                error.PayloadUnavailable,
+                error.RaftApplyWriterUnavailable,
+                error.TableNotMounted,
+                => return error.RestoreValidationPending,
+                else => return err,
+            }
+        else
+            0;
         var proposal: Proposal = .{ .server = self, .alloc = alloc, .table_name = table_name, .group_id = group_id, .term = local_term orelse 0, .scope = input.scope.digest(), .plan_id = input.scope.plan_id, .descriptor = descriptor, .quepaxa = quepaxa, .predecessor = predecessor };
         const options: antfly.public_api.ProvisionedKernelOwnerSource.RestoreOwnerOptions = .{
             .secret_store = self.api_server_cfg.secret_store,
@@ -38616,8 +38631,10 @@ const RemoteMetadataSource = struct {
         comptime callFn: anytype,
         ctx: anytype,
     ) !T {
-        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null);
+        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .forwardable);
     }
+
+    const MetadataMutationRouting = enum { forwardable, direct };
 
     fn withMetadataMutationApiClientControlled(
         self: *RemoteMetadataSource,
@@ -38625,6 +38642,7 @@ const RemoteMetadataSource = struct {
         comptime callFn: anytype,
         ctx: anytype,
         request: ?antfly.public_api.operation.RequestContext,
+        routing: MetadataMutationRouting,
     ) !T {
         var deadline_ns = self.awakeNs() +|
             @as(u64, antfly.public_api.raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
@@ -38687,6 +38705,7 @@ const RemoteMetadataSource = struct {
                 &metadata_client,
                 leader_index,
                 &mutation_driver,
+                routing,
                 ctx,
             ) catch |err| {
                 if (!remoteMetadataMutationRetryable(err)) return err;
@@ -38714,6 +38733,7 @@ const RemoteMetadataSource = struct {
                 &metadata_client,
                 index,
                 &mutation_driver,
+                routing,
                 ctx,
             ) catch |err| {
                 if (!remoteMetadataMutationRetryable(err)) return err;
@@ -38771,14 +38791,22 @@ const RemoteMetadataSource = struct {
         metadata_client: *antfly.metadata_http_client.MetadataHttpClient,
         index: usize,
         mutation_driver: *antfly.public_api.raft_mutation_forwarding.AbsoluteDriver,
+        routing: MetadataMutationRouting,
         ctx: anytype,
     ) !T {
         if (mutation_driver.forwards_remaining == 0)
             return error.NotLeader;
-        const forwarding = mutation_driver.nextContext(
+        var forwarding = mutation_driver.nextContext(
             self.awakeNs(),
             50 * std.time.ns_per_ms,
         ) orelse return error.NotLeader;
+        if (routing == .direct) {
+            // Direct owner RPCs use the same absolute deadline, but a peer
+            // may not forward them. An explicit rejection can try the next
+            // configured endpoint without consuming a forwarding hop.
+            forwarding.forwards_remaining = 0;
+            forwarding.campaign_allowed = false;
+        }
         const result = callFn(
             self,
             metadata_client,
@@ -38790,11 +38818,11 @@ const RemoteMetadataSource = struct {
             // preserve its hop and the single campaign privilege for the next
             // configured endpoint. Every other result crossed the process
             // boundary and consumes the delivery.
-            if (err != error.RaftMutationRequestNotSent)
+            if (routing == .forwardable and err != error.RaftMutationRequestNotSent)
                 mutation_driver.recordDelivered(forwarding);
             return err;
         };
-        mutation_driver.recordDelivered(forwarding);
+        if (routing == .forwardable) mutation_driver.recordDelivered(forwarding);
         return result;
     }
 
@@ -40899,7 +40927,8 @@ const RemoteMetadataSource = struct {
         // cut; clearing it here would fence the request that issued them.
         const invalidates_catalog = self.systemCatalogInvalidatesCatalog(input);
         defer if (invalidates_catalog) self.invalidateCache();
-        return self.withMetadataMutationApiClient([]u8, struct {
+        const direct_owner = input == .query_population_job;
+        return self.withMetadataMutationApiClientControlled([]u8, struct {
             fn call(
                 remote: *RemoteMetadataSource,
                 client: *antfly.metadata_http_client.MetadataHttpClient,
@@ -40935,7 +40964,7 @@ const RemoteMetadataSource = struct {
                 }
                 return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
             }
-        }.call, .{ .alloc = alloc, .request = request, .input = input }) catch |err| {
+        }.call, .{ .alloc = alloc, .request = request, .input = input }, if (direct_owner) request else null, if (direct_owner) .direct else .forwardable) catch |err| {
             // Discovery can exhaust capacity before sending the mutation.
             // NotLeader here also proves non-admission: the forwarding client
             // requires an explicit owner response or proof of non-delivery.
@@ -40978,7 +41007,7 @@ const RemoteMetadataSource = struct {
                 defer result.deinit(client.alloc);
                 return result.cloneMutation(ctx.a);
             }
-        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request);
+        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .forwardable);
     }
 
     fn remoteReplaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
@@ -63952,6 +63981,50 @@ fn consumerTests() type {
             var leaderless_discovery = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&leaderless_storage);
             try std.testing.expect(leaderless_discovery.observe(9, leaderless) == null);
             try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
+
+            const Direct = struct {
+                calls: usize = 0,
+                unknown_on_second: bool = false,
+
+                fn topology(_: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    try std.testing.expectEqual(.GET, request.method);
+                    return .{
+                        .status = 200,
+                        .body = try std.json.Stringify.valueAlloc(a, antfly.metadata_api.MetadataRuntimeTopology{
+                            .metadata_group_id = 9,
+                            .metadata_incarnation = @splat('1'),
+                        }, .{}),
+                    };
+                }
+
+                fn deliver(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, delivery: antfly.public_api.raft_mutation_forwarding.Context, self: *@This()) !void {
+                    const expected = [_][]const u8{ "http://first.test", "http://second.test", "http://owner.test" };
+                    try std.testing.expectEqualStrings(expected[self.calls], uri);
+                    try std.testing.expectEqual(@as(u8, 0), delivery.forwards_remaining);
+                    try std.testing.expect(!delivery.campaign_allowed);
+                    self.calls += 1;
+                    if (self.unknown_on_second and self.calls == 2) return error.MetadataMutationOutcomeUnknown;
+                    if (self.calls < expected.len) return error.NotLeader;
+                }
+            };
+            const a = std.testing.allocator;
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            var direct: Direct = .{};
+            var source = try RemoteMetadataSource.initWithRequestExecutors(
+                a,
+                &.{ "http://first.test", "http://second.test", "http://owner.test" },
+                &.{.{ .ptr = &direct, .vtable = &.{ .execute = Direct.topology } }},
+                clock.io(),
+            );
+            defer source.deinit();
+            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct);
+            try std.testing.expectEqual(@as(usize, 3), direct.calls);
+
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{ .unknown_on_second = true };
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct));
+            try std.testing.expectEqual(@as(usize, 2), direct.calls);
         }
 
         test "remote metadata source retains mutation authority across cache invalidation" {

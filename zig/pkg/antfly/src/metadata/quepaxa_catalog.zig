@@ -159,6 +159,7 @@ pub fn Group(comptime Peer: type) type {
         allow_online_merge_admissions: bool = false,
         allow_five_voter_shards: bool = false,
         allow_reallocation: bool = false,
+        query_population_jobs: ?@import("query_population_job.zig").Port = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
@@ -618,14 +619,14 @@ pub fn Group(comptime Peer: type) type {
                     defer job.deinit();
                     try capture.donor.requireJob(job.value, capture.input.plan_id);
                     if (job.value.state == .importing) {
-                        const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, capture.donor.scope.fence.transition_id);
+                        const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, (try capture.donor.fence()).transition_id);
                         defer capture.a.free(key);
                         const checkpoint = (try self_group.store.getRestoreJobRecord(capture.a, token.group, key)) orelse return error.RestoreStagingScopeChanged;
                         defer capture.a.free(checkpoint);
                         try capture.donor.requireImportCheckpoint(capture.a, checkpoint, capture.input.plan_id);
                     }
 
-                    const fence = capture.donor.scope.fence;
+                    const fence = try capture.donor.fence();
                     const range = (try self_group.store.getRange(capture.a, token.group, fence.owner_group_id)) orelse return error.RestoreStagingScopeChanged;
                     const tables = @import("table_manager.zig");
                     defer tables.freeRange(capture.a, range);

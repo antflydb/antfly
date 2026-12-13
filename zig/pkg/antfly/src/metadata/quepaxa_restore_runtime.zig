@@ -100,6 +100,7 @@ pub fn Runtime(comptime Group: type) type {
             self.handler = try kernel.createHandler(&self.api);
             errdefer kernel.deinitHandler(&self.handler);
             try self.handler.initRuntime(alloc);
+            group.query_population_jobs = .{ .ptr = self, .execute = executeQueryPopulationJob };
             return self;
         }
 
@@ -108,6 +109,7 @@ pub fn Runtime(comptime Group: type) type {
             self.active_generation.store(0, .release);
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
+            self.group.query_population_jobs = null;
             self.executor.deinit();
             self.backend_runtime.deinit();
             self.alloc.destroy(self);
@@ -146,6 +148,12 @@ pub fn Runtime(comptime Group: type) type {
             self.active_generation.store(owner.generation, .release);
             self.ready_generation.store(owner.generation, .release);
             try self.api.pollRestoreJobsOnce();
+        }
+
+        fn executeQueryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!available(ptr)) return error.NotLeader;
+            return self.api.executeQueryPopulationJob(alloc, context, request);
         }
 
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {

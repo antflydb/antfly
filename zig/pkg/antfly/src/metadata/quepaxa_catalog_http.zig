@@ -673,9 +673,9 @@ fn AdapterFor(comptime Group: type) type {
                 .publish => |publish| publish.definition.requiredFormat() < 3 or
                     Catalog.table_topology_version >= topology_protocol.sql_document_view_indexes_version,
                 .rename => true,
-                // The prepared catalog reducer verifies the dependency closure
-                // and retires any backing owners in the same transaction.
-                .drop => |drop| !drop.materialized,
+                // The prepared reducer retires backing owners with the
+                // verified dependency closure.
+                .drop => true,
             };
         }
 
@@ -940,6 +940,14 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
+                .query_population_job => |job| return operations.callQueryPopulationJob(&session, a, request, job, self.query_population_jobs) catch |err| {
+                    std.log.debug("QuePaxa SQL population job operation={s} error={s}", .{ @tagName(job), @errorName(err) });
+                    return err;
+                },
+                .query_population_prepare => |population| return operations.prepareQueryPopulation(&session, a, request, population) catch |err| {
+                    std.log.debug("QuePaxa SQL population prepare error={s}", .{@errorName(err)});
+                    return err;
+                },
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
                 .policy_definition_read => |query| return operations.policyDefinitionReadJson(&session, a, request, query),
                 .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),

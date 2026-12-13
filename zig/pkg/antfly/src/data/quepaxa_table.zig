@@ -1764,7 +1764,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         const donor = rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
                         const expected = fence.route.identity_namespace;
                         if (rewrite.input.node_id != self.peer.log.config.node or rewrite.input.owner_group != group or
-                            !donor.scope.fence.namespace.eql(.{
+                            !(try donor.fence()).namespace.eql(.{
                                 .table_id = expected.table_id,
                                 .shard_id = expected.shard_id,
                                 .range_id = expected.range_id,
@@ -2066,7 +2066,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    const record = try self.checkRouting(table, fence, &routing, req, online_merge, work.history_control != null);
+                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.history_control != null);
                     if (self.binding.native_first) {
                         if (!plainDocumentProfile(record, true) or !std.mem.eql(u8, record.indexes_json, "{}"))
                             return error.UnsupportedTableCommand;
@@ -2398,7 +2398,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            _ = try self.checkRouting(table, fence, &routing, .{}, false, false);
+            _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
             const source_range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .bootstrap = record.table_contract });
             const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
             if (cursor) |after| {
@@ -2520,7 +2520,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            _ = try self.checkRouting(table, fence, &routing, .{}, false, false);
+            _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
             const range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .replay = record.table_contract });
             const Capture = struct {
                 work: WorkObservation,
@@ -2790,7 +2790,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, online_merge: bool, history_control: bool) !*const table_manager.TableRecord {
+        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, history_control: bool) !*const table_manager.TableRecord {
+            const online_merge = if (control) |private| private.* == .merge else false;
+            const materialized_refresh = if (control) |private|
+                private.* == .rewrite and private.rewrite.input.rewrite_donor.?.replacement_fence != null
+            else
+                false;
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag and !isDagActivationCommand(req)) {
@@ -2800,7 +2805,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!routing.coversKeyspace() or (req.transaction == null and !isDagPublicationCommand(req)))
                     return error.UnsupportedTableCommand;
             }
-            if (record.sql_persistence != null or record.sql_materialized_view_id != null or
+            if (record.sql_persistence != null or (record.sql_materialized_view_id != null and !materialized_refresh) or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             try checkRouteScope(fence, routing);
             if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {

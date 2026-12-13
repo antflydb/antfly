@@ -2031,7 +2031,10 @@ pub const Progress = struct {
 
 /// Authorization for one effect on an existing schema-rewrite donor.
 pub const RewriteDonorAuthority = struct {
-    scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope,
+    const Fence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
+
+    scope: ?@import("antfly_local_sources").storage_db_online_source_contract.Scope = null,
+    replacement_fence: ?Fence = null,
     worker: @import("antfly_local_sources").api_operation.GroupWorkToken,
     placement_version: u64,
     action: Action,
@@ -2087,14 +2090,26 @@ pub const RewriteDonorAuthority = struct {
             return error.RestoreStagingScopeChanged;
     }
 
+    pub fn fence(self: RewriteDonorAuthority) !Fence {
+        if (self.scope) |scope| {
+            if (self.replacement_fence != null) return error.InvalidArgument;
+            return scope.fence;
+        }
+        return self.replacement_fence orelse error.InvalidArgument;
+    }
+
     fn validate(self: RewriteDonorAuthority, plan_id: Id) !void {
-        try self.scope.validate();
+        if (self.scope) |scope| {
+            try scope.validate();
+            if (scope.authority != .raft) return error.InvalidArgument;
+        } else if ((self.action != .begin_fence and self.action != .cancel_fence) or self.handoff_plan_digest != null) return error.InvalidArgument;
         if ((self.handoff_plan_digest != null and self.action != .begin_fence) or
             (self.handoff_seal != null) != (self.action == .seal_handoff)) return error.InvalidArgument;
-        const fence = self.scope.fence;
-        if (fence.role != .rewrite_source or self.scope.authority != .raft or
-            fence.transition_id != std.mem.readInt(u64, plan_id[0..8], .little) or
-            fence.attempt != std.mem.readInt(u64, plan_id[8..16], .little) or
+        const expected = try self.fence();
+        _ = try expected.encode();
+        if (expected.role != .rewrite_source or
+            expected.transition_id != std.mem.readInt(u64, plan_id[0..8], .little) or
+            expected.attempt != std.mem.readInt(u64, plan_id[8..16], .little) or
             self.worker.engine != .quepaxa or self.worker.group == 0 or
             self.worker.node == 0 or self.worker.generation == 0 or self.placement_version == 0)
             return error.InvalidArgument;
@@ -2103,10 +2118,24 @@ pub const RewriteDonorAuthority = struct {
     pub fn requireJob(self: RewriteDonorAuthority, job: Job, plan_id: Id) !void {
         if (!self.action.allows(job.state) or job.revision == 0 or !std.mem.eql(u8, &job.plan.id, &plan_id))
             return error.RestoreStagingScopeChanged;
+        if (self.replacement_fence) |expected| {
+            if ((self.action == .begin_fence and job.state != .cutover) or
+                (self.action == .cancel_fence and job.state != .canceling))
+                return error.RestoreStagingScopeChanged;
+            for (job.plan.targets) |target| {
+                const materialized = target.materialized_view orelse continue;
+                const refresh = materialized.refresh_identity orelse continue;
+                const old = target.replace orelse continue;
+                if (target.population == null or old.table.sql_materialized_view_id != refresh.id) continue;
+                for (old.fences) |admitted| if (admitted.eql(expected)) return;
+            }
+            return error.RestoreStagingScopeChanged;
+        }
+        const expected_scope = self.scope orelse return error.RestoreStagingScopeChanged;
         for (job.plan.targets) |target| {
-            if (target.rewrite == null or target.source_table_id != self.scope.fence.namespace.table_id) continue;
+            if (target.rewrite == null or target.source_table_id != expected_scope.fence.namespace.table_id) continue;
             for (target.rewrite_sources) |scope| {
-                if (!std.meta.eql(scope, self.scope)) continue;
+                if (!std.meta.eql(scope, expected_scope)) continue;
                 if (self.action == .begin_fence) {
                     const expected: ?Digest = if (target.generation_handoffs.len != 0) job.plan_digest else null;
                     if (!std.meta.eql(expected, self.handoff_plan_digest)) return error.RestoreStagingScopeChanged;
@@ -2150,7 +2179,7 @@ pub const AuthorityRequest = struct {
         if (self.node_id == 0 or std.mem.allEqual(u8, &self.plan_id, 0)) return error.InvalidArgument;
         if (self.owner_group) |group| if (group == 0 or (self.receipt != null and self.receipt.?.owner_group != group)) return error.InvalidArgument;
         if (self.rewrite_donor) |donor| {
-            if (self.include_plan or self.receipt != null or self.owner_group != donor.scope.fence.owner_group_id)
+            if (self.include_plan or self.receipt != null or self.owner_group != (try donor.fence()).owner_group_id)
                 return error.InvalidArgument;
             try donor.validate(self.plan_id);
         }

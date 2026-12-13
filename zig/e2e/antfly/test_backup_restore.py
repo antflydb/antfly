@@ -1255,6 +1255,7 @@ class ThreeByThreeBackupCluster:
         data_binary: str | None = None,
         cli_binary: str | None = None,
         auth_enabled: bool | None = None,
+        metadata_auth_enabled: bool = True,
         data_voters: int = 3,
     ):
         self.metadata_command_prefix = (
@@ -1265,6 +1266,7 @@ class ThreeByThreeBackupCluster:
         self.backend = backend
         self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
+        self.metadata_auth_enabled = metadata_auth_enabled
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1295,7 +1297,9 @@ class ThreeByThreeBackupCluster:
             ]
             self.metadata_public_urls = [
                 antfly_public_api_url(
-                    f"http://admin:{AUTH_BOOTSTRAP_PASSWORD}@{self.host}:{port}",
+                    f"http://admin:{AUTH_BOOTSTRAP_PASSWORD}@{self.host}:{port}"
+                    if metadata_auth_enabled
+                    else f"http://{self.host}:{port}",
                     root=ANTFLY_PUBLIC_API_ROOT,
                 )
                 for port in self.metadata_admin_ports
@@ -1410,7 +1414,7 @@ class ThreeByThreeBackupCluster:
             "--health",
             "false",
             "--auth",
-            "true",
+            str(self.metadata_auth_enabled).lower(),
             "--data-dir",
             str(self.root / f"metadata-{node_id}"),
             "--replica-root-dir",
@@ -1627,7 +1631,7 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
-        if self.backend == "raft":
+        if self.backend == "raft" and self.metadata_auth_enabled:
             self._enroll_store_roots()
 
     @property
