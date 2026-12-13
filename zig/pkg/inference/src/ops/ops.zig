@@ -3526,6 +3526,16 @@ pub const ComputeBackend = struct {
         /// Copy row_count contiguous rows from src into dst. Shapes are logical
         /// [*, cols] f32 row-major tensors. Returns false when unsupported.
         copyRows2D: ?*const fn (ctx: *anyopaque, dst: CT, dst_start_row: usize, src: CT, src_start_row: usize, row_count: usize, cols: usize) anyerror!bool = null,
+        /// Write `values` (`rows` x `cols`) into rows `[row, row + rows)` of
+        /// the long-lived `cache` in place (a KV cache, a state buffer). The
+        /// plan keeps writes in order and never drops one (`plan/traits.zig`
+        /// `writesOperand`); the cache itself enters a plan through `adopt`.
+        cacheWrite: ?*const fn (ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// Attention of `q` (`q_rows` rows of `heads * head_dim`) over the
+        /// first `length` rows of `k_cache` and `v_cache`. With `causal`,
+        /// query row i sees cache rows up to `length - q_rows + i`. Null
+        /// declines; `ComputeBackend.cacheAttention` then reads a slice.
+        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, head_dim: usize, causal: bool) anyerror!?CT = null,
 
         /// Concatenate two rank-2 tensors along rows:
         /// a:[rows_a, cols], b:[rows_b, cols] -> [rows_a + rows_b, cols]
@@ -5104,6 +5114,34 @@ pub const ComputeBackend = struct {
         @memcpy(out[a_data.len..][0..b_data.len], b_data);
         const shape = [_]i32{ @intCast(rows_a + rows_b), @intCast(cols) };
         return self.fromFloat32Shape(out, &shape);
+    }
+
+    /// Write `values` into rows `[row, row + rows)` of `cache` in place
+    /// (`VTable.cacheWrite`, else `copyRows2D`).
+    pub fn cacheWrite(self: *const ComputeBackend, cache: CT, values: CT, row: usize, rows: usize, cols: usize) !void {
+        if (self.vtable.cacheWrite) |write| return write(self.ptr, cache, values, row, rows, cols);
+        const copy = self.vtable.copyRows2D orelse return error.UnsupportedOperation;
+        if (!try copy(self.ptr, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+    }
+
+    /// Attention over the first `length` rows of a KV cache
+    /// (`VTable.cacheAttention`). Otherwise the live rows are sliced out and
+    /// attended to: every query row sees them all, or, with `causal`, a
+    /// prefill over the whole cache (`q_rows == length`) is causal.
+    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, head_dim: usize, causal: bool) !CT {
+        if (self.vtable.cacheAttention) |attend| {
+            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, head_dim, causal)) |out| return out;
+        }
+        const width = heads * head_dim;
+        const k = try self.sliceRows2D(allocator, k_cache, 0, length, width);
+        defer self.free(k);
+        const v = try self.sliceRows2D(allocator, v_cache, 0, length, width);
+        defer self.free(v);
+        if (causal and q_rows > 1) {
+            if (q_rows != length) return error.UnsupportedOperation;
+            return self.causalSelfAttention(q, k, v, null, 1, q_rows, heads, head_dim);
+        }
+        return self.crossAttention(q, k, v, null, 1, q_rows, length, heads, head_dim);
     }
 
     pub fn sliceRows2D(

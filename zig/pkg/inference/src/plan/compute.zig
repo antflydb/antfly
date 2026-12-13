@@ -754,7 +754,8 @@ pub const PlanCompute = struct {
     /// A node's result exists now.
     fn produced(self: *PlanCompute, handle: *Handle, early: bool) void {
         handle.pending = false;
-        if (self.guide == null) self.lifetimes.produced(self.allocator, handle.id, self.measure(handle.inner.?)) catch {};
+        // An effect node's placeholder holds no tensor.
+        if (self.guide == null) if (handle.inner) |tensor| self.lifetimes.produced(self.allocator, handle.id, self.measure(tensor)) catch {};
         if (handle.freed and handle.pending_uses == 0) self.release(handle, early);
     }
 
@@ -1303,7 +1304,7 @@ fn Results(comptime R: type) type {
     return if (@typeInfo(payload) == .optional) @typeInfo(payload).optional.child else payload;
 }
 
-const Class = enum { lazy, eager, free, weight, query, unsupported };
+const Class = enum { lazy, effect, eager, free, weight, query, unsupported };
 
 fn classify(comptime op: Op) Class {
     @setEvalBranchQuota(200_000);
@@ -1321,6 +1322,7 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
+    if (deferrable and R == anyerror!void and traits.writesOperand(name)) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
     if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
     return .eager;
@@ -1337,7 +1339,7 @@ pub const coverage: Coverage = blk: {
     for (fields.field_names, fields.field_types) |field_name, field_type| {
         if (FnOf(field_type) == null) continue;
         switch (classify(@field(Op, field_name))) {
-            .lazy => out.lazy += 1,
+            .lazy, .effect => out.lazy += 1,
             .eager, .free, .weight, .query => out.eager += 1,
             .unsupported => out.unsupported += 1,
         }
@@ -1547,6 +1549,7 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
+            if (comptime Payload(R) == void) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
                 return error.PlanDiverged;
@@ -1622,6 +1625,32 @@ fn Wrapper(comptime op: Op) type {
             break :blk false;
         };
 
+        /// A write into an operand: a node with no result, kept in order and
+        /// never dead. Its placeholder result is released once it runs.
+        fn effect(self: *PlanCompute, args: *const Args) R {
+            if (self.deferred_error) |err| {
+                self.deferred_error = null;
+                return err;
+            }
+            const sig = try signature(self, args);
+            _ = self.guard(sig);
+            const arena = self.arena.allocator();
+            const stored = try arena.create(Args);
+            stored.* = args.*;
+            const inputs = try arena.alloc(*Handle, countTensors(args));
+            var at: usize = 0;
+            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(arena, P(i), args[i], inputs, &at);
+            const out = try self.newHandle();
+            out.pending = true;
+            out.freed = true;
+            const node = try arena.create(Node);
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false };
+            try self.nodes.append(self.allocator, node);
+            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
+            for (inputs) |input| input.pending_uses += 1;
+            self.stats.nodes += 1;
+        }
+
         fn lazy(self: *PlanCompute, args: *const Args) R {
             if (self.deferred_error) |err| {
                 self.deferred_error = null;
@@ -1692,6 +1721,7 @@ fn Wrapper(comptime op: Op) type {
                     return @call(.auto, innerFn(self), direct);
                 },
                 .lazy => return lazy(self, &args),
+                .effect => return effect(self, &args),
                 .eager => {
                     const sig = signature(self, &args) catch |err| {
                         if (fallible) return err;

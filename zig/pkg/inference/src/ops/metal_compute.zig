@@ -21053,6 +21053,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.ctFromOwnedMetalTensor(tensor);
     }
 
+    pub fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+        if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+    }
+
     pub fn copyRows2DOp(
         ctx: *anyopaque,
         dst: CT,
@@ -41242,6 +41246,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.reshape2d = reshape2dOp;
         vt.allocUninitF32Shape = allocUninitF32ShapeOp;
         vt.copyRows2D = copyRows2DOp;
+        vt.cacheWrite = cacheWriteOp;
         vt.concatRows2D = concatRows2DOp;
         vt.sliceRows2D = sliceRows2DOp;
         vt.embeddingLookup = embeddingLookupOp;

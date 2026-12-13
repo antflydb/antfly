@@ -7871,6 +7871,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .reshape2D = null,
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
+    .cacheWrite = &cacheWriteOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -41183,6 +41184,10 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
         if (written != target.data.len) return error.InvalidPhysicalTransferSize;
     }
     return true;
+}
+
+fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
 }
 
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {

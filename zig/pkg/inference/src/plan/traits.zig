@@ -33,6 +33,14 @@ pub fn isPure(comptime name: []const u8) bool {
     return false;
 }
 
+/// Entries whose effect is a write into an operand (a long-lived cache), with
+/// no result. The plan defers them like any node, keeps them in recording
+/// order, and never drops one as dead.
+pub fn writesOperand(comptime name: []const u8) bool {
+    for ([_][]const u8{"cacheWrite"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
 /// Entries that answer from the backend's fixed properties. They take no
 /// tensors, depend on no pending work, and so never end a segment.
 pub fn isQuery(comptime name: []const u8) bool {

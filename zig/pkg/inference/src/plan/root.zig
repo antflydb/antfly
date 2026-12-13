@@ -798,6 +798,74 @@ test "plan compute runs backend rewrites of chains and branching subgraphs" {
     }
 }
 
+/// One decode step: write this step's key and value rows into the caches,
+/// then attend over every cached row. Nothing reads the writes' results:
+/// only their order relative to the attention keeps them.
+fn decodeStep(cb: *const ops.ComputeBackend, a: std.mem.Allocator, k_cache: ops.CT, v_cache: ops.CT, step: usize) ![]f32 {
+    const heads = 2;
+    const dim = 2;
+    const width = heads * dim;
+    var row: [width]f32 = undefined;
+    for (&row, 0..) |*value, i| value.* = @as(f32, @floatFromInt(step + 1)) * 0.25 - @as(f32, @floatFromInt(i)) * 0.1;
+    const k = try cb.fromFloat32Shape(&row, &.{ 1, width });
+    defer cb.free(k);
+    for (&row) |*value| value.* = -value.*;
+    const v = try cb.fromFloat32Shape(&row, &.{ 1, width });
+    defer cb.free(v);
+    try cb.cacheWrite(k_cache, k, step, 1, width);
+    try cb.cacheWrite(v_cache, v, step, 1, width);
+    const q = try cb.fromFloat32Shape(&.{ 0.5, -0.25, 1, 0.75 }, &.{ 1, width });
+    defer cb.free(q);
+    const out = try cb.cacheAttention(a, q, k_cache, v_cache, step + 1, 1, heads, dim, true);
+    defer cb.free(out);
+    return cb.toFloat32(out, a);
+}
+
+test "plan compute keeps cache writes in order and leaves adopted caches to their owner" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const capacity = 4;
+    const zeros: [capacity * 4]f32 = @splat(0);
+    var expected: [3][]f32 = undefined;
+    {
+        const k_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+        defer native.cb.free(k_cache);
+        const v_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+        defer native.cb.free(v_cache);
+        for (&expected, 0..) |*slot, step| slot.* = try decodeStep(&native.cb, a, k_cache, v_cache, step);
+    }
+    defer for (expected) |values| a.free(values);
+
+    // The caches belong to the caller, made on the wrapped backend.
+    const k_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(k_cache);
+    const v_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(v_cache);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    const k_view = try plan.adopt(k_cache);
+    defer cb.free(k_view);
+    const v_view = try plan.adopt(v_cache);
+    defer cb.free(v_view);
+    for (expected, 0..) |want, step| {
+        const segments = plan.stats.segments;
+        plan.begin(key("decode-step", &.{step}));
+        const got = try decodeStep(&cb, a, k_view, v_view, step);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, want, got);
+        // The writes and the attention are one segment, up to the readback.
+        try std.testing.expectEqual(segments + 1, plan.stats.segments);
+    }
+    // Both caches hold every written row, read back through their owner.
+    const k_rows = try native.cb.toFloat32(k_cache, a);
+    defer a.free(k_rows);
+    try std.testing.expectEqual(@as(f32, 0.75), k_rows[2 * 4]);
+    try std.testing.expectEqual(@as(f32, 0), k_rows[3 * 4]);
+}
+
 test "plan compute defers request structs and outlives the caller's copy" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
