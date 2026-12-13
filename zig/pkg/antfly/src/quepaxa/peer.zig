@@ -118,6 +118,7 @@ pub fn Peer(comptime Log: type) type {
             max_prefix_entries_per_vote: usize = 32,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
+            maintenance_decoder_version: ?u16 = null,
         };
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -1337,7 +1338,7 @@ pub fn Peer(comptime Log: type) type {
                 others[count] = node;
                 count += 1;
             }
-            try self.requireProbeQuorum(self.config.decoder_version, &others, .maintenance);
+            try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
         }
 
         fn readQuorum(self: *Self) !u64 {

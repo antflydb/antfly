@@ -539,6 +539,32 @@ pub fn Replica(comptime voters: usize) type {
             return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root);
         }
 
+        /// Activate while the predecessor roster is intact. The ordinary
+        /// successor seal can then proceed after a retiring voter stops.
+        pub fn prepareProtectedCompaction(self: *Self, context: operation.RequestContext) !u64 {
+            if (comptime !linked_storage) return error.UnsupportedOperation;
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (!projection.snapshot_transfer_configured) return error.ApplicationDecoderUnavailable;
+            try context.ensureActive();
+            try self.peer.requireDecoderVersion(table.protected_snapshot_decoder_version);
+            const protocol = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+            const group = self.log.config.group;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            for (0..self.mount.max_rounds) |_| {
+                try context.ensureActive();
+                const prefix = try self.peer.readBarrier(&self.checkpoint, random, self.mount.max_entries, self.mount.max_rounds);
+                if (try projection.raftBatchProtocolVersionForRequest(group) >= protocol) return prefix;
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.alloc, self.mount.binding.table, protocol);
+                defer self.alloc.free(barrier);
+                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.mount.max_rounds) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
         /// Called with the host's reconciliation lock held. Repeated calls
         /// recover the same terminal slot after lost replies.
         pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, known_seal: ?successor_plan.ReadyCut, context: operation.RequestContext) !successor_plan.ReadyCut {
@@ -692,6 +718,10 @@ pub fn Replica(comptime voters: usize) type {
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
             var peer_config = options.peer;
+            if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
+                peer_config.maintenance_decoder_version = peer_config.decoder_version;
+                peer_config.decoder_version = @max(peer_config.decoder_version, table.protected_snapshot_decoder_version);
+            };
             var initialized_endpoints: usize = 0;
             errdefer for (peer_config.endpoints[0..initialized_endpoints]) |endpoint| a.free(endpoint);
             for (&peer_config.endpoints) |*endpoint| {

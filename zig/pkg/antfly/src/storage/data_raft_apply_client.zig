@@ -47,6 +47,7 @@ pub const RaftApplyStore = struct {
     /// the compiled projection adapter cannot lose its second-store requirement.
     native_source_delegate: bool = false,
     no_sync: bool = false,
+    snapshot_transfer_configured: bool = false,
     handle: ?*anyopaque,
 
     fn openRequest(cfg: RaftApplyStoreConfig) abi.DataApplyOpenRequest {
@@ -96,6 +97,7 @@ pub const RaftApplyStore = struct {
             .handle = handle orelse return error.StorageKernelFailure,
             .native_source_delegate = cfg.native_source_delegate,
             .no_sync = cfg.no_sync,
+            .snapshot_transfer_configured = true,
         };
     }
 

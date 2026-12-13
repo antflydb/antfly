@@ -35865,6 +35865,11 @@ pub const DataServer = struct {
         const retained = for (plan.predecessor) |member| {
             if (std.meta.eql(member, local_root)) break (host.mountedReplica(group) orelse return error.TableNotMounted).as(Replica) orelse return error.WrongReplicaPlacement;
         } else null;
+        if (command.action == .prepare_protected_compaction) {
+            const old = retained orelse return error.WrongReplicaRoot;
+            const index = try old.prepareProtectedCompaction(request);
+            return std.json.Stringify.valueAlloc(a, .{ .applied_index = index }, .{});
+        }
         if (command.action == .seal) {
             const old = retained orelse return error.WrongReplicaRoot;
             return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request), .{});

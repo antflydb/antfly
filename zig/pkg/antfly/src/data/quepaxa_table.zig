@@ -107,6 +107,7 @@ pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version
 const public_write_decoder_version = protocol.batch_merge_context_audience_tail_protocol_version;
 const restore_write_decoder_version = protocol.batch_restore_missing_audience_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 117;
+pub const protected_snapshot_decoder_version: u16 = 118;
 pub const decoder_version = five_voter_successor_decoder_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;

@@ -4707,14 +4707,20 @@ write receipt and the intervening write, queried the index on every voter,
 and committed a fresh write. The same package passed automatic replacement
 for both table types with all voters enrolled from the start.
 
-A document drill that requested compacted-history handoff reached the
-predecessor's sealed cut. The donor reported `UnsupportedSnapshotFormat`.
-The incoming voter returned
-`HandoffUnavailable` during staging, before activation. Full-history
-replacement is the qualified migration path on this package.
+The stripped macOS arm64 CLI `255d63bd0087` passed protected compacted-history
+handoff on encrypted APFS for document and relational tables. The predecessor
+started with plaintext stores and full retained history. The new voter staged
+an encrypted native checkpoint and compacted consensus history, then
+cold-recovered the original receipt, accepted new writes, and served the
+index. The drill authenticated all five of the new voter's storage envelopes
+and checked that a voter that lost its admitted successor WAL stayed unable
+to vote.
 
-Compacted-history enrollment requires a decoder capability agreed by the
-voters before the sealed cut. The snapshot package carries an encrypted
+Before stopping any predecessor voter in a reserved manual replacement, send
+the authorized `prepare_protected_compaction` action. It probes every
+predecessor voter for protected-snapshot decoder support and returns the
+applied index after committing the snapshot protocol barrier. An unavailable
+decoder returns HTTP 426. The snapshot package carries an encrypted
 application image and its encrypted witness. The consensus proof binds the
 package to the sealed history, and the recipient's transfer key verifies
 the image and witness independently of that proof. A protected donor's
@@ -4738,10 +4744,14 @@ records directory enrollment so a missing primary blocks recovery.
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.
-Add `--plaintext-predecessors` to run a full-history replacement with the
+Add `--plaintext-predecessors` to run a replacement with the
 snapshot key rolled out to the existing voters before the first replacement.
 Use it with `--repeated-voter-replacement` to qualify all three consecutive
-replacements, including the cold restart of the fully enrolled roster.
+full-history replacements, including the cold restart of the fully enrolled
+roster. Use it with `--compacted-voter-replacement` to qualify the first
+protected voter through compacted handoff. That drill pauses a predecessor
+to check that the prepare action refuses to activate until all decoders
+respond.
 Use `--resume-voter-replacement` for coordinator takeover after sealing.
 The replacement options also exercise manual, repeated, and split scenarios.
 
@@ -6258,9 +6268,11 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
 
 The stripped CLI qualified migration of the complete data voter roster
-in a plaintext QuePaxa group with full retained history. Remaining migration
-work includes compacted predecessors, metadata
-replicas, and earlier directory enrollments. Antfly also owns general SQL
+in a plaintext QuePaxa group with full retained history, and separately the
+first replacement using a compacted handoff from the same starting state.
+Remaining migration work includes predecessors that already pruned history,
+subsequent compacted handoffs from protected donors, metadata replicas, and
+earlier directory enrollments. Antfly also owns general SQL
 over protected values and inherited authorization across graph, search,
 snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and

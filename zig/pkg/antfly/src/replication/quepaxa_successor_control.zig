@@ -30,6 +30,7 @@ pub const Command = struct {
     predecessor_epoch: u64,
     plan_digest: [32]u8,
     action: union(enum) {
+        prepare_protected_compaction: void,
         seal: void,
         stage: struct { donor_node: u64, cut: successor.ReadyCut.Cut, compacted_history: bool = false },
     },
@@ -40,7 +41,7 @@ pub const Command = struct {
             self.predecessor_epoch == std.math.maxInt(u64) or
             std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidSuccessorControl;
         switch (self.action) {
-            .seal => {},
+            .seal, .prepare_protected_compaction => {},
             .stage => |stage| if (stage.donor_node == 0 or stage.cut.index == 0 or
                 std.mem.allEqual(u8, &stage.cut.hash, 0)) return error.InvalidSuccessorControl,
         }

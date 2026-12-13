@@ -4156,6 +4156,11 @@ def assert_initial_placement(
             resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
             assert resident.is_file(), resident
             wal_root = checkpoint.parent / "wal"
+            if plaintext_predecessors and protected_voter(voter):
+                assert (wal_root / "wal.protection").is_file(), wal_root
+                with resident.open("rb") as image:
+                    assert image.read(8) == b"AFQASNP3", resident
+                return resident
             frames = [
                 (segment.relative_to(wal_root), segment.read_bytes())
                 for segment in wal_root.rglob("*")
@@ -4381,6 +4386,7 @@ def assert_initial_placement(
             approval=approved,
             grant=True,
             expected_status=200,
+            wait_for_decoder=False,
         ):
             command = {
                 "group": group,
@@ -4404,7 +4410,12 @@ def assert_initial_placement(
                         cluster.credentials, command, "admin"
                     )
                 status, body = json_request(endpoint, "POST", command, headers=headers)
-                if status not in (503, 504) or time.monotonic() >= deadline:
+                retryable = status in (503, 504) or (
+                    wait_for_decoder
+                    and status == 426
+                    and body == b"ApplicationDecoderUnavailable"
+                )
+                if not retryable or time.monotonic() >= deadline:
                     break
                 time.sleep(0.2)
             assert status == expected_status, (voter, status, body)
@@ -4463,6 +4474,22 @@ def assert_initial_placement(
 
         if not automatic_replacement:
             control(donor, {"seal": {}}, grant=False, expected_status=403)
+        if plaintext_predecessors and compacted:
+            prepare_snapshot = {"prepare_protected_compaction": {}}
+            control(donor, prepare_snapshot, grant=False, expected_status=403)
+            retiring_process = processes[retired]
+            retiring_process.send_signal(signal.SIGSTOP)
+            try:
+                status = control(donor, prepare_snapshot, expected_status=426)
+                assert status == b"ApplicationDecoderUnavailable", status
+            finally:
+                retiring_process.send_signal(signal.SIGCONT)
+            activated = control(donor, prepare_snapshot, wait_for_decoder=True)
+            assert activated["applied_index"] > 1, activated
+            print(
+                "Activated protected compaction with all predecessor voters before draining",
+                flush=True,
+            )
         lookup = {"quepaxa_successor_plan": {"group": group, "predecessor_epoch": 1}}
         if outage_replacement:
             voter = processes[retired]
@@ -8086,10 +8113,11 @@ if __name__ == "__main__":
         )
     if args.plaintext_predecessors and (
         not args.verify_encrypted_replacement
-        or args.voter_replacement not in ("single", "automatic", "repeated")
+        or args.voter_replacement
+        not in ("single", "automatic", "repeated", "compacted")
     ):
         parser.error(
-            "--plaintext-predecessors requires encrypted verification and a full-history replacement scenario"
+            "--plaintext-predecessors requires encrypted verification and a compatible replacement scenario"
         )
     if args.verify_encrypted_replacement:
         for kind in ("WAL", "DATA", "PRIMARY", "DATA_SNAPSHOT"):
