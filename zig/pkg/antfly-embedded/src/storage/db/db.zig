@@ -40826,12 +40826,13 @@ pub const DB = struct {
             return try self.statusOnlyStats(alloc);
         }
 
+        const previous = types.write_stall_trace.enterActivity("runtime_status_poll");
+        defer _ = types.write_stall_trace.enterActivity(previous);
         if (!self.core.tryLockApplyShared()) return null;
-        var result = self.statsLocked(alloc) catch |err| {
-            self.core.unlockApplyShared();
-            return err;
+        var result = blk: {
+            defer self.core.unlockApplyShared();
+            break :blk (try self.tryStatsLocked(alloc)) orelse return null;
         };
-        self.core.unlockApplyShared();
         self.overlayRuntimeStatusRuntimeBestEffort(&result);
         return result;
     }
@@ -42586,18 +42587,45 @@ pub const DB = struct {
     }
 
     fn statsLocked(self: *DB, alloc: Allocator) !types.DBStats {
+        return self.captureStatsLocked(alloc, false);
+    }
+
+    // Only optional publisher polls can abandon an observation. Never let a
+    // second poll queue behind a capture while both retain apply admission.
+    fn tryStatsLocked(self: *DB, alloc: Allocator) !?types.DBStats {
+        return self.captureStatsLocked(alloc, true) catch |err| switch (err) {
+            error.StatusObservationDeferred => null,
+            else => return err,
+        };
+    }
+
+    const StatusTestPause = struct {
+        entered: std.Io.Event = .unset,
+        resume_capture: std.Io.Event = .unset,
+    };
+    threadlocal var status_test_pause: if (builtin.is_test) ?*StatusTestPause else void = if (builtin.is_test) null else {};
+
+    fn checkStatusAdmission(self: *DB, comptime optional: bool) !void {
+        if (optional and self.core.apply_mutex.exclusiveAdmissionClosed()) return error.StatusObservationDeferred;
+    }
+
+    fn captureStatsLocked(self: *DB, alloc: Allocator, comptime optional: bool) !types.DBStats {
         // Serialize owner captures, not HTTP reads. A stamp orders the whole
         // coherent capture; concurrent captures cannot assign a newer revision
         // to an older payload. Individual index snapshots retain their own
         // publication locks and replay prefixes are sampled before their facts.
-        lockAtomic(&self.status_publication_mutex);
+        if (optional) {
+            if (!self.status_publication_mutex.tryLock()) return error.StatusObservationDeferred;
+        } else lockAtomic(&self.status_publication_mutex);
         defer self.status_publication_mutex.unlock();
+        try self.checkStatusAdmission(optional);
         self.status_publication_revision += 1;
         const configs = try self.core.listIndexes(alloc);
         defer types.freeIndexConfigs(alloc, configs);
         var durable_index_repairs = try self.loadIndexRepairStateForStats(alloc);
         defer if (durable_index_repairs) |*state| state.deinit(alloc);
         const async_indexing = self.snapshotAsyncIndexingStats();
+        try self.checkStatusAdmission(optional);
         var raw_identity_stats = try doc_identity.fastStatsFromStore(self.core.store);
         // Coalesced primary writes update this summary immediately after the
         // store accepts the batch, while a probe transaction can still see the
@@ -42611,6 +42639,7 @@ pub const DB = struct {
         // primary-store scan only as a lazy fallback for an old/incomplete
         // identity catalog and only when sparse-index capping needs it.
         var primary_doc_count_fallback: ?u64 = null;
+        try self.checkStatusAdmission(optional);
         const repair_summary = try self.artifactRepairSummaryRootSnapshot(alloc);
         const repair_issue_count = repair_summary.count;
         var repair_index_fallback = ArtifactRepairIndexFallbackCounts{ .alloc = alloc };
@@ -42628,8 +42657,10 @@ pub const DB = struct {
         var term_doc_freq_cache_hits: u64 = 0;
         var term_doc_freq_cache_misses: u64 = 0;
         for (configs) |cfg| {
+            try self.checkStatusAdmission(optional);
             const projection_checkpoint = try self.core.loadProjectionCheckpoint(alloc, cfg.name);
             const applied_sequence = try self.managedIndexAppliedSequence(alloc, cfg.name);
+            try self.checkStatusAdmission(optional);
             const target_sequence = try self.projectionStatsTargetSequence(alloc, cfg, applied_sequence);
             var item = types.DBIndexStats{
                 .name = try alloc.dupe(u8, cfg.name),
@@ -42642,6 +42673,13 @@ pub const DB = struct {
                 .catch_up_target_sequence = target_sequence,
             };
             errdefer freeDBIndexStatsItem(alloc, item);
+            if (builtin.is_test and optional) {
+                if (status_test_pause) |pause| {
+                    pause.entered.set(std.testing.io);
+                    pause.resume_capture.waitUncancelable(std.testing.io);
+                }
+            }
+            try self.checkStatusAdmission(optional);
             try self.populateIndexSourceReplayStats(alloc, cfg.name, applied_sequence, target_sequence, &item);
             initializeDerivedCoverageIdentity(cfg, &item);
             if (cfg.kind == .dense_vector) {
@@ -42666,6 +42704,7 @@ pub const DB = struct {
                 // A quarantined index has no runtime; it is broken, not warming.
                 applyTerminalLoadFailureStatus(&item);
             }
+            try self.checkStatusAdmission(optional);
             const index_repair_summary = try self.artifactRepairSummaryIndexSnapshotForStats(alloc, cfg.name, repair_summary.ready, &repair_index_fallback);
             item.repair_issue_count = index_repair_summary.count;
             item.repair_summary_ready = index_repair_summary.ready;
@@ -42781,6 +42820,7 @@ pub const DB = struct {
                     serving_observed = self.core.index_manager.algebraicIndex(cfg.name) != null;
                 },
             }
+            try self.checkStatusAdmission(optional);
             if (cfg.kind == .dense_vector or cfg.kind == .sparse_vector) {
                 item.serving_snapshot_ready = self.vectorServingSnapshotReady(
                     alloc,
@@ -42798,6 +42838,7 @@ pub const DB = struct {
             index_count += 1;
         }
 
+        try self.checkStatusAdmission(optional);
         return .{
             .runtime_owner_id = self.backend_owner_id,
             .storage_change_token = self.storageChangeTokenLocked(),
@@ -147483,6 +147524,84 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
     defer hits.deinit();
     try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
     try std.testing.expectEqualStrings("passage", hits.hits[0].id);
+}
+
+test "independent maintenance status observation skips a busy publisher without obstructing writes" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("status-admission");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const Probe = struct {
+        done: std.Io.Event = .unset,
+        result: anyerror!?types.DBStats = undefined,
+        fn run(self: *@This(), owner: *DB) void {
+            self.result = owner.runtimeStatusStatsConsistentIfAvailable(std.testing.allocator);
+            self.done.set(std.testing.io);
+        }
+    };
+    var probe: Probe = .{};
+    try std.testing.expect(db.status_publication_mutex.tryLock());
+    const worker = std.Thread.spawn(.{}, Probe.run, .{ &probe, &db }) catch |err| {
+        db.status_publication_mutex.unlock();
+        return err;
+    };
+    const completed = probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    const admitted = db.core.apply_mutex.tryLockExclusive();
+    if (admitted) db.core.apply_mutex.unlockExclusive();
+    db.status_publication_mutex.unlock();
+    worker.join();
+    if (try probe.result) |stats| {
+        types.freeDBStats(a, stats);
+        return error.PublisherShouldHaveDeferred;
+    }
+    try completed;
+    try std.testing.expect(admitted);
+    const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
+    defer types.freeDBStats(a, fresh);
+}
+
+test "independent maintenance status poll discards partial index stats for an arriving writer" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("status-preemption");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const Trial = struct {
+        pause: DB.StatusTestPause = .{},
+        result: anyerror!?types.DBStats = undefined,
+        fn poll(self: *@This(), owner: *DB) void {
+            DB.status_test_pause = &self.pause;
+            defer DB.status_test_pause = null;
+            self.result = owner.runtimeStatusStatsConsistentIfAvailable(std.testing.allocator);
+        }
+        fn write(owner: *DB) void {
+            owner.core.apply_mutex.lockExclusive();
+            owner.core.apply_mutex.unlockExclusive();
+        }
+    };
+    var trial = Trial{};
+    {
+        const reader = try std.Thread.spawn(.{}, Trial.poll, .{ &trial, &db });
+        defer reader.join();
+        defer if (!trial.pause.resume_capture.isSet()) trial.pause.resume_capture.set(std.testing.io);
+        try trial.pause.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        const writer = try std.Thread.spawn(.{}, Trial.write, .{&db});
+        defer writer.join();
+        defer trial.pause.resume_capture.set(std.testing.io);
+        for (0..2000) |_| {
+            if (db.core.apply_mutex.exclusiveAdmissionClosed()) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.WriterDidNotReachAdmission;
+    }
+    if (try trial.result) |stats| {
+        types.freeDBStats(a, stats);
+        return error.IncompleteObservationPublished;
+    }
+    const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
+    defer types.freeDBStats(a, fresh);
+    try std.testing.expectEqual(@as(usize, 1), fresh.indexes.len);
 }
 
 test "idle artifact metadata maintenance admits new readers" {
