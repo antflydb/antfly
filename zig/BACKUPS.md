@@ -888,6 +888,16 @@ Both trials logged peer wait expirations on import proposals around slots
 The single Debug pair measures total local recovery latency. Release
 builds, repeated trials, and a larger corpus remain to be measured.
 
+The stripped macOS arm64 Debug binary `545f8ad9c7be` passed seven packaged
+cases after integrating the shard deadline and named full-text write
+coalescing changes. Raft and QuePaxa each retried native and portable
+partial backups with the same backup ID after a cold catalog restart.
+Each case verified that the partial backup stayed unpublished and that
+the retry published one complete manifest. Encrypted five-voter recovery,
+encrypted recovery after index creation, and QuePaxa cold full-text
+recovery also passed. Two native tests verified coalescing eligibility for
+plain full-text indexes and re-evaluation after a catalog revision change.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
