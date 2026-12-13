@@ -26,7 +26,10 @@ pub const path = @import("../internal/routes.zig").managed_range_read;
 pub const content_type = "application/vnd.antfly.managed-range-v1";
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const timeout_ms = 25 * 1000;
-const magic = "AFRNGE03";
+const magic = "AFRNGE04";
+pub const Token = @import("../storage/retained_read_registry.zig").Token;
+pub const page_rows = 128;
+pub const max_page_bytes = 2 * 1024 * 1024;
 const field_limit = @import("managed_point_operations.zig").max_response_bytes;
 const key_limit = birth.PointRouteRequest.max_key_bytes;
 const absent = std.math.maxInt(u32);
@@ -41,10 +44,17 @@ pub const Request = struct {
     grant: []u8,
     minimum_index: u64 = 0,
     snapshot_only: bool = false,
+    retained: ?Retained = null,
     lower: ?birth.RangePlanRequest.Bound = null,
     upper: ?birth.RangePlanRequest.Bound = null,
     private_columns: []const []const u8 = &.{},
     conditions: []const Condition = &.{},
+
+    pub const Retained = union(enum) {
+        open,
+        page: struct { token: Token, sequence: u64, rows: u32 },
+        close: Token,
+    };
 
     pub const Condition = struct {
         column: []const u8,
@@ -68,7 +78,15 @@ pub const Request = struct {
         _ = try self.lookup.key(&key);
         if (self.lower) |bound| _ = try bound.key(&key);
         if (self.upper) |bound| _ = try bound.key(&key);
-        if (self.snapshot_only and self.conditions.len != 0) return error.InvalidCatalogMutation;
+        if (self.snapshot_only and (self.conditions.len != 0 or self.retained != null)) return error.InvalidCatalogMutation;
+        if (self.retained) |operation| switch (operation) {
+            .open => {},
+            .page => |page| {
+                if (page.rows == 0 or page.rows > page_rows or page.sequence == std.math.maxInt(u64) or self.conditions.len != 0)
+                    return error.InvalidCatalogMutation;
+            },
+            .close => if (self.conditions.len != 0) return error.InvalidCatalogMutation,
+        };
         for (self.conditions) |condition| switch (condition.value) {
             .null, .integer, .bool, .string => {},
             else => return error.InvalidCatalogMutation,
@@ -139,7 +157,9 @@ pub const Prefix = struct {
     /// Durable row-apply receipt in the exact retained primary snapshot.
     /// An empty primary may have no ordered row apply yet.
     primary_position: ?local.storage_db_types.OrderedApplyReceipt,
-    const wire_len = magic.len + 6 * @sizeOf(u64) + @sizeOf(u128);
+    token: ?Token = null,
+    more: bool = false,
+    const wire_len = magic.len + 7 * @sizeOf(u64) + 2 * @sizeOf(u128) + @sizeOf(u32) + 1;
     pub const complete_wire_len = wire_len + @sizeOf(u32);
 
     pub fn write(self: Prefix, writer: *std.Io.Writer) !void {
@@ -152,12 +172,24 @@ pub const Prefix = struct {
         try writer.writeInt(u64, self.applied_index, .little);
         try writer.writeInt(u64, if (self.primary_position) |position| position.term else 0, .little);
         try writer.writeInt(u64, if (self.primary_position) |position| position.index else 0, .little);
+        const token = self.token orelse Token{ .incarnation = 0, .sequence = 0, .slot = 0 };
+        try writer.writeInt(u128, token.incarnation, .little);
+        try writer.writeInt(u64, token.sequence, .little);
+        try writer.writeInt(u32, token.slot, .little);
+        try writer.writeByte(@intFromBool(self.more));
     }
 
     fn decode(bytes: *const [wire_len]u8) !Prefix {
         if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidManagedReadResult;
         const primary_term = std.mem.readInt(u64, bytes[56..64], .little);
         const primary_index = std.mem.readInt(u64, bytes[64..72], .little);
+        const token: Token = .{
+            .incarnation = std.mem.readInt(u128, bytes[72..88], .little),
+            .sequence = std.mem.readInt(u64, bytes[88..96], .little),
+            .slot = std.mem.readInt(u32, bytes[96..100], .little),
+        };
+        if (bytes[100] > 1 or (token.incarnation == 0 and (token.sequence != 0 or token.slot != 0)))
+            return error.InvalidManagedReadResult;
         const proof: Prefix = .{
             .group = std.mem.readInt(u64, bytes[8..16], .little),
             .incarnation = std.mem.readInt(u128, bytes[16..32], .little),
@@ -165,12 +197,14 @@ pub const Prefix = struct {
             .term = std.mem.readInt(u64, bytes[40..48], .little),
             .applied_index = std.mem.readInt(u64, bytes[48..56], .little),
             .primary_position = if (primary_term == 0 and primary_index == 0) null else .{ .term = primary_term, .index = primary_index },
+            .token = if (token.incarnation != 0) token else null,
+            .more = bytes[100] != 0,
         };
         try proof.validate();
         return proof;
     }
 
-    fn sameSnapshot(self: Prefix, later: Prefix) bool {
+    pub fn sameSnapshot(self: Prefix, later: Prefix) bool {
         return self.group == later.group and self.incarnation == later.incarnation and
             self.mount_epoch == later.mount_epoch and self.term == later.term and
             std.meta.eql(self.primary_position, later.primary_position);
@@ -179,6 +213,10 @@ pub const Prefix = struct {
     fn validate(self: Prefix) !void {
         if (self.group == 0 or self.incarnation == 0 or self.mount_epoch == 0 or self.term == 0 or self.applied_index == 0)
             return error.InvalidManagedReadResult;
+        if (self.token) |token| {
+            if (token.incarnation != self.incarnation or token.sequence == 0 or self.more)
+                return error.InvalidManagedReadResult;
+        }
         if (self.primary_position) |position| {
             if (position.term == 0 or position.index == 0 or position.term > self.term or position.index > self.applied_index)
                 return error.InvalidManagedReadResult;
@@ -254,6 +292,10 @@ pub const Decoder = struct {
     group: u64,
     minimum_index: u64,
     wants_private: bool,
+    expects_token: bool = false,
+    expected_snapshot: ?Prefix = null,
+    row_limit: usize = std.math.maxInt(usize),
+    allows_more: bool = false,
     lower: []const u8 = "",
     lower_inclusive: bool = true,
     upper: ?[]const u8 = null,
@@ -310,7 +352,9 @@ pub const Decoder = struct {
             self.fixed_used = 0;
             if (self.prefix == null) {
                 const prefix = try Prefix.decode(&self.fixed);
-                if (prefix.group != self.group or prefix.applied_index < self.minimum_index)
+                if (prefix.group != self.group or prefix.applied_index < self.minimum_index or
+                    (prefix.token != null) != self.expects_token or (prefix.more and !self.allows_more) or
+                    (self.expected_snapshot != null and !self.expected_snapshot.?.sameSnapshot(prefix)))
                     return error.InvalidManagedReadResult;
                 self.prefix = prefix;
             } else {
@@ -332,6 +376,8 @@ pub const Decoder = struct {
             outside(row.key, self.lower, self.lower_inclusive, self.upper, self.upper_inclusive) or
             outside(row.key, self.shard_start, true, self.shard_end, false)) return error.InvalidManagedReadResult;
         const consumer = self.consumer orelse return error.InvalidManagedReadResult;
+        if (self.row_limit == 0) return error.InvalidManagedReadResult;
+        self.row_limit -= 1;
         try consumer.row(consumer.ptr, row);
         self.last_len = row.key.len;
         @memcpy(self.last_key[0..self.last_len], row.key);
@@ -368,9 +414,22 @@ pub const Client = struct {
 
     /// The consumer owns provisional rows until fetch returns a complete proof.
     pub fn fetch(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, max_bytes: usize, consumer: ?Consumer, context: Context) !Prefix {
+        if (request.retained != null) return error.InvalidCatalogMutation;
+        return (try self.exchange(a, plan, shard_index, request, max_bytes, consumer, null, context)).proof;
+    }
+
+    pub const Capture = struct { endpoint: u32, proof: Prefix };
+
+    pub fn exchange(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, max_bytes: usize, consumer: ?Consumer, captured: ?Capture, context: Context) !Capture {
         try request.validate();
+        const mode: enum { scan, proof, open, page, close } = if (request.retained) |op| switch (op) {
+            .open => .open,
+            .page => .page,
+            .close => .close,
+        } else if (request.snapshot_only) .proof else .scan;
         if (shard_index >= plan.shards.len or max_bytes < Prefix.complete_wire_len or
-            (consumer == null) != request.snapshot_only) return error.InvalidCatalogMutation;
+            (consumer != null) != (mode == .scan or mode == .page) or
+            (captured != null) != (mode == .page or mode == .close)) return error.InvalidCatalogMutation;
         const shard = plan.shards[shard_index];
         if (!std.meta.eql(request.expected, shard.range) or
             !std.meta.eql(request.publication, plan.publication) or
@@ -388,6 +447,7 @@ pub const Client = struct {
         if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
         for (shard.replicas) |index| {
+            if (captured) |pinned| if (index != pinned.endpoint) continue;
             try context.ensureActive();
             const endpoint = plan.endpoints[index].data_url orelse continue;
             if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint)) return error.InvalidCatalogMutation;
@@ -408,6 +468,10 @@ pub const Client = struct {
                     .group = shard.range.group_id,
                     .minimum_index = request.minimum_index,
                     .wants_private = request.private_columns.len != 0,
+                    .expects_token = mode == .open,
+                    .expected_snapshot = if (captured) |pinned| pinned.proof else null,
+                    .allows_more = mode == .page,
+                    .row_limit = if (mode == .page) request.retained.?.page.rows else std.math.maxInt(usize),
                     .lower = if (request.lower) |bound| try bound.key(&lower) else "",
                     .lower_inclusive = if (request.lower) |bound| bound.inclusive else true,
                     .upper = if (request.upper) |bound| try bound.key(&upper) else null,
@@ -440,7 +504,7 @@ pub const Client = struct {
                 else => return err,
             };
             if (consumed != true) return error.UnsupportedOperation;
-            return receiver.decoder.result();
+            return .{ .endpoint = index, .proof = try receiver.decoder.result() };
         }
         return error.ReadUnavailable;
     }
@@ -461,7 +525,7 @@ const Receiver = struct {
             200 => if (!std.mem.eql(u8, response.content_type orelse "", content_type))
                 return self.fail(error.InvalidManagedReadResult),
             401, 403 => return self.fail(error.Forbidden),
-            409 => return self.fail(error.CatalogGenerationChanged),
+            409 => return self.fail(if (self.decoder.expected_snapshot != null) error.RetainedReadRestartRequired else error.CatalogGenerationChanged),
             503 => return self.fail(error.ReadUnavailable),
             504 => return self.fail(error.Timeout),
             else => return self.fail(error.InvalidManagedReadResult),

@@ -702,79 +702,94 @@ fn materializeRow(a: A, columns: []const catalog.Column, private_names: []const 
 
 const Range = struct {
     alloc: A,
+    admitted: api.ManagedSqlRange,
+    context: local.api_operation.RequestContext,
     columns: []const catalog.Column,
     private_names: []const []const u8,
-    rows: std.ArrayList(BufferedRow) = .empty,
-    remaining: usize,
-    next_row: usize = 0,
+    captures: []range_wire.Client.Capture,
+    initialized: usize = 0,
+    shard: usize = 0,
+    sequence: u64 = 0,
+    last_key: [PointRouteRequest.max_key_bytes]u8 = undefined,
+    last_len: usize = 0,
     cursor: catalog.Cursor,
+    failed: bool = false,
 
-    const BufferedRow = struct {
-        bytes: []u8,
-        row: range_wire.Row,
+    const PageBuilder = struct {
+        owner: *Range,
+        alloc: A,
+        rows: []catalog.Row,
+        count: usize = 0,
+        copies: std.ArrayList([]u8) = .empty,
 
-        fn deinit(self: BufferedRow, a: A) void {
-            std.crypto.secureZero(u8, self.bytes);
-            a.free(self.bytes);
+        fn append(raw: *anyopaque, row: range_wire.Row) !void {
+            const self: *PageBuilder = @ptrCast(@alignCast(raw));
+            const owner = self.owner;
+            const last = if (self.count != 0) self.rows[self.count - 1].id else owner.last_key[0..owner.last_len];
+            if (self.count == self.rows.len or (last.len != 0 and std.mem.order(u8, last, row.key) != .lt))
+                return error.InvalidManagedReadResult;
+            const value = try decodePublicRow(self.alloc, owner.columns, row.json, row.private_value != null);
+            self.rows[self.count] = try materializeRow(self.alloc, owner.columns, owner.private_names, row.key, row.version, value, row.private_value, &self.copies);
+            self.count += 1;
         }
     };
 
-    fn append(raw: *anyopaque, row: range_wire.Row) !void {
-        const self: *Range = @ptrCast(@alignCast(raw));
-        if (self.rows.getLastOrNull()) |previous| {
-            if (std.mem.order(u8, previous.row.key, row.key) != .lt) return error.InvalidManagedReadResult;
-        }
-        const private = row.private_value orelse "";
-        const row_bytes = row.key.len + row.json.len + private.len;
-        const charge = row_bytes + @sizeOf(BufferedRow);
-        if (charge > self.remaining) return error.SqlWorkingMemoryLimitExceeded;
-        const bytes = try self.alloc.alloc(u8, row_bytes);
-        errdefer {
-            std.crypto.secureZero(u8, bytes);
-            self.alloc.free(bytes);
-        }
-        const json_end = row.key.len + row.json.len;
-        @memcpy(bytes[0..row.key.len], row.key);
-        @memcpy(bytes[row.key.len..json_end], row.json);
-        @memcpy(bytes[json_end..], private);
-        var copied = row;
-        copied.key = bytes[0..row.key.len];
-        copied.json = bytes[row.key.len..json_end];
-        copied.private_value = if (row.private_value != null) bytes[json_end..] else null;
-        try self.rows.append(self.alloc, .{ .bytes = bytes, .row = copied });
-        self.remaining -= charge;
-    }
-
     fn close(raw: *anyopaque) void {
         const self: *Range = @ptrCast(@alignCast(raw));
-        for (self.rows.items[self.next_row..]) |row| row.deinit(self.alloc);
-        self.rows.deinit(self.alloc);
+        // Cleanup is best effort under a shared deadline. The shard lease
+        // expires even if the coordinator or network has already stopped.
+        const time = @import("antfly_platform").time;
+        const cleanup: local.api_operation.RequestContext = .{ .deadline_ns = time.monotonicNs() +| 250 * std.time.ns_per_ms };
+        for (self.captures[self.shard..self.initialized], self.shard..) |capture, shard|
+            self.admitted.closeShard(shard, capture, cleanup) catch {};
+        if (self.admitted.input.lower) |bound| self.alloc.free(bound.key_hex);
+        if (self.admitted.input.upper) |bound| self.alloc.free(bound.key_hex);
+        self.admitted.deinit();
+        self.alloc.free(self.captures);
         self.alloc.destroy(self);
     }
 
     fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
         const self: *Range = @ptrCast(@alignCast(raw));
-        const count = @min(limit, self.rows.items.len - self.next_row);
-        if (count == 0) return .{ .rows = &.{} };
+        if (self.failed) return error.SqlStatementSnapshotRequired;
+        if (limit == 0 or self.shard == self.initialized) return .{ .rows = &.{} };
+        errdefer self.failed = true;
         var owned = std.heap.ArenaAllocator.init(alloc);
         errdefer owned.deinit();
         const a = owned.allocator();
-        const items = try a.alloc(catalog.Row, count);
-        var copies: std.ArrayList([]u8) = .empty;
-        errdefer erasePrivateCopies(copies.items);
-        for (self.rows.items[self.next_row..][0..count], items) |stored, *out| {
-            const row = stored.row;
-            const value = try decodePublicRow(a, self.columns, row.json, row.private_value != null);
-            out.* = try materializeRow(a, self.columns, self.private_names, row.key, row.version, value, row.private_value, &copies);
+        const page_rows = @min(limit, range_wire.page_rows);
+        var page: PageBuilder = .{ .owner = self, .alloc = a, .rows = try a.alloc(catalog.Row, page_rows) };
+        errdefer erasePrivateCopies(page.copies.items);
+
+        while (self.shard < self.initialized) {
+            const more = try self.admitted.readPage(
+                self.shard,
+                self.captures[self.shard],
+                self.sequence,
+                page_rows,
+                .{ .ptr = &page, .row = PageBuilder.append },
+                self.context,
+            );
+            if (more) {
+                self.sequence += 1;
+            } else {
+                self.shard += 1;
+                self.sequence = 0;
+            }
+            if (page.count != 0) {
+                const last = page.rows[page.count - 1].id;
+                @memcpy(self.last_key[0..last.len], last);
+                self.last_len = last.len;
+                return .{
+                    .rows = page.rows[0..page.count],
+                    .owned_arena = owned,
+                    .sensitive_bytes = page.copies.items,
+                    .after = if (self.shard < self.initialized) last else null,
+                };
+            }
         }
-        for (self.rows.items[self.next_row..][0..count]) |stored| stored.deinit(self.alloc);
-        self.next_row += count;
-        return .{
-            .rows = items,
-            .owned_arena = owned,
-            .sensitive_bytes = copies.items,
-            .after = if (self.next_row < self.rows.items.len) items[items.len - 1].id else null,
-        };
+        owned.deinit();
+        return .{ .rows = &.{} };
     }
 };
 
@@ -805,23 +820,36 @@ fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.z
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
     const budget = local.sql_memory_budget;
     const alloc = budget.reclaimingAllocator(a);
-    const default_limit = (local.sql_runtime.Limits{}).retained_bytes;
-    const remaining = @min(budget.headroom(alloc) orelse default_limit, default_limit) / 2;
-    const lower = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.lower);
-    defer if (lower) |bound| alloc.free(bound.key_hex);
-    const upper = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.upper);
-    defer if (upper) |bound| alloc.free(bound.key_hex);
-    var admitted = try root.server.admitManagedSqlRange(alloc, identity, .{
-        .lower = lower,
-        .upper = upper,
-        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
-        .table_id = entry.table.id,
-        .physical_table = entry.table.physical_name,
-        .expected_policy = expected,
-        .decrypt = try projectionAuthority(entry.table),
-        .private_columns = entry.table.managed_private_projections,
-    }, root.context);
-    defer admitted.deinit();
+    const range = owned: {
+        const lower = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.lower);
+        errdefer if (lower) |bound| alloc.free(bound.key_hex);
+        const upper = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.upper);
+        errdefer if (upper) |bound| alloc.free(bound.key_hex);
+        const value = try alloc.create(Range);
+        errdefer alloc.destroy(value);
+        const admitted = try root.server.admitManagedSqlRange(alloc, identity, .{
+            .lower = lower,
+            .upper = upper,
+            .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+            .table_id = entry.table.id,
+            .physical_table = entry.table.physical_name,
+            .expected_policy = expected,
+            .decrypt = try projectionAuthority(entry.table),
+            .private_columns = entry.table.managed_private_projections,
+        }, root.context);
+        value.* = .{
+            .alloc = alloc,
+            .admitted = admitted,
+            .context = root.context,
+            .columns = entry.table.columns,
+            .private_names = entry.table.managed_private_columns,
+            .captures = &.{},
+            .cursor = .{ .ptr = value, .next = Range.next, .close = Point.closeCursor },
+        };
+        break :owned value;
+    };
+    errdefer Range.close(range);
+    range.captures = try alloc.alloc(range_wire.Client.Capture, range.admitted.plan().shards.len);
 
     const conditions = try alloc.alloc(range_wire.Request.Condition, entry.request.conditions.len);
     defer alloc.free(conditions);
@@ -843,27 +871,13 @@ fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.z
             },
         };
     }
-    const range = try alloc.create(Range);
-    range.* = .{
-        .alloc = alloc,
-        .columns = entry.table.columns,
-        .private_names = entry.table.managed_private_columns,
-        .remaining = remaining,
-        .cursor = .{ .ptr = range, .next = Range.next, .close = Point.closeCursor },
-    };
-    errdefer Range.close(range);
-    const captures = try alloc.alloc(range_wire.Prefix, admitted.plan().shards.len);
-    defer alloc.free(captures);
-    for (captures, 0..) |*capture, i| {
-        if (range.remaining < range_wire.Prefix.complete_wire_len) return error.SqlWorkingMemoryLimitExceeded;
-        capture.* = admitted.readShard(alloc, i, 0, conditions, range.remaining, .{ .ptr = range, .row = Range.append }, root.context) catch |err| switch (err) {
-            error.ResponseTooLarge => return error.SqlWorkingMemoryLimitExceeded,
-            else => return err,
-        };
+    for (range.captures, 0..) |*capture, i| {
+        capture.* = try range.admitted.captureShard(i, conditions, root.context);
+        range.initialized += 1;
     }
-    // No page can reach the SQL runtime until all captured shard positions
-    // have been revalidated. Any mismatch erases the provisional rows.
-    try admitted.confirmSnapshots(alloc, captures, root.context);
+    // Until each retained cut has been confirmed, no shard returns row data.
+    for (range.captures, 0..) |capture, i|
+        try range.admitted.confirmShard(i, capture.proof, root.context);
     return .{ .ptr = range, .cursors = @as(*const [1]catalog.Cursor, &range.cursor), .close = Range.close };
 }
 

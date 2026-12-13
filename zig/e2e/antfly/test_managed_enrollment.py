@@ -5070,6 +5070,98 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             == []
         )
 
+        # Pull one row per request from the upper shard's retained snapshot.
+        # An in-place update between pages must be visible only to a new read.
+        upper_route = routes[1]
+        upper_leader = wait_until(
+            lambda: cluster.managed_row_leader(upper_route, lookups[1]),
+            ready_when=lambda value: value is not None,
+            timeout_s=20,
+        )
+        assert upper_leader is not None, cluster.debug_logs()
+        endpoint = cluster.data_api_urls[upper_leader].removesuffix("/db/v1")
+        range_url = endpoint + "/internal/v1/managed/range-read-v1"
+        range_request = {
+            "lookup": lookups[1],
+            "expected": upper_route["range"],
+            "publication": upper_route["publication"],
+            "cohort_digest": upper_route["cohort_digest"],
+            "grant": cluster.managed_relational_grant(upper_route, "read"),
+        }
+
+        def retained(operation):
+            return requests.post(
+                range_url,
+                json={**range_request, "retained": operation},
+                headers=internal_service_headers(),
+                timeout=10,
+            )
+
+        def next_wire(sequence, token):
+            response = retained(
+                {"page": {"token": token, "sequence": sequence, "rows": 1}}
+            )
+            response.raise_for_status()
+            wire = response.content
+            assert wire[:8] == b"AFRNGE04"
+            return wire
+
+        def page(sequence, token, key, visits):
+            for _ in range(8):
+                wire = next_wire(sequence, token)
+                sequence += 1
+                if len(wire) > 105:
+                    break
+                assert wire[100:] == b"\x01" + bytes(4)
+            else:
+                pytest.fail("retained cursor did not deliver its next row")
+            size, key_len, json_len, private_len, version = struct.unpack_from(
+                "<IHIIQ", wire, 101
+            )
+            assert version and private_len == 0xFFFFFFFF
+            row_start = 101 + struct.calcsize("<IHIIQ")
+            json_start = row_start + key_len
+            assert wire[row_start:json_start] == key.encode()
+            assert json.loads(wire[json_start : json_start + json_len]) == {
+                "visits": visits
+            }
+            assert len(wire) == 101 + 4 + size + 4 and wire[-4:] == bytes(4)
+            return sequence, bool(wire[100])
+
+        opened = retained({"open": {}})
+        opened.raise_for_status()
+        assert opened.content[:8] == b"AFRNGE04"
+        assert opened.content[100:] == bytes(5)
+        token = {
+            "incarnation": int.from_bytes(opened.content[72:88], "little"),
+            "sequence": int.from_bytes(opened.content[88:96], "little"),
+            "slot": int.from_bytes(opened.content[96:100], "little"),
+        }
+        sequence, more = page(0, token, split_key, 4)
+        assert more
+        replay = retained(
+            {"page": {"token": token, "sequence": sequence - 1, "rows": 1}}
+        )
+        assert replay.status_code == 409, replay.text
+        update = "UPDATE range_records SET visits = %s WHERE _id = %s"
+        assert (
+            writes.execute(update, (11, "z-upper"), prepare=True).statusmessage
+            == "UPDATE 1"
+        )
+        assert reads.execute(
+            "SELECT visits FROM range_records WHERE _id = 'z-upper'"
+        ).fetchone() == (11,)
+        sequence, more = page(sequence, token, "z-upper", 5)
+        if more:
+            assert next_wire(sequence, token)[100:] == bytes(5)
+            sequence += 1
+        closed = retained({"page": {"token": token, "sequence": sequence, "rows": 1}})
+        assert closed.status_code == 409, closed.text
+        assert (
+            writes.execute(update, (5, "z-upper"), prepare=True).statusmessage
+            == "UPDATE 1"
+        )
+
         leader = wait_until(
             lambda: cluster.managed_row_leader(routes[0], lookups[0]),
             ready_when=lambda value: value is not None,

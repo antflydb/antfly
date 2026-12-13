@@ -11087,6 +11087,43 @@ pub const ApiHttpServer = struct {
             return self.client.fetch(a, self.plan(), shard_index, scan, max_bytes, consumer, context);
         }
 
+        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
+            const a = self.alloc;
+            var request = try self.shardRequest(a, shard_index, context);
+            defer a.free(request.lookup.key_hex);
+            request.retained = .open;
+            request.conditions = conditions;
+            return self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.Prefix.complete_wire_len, null, null, context);
+        }
+
+        pub fn confirmShard(self: *const ManagedSqlRange, shard_index: usize, proof: managed_ranges.Prefix, context: api_operation.RequestContext) !void {
+            const request = try self.shardRequest(self.alloc, shard_index, context);
+            defer self.alloc.free(request.lookup.key_hex);
+            try self.client.confirm(self.alloc, self.plan(), shard_index, request, proof, context);
+        }
+
+        pub fn readPage(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, sequence: u64, rows: u32, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !bool {
+            const a = self.alloc;
+            var request = try self.shardRequest(a, shard_index, context);
+            defer a.free(request.lookup.key_hex);
+            request.minimum_index = captured.proof.applied_index;
+            request.retained = .{ .page = .{
+                .token = captured.proof.token orelse return error.InvalidManagedReadResult,
+                .sequence = sequence,
+                .rows = rows,
+            } };
+            const page = try self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.max_page_bytes, consumer, captured, context);
+            return page.proof.more;
+        }
+
+        pub fn closeShard(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, context: api_operation.RequestContext) !void {
+            const a = self.alloc;
+            var request = try self.shardRequest(a, shard_index, context);
+            defer a.free(request.lookup.key_hex);
+            request.retained = .{ .close = captured.proof.token orelse return error.InvalidManagedReadResult };
+            _ = try self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.Prefix.complete_wire_len, null, captured, context);
+        }
+
         /// Call after capturing all shard snapshots and before exposing rows.
         /// If each mount and its ordered primary receipt stayed unchanged
         /// through its confirmation, the captures share the cut between
@@ -45110,6 +45147,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         advance_second_range: bool = false,
         range_statement: ?RangeStatement = null,
         capture_mask: u2 = 0,
+        captured_matches: u2 = 0,
         confirmation_mask: u2 = 0,
         expected_decrypt_role: ?[]const u8 = null,
         managed_row_exists: bool = true,
@@ -45123,6 +45161,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             self.range_statement = statement;
             self.advance_second_range = advance_second_range;
             self.capture_mask = 0;
+            self.captured_matches = 0;
             self.confirmation_mask = 0;
         }
 
@@ -45311,7 +45350,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
             var wire: std.Io.Writer.Allocating = .init(alloc);
             defer wire.deinit();
-            const proof: range.Prefix = .{
+            var proof: range.Prefix = .{
                 .group = read.expected.group_id,
                 .incarnation = 55,
                 .mount_epoch = 1,
@@ -45319,38 +45358,52 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 .applied_index = if (read.snapshot_only) 9 else 8,
                 .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range) 9 else 7 },
             };
-            try proof.write(&wire.writer);
-            if (self.range_statement != null) {
-                const bit: u2 = if (second) 2 else 1;
-                if (read.snapshot_only) {
-                    try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
-                    try std.testing.expect(self.confirmation_mask & bit == 0);
-                    self.confirmation_mask |= bit;
-                } else {
-                    try std.testing.expectEqual(@as(u2, 0), self.confirmation_mask);
-                    try std.testing.expect(self.capture_mask & bit == 0);
-                    self.capture_mask |= bit;
-                    const visits: i64 = if (second) 5 else 3;
-                    var matches = true;
-                    for (read.conditions) |condition| {
-                        try std.testing.expectEqualStrings("visits", condition.column);
-                        try std.testing.expectEqual(.integer, std.meta.activeTag(condition.value));
-                        matches = matches and switch (condition.op) {
-                            .gte => visits >= condition.value.integer,
-                            .ne => visits != condition.value.integer,
-                            else => return error.TestUnexpectedResult,
-                        };
-                    }
-                    if (matches) {
-                        const row: range.Row = .{
-                            .key = if (second) "trip" else "row",
-                            .version = observed_version,
-                            .json = if (second) "{\"visits\":5}" else "{\"visits\":3}",
-                            .private_value = if (decrypt) if (second) "trip\x00\xff" else "notes\x00\xff" else null,
-                        };
-                        try row.write(&wire.writer);
-                    }
+            const bit: u2 = if (second) 2 else 1;
+            if (read.snapshot_only and self.range_statement != null) {
+                try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
+                try std.testing.expect(self.confirmation_mask & bit == 0);
+                self.confirmation_mask |= bit;
+            }
+            if (read.retained) |operation| {
+                try std.testing.expect(self.range_statement != null);
+                const token: range.Token = .{ .incarnation = proof.incarnation, .sequence = bit, .slot = bit };
+                switch (operation) {
+                    .open => {
+                        try std.testing.expectEqual(@as(u2, 0), self.confirmation_mask);
+                        try std.testing.expect(self.capture_mask & bit == 0);
+                        self.capture_mask |= bit;
+                        proof.token = token;
+                        const visits: i64 = if (second) 5 else 3;
+                        var matches = true;
+                        for (read.conditions) |condition| {
+                            try std.testing.expectEqualStrings("visits", condition.column);
+                            try std.testing.expectEqual(.integer, std.meta.activeTag(condition.value));
+                            matches = matches and switch (condition.op) {
+                                .gte => visits >= condition.value.integer,
+                                .ne => visits != condition.value.integer,
+                                else => return error.TestUnexpectedResult,
+                            };
+                        }
+                        if (matches) self.captured_matches |= bit;
+                    },
+                    .close => |closed| try std.testing.expectEqual(token, closed),
+                    .page => |page| {
+                        try self.requireConfirmed();
+                        try std.testing.expect(!self.advance_second_range);
+                        try std.testing.expectEqual(token, page.token);
+                        try std.testing.expectEqual(@as(u64, 0), page.sequence);
+                    },
                 }
+            }
+            try proof.write(&wire.writer);
+            if (read.retained != null and read.retained.? == .page and self.captured_matches & bit != 0) {
+                const row: range.Row = .{
+                    .key = if (second) "trip" else "row",
+                    .version = observed_version,
+                    .json = if (second) "{\"visits\":5}" else "{\"visits\":3}",
+                    .private_value = if (decrypt) if (second) "trip\x00\xff" else "notes\x00\xff" else null,
+                };
+                try row.write(&wire.writer);
             }
             try range.finish(&wire.writer);
             try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });

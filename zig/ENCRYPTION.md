@@ -3438,11 +3438,15 @@ proof and completion marker. It checks the same mount and row receipt
 while allowing Raft progress that leaves the rows unchanged. When every
 confirmation succeeds after all captures finish, the captures share the
 data cut between capture and confirmation. The SQL executor uses this
-check for managed single-table range reads before it returns a page.
-It buffers captured rows within statement memory and erases its private
-copies when it consumes or discards them. Public predicates and ordering
-use the SQL read path, and direct protected projections require the
-corresponding decrypt roles. The coordinator intersects conjunctive
+check for managed single-table range reads before it requests rows.
+The coordinator retains one cursor per participating shard and fetches
+bounded pages from the same replica. Each page checks the mount, pinned
+receipt, sequence, current publication, and grant. The coordinator erases
+private page data on release or failure. An exhausted cursor closes at
+the shard. The coordinator also closes unused cursors, and a 30-second
+lease releases cursors after a lost response or coordinator exit.
+Public predicates and ordering use the SQL read path, and direct protected
+projections require the corresponding decrypt roles. The coordinator intersects conjunctive
 `_id` inequalities and sends the interval to metadata and storage.
 Metadata omits shards outside that interval, and the primary cursors seek
 within it. SQL still evaluates the full predicate. A changed receipt
@@ -3455,9 +3459,9 @@ streaming route across two separately enrolled data shards. It verified
 public filtering and ordering, binary private values, and recovered reads
 after data leader replacement. The same prepared connection lost access
 after revocation. A scan of the replica directories found neither the
-private markers nor their base64 encodings. Larger results still need a
-cursor that retains remote snapshots across pages. Derived search
-authorization remains open.
+private markers nor their base64 encodings. Large-result throughput,
+cursor lease duration under slow-client workloads, and derived search
+authorization remain open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`

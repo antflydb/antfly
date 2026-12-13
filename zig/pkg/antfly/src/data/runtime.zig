@@ -6477,6 +6477,20 @@ pub const ManagedRaftRanges = struct {
     next_owner_epoch: u64 = 0,
     executor: HttpExecutor,
     checkpoint_server: ?*DataServer = null,
+    range_leases_mutex: std.Io.Mutex = .init,
+    range_leases: ?*RangeLeaseRuntime = null,
+
+    const RangeLeaseRuntime = @import("../api/retained_read_owner.zig").Runtime;
+    const range_lease_ns = 30 * std.time.ns_per_s;
+
+    fn rangeLeaseRegistry(self: *ManagedRaftRanges) !*@import("../storage/retained_read_registry.zig").Registry {
+        self.range_leases_mutex.lockUncancelable(self.io);
+        defer self.range_leases_mutex.unlock(self.io);
+        if (self.range_leases == null) {
+            self.range_leases = try RangeLeaseRuntime.create(self.alloc, self.io, self.reads.incarnation, 1024, 1024, range_lease_ns);
+        }
+        return &self.range_leases.?.registry;
+    }
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
         const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
@@ -8132,6 +8146,7 @@ pub const ManagedRaftRanges = struct {
 
     /// The control and progress lanes are quiescent before destruction.
     pub fn deinit(self: *ManagedRaftRanges) void {
+        if (self.range_leases) |leases| leases.deinit();
         for (self.native_mounts.values()) |mount| mount.deinit();
         self.native_mounts.deinit(self.alloc);
         for (self.mounts.values()) |mount| mount.deinit();
@@ -13147,8 +13162,42 @@ pub const DataServer = struct {
         try streamManagedRange(ranges, self.status_source, a, request, context, sink);
     }
 
-    pub fn streamManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
-        try request.validate();
+    const RangeCursorPage = ManagedRaftRanges.ManagedRangeFile.RangeCursor.Page;
+    const RangeRegistry = @import("../storage/retained_read_registry.zig");
+
+    const RangeLease = struct {
+        alloc: std.mem.Allocator,
+        cursor: ManagedRaftRanges.RelationalRangeRead,
+        proof: managed_range.Prefix,
+        next_sequence: u64 = 0,
+
+        fn close(raw: *anyopaque) void {
+            const self: *RangeLease = @ptrCast(@alignCast(raw));
+            self.cursor.close();
+            self.alloc.destroy(self);
+        }
+    };
+
+    fn managedRangeScope(request: managed_range.Request) RangeRegistry.Scope {
+        var principal: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(request.grant, &principal, .{});
+        return .{
+            .principal = principal,
+            .authorization_revision = request.publication.grant_revision,
+            .table_id = request.publication.table_id,
+            .group_id = request.expected.group_id,
+            .topology_revision = request.publication.catalog_epoch,
+            .schema_version = 0,
+        };
+    }
+
+    fn checkManagedRangeRoute(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext) !void {
+        var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
+        defer selected.deinit();
+        if (!request.matches(selected.value.?)) return error.CatalogGenerationChanged;
+    }
+
+    fn captureManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, controls: antfly.raft.ReadSafetyBarrier.Controls) !ManagedRaftRanges.RelationalRangeRead {
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         const route = selected.value.?;
@@ -13158,69 +13207,153 @@ pub const DataServer = struct {
         const options = try request.options(a, &lower, &upper);
         defer a.free(options.conditions);
 
-        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };
         const wait_ms = @min((try context.remainingTimeoutMs()) orelse 1000, 1000);
         const deadline = std.Io.Clock.awake.now(ranges.io).nanoseconds + @as(i96, wait_ms) * std.time.ns_per_ms;
         var pending = try ranges.beginRelationalRangeRead(route, request.minimum_index);
         defer ranges.cancelRead(pending);
-        var cursor = cut: {
-            while (std.Io.Clock.awake.now(ranges.io).nanoseconds < deadline) {
-                try context.ensureActive();
-                if (try ranges.pollRelationalRangeRead(a, &pending, request.grant, options, controls)) |owned| break :cut owned;
-                try ranges.io.sleep(.fromMilliseconds(2), .awake);
-            }
-            return error.ReadUnavailable;
-        };
-        defer cursor.close();
+        while (std.Io.Clock.awake.now(ranges.io).nanoseconds < deadline) {
+            try context.ensureActive();
+            if (try ranges.pollRelationalRangeRead(a, &pending, request.grant, options, controls)) |owned| return owned;
+            try ranges.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.ReadUnavailable;
+    }
 
-        // A proof-only request pins and authorizes the cursor without paging rows.
-        // For a scan, decode the first page before committing HTTP success.
-        var page: ManagedRaftRanges.ManagedRangeFile.RangeCursor.Page = if (request.snapshot_only)
+    fn managedRangeProof(cursor: *const ManagedRaftRanges.RelationalRangeRead, group: u64, controls: antfly.raft.ReadSafetyBarrier.Controls) !managed_range.Prefix {
+        return .{
+            .group = group,
+            .incarnation = cursor.prefix.incarnation,
+            .mount_epoch = cursor.prefix.replica_epoch,
+            .term = cursor.prefix.term,
+            .applied_index = try cursor.check(controls),
+            .primary_position = cursor.position,
+        };
+    }
+
+    fn writeManagedRangePage(output: *managed_range.Sink.Writer, page: RangeCursorPage, context: antfly.public_api.operation.RequestContext) !void {
+        for (page.rows) |entry| {
+            try context.ensureActive();
+            const row: managed_range.Row = .{
+                .key = entry.key,
+                .version = entry.version,
+                .json = entry.row.public_json,
+                .private_value = if (entry.row.private_value) |value| value.bytes else null,
+            };
+            row.write(&output.writer) catch |err| return output.failure orelse err;
+        }
+    }
+
+    fn finishManagedRange(output: *managed_range.Sink.Writer) !void {
+        managed_range.finish(&output.writer) catch |err| return output.failure orelse err;
+        try output.finish();
+    }
+
+    fn streamRetainedManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, operation: managed_range.Request.Retained, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+        const registry = try ranges.rangeLeaseRegistry();
+        const scope = managedRangeScope(request);
+        const time = @import("antfly_platform").time;
+        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };
+        var output: managed_range.Sink.Writer = undefined;
+        output.init(sink);
+        defer std.crypto.secureZero(u8, &output.buffer);
+        switch (operation) {
+            .open => {
+                const lease = try registry.alloc.create(RangeLease);
+                var registered: ?RangeRegistry.Token = null;
+                errdefer if (registered) |token| registry.close(token, scope) catch {} else registry.alloc.destroy(lease);
+                lease.* = .{
+                    .alloc = registry.alloc,
+                    .cursor = try captureManagedRange(ranges, source, a, request, context, controls),
+                    .proof = undefined,
+                };
+                errdefer if (registered == null) lease.cursor.close();
+                try checkManagedRangeRoute(source, a, request, context);
+                var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
+                lease.proof = proof;
+                const now = time.monotonicNs();
+                const token = try registry.insert(scope, 0, now, now + ManagedRaftRanges.range_lease_ns, .{
+                    .ptr = lease,
+                    .kind = .cursor,
+                    .close = RangeLease.close,
+                });
+                registered = token;
+                proof.token = token;
+                try context.ensureActive();
+                try sink.start();
+                proof.write(&output.writer) catch |err| return output.failure orelse err;
+                try finishManagedRange(&output);
+            },
+            .page => |request_page| {
+                try checkManagedRangeRoute(source, a, request, context);
+                var borrow = try registry.borrow(request_page.token, scope, .cursor, time.monotonicNs());
+                defer borrow.deinit();
+                const lease: *RangeLease = @ptrCast(@alignCast(borrow.resource.ptr));
+                if (lease.next_sequence != request_page.sequence) return error.RetainedReadSequenceMismatch;
+                // Advancing storage is irreversible even if the response is lost.
+                errdefer registry.close(request_page.token, scope) catch {};
+                var page = try lease.cursor.next(a, request.grant, .{ .rows = request_page.rows }, controls);
+                defer page.deinit(a);
+                var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
+                proof.more = page.more;
+                try context.ensureActive();
+                try sink.start();
+                proof.write(&output.writer) catch |err| return output.failure orelse err;
+                try writeManagedRangePage(&output, page, context);
+                try checkManagedRangeRoute(source, a, request, context);
+                try context.ensureActive();
+                _ = try lease.cursor.check(controls);
+                try borrow.validate(time.monotonicNs());
+                lease.next_sequence += 1;
+                if (!page.more) try registry.close(request_page.token, scope);
+                try finishManagedRange(&output);
+            },
+            .close => |token| {
+                var borrow = try registry.borrow(token, scope, .cursor, time.monotonicNs());
+                defer borrow.deinit();
+                const lease: *RangeLease = @ptrCast(@alignCast(borrow.resource.ptr));
+                const proof = lease.proof;
+                try registry.close(token, scope);
+                try sink.start();
+                proof.write(&output.writer) catch |err| return output.failure orelse err;
+                try finishManagedRange(&output);
+            },
+        }
+    }
+
+    pub fn streamManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+        try request.validate();
+        if (request.retained) |op| return streamRetainedManagedRange(ranges, source, a, request, op, context, sink) catch |err| switch (err) {
+            error.RetainedReadNotFound, error.RetainedReadExpired, error.RetainedReadScopeChanged, error.RetainedReadSequenceMismatch => error.RetainedReadRestartRequired,
+            error.RetainedReadAdmissionExceeded, error.RetainedReadBusy => error.ReadUnavailable,
+            else => err,
+        };
+        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };
+        var cursor = try captureManagedRange(ranges, source, a, request, context, controls);
+        defer cursor.close();
+        var page: RangeCursorPage = if (request.snapshot_only)
             .{ .rows = &.{}, .more = false }
         else
             try cursor.next(a, request.grant, .{}, controls);
         defer page.deinit(a);
         try context.ensureActive();
-        const applied_index = try cursor.check(controls);
+        const proof = try managedRangeProof(&cursor, request.expected.group_id, controls);
         try sink.start();
         var output: managed_range.Sink.Writer = undefined;
         output.init(sink);
         defer std.crypto.secureZero(u8, &output.buffer);
-        const proof: managed_range.Prefix = .{
-            .group = request.expected.group_id,
-            .incarnation = cursor.prefix.incarnation,
-            .mount_epoch = cursor.prefix.replica_epoch,
-            .term = cursor.prefix.term,
-            .applied_index = applied_index,
-            .primary_position = cursor.position,
-        };
         proof.write(&output.writer) catch |err| return output.failure orelse err;
         while (true) {
-            for (page.rows) |entry| {
-                try context.ensureActive();
-                const row: managed_range.Row = .{
-                    .key = entry.key,
-                    .version = entry.version,
-                    .json = entry.row.public_json,
-                    .private_value = if (entry.row.private_value) |value| value.bytes else null,
-                };
-                row.write(&output.writer) catch |err| return output.failure orelse err;
-            }
+            try writeManagedRangePage(&output, page, context);
             if (!page.more) break;
-            // Keep one decoded page, even if the consumer is slow.
             page.deinit(a);
             page = .{ .rows = &.{}, .more = false };
             page = try cursor.next(a, request.grant, .{}, controls);
         }
-        // A replacement publication or grant revision cannot certify a stream
-        // that began under the old authority. Incomplete streams are discarded.
-        var current = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
-        defer current.deinit();
-        if (!request.matches(current.value.?)) return error.CatalogGenerationChanged;
+        // An incomplete stream cannot certify rows from a replaced authority.
+        try checkManagedRangeRoute(source, a, request, context);
         try context.ensureActive();
         _ = try cursor.check(controls);
-        managed_range.finish(&output.writer) catch |err| return output.failure orelse err;
-        try output.finish();
+        try finishManagedRange(&output);
     }
 
     fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
