@@ -20,6 +20,7 @@
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #include "metal_compile_options.h"
+#include "metal_precompiled.h"
 #include "generated_kernel_contracts.h"
 #include "metal_workspace_geometry.h"
 #include "metal_gdn_source.h"
@@ -2144,7 +2145,6 @@ typedef struct antfly_metal_decode_runtime {
     uint8_t decode_gqa_split_swa_variant_override;
     uint8_t decode_gqa_split_global_variant_override;
     BOOL apple_simdgroup_device;
-    BOOL apple_m4_pro;
     antfly_metal_q6_screen q6_screen;
     BOOL tiled_projection_initialized;
     BOOL tiled_projection_trial_reported;
@@ -3873,6 +3873,7 @@ static uint64_t antfly_metal_clock_monotonic_nanos(void);
 static uint64_t antfly_metal_command_buffer_gpu_elapsed_nanos(id<MTLCommandBuffer> command_buffer);
 static uint64_t antfly_metal_u64_saturating_add(uint64_t lhs, uint64_t rhs);
 static id<MTLDevice> antfly_metal_shared_device(void);
+static bool antfly_metal_apple_simdgroup_device(id<MTLDevice> device);
 static bool antfly_metal_debug_q80_block_finite(size_t layer_index);
 static bool antfly_metal_debug_direct_block_finite(size_t layer_index);
 static void antfly_metal_debug_dump_buffer_finite(antfly_metal_decode_runtime *runtime, const char *label, size_t layer_index, id<MTLBuffer> buffer, size_t offset, size_t elems);
@@ -4894,7 +4895,10 @@ size_t antfly_metal_copy_compiler_identity(char *buffer, size_t capacity) {
     @autoreleasepool {
         NSString *version = NSProcessInfo.processInfo.operatingSystemVersionString;
         if (version == nil) return 0;
-        NSString *identity = [@"Apple-Metal/newLibraryWithSource/" stringByAppendingString:version];
+        // The policy component names the precise-library contract: safe
+        // arithmetic with precise functions. Changing it retires qualified
+        // generated kernels compiled under an earlier contract.
+        NSString *identity = [@"Apple-Metal/newLibraryWithSource/safe-precise-functions/" stringByAppendingString:version];
         const char *utf8 = identity.UTF8String;
         if (utf8 == NULL) return 0;
         const size_t length = strlen(utf8);
@@ -4988,7 +4992,7 @@ antfly_metal_generated_pipeline *antfly_metal_generated_pipeline_create(
         }
 
         MTLCompileOptions *options = [MTLCompileOptions new];
-        if (precise_math != 0 && options != nil) options.mathMode = MTLMathModeSafe;
+        if (precise_math != 0 && options != nil) antfly_metal_set_precise_math(options);
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:source_string options:options error:&error];
         if (library == nil) {
@@ -26034,9 +26038,7 @@ static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runti
     if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
         runtime->q4_0_grouped_projection_pipeline == nil) {
         const char *setting = getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION");
-        const bool use_grouped = setting != NULL
-            ? antfly_metal_env_flag_enabled(setting)
-            : [runtime->device.name isEqualToString:@"Apple M4 Max"];
+        const bool use_grouped = setting ? antfly_metal_env_flag_enabled(setting) : runtime->apple_simdgroup_device;
         if (use_grouped) {
             runtime->q4_0_grouped_projection_pipeline = antfly_metal_make_pipeline(
                 runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
@@ -26059,11 +26061,10 @@ int antfly_metal_configure_grouped_flash_prefill(antfly_metal_decode_runtime *ru
             runtime->q4_0_mm_sg_aligned_m64_pipeline = wide;
     }
     runtime->grouped_flash_prefill = enable != 0;
-    runtime->paired_q4_prefill_schedule = enable != 0 && [runtime->device.name isEqualToString:@"Apple M4 Max"];
+    runtime->paired_q4_prefill_schedule = enable != 0 && runtime->apple_simdgroup_device;
     const char *encoder_setting = getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS");
-    runtime->separate_prefill_encoders = enable != 0 && (encoder_setting != NULL
-        ? antfly_metal_env_flag_enabled(encoder_setting)
-        : [runtime->device.name isEqualToString:@"Apple M4 Max"]);
+    runtime->separate_prefill_encoders = enable != 0 &&
+        (encoder_setting ? antfly_metal_env_flag_enabled(encoder_setting) : runtime->apple_simdgroup_device);
     return 0;
 }
 
@@ -26776,9 +26777,17 @@ static BOOL antfly_metal_pipeline_preparation_has_override(void) {
 @interface AntflyMetalPipelineStateCache : NSObject {
 @public
     id<MTLComputePipelineState> __strong slots[ANTFLY_METAL_PIPELINE_COUNT];
+    NSObject *slotLocks[ANTFLY_METAL_PIPELINE_COUNT];
 }
 @end
 @implementation AntflyMetalPipelineStateCache
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        for (size_t i = 0; i < ANTFLY_METAL_PIPELINE_COUNT; ++i) slotLocks[i] = [NSObject new];
+    }
+    return self;
+}
 @end
 
 static AntflyMetalPipelineStateCache *antfly_metal_pipeline_cache_for(
@@ -26819,16 +26828,33 @@ static id<MTLComputePipelineState> antfly_metal_make_catalog_pipeline(
     if (index >= ANTFLY_METAL_PIPELINE_COUNT) return nil;
     const antfly_metal_pipeline_binding *binding = &antfly_metal_pipeline_bindings[index];
     if (cache == nil) return antfly_metal_make_bound_pipeline(device, library, index, binding);
-    // A library is immutable. Publish successful compilation once, with the
-    // original diagnostic registration; failed preparation remains retryable.
-    @synchronized (cache) {
-        id<MTLComputePipelineState> pipeline = cache->slots[index];
-        if (pipeline == nil) {
-            pipeline = antfly_metal_make_bound_pipeline(device, library, index, binding);
-            cache->slots[index] = pipeline;
-        }
-        return pipeline;
+    // Serialize only callers requesting the same slot. A losing duplicate
+    // compile would leave a released pointer in the diagnostic label table.
+    // A failed compile leaves the slot empty for a later retry.
+    @synchronized (cache->slotLocks[index]) {
+        if (cache->slots[index] == nil)
+            cache->slots[index] = antfly_metal_make_bound_pipeline(device, library, index, binding);
+        return cache->slots[index];
     }
+}
+
+// A cold pipeline compile costs milliseconds each and the compiler service
+// runs requests in parallel: 300 cold pipelines took 5.0 s serially and
+// 0.65 s concurrently. Build every catalog pipeline this runtime can bind up
+// front; the ordered bindings below then read the published cache.
+static void antfly_metal_prepare_pipeline_catalog(id<MTLDevice> device, id<MTLLibrary> library,
+    id<MTLLibrary> precise_library, uint16_t formats) {
+    AntflyMetalPipelineStateCache *fast_cache = antfly_metal_pipeline_cache_for(device, library);
+    AntflyMetalPipelineStateCache *precise_cache = antfly_metal_pipeline_cache_for(device, precise_library);
+    if (fast_cache == nil || precise_cache == nil) return;
+    dispatch_apply(ANTFLY_METAL_PIPELINE_COUNT, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
+        if (!antfly_metal_prepare_catalog_entry(index, formats)) return;
+        const BOOL precise = antfly_metal_pipeline_bindings[index].precise;
+        @autoreleasepool {
+            (void)antfly_metal_make_catalog_pipeline(precise ? precise_cache : fast_cache, device,
+                precise ? precise_library : library, index);
+        }
+    });
 }
 
 // Typed addresses preserve ARC ownership; no cast from byte storage to a
@@ -27931,29 +27957,31 @@ static int antfly_metal_acquire_direct_projection_pack(antfly_metal_decode_runti
     return 0;
 }
 
-static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL precise_math) {
-    NSError *error = nil;
+// The complete compile options of the shared shader library. Precompiled
+// artifacts cover the default (no override) inputs.
+static MTLCompileOptions *antfly_metal_shader_library_options(BOOL precise_math, BOOL apple_simdgroup) {
     MTLCompileOptions *options = [MTLCompileOptions new];
+    if (options == nil) return nil;
+    // Pin the deployment-target language version: the unset default follows
+    // the running OS, which would give one compile input per macOS release.
+    options.languageVersion = MTLLanguageVersion3_2;
     if (precise_math) {
-        if (options == nil || ![options respondsToSelector:@selector(setMathMode:)]) return nil;
-        options.mathMode = MTLMathModeSafe;
+        if (![options respondsToSelector:@selector(setMathMode:)]) return nil;
+        antfly_metal_set_precise_math(options);
         if (options.mathMode != MTLMathModeSafe) return nil;
     }
     NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
     // The route selector is created from precise_library in the pipeline catalog.
-    if (precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_TOP8_128",
-        [device.name isEqualToString:@"Apple M4 Max"])) {
+    if (precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_TOP8_128", apple_simdgroup)) {
         macros[@"ANTFLY_ORDERED_TOP8_128"] = @1;
     }
     if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_VECTOR_DOT_2816_128",
         false)) {
         macros[@"ANTFLY_F32_VECTOR_DOT_2816_128"] = @1;
-    } else if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_F32_DOT_2816_128",
-        [device.name isEqualToString:@"Apple M4 Max"])) {
+    } else if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_F32_DOT_2816_128", apple_simdgroup)) {
         macros[@"ANTFLY_F32_ORDERED_DOT_2816_128"] = @1;
     }
-    if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_PROJECTION_16X32_SIMDGROUP",
-        [device.name isEqualToString:@"Apple M4 Max"])) {
+    if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_PROJECTION_16X32_SIMDGROUP", apple_simdgroup)) {
         macros[@"ANTFLY_F32_PROJECTION_16X32_SIMDGROUP"] = @1;
     }
     if (precise_math) {
@@ -27987,11 +28015,83 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
         macros[@"ANTFLY_FIXED_EIGHT_ROUTE_SCATTER"] = @1;
     }
     if (macros.count != 0) options.preprocessorMacros = macros;
-    id<MTLLibrary> library = [device newLibraryWithSource:antfly_metal_shader_source() options:options error:&error];
+    return options;
+}
+
+static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL precise_math) {
+    MTLCompileOptions *options = antfly_metal_shader_library_options(precise_math, antfly_metal_apple_simdgroup_device(device));
+    if (options == nil) return nil;
+    NSError *error = nil;
+    id<MTLLibrary> library = antfly_metal_new_library(device, antfly_metal_shader_source(), options, &error);
     if (library == nil && error != nil) {
         fprintf(stderr, "metal-make-library precise=%d error=%s\n", precise_math ? 1 : 0, error.localizedDescription.UTF8String);
     }
     return library;
+}
+
+// Runtime libraries compiled from one fixed source. Each entry's source and
+// options are the complete compile input of its production site, and the
+// artifact generator enumerates the same entries.
+typedef enum {
+    antfly_metal_fixed_library_tiled_f16_projection,
+    antfly_metal_fixed_library_tensor_program,
+    antfly_metal_fixed_library_gated_delta,
+    antfly_metal_fixed_library_glide_tensor,
+    antfly_metal_fixed_library_mpp_bf16_gate,
+    antfly_metal_fixed_library_glide_row_flash,
+    antfly_metal_fixed_library_relative_attention_training,
+    antfly_metal_fixed_library_mtp_head,
+    antfly_metal_fixed_library_count,
+} antfly_metal_fixed_library;
+
+static const char *const antfly_metal_fixed_library_names[antfly_metal_fixed_library_count] = {
+    "tiled_f16_projection",
+    "tensor_program",
+    "gated_delta",
+    "glide_tensor",
+    "mpp_bf16_gate",
+    "glide_row_flash",
+    "relative_attention_training",
+    "mtp_head",
+};
+
+// Defined after every source owner, at the end of this file.
+static NSString *antfly_metal_fixed_library_source(antfly_metal_fixed_library library);
+
+// Keep the target independent of host availability so a macOS 15 checker
+// can fingerprint Metal 4 inputs without asking its runtime for Metal 4.
+enum { antfly_metal_language_4_0 = 4u << 16 };
+static NSUInteger antfly_metal_fixed_language(antfly_metal_fixed_library library) {
+    switch (library) {
+    case antfly_metal_fixed_library_gated_delta: return MTLLanguageVersion3_1;
+    case antfly_metal_fixed_library_glide_row_flash:
+    case antfly_metal_fixed_library_relative_attention_training:
+    case antfly_metal_fixed_library_mtp_head: return MTLLanguageVersion3_2;
+    default: return antfly_metal_language_4_0;
+    }
+}
+
+static MTLCompileOptions *antfly_metal_fixed_math_options(void) {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    if (options == nil || ![options respondsToSelector:@selector(setMathMode:)]) return nil;
+    antfly_metal_set_precise_math(options);
+    return options.mathMode == MTLMathModeSafe ? options : nil;
+}
+
+static MTLCompileOptions *antfly_metal_fixed_library_options(antfly_metal_fixed_library library) {
+    NSUInteger language = antfly_metal_fixed_language(library);
+    if (language == antfly_metal_language_4_0) {
+        if (@available(macOS 26.0, *)) {} else return nil;
+    }
+    MTLCompileOptions *options = antfly_metal_fixed_math_options();
+    options.languageVersion = (MTLLanguageVersion)language;
+    return options;
+}
+
+static id<MTLLibrary> antfly_metal_new_fixed_library(id<MTLDevice> device, antfly_metal_fixed_library library, NSError **error) {
+    MTLCompileOptions *options = antfly_metal_fixed_library_options(library);
+    if (options == nil) return nil;
+    return antfly_metal_new_library(device, antfly_metal_fixed_library_source(library), options, error);
 }
 
 static id<MTLDevice> antfly_metal_shared_device(void) {
@@ -28654,13 +28754,9 @@ static antfly_metal_q4_0_mmv_selection antfly_metal_select_q4_0_mmv(
         if (effective_override == ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO) {
             // Use the model geometry on compatible Apple SIMD-group devices.
             // Missing pipelines still retain the legacy variant below.
-            const BOOL is_gemma4_ffn = runtime->apple_simdgroup_device &&
-                ((descriptor->in_dim == 2560u && descriptor->out_dim == 10240u) ||
-                 (descriptor->in_dim == 10240u && descriptor->out_dim == 2560u));
             // The four-SIMD-group schedule shares a launch across sixteen
-            // aligned output rows. Restrict it to the measured M4 Pro widths.
-            const bool aligned_projection = runtime->apple_m4_pro &&
-                descriptor->out_dim % 16u == 0u &&
+            // aligned output rows. Restrict it to the measured widths.
+            const bool aligned_projection = runtime->apple_simdgroup_device && descriptor->out_dim % 16u == 0u &&
                 (descriptor->in_dim == 1536u || descriptor->in_dim == 2560u ||
                  descriptor->out_dim == 1536u || descriptor->out_dim == 2560u);
             const bool global_output_four_rows = runtime->q4_0_global_output_four_rows &&
@@ -28668,7 +28764,7 @@ static antfly_metal_q4_0_mmv_selection antfly_metal_select_q4_0_mmv(
                 descriptor->in_dim == 8192u && descriptor->out_dim == 2816u;
             if (aligned_projection && !runtime->q4_0_small_reduce_disabled) {
                 selected_variant = ANTFLY_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
-            } else if ((is_gemma4_ffn || global_output_four_rows) && !runtime->q4_0_small_reduce_disabled) {
+            } else if (global_output_four_rows && !runtime->q4_0_small_reduce_disabled) {
                 selected_variant = ANTFLY_METAL_Q4_0_MMV_VARIANT_NR4_NSG2;
             }
         } else {
@@ -28872,8 +28968,9 @@ antfly_metal_select_q4_0_pair_activation_mmv(
     }
     if (runtime->q4_0_pair_activation_mmv_variant_override == ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_AUTO &&
         runtime->q4_0_pair_mmv_nr2_nsg4_pipeline != nil && descriptor->activation_kind == 1u &&
-        ((descriptor->in_dim == 1536u && descriptor->out_dim == 12288u) ||
-         (descriptor->in_dim == 2560u && descriptor->out_dim == 10240u))) {
+        descriptor->in_dim == 1536u && descriptor->out_dim == 12288u) {
+        // Bit-identical to the NR4/NSG2 portfolio. It ties or wins for the
+        // 1536-wide FFN; NR4/NSG2 is about 1.5% faster at 2560 on M4 Max.
         // The generic NR4/NR8 counters describe their corresponding pipeline.
         selection.variant = ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_AUTO;
         selection.nr0 = 2u;
@@ -31732,12 +31829,9 @@ static antfly_metal_q6_k_mmv_variant antfly_metal_q6_k_mmv_select(
 
 static void antfly_metal_initialize_tiled_projection(antfly_metal_decode_runtime *runtime) {
     runtime->tiled_projection_initialized = YES;
+    if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION"))) return;
     if (@available(macOS 26.1, *)) {
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.languageVersion = MTLLanguageVersion4_0;
-        antfly_metal_set_precise_math(options);
-        id<MTLLibrary> library = [runtime->device newLibraryWithSource:antfly_metal_tiled_f16_projection_source()
-            options:options error:NULL];
+        id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_tiled_f16_projection, NULL);
         if (library == nil) return;
         runtime->tiled_weight_pack = antfly_metal_make_pipeline(runtime->device, library, @"antfly_q4_0_pack_f16_n64");
         runtime->tiled_input_pack = antfly_metal_make_pipeline(runtime->device, library, @"antfly_f32_pack_f16_zero_tail");
@@ -31751,10 +31845,10 @@ static void antfly_metal_initialize_tiled_projection(antfly_metal_decode_runtime
 static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *p) {
     const size_t k = p->in_dim, n = p->out_dim, rows = p->rows;
+    if (!runtime->apple_simdgroup_device) return false;
     const bool trial = runtime->grouped_flash_prefill &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4")) &&
-        [runtime->device.name isEqualToString:@"Apple M4 Max"];
-    if ((!runtime->apple_m4_pro && !trial) || rows < 128 || rows > 2048 ||
+        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4"));
+    if (rows < 128 || rows > 2048 ||
         k % 64 != 0 || n % 64 != 0 || p->slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
         p->format != ANTFLY_METAL_QUANT_FORMAT_Q4_0 || p->epilogue != ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE ||
         p->input_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 ||
@@ -35619,7 +35713,7 @@ static size_t antfly_metal_short_decode_threads(
     bool decode_1x, antfly_metal_page_extent extent, uint32_t first_token,
     id<MTLComputePipelineState> __strong *pipeline
 ) {
-    const bool short_prefix = decode_1x && runtime->apple_m4_pro && extent.contiguous &&
+    const bool short_prefix = decode_1x && runtime->apple_simdgroup_device && extent.contiguous &&
         params->q_len == 1u && params->num_heads == 8u && params->num_kv_heads == 1u &&
         params->kv_tokens <= 192u && ((params->head_dim == 256u && params->sliding_window == 512u) ||
                                      (params->head_dim == 512u && params->sliding_window == 0u));
@@ -38308,13 +38402,8 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
     id<MTLDevice> device = runtime->device;
     // Optional Metal 4 TensorOps: preserve old devices and failed PSOs.
     if (@available(macOS 26.1, *)) {
-        MTLCompileOptions *tensor_options = [MTLCompileOptions new];
-        tensor_options.languageVersion = MTLLanguageVersion4_0;
-        antfly_metal_set_precise_math(tensor_options);
         NSError *tensor_error = nil;
-        id<MTLLibrary> tensor_library = [device newLibraryWithSource:antfly_metal_tensor_program_source()
-                                                             options:tensor_options
-                                                               error:&tensor_error];
+        id<MTLLibrary> tensor_library = antfly_metal_new_fixed_library(device, antfly_metal_fixed_library_tensor_program, &tensor_error);
         if (tensor_library != nil) {
             runtime->f16_encoder_mpp_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_encoder_mpp_float_32_64");
@@ -38366,13 +38455,9 @@ static void antfly_metal_initialize_lightonocr3_recurrent(antfly_metal_decode_ru
     if (runtime->lightonocr3_recurrent_initialization_attempted) return;
     runtime->lightonocr3_recurrent_initialization_attempted = YES;
     if (runtime->device.argumentBuffersSupport != MTLArgumentBuffersTier2) return;
-    MTLCompileOptions *options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_1;
-    if (![options respondsToSelector:@selector(setMathMode:)]) return;
-    antfly_metal_set_precise_math(options);
+    if (antfly_metal_fixed_library_options(antfly_metal_fixed_library_gated_delta) == nil) return;
     NSError *error = nil;
-    id<MTLLibrary> library = [runtime->device newLibraryWithSource:antfly_metal_gated_delta_source()
-                                                        options:options error:&error];
+    id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_gated_delta, &error);
     if (library != nil) {
         runtime->lightonocr3_copy_pipeline = antfly_metal_make_pipeline(
             runtime->device, library, @"antfly_lightonocr3_copy16");
@@ -38854,25 +38939,68 @@ static antfly_metal_library_selection antfly_metal_select_precise_library(
     return (antfly_metal_library_selection){ compiler(device, NO, context), NO };
 }
 
+static id<MTLLibrary> antfly_metal_shared_fast_library = nil;
+static id<MTLLibrary> antfly_metal_shared_precise_library = nil;
+static BOOL antfly_metal_shared_precise_safe = NO;
+
+// Callers hold @synchronized (device). A cold source compile of either library
+// takes seconds and the compiler service runs independent requests in
+// parallel, so a caller that needs both libraries prepares them together.
+static void antfly_metal_prepare_shared_libraries(id<MTLDevice> device, BOOL fast, BOOL precise) {
+    fast = fast && antfly_metal_shared_fast_library == nil;
+    precise = precise && antfly_metal_shared_precise_library == nil;
+    if (!fast && !precise) return;
+    // Separate __block scalars: blocks copy their captures, and a __block C
+    // struct with a strong member was over-released across that copy.
+    __block id<MTLLibrary> fast_library = nil;
+    __block id<MTLLibrary> precise_library = nil;
+    __block BOOL precise_safe = NO;
+    void (^compile_precise)(void) = ^{
+        antfly_metal_library_selection selected = antfly_metal_select_precise_library(device, antfly_metal_compile_shared_library, NULL);
+        precise_library = selected.library;
+        precise_safe = selected.safe_math;
+    };
+    if (fast && precise) {
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_async(group, queue, ^{
+            @autoreleasepool { fast_library = antfly_metal_make_library(device, NO); }
+        });
+        dispatch_group_async(group, queue, ^{
+            @autoreleasepool { compile_precise(); }
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    } else if (fast) {
+        fast_library = antfly_metal_make_library(device, NO);
+    } else {
+        compile_precise();
+    }
+    if (fast) antfly_metal_shared_fast_library = fast_library;
+    if (precise) {
+        antfly_metal_shared_precise_library = precise_library;
+        antfly_metal_shared_precise_safe = precise_safe;
+    }
+}
+
 static id<MTLLibrary> antfly_metal_shared_library_with_provenance(id<MTLDevice> device, BOOL precise_math, BOOL *safe_math) {
-    static id<MTLLibrary> shared_library = nil;
-    static id<MTLLibrary> shared_precise_library = nil;
-    static BOOL shared_precise_safe = NO;
     if (safe_math != NULL) *safe_math = NO;
     @synchronized (device) {
+        antfly_metal_prepare_shared_libraries(device, !precise_math, precise_math);
         if (precise_math) {
-            if (shared_precise_library == nil) {
-                antfly_metal_library_selection selected = antfly_metal_select_precise_library(device, antfly_metal_compile_shared_library, NULL);
-                shared_precise_library = selected.library;
-                shared_precise_safe = selected.safe_math;
-            }
-            if (safe_math != NULL) *safe_math = shared_precise_safe;
-            return shared_precise_library;
+            if (safe_math != NULL) *safe_math = antfly_metal_shared_precise_safe;
+            return antfly_metal_shared_precise_library;
         }
-        if (shared_library == nil) {
-            shared_library = antfly_metal_make_library(device, NO);
-        }
-        return shared_library;
+        return antfly_metal_shared_fast_library;
+    }
+}
+
+// Both libraries, compiled concurrently when neither is cached.
+static void antfly_metal_shared_libraries(id<MTLDevice> device, id<MTLLibrary> *fast, id<MTLLibrary> *precise, BOOL *precise_safe) {
+    @synchronized (device) {
+        antfly_metal_prepare_shared_libraries(device, YES, YES);
+        *fast = antfly_metal_shared_fast_library;
+        *precise = antfly_metal_shared_precise_library;
+        *precise_safe = antfly_metal_shared_precise_safe;
     }
 }
 
@@ -39096,13 +39224,14 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             fprintf(stderr, "metal-runtime-create: queue=nil\n");
             return NULL;
         }
-        id<MTLLibrary> library = antfly_metal_shared_library(device, NO);
+        id<MTLLibrary> library = nil;
+        id<MTLLibrary> precise_library = nil;
+        BOOL precise_library_safe = NO;
+        antfly_metal_shared_libraries(device, &library, &precise_library, &precise_library_safe);
         if (library == nil) {
             fprintf(stderr, "metal-runtime-create: library=nil\n");
             return NULL;
         }
-        BOOL precise_library_safe = NO;
-        id<MTLLibrary> precise_library = antfly_metal_shared_library_with_provenance(device, YES, &precise_library_safe);
         if (precise_library == nil) precise_library = library;
 
         antfly_metal_decode_runtime *runtime = calloc(1, sizeof(antfly_metal_decode_runtime));
@@ -39119,7 +39248,6 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         runtime->precise_library_safe = precise_library_safe;
         runtime->apple_gpu_family = antfly_metal_device_apple_gpu_family(device);
         runtime->apple_simdgroup_device = antfly_metal_apple_simdgroup_device(device);
-        runtime->apple_m4_pro = [device.name isEqualToString:@"Apple M4 Pro"];
         runtime->prefill_direct_kv_enabled = antfly_metal_prefill_direct_kv_enabled_for_device(
             device,
             runtime->apple_gpu_family);
@@ -39183,20 +39311,18 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         runtime->routed_gate_four_simdgroups = antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS"));
         runtime->routed_down_four_simdgroups = antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_DOWN_FOUR_SIMDGROUPS"));
         runtime->shared_resident_prefill_slots = device.hasUnifiedMemory &&
-            antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS",
-                [device.name isEqualToString:@"Apple M4 Max"]);
-        runtime->resident_packed_norm_enabled = getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS") == NULL && [device.name isEqualToString:@"Apple M4 Max"];
+            antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS", runtime->apple_simdgroup_device);
+        runtime->resident_packed_norm_enabled = runtime->apple_simdgroup_device && getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS") == NULL;
         // On resident 870-row fills, one lane keeps the ordered RMS sum and
         // the entire SIMD group writes the normalized row.
         runtime->resident_ordered_prefill_norm = antfly_metal_env_bool_default(
             "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM", runtime->resident_packed_norm_enabled);
         const char *scalar_norm_group = getenv("ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP");
-        runtime->resident_scalar_norm_simdgroup = scalar_norm_group != NULL
-            ? antfly_metal_env_flag_enabled(scalar_norm_group)
-            : [device.name isEqualToString:@"Apple M4 Max"];
-        runtime->prefill_split_heads_pending = precise_library_safe && [device.name isEqualToString:@"Apple M4 Max"] &&
+        runtime->resident_scalar_norm_simdgroup = scalar_norm_group ?
+            antfly_metal_env_flag_enabled(scalar_norm_group) : runtime->apple_simdgroup_device;
+        runtime->prefill_split_heads_pending = precise_library_safe && runtime->apple_simdgroup_device &&
             antfly_metal_env_bool_default("ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES", true);
-        runtime->q4_0_global_output_four_rows = [device.name isEqualToString:@"Apple M4 Max"] &&
+        runtime->q4_0_global_output_four_rows = runtime->apple_simdgroup_device &&
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_GLOBAL_OUTPUT_FOUR_ROWS"));
         runtime->q4_0_mmv_portfolio_disabled =
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
@@ -39326,14 +39452,15 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             return NULL;
         }
         *((float *)runtime->optional_dummy_buffer.contents) = 0.0f;
+        antfly_metal_prepare_pipeline_catalog(device, library, precise_library, runtime->pipeline_quant_formats);
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_embed_absolute_position_pipeline, antfly_metal_index_head_rms_rope_pipeline - antfly_metal_index_embed_absolute_position_pipeline + 1u);
         runtime->glide_core_conv_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_conv");
         runtime->glide_core_prepare_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_prepare");
         runtime->glide_core_recurrent_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_recurrent");
         runtime->glide_core_norm_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_norm");
         const bool enable_qwen_head_norm_sg = antfly_metal_apple_simdgroup_feature_enabled("ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG");
-        if (runtime->apple_m4_pro) runtime->dual_rms_residual_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_rms_residual_rms_f32_256");
-        if (runtime->apple_m4_pro) {
+        if (runtime->apple_simdgroup_device) {
+            runtime->dual_rms_residual_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_rms_residual_rms_f32_256");
             runtime->q4_0_pair_mmv_nr2_nsg4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_mmv_nr2_nsg4");
             runtime->q6_screen.pack = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_prepare_q4_bounds");
             runtime->q6_screen.seed = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_seed");
@@ -39401,7 +39528,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         runtime->selection_score_norm_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_selection_score_norm");
         runtime->selection_score_reduce_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_selection_score_reduce");
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_attention_paged_1x_pipeline, antfly_metal_index_attention_paged_1x_pipeline - antfly_metal_index_attention_paged_1x_pipeline + 1u);
-        if (runtime->apple_m4_pro && device.maxThreadgroupMemoryLength >= (1024u + 2u * 192u) * sizeof(float)) {
+        if (runtime->apple_simdgroup_device && device.maxThreadgroupMemoryLength >= (1024u + 2u * 192u) * sizeof(float)) {
             id<MTLComputePipelineState> wide = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_f16_1x_nt1024");
             if (wide.threadExecutionWidth == 32u && wide.maxTotalThreadsPerThreadgroup >= 1024u)
                 runtime->attention_1x_nt1024_pipeline = wide;
@@ -39428,8 +39555,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         // hand-written route; the disable flag is the production kill switch.
         const char *paired_query_setting = getenv("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_QUERY_PAIR");
         runtime->prefill_ordered_query_pair_requested = antfly_metal_env_flag_enabled(paired_query_setting);
-        if (precise_library_safe && (paired_query_setting ? runtime->prefill_ordered_query_pair_requested
-                : [device.name isEqualToString:@"Apple M4 Max"])) {
+        if (precise_library_safe && (paired_query_setting ? runtime->prefill_ordered_query_pair_requested : runtime->apple_simdgroup_device)) {
             id<MTLComputePipelineState> paired = antfly_metal_make_pipeline(device, precise_library,
                 @"antfly_paged_prefill_f16_hd256_ordered_query_pair");
             if (paired.threadExecutionWidth == 32u && paired.maxTotalThreadsPerThreadgroup >= 256u &&
@@ -39440,7 +39566,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->attention_flash_generated_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_generated_msl_v1");
             const char *hd256_setting = getenv("ANTFLY_INFERENCE_METAL_HD256_PAIRED_HEADS");
             runtime->hd256_paired_heads_requested = antfly_metal_env_flag_enabled(hd256_setting);
-            if (precise_library_safe && (hd256_setting ? runtime->hd256_paired_heads_requested : [device.name isEqualToString:@"Apple M4 Max"]))
+            if (precise_library_safe && (hd256_setting ? runtime->hd256_paired_heads_requested : runtime->apple_simdgroup_device))
                 runtime->flash_prefill_hd256_paired_heads = antfly_metal_make_pipeline(device, precise_library,
                     @"antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads");
             const char *variant = getenv("ANTFLY_INFERENCE_METAL_HD256_FLASH");
@@ -39457,12 +39583,12 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_hd512_generated_msl_v1");
             const char *hd512_setting = getenv("ANTFLY_INFERENCE_METAL_HD512_PAIRED_HEADS");
             runtime->hd512_paired_heads_requested = antfly_metal_env_flag_enabled(hd512_setting);
-            if (precise_library_safe && (hd512_setting ? runtime->hd512_paired_heads_requested : [device.name isEqualToString:@"Apple M4 Max"]))
+            if (precise_library_safe && (hd512_setting ? runtime->hd512_paired_heads_requested : runtime->apple_simdgroup_device))
                 runtime->attention_flash_hd512_paired_heads_pipeline = antfly_metal_make_pipeline(device, precise_library,
                     @"antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads");
         }
         if (runtime->decode_gqa_split_enabled) {
-            if (precise_library_safe && [device.name isEqualToString:@"Apple M4 Max"] &&
+            if (precise_library_safe && runtime->apple_simdgroup_device &&
                 antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_LOCAL_DECODE_PAIR", true)) {
                 id<MTLComputePipelineState> pair = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_pair_hd256_sg2");
                 if (pair.threadExecutionWidth == 32u && pair.maxTotalThreadsPerThreadgroup >= 64u &&
@@ -39561,7 +39687,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         // Match the arithmetic of q4_0_reduce_small_pipeline, including its library math mode.
         const char *shared_qkv_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_QKV_SHARED_INPUT");
         runtime->shared_qkv_requested = antfly_metal_env_flag_enabled(shared_qkv_setting);
-        if (shared_qkv_setting ? runtime->shared_qkv_requested : [device.name isEqualToString:@"Apple M4 Max"]) {
+        if (shared_qkv_setting ? runtime->shared_qkv_requested : runtime->apple_simdgroup_device) {
             id<MTLComputePipelineState> stage = antfly_metal_make_pipeline(device, library, @"antfly_q4_0_qkv_mmv_2q1k1v");
             if (stage.threadExecutionWidth == 32 && stage.maxTotalThreadsPerThreadgroup >= 64)
                 runtime->q4_0_qkv_mmv_2q1k1v_pipeline = stage;
@@ -39569,13 +39695,13 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         if (runtime->q4_0_pair_activation_fusion_enabled) {
             runtime->q4_0_pair_activation_mmv_nr4_nsg2_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2");
             runtime->q4_0_pair_activation_mmv_nr8_nsg2_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_1x_reduce_nr8_nsg2");
-            if (runtime->apple_m4_pro) runtime->q4_0_qkv_mmv_4x4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_qkv_mmv_4x4");
+            if (runtime->apple_simdgroup_device) runtime->q4_0_qkv_mmv_4x4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_qkv_mmv_4x4");
             runtime->q4_0_pair_activation_mmv_nr4_nsg4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4");
             runtime->q4_0_pair_activation_mmv_nr8_nsg4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_1x_reduce_nr8_nsg4");
             runtime->q4_0_pair_activation_mmv_nr4_nsg2_nq8_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2_nq8");
         }
         if (runtime->q4_0_pair_activation_mm_enabled) {
-            if (runtime->apple_m4_pro) {
+            if (runtime->apple_simdgroup_device) {
                 runtime->q4_0_pair_activation_m8_n64_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_activation_m8_n64");
                 runtime->q4_0_linear_m8_n64_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_linear_m8_n64");
             }
@@ -48889,11 +49015,8 @@ static const antfly_glide_tensor_pipelines *antfly_metal_glide_tensor_pipelines(
         pipelines_device = device;
         pipelines = (antfly_glide_tensor_pipelines){nil, nil, nil, nil, nil, nil, nil, nil, nil};
         if (@available(macOS 26.1, *)) {
-            MTLCompileOptions *options = [MTLCompileOptions new];
-            options.languageVersion = MTLLanguageVersion4_0;
-            antfly_metal_set_precise_math(options);
             NSError *error = nil;
-            id<MTLLibrary> library = [device newLibraryWithSource:antfly_metal_glide_tensor_source() options:options error:&error];
+            id<MTLLibrary> library = antfly_metal_new_fixed_library(device, antfly_metal_fixed_library_glide_tensor, &error);
             if (library == nil) {
                 fprintf(stderr, "metal-glide-tensor compile error=%s\n", error.localizedDescription.UTF8String);
                 return NULL;
@@ -50182,12 +50305,8 @@ static void antfly_metal_initialize_lighton_prefill_ffn(antfly_metal_decode_runt
     if (r->lighton_prefill_ffn_initialization_attempted) return;
     r->lighton_prefill_ffn_initialization_attempted = true;
     if (@available(macOS 26.1, *)) {
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.languageVersion = MTLLanguageVersion4_0;
-        antfly_metal_set_precise_math(options);
         NSError *error = nil;
-        id<MTLLibrary> library = [r->device newLibraryWithSource:antfly_metal_mpp_bf16_gate_source()
-                                                       options:options error:&error];
+        id<MTLLibrary> library = antfly_metal_new_fixed_library(r->device, antfly_metal_fixed_library_mpp_bf16_gate, &error);
         if (library != nil) for (size_t i = 0; i < 2; ++i)
             r->lighton_prefill_ffn_pipelines[i] = antfly_metal_make_pipeline(
                 r->device, library, [NSString stringWithFormat:@"antfly_mpp_bf16_gate_up%zu", i]);
@@ -60439,7 +60558,7 @@ int antfly_metal_use_grouped_q4_routed_prefill(antfly_metal_decode_runtime *runt
         return antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_WIDE_ROUTED_PREFILL"));
     if (setting) return 1;
     if (rows == 870 && !runtime->grouped_flash_prefill)
-        return antfly_metal_resident_decode_request || (streamed_request && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_STREAMED_PREFILL_ROUTES")) && [runtime->device.name isEqualToString:@"Apple M4 Max"]);
+        return antfly_metal_resident_decode_request || (streamed_request && runtime->apple_simdgroup_device && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_STREAMED_PREFILL_ROUTES")));
     return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
         (rows == 896 || rows == 166);
 }
@@ -63443,10 +63562,8 @@ static id<MTLComputePipelineState> antfly_metal_glide_row_flash_pipeline(id<MTLD
         attempted = YES;
         pipeline_device = device;
         pipeline = nil;
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        antfly_metal_set_precise_math(options);
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:antfly_metal_glide_row_flash_source() options:options error:&error];
+        id<MTLLibrary> library = antfly_metal_new_fixed_library(device, antfly_metal_fixed_library_glide_row_flash, &error);
         if (library == nil) {
             fprintf(stderr, "metal-glide-row-flash compile error=%s\n", error.localizedDescription.UTF8String);
             return nil;
@@ -64799,13 +64916,10 @@ int antfly_metal_decode_runtime_deberta_training_attention_v1_ready(antfly_metal
         if (!runtime->deberta_training_attention_v1_attempted) {
             runtime->deberta_training_attention_v1_attempted = YES;
             @autoreleasepool {
-                MTLCompileOptions *options = [MTLCompileOptions new];
-                // No legacy library or fast-math retry is admissible here.
-                if (options == nil || ![options respondsToSelector:@selector(setMathMode:)]) return 0;
-                options.mathMode = MTLMathModeSafe;
-                if (options.mathMode != MTLMathModeSafe) return 0;
+                // No legacy library or fast-math retry is admissible here:
+                // fixed library options are nil without safe math.
                 NSError *error = nil;
-                id<MTLLibrary> library = [runtime->device newLibraryWithSource:antfly_metal_relative_attention_training_source() options:options error:&error];
+                id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_relative_attention_training, &error);
                 if (library == nil) {
                     if (error != nil) fprintf(stderr, "metal-deberta-training-v1 safe-library error=%s\n", error.localizedDescription.UTF8String);
                     return 0;
@@ -80792,7 +80906,6 @@ static int antfly_metal_dispatch_quant_matmul_none(antfly_metal_provider *provid
             runtime.q4_0_reduce_nr8_nsg4_pipeline = source_runtime->q4_0_reduce_nr8_nsg4_pipeline;
             runtime.apple_gpu_family = source_runtime->apple_gpu_family;
             runtime.apple_simdgroup_device = source_runtime->apple_simdgroup_device;
-            runtime.apple_m4_pro = source_runtime->apple_m4_pro;
             runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled;
             runtime.q4_0_mmv_variant_override = source_runtime->q4_0_mmv_variant_override;
             memcpy(
@@ -82238,7 +82351,7 @@ int antfly_metal_a4b_q4_0_id_replay(
             return -3;
         }
         MTLCompileOptions *precise_options = [[MTLCompileOptions alloc] init];
-        precise_options.mathMode = MTLMathModeSafe;
+        antfly_metal_set_precise_math(precise_options);
         NSError *precise_error = nil;
         id<MTLLibrary> precise_library = [device newLibraryWithSource:antfly_metal_shader_source()
             options:precise_options error:&precise_error];
@@ -84488,4 +84601,40 @@ int antfly_metal_decoder_cache_custody_restore_into(antfly_metal_decode_runtime 
     *retired = *state; // raw retained handles: move authority, no ARC copy/free
     memset(state, 0, sizeof(*state));
     return 0;
+}
+
+static NSString *antfly_metal_fixed_library_source(antfly_metal_fixed_library library) {
+    switch (library) {
+    case antfly_metal_fixed_library_tiled_f16_projection: return antfly_metal_tiled_f16_projection_source();
+    case antfly_metal_fixed_library_tensor_program: return antfly_metal_tensor_program_source();
+    case antfly_metal_fixed_library_gated_delta: return antfly_metal_gated_delta_source();
+    case antfly_metal_fixed_library_glide_tensor: return antfly_metal_glide_tensor_source();
+    case antfly_metal_fixed_library_mpp_bf16_gate: return antfly_metal_mpp_bf16_gate_source();
+    case antfly_metal_fixed_library_glide_row_flash: return antfly_metal_glide_row_flash_source();
+    case antfly_metal_fixed_library_relative_attention_training: return antfly_metal_relative_attention_training_source();
+    case antfly_metal_fixed_library_mtp_head: return [NSString stringWithUTF8String:antfly_mtp_head_source];
+    case antfly_metal_fixed_library_count: break;
+    }
+    return nil;
+}
+
+// Every compile input with a checked-in artifact, keyed by artifact name.
+// scripts/metal_artifact_inputs.m writes these; a process with an inference
+// environment override would describe different inputs, so the generator
+// refuses to run with any ANTFLY_ variable set.
+__attribute__((unused))
+static NSDictionary<NSString *, NSArray *> *antfly_metal_precompiled_inputs(BOOL offline) {
+    NSMutableDictionary<NSString *, NSArray *> *inputs = [NSMutableDictionary dictionary];
+    for (int precise = 0; precise < 2; ++precise) {
+        MTLCompileOptions *options = antfly_metal_shader_library_options(precise != 0, YES);
+        if (options == nil) continue;
+        inputs[precise ? @"shader_precise" : @"shader_fast"] = @[antfly_metal_shader_source(), options, @(options.languageVersion)];
+    }
+    for (int i = 0; i < antfly_metal_fixed_library_count; ++i) {
+        antfly_metal_fixed_library library = (antfly_metal_fixed_library)i;
+        MTLCompileOptions *options = offline ? antfly_metal_fixed_math_options() : antfly_metal_fixed_library_options(library);
+        if (options == nil) continue;
+        inputs[@(antfly_metal_fixed_library_names[i])] = @[antfly_metal_fixed_library_source(library), options, @(antfly_metal_fixed_language(library))];
+    }
+    return inputs;
 }
