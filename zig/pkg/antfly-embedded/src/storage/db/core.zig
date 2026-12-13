@@ -3907,7 +3907,7 @@ pub fn writeLogicalSnapshotManifest(alloc: Allocator, io: std.Io, snapshot_root:
     return @intCast(encoded.len);
 }
 
-fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, snapshot_root: []const u8) !void {
+pub fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, snapshot_root: []const u8) !void {
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_root, logical_snapshot_manifest_file_name });
     defer alloc.free(path);
     const encoded = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096)) catch |err| switch (err) {

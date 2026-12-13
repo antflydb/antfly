@@ -1141,6 +1141,91 @@ def test_native_unlogged_export_only_packs_the_definition(tmp_path):
     assert report["inventory"]["shards"] == 0
 
 
+def test_native_afe_inspects_logical_shard_without_extracting_the_bundle(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    repo = tmp_path / "repository"
+    shard_path = "daily/groups/9"
+    shard = repo / shard_path
+    shard.mkdir(parents=True)
+
+    def u64(value):
+        return value.to_bytes(8, "little")
+
+    image = bytearray(b"AFSTKV02")
+    for i in range(12):
+        key = b"\x01" + f"row:{i:02}".encode() + b"\0\0\x10"
+        value = json.dumps({"body": secrets.token_hex(12 * 1024)}).encode()
+        image.extend(u64(len(key)) + u64(len(value)) + key + value)
+    (shard / "store.bin").write_bytes(image)
+    digest = hashlib.sha256(b"antfly-native-backup-tree-v1" + u64(1))
+    digest.update(u64(len(b"store.bin")) + b"store.bin" + u64(len(image)))
+    digest.update(image)
+    digest.update(u64(len(image)))
+    (repo / "daily-metadata.json").write_text(
+        json.dumps(
+            {
+                "format_version": 2,
+                "format": "native",
+                "backup_id": "daily",
+                "table_name": "events",
+                "description": "",
+                "schema_json": "{}",
+                "read_schema_json": "",
+                "indexes_json": "{}",
+                "replication_sources_json": "[]",
+                "shards": [
+                    {
+                        "group_id": 9,
+                        "start_key": "",
+                        "snapshot_path": shard_path,
+                        "artifact_size_bytes": len(image),
+                        "artifact_sha256": digest.hexdigest(),
+                    }
+                ],
+            }
+        )
+    )
+    key = keyring(tmp_path / "key.json", "recovery")
+    archive = tmp_path / "legacy.afe"
+    cli(
+        tmp_path,
+        "backup",
+        "--export-existing",
+        "--backup-id",
+        "daily",
+        "--location",
+        repo.as_uri(),
+        "--out",
+        archive,
+        "--keyring",
+        key,
+    )
+    shutil.rmtree(repo)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = cli(
+        tmp_path,
+        "backup",
+        "inspect",
+        "--input",
+        archive,
+        "--keyring",
+        key,
+        "--staging-dir",
+        scratch,
+        # Enough for the logical import. Extracting the outer bundle would
+        # also charge the file inventory and the included blob stream.
+        "--max-expanded-bytes",
+        len(image) * 5 // 2,
+    )
+    report = json.loads(result.stdout)
+    assert report["completeness"]["scan_complete"], report
+    assert report["inventory"]["documents"] == 12
+    assert report["inventory"]["shards"] == 1
+    assert not list(scratch.iterdir())
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("cipher", ("aes256-gcm", "xchacha20-poly1305"))
 def test_server_recovers_encrypted_portable_table_without_scratch(

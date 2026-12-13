@@ -245,9 +245,10 @@ competing imports cannot overwrite each other's files. Antfly publishes the
 restore manifest after all shard files are in place.
 
 Offline inspection reads ordinary physical checkpoints and schema-only
-bundles directly from AFE. Managed primary audits, legacy logical native
-inspection, and plaintext native bundle processing use `--staging-dir`.
-Put that directory on an encrypted volume.
+bundles directly from AFE. Legacy logical shards stream into an encrypted
+temporary database whose key exists only in memory. Managed primary audits
+and plaintext native bundle processing can extract component files to
+`--staging-dir`. Put that directory on an encrypted volume.
 A native backup of an UNLOGGED table contains its definition and no shard
 payload. Encrypted export, inspection and restore preserve that distinction.
 

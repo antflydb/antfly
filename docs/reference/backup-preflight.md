@@ -90,13 +90,17 @@ Server input restore of a full native bundle inside AFE checks the shard trees
 directly from the authenticated archive and writes the files to that repository.
 Protect the repository with filesystem or object-store encryption.
 
-For full native AFE bundles containing ordinary physical checkpoints or only
-a table definition, inspection validates the shard trees and reads the
-necessary files directly from the authenticated archive. Managed primary
-audits, legacy logical shard images, and plaintext native bundles use
-private scratch. For these inputs, choose an encrypted volume for
-`--staging-dir`. The inspector removes extracted files on normal completion
-or handled errors. After a crash, check the directory for leftovers.
+For full native AFE bundles, inspection validates shard trees and reads ordinary
+physical checkpoints and table definitions directly from the authenticated
+archive. It also reads legacy logical shard images directly from AFE and
+decodes one shard at a time into a temporary database. A fresh in-memory key
+protects that database's journal, manifest, and runs. Choose a private
+`--staging-dir` for those temporary databases.
+
+Managed primary audits and plaintext native bundles still extract component
+files. Put their scratch directory on an encrypted volume. The inspector
+removes temporary files on normal completion or handled errors. After a
+crash, check the directory for leftovers.
 
 The archive keyring authenticates the enclosing AFE stream. The inspector
 reports the authenticated inner source and companion identities. A missing
