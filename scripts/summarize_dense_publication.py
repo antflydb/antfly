@@ -97,6 +97,7 @@ def summarize_lines(lines):
             "Install is nested in handoff; staging is nested in worker. Never add these groups together.",
             "Thread CPU excludes other threads; wall minus CPU is not proof of I/O or CPU contention.",
             "Readiness counts are observations, not elapsed durations or independent rebuilds.",
+            "Worker build_pause_ns excludes initial admission and overlaps delta_append_ns. Delta open, append and finish measure completed phases only.",
             "Historical logs without worker/handoff events cannot attribute queue or completion waiting.",
             "Capture overlap and rebase worker time can overlap each other inside completed_wait; do not add them or label the remainder scheduling time.",
             "Lock deferrals count failed admission observations, not lock-held duration; they can include time before the worker completed.",

@@ -4198,3 +4198,27 @@ staging. It does not distinguish I/O from pacing or other waits, or
 establish that publication delayed visibility. The longest measured
 primary append-and-sync in trace 0 was 531 ms. Defaults 1 has no
 per-batch phase trace to attribute its write tail.
+
+### Checkpoint progress when foreground traffic resumes
+
+On 72b8ff4c4d the first broad replacement probe in trace 0 ran for
+20.41 s. The targeted probe saw the new vector before generation 69
+was installed. Checkpoint publication was therefore unnecessary for that
+read. The historical log cannot separate foreground pacing from disk wait.
+
+Run `zig build antfly-cold-split-test`. The small posting checkpoint
+regression admits an ordinary worker before a foreground query starts,
+keeps the query active through 1,024 scan visits, and requires completion
+without forcing progress or marking serving debt. The previous worker
+timed out after two seconds and required shutdown to exit. Under continuous
+traffic each ordinary pause now has a 50 ms budget followed by a 4 ms work
+slice. Overdue workers retain their shorter pause. This bounds deliberate
+waiting at each pacing point, not individual I/O or total build time.
+
+Use `scripts/summarize_dense_publication.py` on server logs. The worker's
+`build_pause_ns` excludes initial admission and can overlap
+`delta_append_ns`. The latter includes constructing scan blocks and writing
+entries. `delta_open_ns` covers temporary output creation and
+`delta_finish_ns` covers final encoding, sink finish and length validation.
+Only completed delta phases have timings. Keep these nested intervals
+separate from handoff and foreground request latencies.
