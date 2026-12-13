@@ -444,6 +444,7 @@ pub const DenseSearchExecutor = struct {
         index_name: []const u8,
         vector_ids: []const u64,
         generation: ?u64,
+        hint: DenseOrdinalHint,
     ) anyerror![]?doc_set.DocOrdinal = null,
     resolve_doc_set_doc_ids: ?*const fn (
         ctx: ?*anyopaque,
@@ -2177,7 +2178,9 @@ fn rejectSortedQueryWithUnresolvedStoredFilters(
     }
 }
 
+pub const DenseOrdinalHint = @import("../catalog/filter_ordinals.zig").Hint;
 const NativeDenseConstraints = struct {
+    ordinal_hint: DenseOrdinalHint = .{},
     positive_filter: bool = false,
     filter_ids: []const u64 = &.{},
     filter_ids_owned: bool = false,
@@ -2194,12 +2197,107 @@ const NativeDenseConstraints = struct {
     exclusion_query_json_resolved: bool = false,
 
     pub fn deinit(self: *NativeDenseConstraints, alloc: Allocator) void {
+        if (self.ordinal_hint.ordinals.len > 0) alloc.free(self.ordinal_hint.ordinals);
         if (self.filter_ids_owned and self.filter_ids.len > 0) alloc.free(@constCast(self.filter_ids));
         if (self.exclude_ids_owned and self.exclude_ids.len > 0) alloc.free(@constCast(self.exclude_ids));
         if (self.broad_live_exclude_ids_owned and self.broad_live_exclude_ids.len > 0) alloc.free(@constCast(self.broad_live_exclude_ids));
         self.* = undefined;
     }
 };
+
+// The frozen owner has one index, immutable primary data and a fixed policy.
+// Materialize its actual native selection, never IDs from the scoring oracle.
+// Only the explicit fixture sets this thread-local for a single search call.
+pub const PassageFilter = struct {
+    arena: Allocator,
+    generation: *const anyopaque,
+    predicate: []const u8,
+    value: ?NativeDenseConstraints = null,
+    preparing: bool = true,
+    resolved: ?doc_set.ResolvedDocFilter = null,
+    identity: ?u64 = null,
+    owner: ?*const anyopaque = null,
+    hits: std.atomic.Value(usize) = .init(0),
+
+    pub fn bind(self: *@This(), owner: *const anyopaque, req: types.SearchRequest) !void {
+        if (!std.mem.eql(u8, self.predicate, req.filter_query_json) or req.resolved_doc_filter != null or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.doc_filter_bindings.len != 0 or req.exclusion_query_json.len != 0 or req.filter_prefix.len != 0) return error.InvalidCoverPredicate;
+        if (self.preparing) {
+            self.owner = owner;
+            self.identity = req.identity_read_generation;
+        } else if (self.owner != owner or self.identity != req.identity_read_generation) return error.StaleCoverAuthority;
+    }
+
+    fn effectivePredicate(self: *@This(), req: types.SearchRequest) ![]const u8 {
+        // Algebraic lowering consumes the JSON and replaces it with a
+        // resolved include/exclude set. Reuse only the exact frozen binding.
+        if (req.filter_query_json.len != 0) return req.filter_query_json;
+        if (self.owner == null or self.identity != req.identity_read_generation) return error.UnboundCoverPredicate;
+        const ptr = req.resolved_doc_filter orelse return error.MissingResolvedSelection;
+        if (self.preparing) {
+            const src: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(ptr));
+            self.resolved = .{
+                .include = try doc_set.cloneAlloc(self.arena, &src.include),
+                .exclude = try doc_set.cloneAlloc(self.arena, &src.exclude),
+                .legacy_include = try doc_set.cloneAlloc(self.arena, &src.legacy_include),
+                .legacy_exclude = try doc_set.cloneAlloc(self.arena, &src.legacy_exclude),
+            };
+        } else if (self.resolved == null or ptr != @as(*const anyopaque, &self.resolved.?)) return error.ForeignResolvedSelection;
+        return self.predicate;
+    }
+
+    fn copy(input: NativeDenseConstraints, a: Allocator) !NativeDenseConstraints {
+        var result = input;
+        result.filter_ids_owned = false;
+        result.exclude_ids_owned = false;
+        result.broad_live_exclude_ids_owned = false;
+        result.ordinal_hint.ordinals = &.{};
+        errdefer result.deinit(a);
+        result.filter_ids = try a.dupe(u64, input.filter_ids);
+        result.filter_ids_owned = true;
+        result.exclude_ids = try a.dupe(u64, input.exclude_ids);
+        result.exclude_ids_owned = true;
+        result.broad_live_exclude_ids = try a.dupe(u64, input.broad_live_exclude_ids);
+        result.broad_live_exclude_ids_owned = true;
+        result.ordinal_hint.ordinals = try a.dupe(u32, input.ordinal_hint.ordinals);
+        return result;
+    }
+    pub fn bytes(self: *const @This()) usize {
+        const v = self.value.?;
+        return 8 * (v.filter_ids.len + v.exclude_ids.len + v.broad_live_exclude_ids.len) + 4 * v.ordinal_hint.ordinals.len;
+    }
+    fn read(self: *@This(), a: Allocator, generation: *const anyopaque, rev: u64, predicate: []const u8) !NativeDenseConstraints {
+        const stored = self.value orelse return error.NoPreparedFilter;
+        if (generation != self.generation or stored.ordinal_hint.revision != rev or !std.mem.eql(u8, predicate, self.predicate)) return error.StalePreparedFilter;
+        _ = self.hits.fetchAdd(1, .monotonic);
+        return copy(stored, a);
+    }
+};
+pub threadlocal var passage_filter: ?*PassageFilter = null;
+
+test "passage cover retains exclusions and refuses stale generation, predicate or ordinal identity" {
+    const a = std.testing.allocator;
+    var first: u8 = 0;
+    var second: u8 = 1;
+    const original = NativeDenseConstraints{
+        .positive_filter = true,
+        .filter_ids = &.{ 12, 27 },
+        .exclude_ids = &.{27},
+        .broad_live_exclude_ids = &.{27},
+        .ordinal_hint = .{ .revision = 4, .ordinals = &.{ 7, 8 } },
+    };
+    var selection = PassageFilter{ .arena = a, .generation = &first, .predicate = "tenant-a", .value = try PassageFilter.copy(original, a), .preparing = false };
+    defer selection.value.?.deinit(a);
+    var borrowed = try selection.read(a, &first, 4, "tenant-a");
+    defer borrowed.deinit(a);
+    try std.testing.expectEqualSlices(u64, original.filter_ids, borrowed.filter_ids);
+    try std.testing.expectEqualSlices(u32, original.ordinal_hint.ordinals, borrowed.ordinal_hint.ordinals);
+    try std.testing.expectEqualSlices(u64, original.exclude_ids, borrowed.exclude_ids);
+    try std.testing.expectEqualSlices(u64, original.broad_live_exclude_ids, borrowed.broad_live_exclude_ids);
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &second, 4, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 5, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 4, "tenant-b"));
+    try std.testing.expectEqual(1, selection.hits.load(.monotonic));
+}
 
 const NativeDocIdConstraints = struct {
     positive_filter: bool = false,
@@ -13626,28 +13724,16 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    const coverage = snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         snapshot,
         field,
         mapping,
-        if (control.deadline_ns != null or control.cancellation != null)
-            .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }
-        else
-            null,
+        .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation, .worker_stop = control.worker_stop, .join_initialization = true },
         if (numeric_range_mode == .numeric_range and !runtime_schema_mod.hasNumericRangeCoverageMapping(schema, field))
             .sort_or_legacy_filter
         else
             numeric_range_mode,
-    ) catch |err| switch (err) {
-        // Another reader can be loading the immutable range witness or the
-        // typed column coverage. Leave predicate evaluation to the existing
-        // fallback until that proof is published.
-        error.StorageReadTemporarilyUnavailable => {
-            try control.check();
-            return false;
-        },
-        else => return err,
-    };
+    );
     return coverage.status == .covered;
 }
 
@@ -15607,6 +15693,10 @@ fn deriveNativeDenseConstraintsAlloc(
         if (doc_constraints.filter_doc_nums.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
+            if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
+                out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
+                doc_constraints.filter_doc_nums_owned = false;
+            }
             if (bench_profile) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
             mapped_owned = true;
         }
@@ -19264,8 +19354,23 @@ fn searchDenseInternal(
         constraint_req.filter_query_json = "";
         constraint_req.exclusion_query_json = "";
     }
-    var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
+    const mapping_revision = entry.ordinal_vector_ids.revision();
+    const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
+    if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
+    const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
+    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
+    native_constraints.ordinal_hint.revision = mapping_revision;
+    if (prepared) |snapshot| {
+        if (snapshot.preparing) {
+            if (@as(*const anyopaque, entry.index) != snapshot.generation) return error.ForeignPreparedGeneration;
+            if (!std.mem.eql(u8, snapshot.predicate, cover_predicate)) return error.ChangedPreparedPredicate;
+            if (!native_constraints.positive_filter or native_constraints.filter_ids.len == 0) return error.EmptyPreparedSelection;
+            if (entry.ordinal_vector_ids.revision() != mapping_revision) return error.ChangedOrdinalEpoch;
+            snapshot.value = try PassageFilter.copy(native_constraints, snapshot.arena);
+            return error.PassageFilterPrepared;
+        }
+    }
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
         if (try select(predicate.ptr, alloc)) |selection| {
@@ -19416,6 +19521,9 @@ fn searchDenseInternal(
                 null,
         };
 
+        const stage_io = vectorindex_mod.hbc_index.passage_io;
+        const parent_stage = stage_io.enter(.search);
+        defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
         var route_costs = entry.index.denseRouteCostSnapshot();
         const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
@@ -19524,9 +19632,14 @@ fn searchDenseInternal(
                 profiled.profile.rerank_read_mapped_requests,
                 profiled.profile.rerank_resort_ns,
             });
+            profile.hbc_index_search_ns = profiled.profile.total_ns;
+            profile.hbc_setup_ns = profiled.profile.setup_ns;
+            profile.hbc_root_load_ns = profiled.profile.root_load_ns;
+            profile.hbc_rerank_ns = profiled.profile.rerank_ns;
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;
+            profile.hbc_scan_bandwidth_queue_ns = profiled.profile.scan_bandwidth_queue_ns;
             profile.hbc_rerank_admission_wait_ns = profiled.profile.rerank_admission_wait_ns;
             profile.hbc_admission_estimated_scan_bytes = profiled.profile.admission_estimated_scan_bytes;
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;
@@ -19569,6 +19682,15 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            if (@import("builtin").is_test) if (vectorindex_mod.hbc_index.refinement_trace_ordinal) |ordinal| {
+                const stats = profiled.profile;
+                std.debug.print("passage_filter_total ordinal={d} eligible={d} candidates={d} rejected={d}\n", .{ ordinal, stats.traversal_eligible_vectors, stats.filter_candidates, stats.filter_rejected });
+                std.debug.print("passage_refine_total ordinal={d} scored={d} refined={d} reranked={d} fallbacks={d}\n", .{
+                    ordinal, stats.approx_vectors_scored, stats.ex_refined_vectors, stats.reranked_vectors, stats.native_leaf_scan_fallbacks,
+                });
+            };
+            profile.hbc_native_adjacent_leaf_hints = profiled.profile.native_adjacent_leaf_hints;
+            profile.hbc_native_adjacent_leaf_hint_bytes = profiled.profile.native_adjacent_leaf_hint_bytes;
             profile.hbc_native_leaf_scan_fallbacks = profiled.profile.native_leaf_scan_fallbacks;
             profile.hbc_fallback_leaf_score_ns = profiled.profile.fallback_leaf_score_ns;
             profile.hbc_subgroup_leaves_scored = profiled.profile.subgroup_leaves_scored;
@@ -19662,6 +19784,7 @@ fn searchDenseInternal(
             },
             else => return err,
         };
+        _ = stage_io.enter(parent_stage);
         profile.hbc_search_ns += platform_time.monotonicNs() - hbc_search_start;
         defer results.deinit();
 
@@ -19769,10 +19892,12 @@ fn searchDenseInternal(
             stored_data_owned = false;
             source_artifact_ref_owned = false;
         }
+        _ = stage_io.enter(.identity);
         const ordinal_lookup_start = platform_time.monotonicNs();
         // Hydration retains explicit identity requirements and residual
         // predicates; post-processing also consumes the native ID constraints.
-        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, hit_vector_ids.items, hits.items);
+        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, native_constraints.ordinal_hint, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
+        _ = stage_io.enter(parent_stage);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -19796,6 +19921,8 @@ fn searchDenseInternal(
             };
             errdefer owned.deinit();
             if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !(chunk_backed and group_chunk_parents) and !unresolved_stored_filters) {
+                const projection_stage = stage_io.enter(.projection);
+                defer _ = stage_io.enter(projection_stage);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
                 profile.load_projected_document_ns +|= source_profile.total_ns;
                 projected_source_profile.requested_count += source_profile.requested_count;
@@ -19850,6 +19977,8 @@ fn searchDenseInternal(
         }
         profile.postprocess_ns += platform_time.monotonicNs() - postprocess_start;
         if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
+            const projection_stage = stage_io.enter(.projection);
+            defer _ = stage_io.enter(projection_stage);
             const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
             profile.load_projected_document_ns += source_profile.total_ns;
             projected_source_profile.requested_count += source_profile.requested_count;
@@ -21285,13 +21414,20 @@ fn lookupDenseHitDocOrdinals(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: DenseSearchExecutor,
+    hint: DenseOrdinalHint,
     vector_ids: []const u64,
     hits: []types.SearchHit,
+    profile: ?*DenseSearchProfile,
 ) !void {
     if (!denseHitPageNeedsDocOrdinals(req) or hits.len == 0) return;
     if (executor.lookup_doc_ordinals_for_vector_ids) |lookup_for_vector_ids| {
         if (req.index_name) |index_name| {
-            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation);
+            const start_ns = if (profile != null) platform_time.monotonicNs() else 0;
+            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation, hint);
+            if (profile) |p| {
+                p.doc_ordinal_vector_ids += vector_ids.len;
+                p.doc_ordinal_vector_lookup_ns += platform_time.monotonicNs() - start_ns;
+            }
             defer alloc.free(ordinals);
             if (ordinals.len != hits.len) return error.InvalidDocIdentity;
             var missing_count: usize = 0;
@@ -21302,6 +21438,10 @@ fn lookupDenseHitDocOrdinals(
             if (missing_count == 0) return;
         }
     }
+    const fallback_start = if (profile != null) platform_time.monotonicNs() else 0;
+    defer if (profile) |p| {
+        p.doc_ordinal_fallback_lookup_ns += platform_time.monotonicNs() - fallback_start;
+    };
     if (executor.lookup_doc_ordinals) |lookup_many| {
         var doc_ids = try std.ArrayListUnmanaged([]const u8).initCapacity(alloc, hits.len);
         defer doc_ids.deinit(alloc);
@@ -21313,6 +21453,7 @@ fn lookupDenseHitDocOrdinals(
             hit_indexes.appendAssumeCapacity(i);
         }
         if (doc_ids.items.len == 0) return;
+        if (profile) |p| p.doc_ordinal_fallback_ids += doc_ids.items.len;
         const ordinals = try lookup_many(executor.ctx, alloc, doc_ids.items, req.identity_read_generation);
         defer alloc.free(ordinals);
         if (ordinals.len != doc_ids.items.len) return error.InvalidDocIdentity;
@@ -21321,6 +21462,7 @@ fn lookupDenseHitDocOrdinals(
     }
     for (hits) |*hit| {
         if (hit.doc_ordinal != null) continue;
+        if (profile) |p| p.doc_ordinal_fallback_ids += 1;
         hit.doc_ordinal = try lookupDenseHitDocOrdinal(alloc, req, executor, hit.id);
     }
 }
@@ -22414,7 +22556,8 @@ fn snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         defer segment_lease.deinit();
         const segment = segment_lease.entry;
         const numeric_coverage = if (mode != .sort_or_legacy_filter)
-            segment.reader.numericRangeCoverage(field) catch |err| switch (err) {
+            segment.reader.numericRangeCoverageWithValidation(field, validation) catch |err| switch (err) {
+                error.Canceled => return error.Cancelled,
                 error.InvalidSegment, error.CrcMismatch => return .{ .status = .malformed_doc_values_section },
                 else => return err,
             }
@@ -43537,7 +43680,7 @@ test "time series exact keyword filters admit empty shards without accepting mis
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
 }
 
-test "cold numeric range proof contention declines the indexed plan" {
+test "cold numeric range proof contention preserves filtered ANN eligibility" {
     const a = std.testing.allocator;
     const schema: runtime_schema_mod.TableSchema = .{
         .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
@@ -43558,7 +43701,9 @@ test "cold numeric range proof contention declines the indexed plan" {
         try std.testing.expect(directory.lock.tryLock());
         defer directory.lock.unlock();
         try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
-        try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+        try std.testing.expectError(error.Timeout, searchQueryCanUseSnapshotWithControl(snapshot, query, .{}, schema, false, .{
+            .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_ms,
+        }));
     }
     try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
     const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
