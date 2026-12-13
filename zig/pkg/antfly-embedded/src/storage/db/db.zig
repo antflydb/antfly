@@ -4744,6 +4744,7 @@ pub const DB = struct {
             errdefer if (policy_authority_owned) if (sql_authority) |*authority| authority.deinit(alloc);
             const local_execution = try runtime_alloc.create(LocalExecutionState);
             local_execution.* = .{
+                .projection_cover_enabled = @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_COVER"),
                 .artifact_publication_dispatcher = opts.artifact_publication_dispatcher,
                 .row_policy_gate = row_policy_gate_mod.Gate.init(core_owner.table_catalog),
                 .sql_preparation_secret = if (sql_authority) |authority| authority.secret else if (policy_secret != null and policy_issuer != null) policy_secret else null,
@@ -7169,6 +7170,7 @@ pub const DB = struct {
             self.transaction_runtime = null;
             self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
             self.local_execution.merge_artifact_layout.clear();
+            self.local_execution.projection_cover.deinit();
             self.local_execution.online_merge_reader.retire(self.backend_runtime.io() orelse std.Options.debug_io, null);
             self.transaction_owner.deinitContext(self.runtime_alloc);
             self.transaction_recovery_local_context = null;
@@ -63426,7 +63428,75 @@ pub const DB = struct {
         return try materializeSearchStoredValue(self, alloc, store_key, raw);
     }
 
+    const Projection = @import("projection_generation.zig");
+    var projection_budget = Projection.Budget{ .limit = 64 << 20 };
+
+    // These projections depend on primary bytes only. Index selection,
+    // tenant filtering, presence checks and TTL remain authoritative.
+    fn projectionCut(self: *DB) ?Projection.Cut {
+        const cut = Projection.Cut{
+            .owner = self.querySchemaIdentity(),
+            .primary = self.core.snapshot_admission.quietRevision() orelse return null,
+            .replay = self.core.snapshot_replay_admission.quietRevision() orelse return null,
+            .revision = self.core.store.query_generation_revision.load(.acquire),
+            .schema = self.core.schemaNamespaceGeneration(),
+            .catalog = self.core.index_manager.writePlanGeneration(),
+        };
+        if (self.core.snapshot_replay_admission.quietRevision() != cut.replay or
+            self.core.snapshot_admission.quietRevision() != cut.primary) return null;
+        return cut;
+    }
+
+    fn projectionCurrent(self: *DB, cut: Projection.Cut) bool {
+        return std.meta.eql(cut, self.projectionCut() orelse return false);
+    }
+
+    fn projectionEligible(self: *DB, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8) bool {
+        if (keys.len == 0 or req.fields.len != 1 or req.include_all_fields or req.defer_stored_projection or
+            req.privacy_policy_version != null or req.field_projection_plan != null or req.document_projection_plan != null or
+            req.field_projection_transport or req.document_authority_mode != .none or
+            self.local_execution.row_policy_gate.currentPhase() != .disabled) return false;
+        const field = req.fields[0];
+        if (field.len == 0 or field.len > 256 or !std.ascii.isAlphabetic(field[0])) return false;
+        for (field) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        for (keys) |key| if (internal_keys.isInternalUserKey(key)) return false;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        return (@import("privacy_read.zig").capture(self, scratch.allocator()) catch return false) == null;
+    }
+
     fn loadProjectedSearchDocumentMany(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        keys: []const []const u8,
+    ) ![]?[]u8 {
+        if (!self.local_execution.projection_cover_enabled) return self.loadUncachedProjection(alloc, req, keys);
+        const cut = self.projectionCut() orelse return self.loadUncachedProjection(alloc, req, keys);
+        if (!self.projectionEligible(alloc, req, keys)) return self.loadUncachedProjection(alloc, req, keys);
+        const owner = &self.local_execution.projection_cover;
+        if (owner.pin(cut, req.fields[0])) |image| {
+            defer image.release();
+            const result = try alloc.alloc(?[]u8, keys.len);
+            @memset(result, null);
+            errdefer freeOptionalOwnedBytes(alloc, result);
+            for (keys, result) |key, *slot| {
+                slot.* = try alloc.dupe(u8, image.lookup(key) orelse break);
+            } else if (self.projectionCurrent(cut)) {
+                _ = owner.hits.fetchAdd(1, .monotonic);
+                return result;
+            }
+            freeOptionalOwnedBytes(alloc, result);
+        }
+        const loaded = try self.loadUncachedProjection(alloc, req, keys);
+        if (!self.projectionCurrent(cut)) return loaded;
+        const candidate = Projection.Image.create(std.heap.page_allocator, &projection_budget, cut, req.fields[0], keys, loaded) catch return loaded;
+        const current = self.projectionCut();
+        if (current == null or !owner.publish(candidate, current.?)) candidate.release();
+        return loaded;
+    }
+
+    fn loadUncachedProjection(
         self: *DB,
         alloc: Allocator,
         req: types.SearchRequest,
@@ -161915,6 +161985,32 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
     defer hits.deinit();
     try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
     try std.testing.expectEqualStrings("passage", hits.hits[0].id);
+}
+
+test "independent maintenance projection cover invalidates after committed writes and deletes" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("projection-lifetime");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    db.local_execution.projection_cover_enabled = true;
+    const req = types.SearchRequest{ .fields = &.{"page"}, .include_all_fields = false };
+    try db.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"page\":1,\"other\":2}" }} });
+    for (0..2) |_| {
+        const rows = try db.loadProjectedSearchDocumentMany(a, req, &.{"x"});
+        defer freeOptionalOwnedBytes(a, rows);
+        try std.testing.expectEqualStrings("{\"page\":1}", rows[0].?);
+    }
+    try std.testing.expectEqual(1, db.local_execution.projection_cover.hits.load(.acquire));
+    try db.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"page\":3}" }} });
+    const changed = try db.loadProjectedSearchDocumentMany(a, req, &.{"x"});
+    defer freeOptionalOwnedBytes(a, changed);
+    try std.testing.expectEqualStrings("{\"page\":3}", changed[0].?);
+    try db.batch(.{ .deletes = &.{"x"} });
+    const missing = try db.loadProjectedSearchDocumentMany(a, req, &.{"x"});
+    defer freeOptionalOwnedBytes(a, missing);
+    try std.testing.expect(missing[0] == null);
+    try std.testing.expectEqual(1, db.local_execution.projection_cover.hits.load(.acquire));
 }
 
 test "independent maintenance status and foreground admission survive a stalled text WAL" {
