@@ -711,9 +711,18 @@ token, then plans and publishes a bounded cleanup page against the current
 quorum and catalog route. The linked test rejects a former owner's page and
 an ordinary document deletion carried as cleanup. The shared process fixture
 deletes an endpoint with 520 incoming edges, then recreates it and checks
-that retired edges stay gone on a cold data quorum. DAG activation remains
-a separate release gate.
+that retired edges stay gone on a cold data quorum.
 [Graph tests](../../e2e/antfly/test_graph.py)
+
+The QuePaxa apply path accepts owned DAG activation commands using the
+existing source-fence, scan, and catalog formats. The proposer checks the
+target namespace and decoder floor before dispatch. The linked test transfers
+ownership after a voter reopens and verifies that it can resume the pinned
+scan while rejecting a former owner's release and a competing activation.
+It also checks that an identified row write applies after the protocol
+barrier enables timestamped history entries.
+The hosted activation scheduler and cross-shard cycle enforcement remain
+release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

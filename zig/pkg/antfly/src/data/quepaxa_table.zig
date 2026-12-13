@@ -1792,15 +1792,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else if (req.activate_range_tracking) {
                 if (self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
                 try local.storage_range_protection.validateRequest(req);
-            } else if (artifactNamespace(req)) |namespace| {
+            } else if (ownedControlNamespace(req)) |namespace| {
+                if (isDagActivationCommand(req) and work_token == null) return error.ShardWorkChanged;
                 if (work_token == null or self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
+                if (isDagActivationCommand(req) and (identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol))
+                    return error.UnsupportedTableCommand;
                 const expected = fence.route.identity_namespace;
                 if (!local.storage_db_artifact_publication.namespaceFromBytes(namespace).eql(.{
                     .table_id = expected.table_id,
                     .shard_id = expected.shard_id,
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
-                try validateArtifactCommand(a, req);
+                try validateOwnedControl(a, req);
             } else if (req.relational_topology) |control| {
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
                 if (control.fence.role == .backup_snapshot) {
@@ -2100,7 +2103,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (req.graph_endpoint_cleanup or local.api_internal_batch.requiresCompletionProtocol(req))
+                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or local.api_internal_batch.requiresCompletionProtocol(req))
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2311,7 +2314,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and !req.graph_endpoint_cleanup) {
+            } else if (req.split_transition == null and req.row_policy_publication == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
@@ -2756,7 +2759,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool, online_merge: bool, history_control: bool) !void {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-            if (routing.has_dag or record.sql_persistence != null or record.sql_materialized_view_id != null or
+            if ((routing.has_dag and !isDagActivationCommand(req)) or record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             const custom_schema = record.schema_json.len != 0 and
                 (self.binding.native_first or !std.mem.eql(u8, record.schema_json, local.api_local_tables.default_schema_json));
@@ -2775,7 +2778,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -3175,16 +3178,22 @@ fn checkKey(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: me
     if (!std.meta.eql(route, fence.route)) return error.TopologyChanged;
 }
 
-fn artifactNamespace(req: types.BatchRequest) ?[24]u8 {
+fn isDagActivationCommand(req: types.BatchRequest) bool {
+    return req.dag_source_fence != null or (if (req.artifact_catalog) |command| command.dag_activations != null else false);
+}
+
+fn ownedControlNamespace(req: types.BatchRequest) ?[24]u8 {
+    if (req.dag_source_fence) |command| return command.namespace;
     if (req.artifact_catalog) |command| return command.namespace;
     if (req.artifact_publication) |command| return command.namespace;
     if (req.artifact_publication_transport) |command| return command.namespace;
     return null;
 }
 
-fn validateArtifactCommand(a: std.mem.Allocator, req: types.BatchRequest) !void {
-    if (req.artifact_catalog) |command| {
-        if (command.dag_activations != null or req.online_source != null or req.merge_checkpoint != null or req.merge_replication != null)
+fn validateOwnedControl(a: std.mem.Allocator, req: types.BatchRequest) !void {
+    if (req.dag_source_fence) |command| return @TypeOf(command).validateRequest(req);
+    if (req.artifact_catalog != null) {
+        if (req.online_source != null or req.merge_checkpoint != null or req.merge_replication != null)
             return error.UnsupportedTableCommand;
         return local.storage_db_artifact_inventory.validateRequest(req);
     }
@@ -3244,7 +3253,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.graph_endpoint_cleanup) return @max(row_protocol, minimum);
+    if (req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
     if (local.api_internal_batch.requiresCompletionProtocol(req))

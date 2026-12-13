@@ -4339,6 +4339,48 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
         try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
+
+        {
+            const Dag = local.storage_db_dag_activation_contract;
+            const domain: Dag.authority.Digest = @splat(29);
+            const manifest = try Dag.ScanManifest.init(&.{.{
+                .id = domain,
+                .roots = &.{.{ .namespace = namespace, .index_name = "g", .edge_type = "parent", .generation = 1 }},
+            }}, namespace, @splat(31));
+            const acquire: app.db.types.BatchRequest = .{ .dag_source_fence = .{
+                .namespace = namespace,
+                .action = .acquire,
+                .fence = manifest.fence,
+            } };
+            try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, acquire, .none));
+            var wrong_namespace = acquire;
+            wrong_namespace.dag_source_fence.?.namespace[0] ^= 1;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, wrong_namespace, .none, replacement));
+            try successor.batchOwned(a, fence, binding.table, acquire, .none, replacement);
+            var scan = try manifest.beginScanCommand(domain, 1);
+            try successor.batchOwned(a, fence, binding.table, .{ .dag_source_fence = scan }, .none, replacement);
+            try voters[2].expectRow(io, "{\"count\":2}");
+
+            voters[2].deinit();
+            opened -= 1;
+            try voters[2].init(io, dir, root, &network, catalog, 2);
+            opened += 1;
+            const recovered = voters[2].table_host;
+            const owner = try recovered.claimWork(group, replacement.generation, .none);
+            var release = acquire;
+            release.dag_source_fence.?.action = .release;
+            try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, release, .none, replacement));
+            var different = acquire;
+            different.dag_source_fence.?.fence.activation[0] ^= 1;
+            try std.testing.expectError(error.GraphConstraintBusy, recovered.batchOwned(a, fence, binding.table, different, .none, owner));
+            scan.scan.?.root_count = null;
+            scan.scan.?.previous_owner_epoch = 1;
+            scan.scan.?.owner_epoch = 2;
+            try recovered.batchOwned(a, fence, binding.table, .{ .dag_source_fence = scan }, .none, owner);
+            try recovered.batchOwned(a, fence, binding.table, release, .none, owner);
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, recovered.batchOwned(a, fence, binding.table, acquire, .none, owner));
+        }
+
         const identified = batch("{\"count\":2}", &write);
         try successor.batchIdentified(a, fence, binding.table, identified, .none, return_request);
         const command = try raft_batch.encodeIdentifiedRows(a, binding.table, identified);

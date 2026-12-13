@@ -261,6 +261,10 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
     if (parsed.value.object.contains("history_commit_time_ns") or parsed.value.object.contains("row_batch_json")) {
         const clock = @import("history_clock_entry.zig");
         if (payload.len > clock.max_bytes) return error.InvalidReplicatedBatch;
+        // QuePaxa attaches its validated request fingerprint outside the
+        // timestamped row envelope. Keep the clock decoder strict.
+        if (try @import("../replication/request_identity.zig").fromAdmitted(payload) != null)
+            _ = parsed.value.object.orderedRemove("request_digest");
         var entry = try clock.decodeValue(alloc, parsed.value);
         defer entry.deinit();
         var batch = try entry.value.rowBatch(alloc);
