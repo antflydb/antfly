@@ -936,6 +936,9 @@ was stopped during source seeding after sustained writer contention on
 the first shard. Use `--protect-quepaxa-restore-replicas` to exercise the
 same destination checks with a source provisioned on an encrypted volume.
 The harness reports source and destination engine protection separately.
+It also reports source seeding time, per-shard batch outcomes recovered by
+reading back the rows, and source replica verification time separately
+from snapshot capture, archive export and restore.
 On `1a70676f3bcc`, the destination-only 768-document run captured the
 source and exported a 67,315,333-byte AFE archive. It advanced through
 two shard imports and applied pages on the third. The ten-minute wait
@@ -966,8 +969,22 @@ the 67,309,551-byte AFB archive in 336.88 seconds. For each format the
 stopped stores passed the protection audit and all 2,304 replica row
 reads passed after a cold restart without the archive, its recovery key
 when applicable, or the restore repository. These are single Debug
-measurements with the source on encrypted APFS. The engine-encrypted
-source and destination pair still needs qualification at this size.
+measurements with the source on encrypted APFS.
+
+A second 768-document run used engine encryption on both clusters. The
+source verified all 2,304 replica reads and passed the stopped-store audit.
+During seeding, 53 batches returned an uncertain outcome and were confirmed
+by reading the expected rows. AFE restored in 301.08 seconds and passed the
+destination protection audit and all 2,304 cold-start replica reads. The
+AFB trial reached the ten-minute wait after a metadata quorum interruption.
+The original metadata worker regained the same ownership generation and
+could serve quorum reads. The restore stayed on attempt 6 in `running` with
+zero published or completed tables.
+The regression test reproduced the stranded job by suspending two metadata
+voters while the restore was running. The stripped package `06fcf44cf28f`
+rebuilt the queue after the original worker regained the same generation
+and completed the same job on a later attempt. It also passed both Raft and
+QuePaxa coordinator crash cases and the encrypted five-voter restore case.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored

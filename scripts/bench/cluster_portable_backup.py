@@ -246,6 +246,8 @@ def run(args, root):
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
         batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
+        seed_started = time.monotonic()
+        seed_shards = []
         for group, keys in shard_keys.items():
             api_url = None
             if args.backend == "raft":
@@ -259,14 +261,34 @@ def run(args, root):
                 )
                 assert 4 <= leader_store <= 6, leader_store
                 api_url = cluster.data_api_urls[leader_store - 4]
+            shard_started = time.monotonic()
+            verified_uncertain_batches = 0
             for offset in range(0, len(keys), batch_rows):
                 batch = {
                     key: documents[key] for key in keys[offset : offset + batch_rows]
                 }
-                _seed_cluster_docs_when_writable(
+                result = _seed_cluster_docs_when_writable(
                     cluster, session, source, batch, timeout_s=120, api_url=api_url
                 )
+                verified_uncertain_batches += result is None
+            shard_result = {
+                "rows": len(keys),
+                "seconds": time.monotonic() - shard_started,
+                "verified_uncertain_batches": verified_uncertain_batches,
+            }
+            seed_shards.append(shard_result)
+            print(
+                json.dumps({"seeded_shard": len(seed_shards), **shard_result}),
+                file=sys.stderr,
+                flush=True,
+            )
+        seed_seconds = time.monotonic() - seed_started
+        verification_started = time.monotonic()
         _assert_group_local_rows(cluster, replicated(cluster, source), documents)
+        source_verification = {
+            "seconds": time.monotonic() - verification_started,
+            "verified_replica_rows": len(documents) * len(cluster.data_procs),
+        }
         backup_deadline = (
             ("--deadline-ms", args.backup_deadline_seconds * 1000)
             if args.backup_deadline_seconds is not None
@@ -418,6 +440,12 @@ def run(args, root):
         "protected_quepaxa_restore_replicas": protect_restore,
         "backup_deadline_seconds": args.backup_deadline_seconds,
         "shards": 3,
+        "source_seed": {
+            "seconds": seed_seconds,
+            "max_rows_per_batch": batch_rows,
+            "shards": seed_shards,
+        },
+        "source_verification": source_verification,
         "snapshot": snapshot,
         "samples": samples,
     }
