@@ -4411,6 +4411,9 @@ pub const ApiHttpServer = struct {
     fk_publication_test_control: if (builtin.is_test) struct {
         paused: std.atomic.Value(bool) = .init(false),
         in_flight: std.atomic.Value(u32) = .init(0),
+        /// Holds admitted scopes in their current phase without pausing
+        /// the FK publication work that shares this supervisor.
+        scope_retirement_paused: std.atomic.Value(bool) = .init(false),
     } else struct {} = .{},
     fk_initial_create_cursor: std.atomic.Value(u64) = .init(0),
     restore_cutover_test_paused: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
@@ -7238,7 +7241,7 @@ pub const ApiHttpServer = struct {
         if (builtin.is_test) {
             _ = self.fk_publication_test_control.in_flight.fetchAdd(1, .acq_rel);
             defer _ = self.fk_publication_test_control.in_flight.fetchSub(1, .acq_rel);
-            if (self.fk_publication_test_control.paused.load(.acquire)) return;
+            if (self.fk_publication_test_control.paused.load(.acquire) or self.fk_publication_test_control.scope_retirement_paused.load(.acquire)) return;
         }
         const context: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 20 * std.time.ns_per_s, .setting_admin = true, .schema_validation_authority = true, .fk_generation_publication_authority = true };
         const next = try @import("scope_retirement_coordinator.zig").step(self, self.scope_retirement_cursor.load(.monotonic), context);

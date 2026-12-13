@@ -346,6 +346,13 @@ pub fn waitServingSchemaInScope(ctx: *Context, database: []const u8, namespace: 
     return error.SqlOwnerSchemaTimeout;
 }
 
+/// Campaigns that observe an admitted scope across restart hold the
+/// background scope coordinator before any server maintenance can run.
+fn holdScopeRetirement(comptime Campaign: type, server: ?*http_server.ApiHttpServer) void {
+    if (!@hasDecl(Campaign, "hold_scope_retirement") or !Campaign.hold_scope_retirement) return;
+    if (server) |api| api.fk_publication_test_control.scope_retirement_paused.store(true, .release);
+}
+
 pub fn run(comptime Campaign: type) !void {
     return runWithState(Campaign, .{});
 }
@@ -466,6 +473,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     var metadata_live = true;
     defer if (metadata_live) metadata.deinit();
     try metadata.start();
+    holdScopeRetirement(Campaign, metadata.server.owned_public_http_server);
     try metadata.bootstrapLocal(2188, 1);
     var meta_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &metadata, .run_once = metadataRaft }, std.time.ns_per_ms);
     var meta_raft_live = true;
@@ -494,6 +502,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     var producer_source_vtable: ?http_server.StatusSource.VTable = null;
     if (@hasDecl(Campaign, "configureData")) try campaign.configureData(&data, io_impl.io());
     try data.start();
+    holdScopeRetirement(Campaign, if (data.http_server) |*api| api else null);
     if (producer_plan_reads_forbidden)
         forbidProducerPlanReads(&data, &producer_source_vtable);
     for (0..32) |_| {
@@ -599,6 +608,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         metadata = try metadata_runtime.Server.init(process_alloc, metadata_cfg);
         metadata_live = true;
         try metadata.start();
+        holdScopeRetirement(Campaign, metadata.server.owned_public_http_server);
         try metadata.bootstrapLocal(2188, 1);
         meta_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &metadata, .run_once = metadataRaft }, std.time.ns_per_ms);
         meta_raft_live = true;
@@ -624,6 +634,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     data_live = true;
     if (@hasDecl(Campaign, "configureData")) try campaign.configureData(&data, io_impl.io());
     try data.start();
+    holdScopeRetirement(Campaign, if (data.http_server) |*api| api else null);
     if (producer_plan_reads_forbidden)
         forbidProducerPlanReads(&data, &producer_source_vtable);
     for (0..32) |_| {

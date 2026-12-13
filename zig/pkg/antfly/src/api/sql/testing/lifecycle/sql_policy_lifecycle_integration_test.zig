@@ -118,28 +118,22 @@ pub fn waitPublication(ctx: *fixture.Context, table_id: u64, phase: policies.Pub
     const deadline = platform.time.monotonicNs() +| 30 * std.time.ns_per_s;
     while (platform.time.monotonicNs() < deadline) {
         try ctx.checkDrivers();
-        const bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .{ .policy_publication_status = table_id });
+        // Disabled is committed metadata-first. Until every owner has
+        // acknowledged it the status read fails closed; once they have, the
+        // historical stamp no longer governs reads and the status is absent.
+        const bytes = source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .{ .policy_publication_status = table_id }) catch |err| switch (err) {
+            error.RowPolicyCatalogChanged => if (phase == .disabled) {
+                try ctx.io.sleep(.fromMilliseconds(20), .awake);
+                continue;
+            } else return err,
+            else => return err,
+        };
         defer ctx.alloc.free(bytes);
         var parsed = try std.json.parseFromSlice(?policies.PublicationStamp, ctx.alloc, bytes, .{});
         defer parsed.deinit();
-        if (parsed.value) |publication| if (publication.phase == phase and publication.generation > after_generation) {
-            // Disabled is committed metadata-first. The final owner ACK is
-            // still required before an unprotected request can be served.
-            if (phase == .disabled) {
-                const snapshot_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .snapshot);
-                defer ctx.alloc.free(snapshot_bytes);
-                var state = try std.json.parseFromSlice(local.system_catalog_domain.State, ctx.alloc, snapshot_bytes, .{});
-                defer state.deinit();
-                const ready = for (state.value.policy_publications) |value| {
-                    if (value.table_id == table_id) break value.disabled_acknowledged_owners.len == value.required_owners.len;
-                } else false;
-                if (!ready) {
-                    try ctx.io.sleep(.fromMilliseconds(20), .awake);
-                    continue;
-                }
-            }
-            return publication.generation;
-        };
+        if (phase == .disabled) {
+            if (parsed.value == null) return after_generation;
+        } else if (parsed.value) |publication| if (publication.phase == phase and publication.generation > after_generation) return publication.generation;
         try ctx.io.sleep(.fromMilliseconds(20), .awake);
     }
     return error.PolicyPublicationTimeout;
