@@ -679,9 +679,13 @@ before choosing.
 
 ## Qualification results
 
-Run on 2026-12-12 with the harness in `zig/pkg/inference/scripts/diarization`,
-on the VoxConverse test set (232 files) and the AMI single-distant-microphone
-test set (16 meetings), scored with and without a 0.25 s collar.
+Run on 2026-12-12 and 13 with the harness in
+`zig/pkg/inference/scripts/diarization`, scored with and without a 0.25 s
+collar, on:
+
+- the VoxConverse test set (232 files);
+- the AMI single-distant-microphone test set (16 meetings);
+- the AISHELL-4 test set (20 Mandarin meetings), first array channel.
 
 - **CAM++** is the last main build before its removal, served by
   `antfly-inference run` on CPU and called through `/ai/v1/chunk`.
@@ -694,6 +698,8 @@ test set (16 meetings), scored with and without a 0.25 s collar.
 | VoxConverse test | Nemotron 3 | **7.2%** | **9.7%** | **18.4%** | 1.4% | 2.4% | 3.4% |
 | AMI SDM test | CAM++ | 83.8% | 85.0% | 80.7% | 80.3% | 1.4% | 2.1% |
 | AMI SDM test | Nemotron 3 | **13.1%** | **16.9%** | **16.2%** | 10.6% | 1.6% | 0.9% |
+| AISHELL-4 test | CAM++ | 50.1% | 52.4% | 55.0% | 45.5% | 1.1% | 3.6% |
+| AISHELL-4 test | Nemotron 3 | **7.6%** | **11.4%** | **11.5%** | 1.5% | 3.2% | 2.9% |
 
 Missed speech, false alarm and confusion are shares of scored speech at the
 0.25 s collar.
@@ -706,8 +712,11 @@ VoxConverse DER at the 0.25 s collar by number of reference speakers:
 | 5–8 (85) | 18.5% | 3.6% |
 | 9+ (61) | 17.7% | 13.5% |
 
-All AMI meetings have four speakers.
+All AMI meetings have four speakers; all AISHELL-4 meetings have five to
+eight.
 
+- **AISHELL-4.** CAM++ misses 46% of the speech, again mostly quiet
+  far-field audio below its gate.
 - **AMI.** CAM++ misses 80% of the speech. Its RMS speech gate rejects most
   of the quiet far-field audio, so its 505× real-time speed on that corpus
   mostly measures skipped audio.
@@ -718,7 +727,7 @@ All AMI meetings have four speakers.
 - **Speed.** Nemotron 3 ran at 11.3× real time on average (median 12.8×).
   That figure includes process start and model load for every file.
 
-**Gate:** passed. Nemotron 3 beats CAM++ on both corpora, and its AMI missed
+**Gate:** passed. Nemotron 3 beats CAM++ on all three corpora, and its AMI missed
 speech (10.6%) is below Sortformer v2.1's published 20.5%. CALLHOME was not
 run: it is LDC-licensed, and the harness only indexes a local copy.
 
