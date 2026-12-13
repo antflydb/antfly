@@ -317,19 +317,30 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
         assert cluster.metadata_procs[0].poll() is not None
 
 
-@both_replication_backends
+@_replication_backends(auth_enabled=True)
+@pytest.mark.parametrize(
+    "foreign_key", [False, True], ids=["independent", "foreign-key"]
+)
 def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
     three_by_three_backup_cluster,
+    foreign_key,
 ):
     cluster = three_by_three_backup_cluster
     writer, observer, _ = cluster.data_api_urls
 
+    if foreign_key and cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+
     with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
         def sql(origin, statement):
             return _execute_distributed_sql(cluster, session, origin, statement)
 
         sql(writer, "CREATE TYPE retirement_phase AS ENUM ('queued','done')")
+        child_constraint = (
+            "REFERENCES retirement_parent(phase)" if foreign_key else "UNIQUE"
+        )
         for name, definition in (
             (
                 "retirement_parent",
@@ -338,7 +349,7 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             ),
             (
                 "retirement_child",
-                "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, payload TEXT",
+                f"id BIGINT PRIMARY KEY, phase retirement_phase {child_constraint}, payload TEXT",
             ),
         ):
             created = sql(writer, f"CREATE TABLE {name} ({definition})")
@@ -355,6 +366,17 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
                 writer,
                 f"INSERT INTO {name}(id,phase,payload) VALUES (1,'queued','retained')",
             )
+
+        if foreign_key:
+            rejected = session.post(
+                writer + "/sql",
+                json={
+                    "statement": "INSERT INTO retirement_child(id,phase,payload) "
+                    "VALUES (2,'done','orphan')"
+                },
+                timeout=20,
+            )
+            assert rejected.json().get("code") == "23503", rejected.text
 
         def coordinator():
             if cluster.backend == "quepaxa":

@@ -124,7 +124,7 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
 def _enroll_store_root_once(
     client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
 ):
-    """Resolve uncertain enrollment by exact identity; never replay the write."""
+    """Submit enrollment once and confirm the exact identity through status."""
     identity = proof["identity"]
     deadline = time.monotonic() + timeout_s
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -167,22 +167,22 @@ def _enroll_store_root_once(
             assert time.monotonic() <= deadline, (
                 "store-root enrollment response exceeded deadline"
             )
-            return
-        try:
-            failure = response.json()
-        except ValueError:
-            failure = response.text.strip()
-        uncertain = (
-            failure in ("MetadataMutationOutcomeUnknown",)
-            if isinstance(failure, str)
-            else isinstance(failure, dict)
-            and any(
-                failure.get(key) == "MetadataMutationOutcomeUnknown"
-                for key in ("code", "error")
+        else:
+            try:
+                failure = response.json()
+            except ValueError:
+                failure = response.text.strip()
+            uncertain = (
+                failure == "MetadataMutationOutcomeUnknown"
+                if isinstance(failure, str)
+                else isinstance(failure, dict)
+                and any(
+                    failure.get(key) == "MetadataMutationOutcomeUnknown"
+                    for key in ("code", "error")
+                )
             )
-        )
-        if response.status_code != 503 or not uncertain:
-            _check_response(response)
+            if response.status_code != 503 or not uncertain:
+                _check_response(response)
     last = None
     while (remaining := deadline - time.monotonic()) > 0:
         target = current_url(remaining)
@@ -1657,8 +1657,10 @@ class ThreeByThreeBackupCluster:
                 cwd=REPO_ROOT,
             )
             proof = json.loads(proof.stdout)
-            if self.backend == "quepaxa":
+            if self.backend == "quepaxa" and not self.auth_enabled:
                 self._enroll_quepaxa_root(proof)
+            elif self.backend == "quepaxa":
+                _enroll_store_root_once(requests, self.data_api_urls[0], proof)
             else:
                 _enroll_store_root_once(
                     requests,

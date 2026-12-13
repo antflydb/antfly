@@ -1220,9 +1220,9 @@ def test_resolution_gateway_timeout_retry_requires_read_only_poll(status):
     assert _transient_poll_error(error, read_only=True) is (status == 504)
 
 
-@pytest.mark.parametrize("transport_failure", [False, True])
-def test_root_enrollment_reconciles_unknown_outcome_without_replaying(
-    monkeypatch, transport_failure
+@pytest.mark.parametrize("outcome", ["acknowledged", "unknown", "transport_failure"])
+def test_root_enrollment_observes_exact_identity_without_replaying(
+    monkeypatch, outcome
 ):
     import test_backup_restore as backup
 
@@ -1258,7 +1258,9 @@ def test_root_enrollment_reconciles_unknown_outcome_without_replaying(
         if url.endswith("/enrollment-status"):
             return get(url, **kwargs)
         writes.append((url, kwargs))
-        if transport_failure:
+        if outcome == "acknowledged":
+            return response(200, identity)
+        if outcome == "transport_failure":
             raise requests.ReadTimeout("reply lost after commit")
         return response(503, {"error": "MetadataMutationOutcomeUnknown"})
 
