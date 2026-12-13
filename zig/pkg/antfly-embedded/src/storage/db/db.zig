@@ -53929,9 +53929,14 @@ fn loadStoredSearchDocumentsManyAt(
     for (pending.items, 0..) |item, i| read_keys[i] = item.store_key;
 
     const txn_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    var owned_txn: ?docstore_mod.DocStore.Txn = if (pinned_read != null) null else try self.core.store.beginProbeTxn();
-    defer if (owned_txn) |*owned| owned.abort();
-    const txn = if (pinned_read) |read| read.txn else &owned_txn.?;
+    // Lite retains borrowed row bodies for the transaction lifetime. Give
+    // each projection batch independent scratch at the original visibility cut.
+    var owned_txn = if (pinned_read) |read| read.txn.forkRead() catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.DenseSnapshotNeedsPrimary,
+        else => return err,
+    } else try self.core.store.beginProbeTxn();
+    defer owned_txn.abort();
+    const txn = &owned_txn;
     if (bench_profile) txn_ns = platform_time.monotonicNs() - txn_start_ns;
     const get_many_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     {
@@ -147871,6 +147876,22 @@ test "db identity summary restored before reopened query admission" {
     defer db.close();
     try std.testing.expect(db.core.identity_visibility.summary != null);
     try std.testing.expect(!(try db.allDocsVisibleAtGeneration(db.core.nextDerivedSequence())));
+}
+
+test "query snapshot eligibility declines residual projection without a forkable read" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("projection-fork");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    var probe = try db.core.store.beginProbeTxn();
+    defer probe.abort();
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, db.loadProjectedSearchDocumentManyAt(
+        alloc,
+        .{ .include_stored = true, .fields = &.{"tenant"} },
+        &.{"doc:a"},
+        .{ .txn = &probe, .schema = null },
+    ));
 }
 
 test "query snapshot eligibility declines residual and future request features" {

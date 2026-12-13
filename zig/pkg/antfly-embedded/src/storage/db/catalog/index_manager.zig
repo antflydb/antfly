@@ -54368,7 +54368,7 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
             ,
         });
         try db.batch(.{ .writes = &.{
-            .{ .key = "doc:a", .value = "{\"tenant\":\"alpha\"}" },
+            .{ .key = "doc:a", .value = "{\"tenant\":\"alpha\",\"body\":\"original\"}" },
             .{ .key = "doc:b", .value = "{\"tenant\":\"beta\"}" },
         }, .sync_level = .full_index });
     } else try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"alpha\"}" }} });
@@ -54486,7 +54486,7 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
         defer allowed.profiled.result.deinit();
         try std.testing.expectEqualStrings(expected_route, allowed.profiled.profile.search_route);
         try std.testing.expectEqual(@as(u32, 1), allowed.profiled.result.total_hits);
-        if (projected) try std.testing.expectEqualStrings("{\"tenant\":\"alpha\"}", allowed.profiled.result.hits[0].stored_data.?);
+        if (projected) try std.testing.expectEqualStrings(if (mode == .deferred) "{\"tenant\":\"alpha\",\"body\":\"original\"}" else "{\"tenant\":\"alpha\"}", allowed.profiled.result.hits[0].stored_data.?);
         if (!native_only and !with_authority) {
             const Held = struct {
                 db: *DB,
@@ -54508,7 +54508,7 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     try std.testing.expectEqualStrings("hbc_snapshot", page.profiled.profile.search_route);
                     try std.testing.expectEqual(@as(u32, 1), page.profiled.result.total_hits);
                     try std.testing.expectEqualStrings("doc:a", page.profiled.result.hits[0].id);
-                    if (h.req.include_stored) try std.testing.expectEqualStrings("{\"tenant\":\"alpha\"}", page.profiled.result.hits[0].stored_data.?);
+                    if (h.req.include_stored) try std.testing.expectEqualStrings(if (h.req.defer_stored_projection) "{\"tenant\":\"alpha\",\"body\":\"original\"}" else "{\"tenant\":\"alpha\"}", page.profiled.result.hits[0].stored_data.?);
                 }
                 fn run(h: *@This()) void {
                     h.outcome = h.read();
