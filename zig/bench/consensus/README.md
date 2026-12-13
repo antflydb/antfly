@@ -858,6 +858,38 @@ all four catalog creates in each trial. Time to the first verified strong
 read on the cold data quorum ranged from 1.64 to 3.70 seconds for Raft and
 from 1.56 to 2.64 seconds for QuePaxa.
 
+#### Strong-read quorum experiments
+
+A prototype serialized quorum probes per voter and shared the next fresh
+proof among readers already waiting before dispatch. The HTTP test checked
+that a read arriving after dispatch used a later quorum, including when its
+elected reader was canceled. Three interleaved data-server pairs used the
+same metadata executable and a 16-client indexed workload with 24
+iterations, two read voters, row lifecycle operations, and four concurrent
+catalog creates.
+Use the options `--metadata-backend quepaxa --data-backend quepaxa
+--mixed-rows 16 24 --mixed-default-full-text --mixed-read-voters 2
+--mixed-row-lifecycle --mixed-catalog-creates 4` and vary only `--data-binary`.
+
+| Pair | Independent strong-read p99 | Batched strong-read p99 |
+| --- | ---: | ---: |
+| 1 | 61.9 ms | 130.0 ms |
+| 2 | 97.2 ms | 105.6 ms |
+| 3 | 102.3 ms | 93.2 ms |
+
+A second prototype kept independent quorums and bypassed local wire encoding
+and decoding for probes and read repair. Its two interleaved pairs ran the
+same workload.
+
+| Pair | Baseline ops/s | Direct local ops/s | Baseline strong-read p99 | Direct local strong-read p99 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 383.62 | 382.62 | 90.4 ms | 114.7 ms |
+| 2 | 388.21 | 310.45 | 75.2 ms | 146.1 ms |
+
+Every trial recovered all 16 counters and verified all 16 deleted keys and
+four catalog creates. The serving implementation retains the independent
+quorum path with local wire dispatch.
+
 ### QuePaxa voter replacement
 
 Run the hosted replacement scenario from `zig/` with both server binaries.

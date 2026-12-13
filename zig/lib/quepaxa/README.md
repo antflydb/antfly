@@ -2,6 +2,8 @@
 
 The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The library implements agreement within an epoch, durable payload custody, recovery of an ordered command log, and transfer between voting configurations. The production servers can opt in to QuePaxa for both metadata and data. Raft remains the default.
 
+QuePaxa will debut in the next Antfly release. See [replacement qualification](#replacement-qualification) for the first-release criteria.
+
 Antfly's QuePaxa host adapters live in [src/quepaxa](../../pkg/antfly/src/quepaxa). The shared application, snapshot and cross-engine handoff contracts live in [src/replication](../../pkg/antfly/src/replication). [src/raft](../../pkg/antfly/src/raft) owns opening and staging Raft WALs, including staging a verified return from QuePaxa.
 
 ## Single-slot contract
@@ -656,8 +658,8 @@ test completes with three voters and a lost release reply.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
-reconfiguration histories, snapshot compaction and rolling-upgrade
-qualification, model checking across later agreement rounds, disk
+reconfiguration histories, snapshot compaction, rolling restarts of the
+release build, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
 
@@ -683,16 +685,15 @@ restart.
 [Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py) ·
 [Dependency cohort recovery tests](../../e2e/antfly/test_relational_integrity_recovery.py)
 
-Changing an existing deployment between replication modes is outside
-this release qualification.
-
 ## Verification
 
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe -Dstrip=true
-make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-raft-handoff
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe -Dstrip=true
+make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership
 ```
+
+The separate migration experiments use `zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true` and `make tla-check-quepaxa-raft-handoff`.
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.
