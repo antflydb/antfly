@@ -2848,9 +2848,8 @@ pub const Store = struct {
         return self.checkpoint_running or self.retiring != null or self.stats.unresolved_primary_commits != 0;
     }
 
-    /// A periodic mark with no known garbage may wait for a gap between
-    /// readers. Actual debt and a collection already in progress keep their
-    /// normal admission, including persisted reclaim deadlines.
+    /// New marks may wait for a gap between readers. Preserve the
+    /// admission deadline and let a collection in progress continue.
     pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, required } {
         if (self.backgroundCollectionStepBytes() == 0) return .idle;
         self.lock();
@@ -2862,9 +2861,14 @@ pub const Store = struct {
         }
         if (self.poisoned) return .required;
         if (self.migration_retention.load(.acquire) or self.collectionOwnerBusyLocked()) return .opportunistic;
-        if (self.collection != null or self.marking != null or
-            self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
-            self.stats.unreferenced_payload_bytes_at_collection != 0) return .required;
+        if (self.collection != null or self.marking != null) return .required;
+        // A new mark cannot select its primary cut while a payload session
+        // is pinned. Do not queue a writer behind that reader and stall
+        // subsequent searches. Debt regains priority in the first gap or
+        // when the same bounded admission budget expires under steady load.
+        if (self.active_sessions.load(.acquire) == 0 and
+            (self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
+                self.stats.unreferenced_payload_bytes_at_collection != 0)) return .required;
         // Even an audit with no previously recorded debt eventually runs
         // under continuous serving. Use the existing storage GC age budget.
         const first = self.background_admission_deferred_ns orelse now;
@@ -7471,6 +7475,17 @@ test "background collection admission preserves debt and bounds audit deferral" 
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
     store.obsolete_debt = 0;
     store.garbage_deadline_seconds = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    {
+        const session = store.interface();
+        session.retain();
+        defer session.release();
+        try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+        // A continuous stream of overlapping sessions must not starve GC.
+        store.garbage_max_age_ns = 0;
+        try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+        store.garbage_max_age_ns = std.math.maxInt(u64);
+    }
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
     store.checkpoint_running = true;
     try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
