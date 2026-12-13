@@ -1045,17 +1045,19 @@ fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !v
             try pcm_list.appendSlice(a, samples);
         }
     }
-    var expected = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = 1 });
+    var expected = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = 1, .tdt_device = false });
     defer expected.deinit(a);
     try std.testing.expect(expected.tokens > 0);
     std.debug.print("parakeet {s} TDT window 1: {d} tokens, {d} steps, decode {d:.1} ms\n", .{ backend, expected.tokens, expected.timing.decode_steps, @as(f64, @floatFromInt(expected.timing.decode_ns)) / 1e6 });
-    for ([_]usize{ 4, 8, 16 }) |window| {
-        var actual = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = window });
+    // Host prediction network with windows, then the device one.
+    for ([_]struct { window: usize, device: bool }{ .{ .window = 4, .device = false }, .{ .window = 8, .device = false }, .{ .window = 16, .device = false }, .{ .window = 8, .device = true } }) |variant| {
+        const window = variant.window;
+        var actual = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = window, .tdt_device = variant.device });
         defer actual.deinit(a);
         try std.testing.expectEqualStrings(expected.text, actual.text);
         try std.testing.expectEqual(expected.tokens, actual.tokens);
         try std.testing.expectEqual(expected.timing.decode_steps, actual.timing.decode_steps);
-        std.debug.print("parakeet {s} TDT window {d}: decode {d:.1} ms\n", .{ backend, window, @as(f64, @floatFromInt(actual.timing.decode_ns)) / 1e6 });
+        std.debug.print("parakeet {s} TDT window {d}{s}: decode {d:.1} ms\n", .{ backend, window, if (variant.device) " device" else "", @as(f64, @floatFromInt(actual.timing.decode_ns)) / 1e6 });
     }
 }
 
