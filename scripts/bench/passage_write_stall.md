@@ -4696,3 +4696,52 @@ excludes cache construction, primary reads and server contention.
 A mapping proves neither current document presence nor access rights.
 Retain primary probes and member overrides in both arms. The frozen
 page-and-presence image remains a benchmark-only comparison.
+
+### Merge admission control and optional acceleration
+
+ReleaseFast 604a2b2766 used server SHA-256
+`e857cdb74ace4dfc109189a83151555f4de6b2bd150b8d88fa58e9416396bb47`
+and the original unprofiled client. Each HTTP trial acknowledged all
+1,024 rows and reached sequence 9110 in process. All 46 scheduled
+requests succeeded with no skips or scope violations.
+
+| Arm | Rows/s | Write p95 ms | Targeted s | Equality s | Broad rank one s | Restart document s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 221 | 576 | 0.550 | 0.622 | 1.677 | 0.801 |
+| Defaults 1 | 313 | 138 | 0.583 | 1.226 | 2.118 | 0.841 |
+| Defaults 2 | 278 | 200 | 0.641 | 0.741 | 2.007 | 0.935 |
+| Trace 3 | 228 | 437 | 0.539 | 0.615 | 2.040 | 1.002 |
+
+Trace 0 missed write p95. The two longest batch admissions had
+sub-millisecond queue times. The trace included 466.53 ms in WAL fsync
+and 442.32 ms between append open and stat. The previous multi-second
+merge wait did not recur. Four trials cannot exclude a rare stall.
+
+A separate 4-bit DB fixture ran eight scheduled queries and a warm
+repeat with an independent recovery process on the shared 300-IOPS
+device. The 64 ordered, scoped results matched the oracle. Warm waves
+issued zero reads. The recovery process resumed after each paused wave.
+Catch-up is measured from the end of each wave, with a 180 s deadline.
+
+| Peer | Cold wave s | Serving reads | Peer reads | Warm max ms | Catch-up s | One-row scans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paused 1 | 14.183 | 3224 | 0 | 54.62 | >180 | 86 |
+| Active 2 | 22.489 | 3183 | 1619 | 20.64 | >180 | 101 |
+| Active 3 | 20.778 | 3179 | 1327 | 18.43 | 144.78 | 92 |
+| Paused 4 | 13.936 | 3189 | 0 | 57.50 | 153.98 | 84 |
+
+The first two peers remained at 8485/8560. The other two reached
+8560/8560. Every peer reported one-row delta scans on the serving
+shard at sequence 2273 with 122 captured WAL bytes. The counts include
+the entire peer lifetime. Neither equal source sequences nor scan counts
+identify the repaired leaves or establish why replay missed its deadline.
+
+The subsequent candidate batches optional acceleration after committed
+repairs on an existing searchable base. Try eight repair transactions or
+two seconds from the first repair, extending the window to five seconds
+under foreground or replay pressure. These are experimental thresholds.
+A new source sequence or generation bypasses the old batch. The delay
+does not apply to initial base creation, forced publication, or WAL
+pressure. Measure the same four arms before attributing a benefit.
+Run `zig test pkg/antfly-embedded/src/storage/posting_refresh_progress.zig`
+and `zig build antfly-cold-split-test` from `zig/`.
