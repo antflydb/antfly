@@ -246,6 +246,22 @@ pub fn blobIndex(blobs: []const BlobDescriptor, digest: []const u8) ?usize {
     return (@intFromPtr(found) - @intFromPtr(blobs.ptr)) / @sizeOf(BlobDescriptor);
 }
 
+pub fn objectLowerBound(objects: []const ObjectDescriptor, path: []const u8) usize {
+    var low: usize = 0;
+    var high = objects.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (std.mem.lessThan(u8, objects[mid].logical_path, path)) low = mid + 1 else high = mid;
+    }
+    return low;
+}
+
+pub fn findObject(objects: []const ObjectDescriptor, path: []const u8) ?ObjectDescriptor {
+    const at = objectLowerBound(objects, path);
+    if (at == objects.len or !std.mem.eql(u8, objects[at].logical_path, path)) return null;
+    return objects[at];
+}
+
 /// Validates payload capabilities implemented by the current reader. Schema
 /// validation remains separate so tooling can inspect a future bundle and
 /// report its metadata without accidentally claiming it can restore it.

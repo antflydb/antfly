@@ -1124,7 +1124,17 @@ def test_native_unlogged_export_only_packs_the_definition(tmp_path):
         key,
     )
     assert archive.stat().st_size < 64 * 1024
-    result = cli(tmp_path, "backup", "inspect", "--input", archive, "--keyring", key)
+    result = cli(
+        tmp_path,
+        "backup",
+        "inspect",
+        "--input",
+        archive,
+        "--keyring",
+        key,
+        "--staging-dir",
+        archive,
+    )
     report = json.loads(result.stdout)
     assert report["completeness"]["scan_complete"]
     assert report["inventory"]["documents"] == 0

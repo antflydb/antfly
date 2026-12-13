@@ -175,15 +175,11 @@ pub fn readNativeObjectAlloc(
 
 pub fn readNativeObjectFromReader(alloc: std.mem.Allocator, source: backup_codec.FileReader, manifest: bundle.Manifest, path: []const u8, max_bytes: usize) ![]u8 {
     if (manifest.representation == .portable or manifest.mode != .full) return error.BackupArtifactFormatMismatch;
-    const object = for (manifest.objects) |object| {
-        if (std.mem.eql(u8, object.logical_path, path)) break object;
-    } else return error.BackupArtifactMissing;
+    const object = bundle.findObject(manifest.objects, path) orelse return error.BackupArtifactMissing;
     if (object.size_bytes > max_bytes) return error.BackupManifestTooLarge;
     var digest: [Sha256.digest_length]u8 = undefined;
     _ = std.fmt.hexToBytes(&digest, object.sha256) catch return error.InvalidBackupManifest;
-    const ordinal = for (manifest.blobs, 0..) |blob, ordinal| {
-        if (std.mem.eql(u8, blob.sha256, object.sha256)) break ordinal;
-    } else return error.InvalidBackupManifest;
+    const ordinal = bundle.blobIndex(manifest.blobs, object.sha256) orelse return error.InvalidBackupManifest;
     const descriptor = manifest.blobs[ordinal];
     const index_entry_bytes = Sha256.digest_length + 2 * @sizeOf(u64);
     const index_count_bytes = @sizeOf(u32);

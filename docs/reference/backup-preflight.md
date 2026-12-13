@@ -90,18 +90,18 @@ Server input restore of a full native bundle inside AFE checks the shard trees
 directly from the authenticated archive and writes the files to that repository.
 Protect the repository with filesystem or object-store encryption.
 
-When inspecting a native bundle, choose an encrypted volume for
-`--staging-dir` (the working directory by default for encrypted archives).
-Antfly extracts the component files there and removes them on normal
-completion or handled errors. After a crash, check the staging directory for
-leftover files. The inspector validates each shard
-tree and visits the primary records directly, including records in coordinated
-Raft checkpoints. This scan produces an inspection report and does not create a
-portable backup. Legacy logical shard images are decoded in a private directory
-on the staging volume. The archive keyring authenticates the enclosing AFE stream. The inspector
-reports the authenticated inner source and companion identities. A missing keyring argument produces
-an incomplete report with `backup_key_required`. Damaged authenticated data
-or a wrong key produces `encrypted_input_invalid`.
+For full native AFE bundles containing ordinary physical checkpoints or only
+a table definition, inspection validates the shard trees and reads the
+necessary files directly from the authenticated archive. Managed primary
+audits, legacy logical shard images, and plaintext native bundles use
+private scratch. For these inputs, choose an encrypted volume for
+`--staging-dir`. The inspector removes extracted files on normal completion
+or handled errors. After a crash, check the directory for leftovers.
+
+The archive keyring authenticates the enclosing AFE stream. The inspector
+reports the authenticated inner source and companion identities. A missing
+keyring argument produces an incomplete report with `backup_key_required`.
+Damaged authenticated data or a wrong key produces `encrypted_input_invalid`.
 
 ### Inspect managed native primaries
 
@@ -755,9 +755,8 @@ Lite layouts use `unsupported_lite_layout`. An embedded-only library reader
 also returns this code for a standalone-owned file, whose catalog requires the
 server inspector.
 
-Native archives are authenticated into private scratch. The inspector opens
-each primary read-only and scans it with the same bounded visitor as Lite.
-For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
+The inspector opens native primaries read-only and scans them with the same
+bounded visitor as Lite. For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
 `/tmp`. For encrypted native archives it defaults to the working directory.
 Supply `--staging-dir` to select the volume.
 Process death can leave native/export scratch; durable orphan cleanup is a

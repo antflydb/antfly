@@ -329,6 +329,8 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
         }
         if (file_bundle) {
             report.format = if (root.value.representation == .native) "native" else "portable";
+            if (root.value.representation == .native and archive.encrypted != null and native_owners == null and
+                try inspectIndexedNativeBundle(allocator, archive, root.value, max_block_bytes, stores)) return;
             const positional = root.value.representation == .portable_shards;
             if (!positional) {
                 // Extraction may keep both included blobs and materialized files.
@@ -418,6 +420,61 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
             .{};
         _ = try inspectPortableCatalogs(allocator, archive, options, report, catalogs);
     }
+}
+
+fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, root: backup_bundle.Manifest, max_block_bytes: usize, stores: *StoreInspection) !bool {
+    const metadata_path = try std.fmt.allocPrint(a, "{s}-metadata.json", .{root.backup_id});
+    defer a.free(metadata_path);
+    const metadata = try backup_bundle_io.readNativeObjectFromReader(a, archive, root, metadata_path, backups_api.max_backup_manifest_bytes);
+    defer a.free(metadata);
+    var manifest = try backups_api.parseTableBackupManifest(a, metadata, root.backup_id);
+    defer manifest.deinit(a);
+    try validateBundledTable(a, root, &manifest);
+    const Primary = struct {
+        root: []const u8,
+        named: bool,
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const primaries = try paths.alloc(Primary, manifest.shards.len);
+    if (manifest.content_policy == .complete) for (manifest.shards, primaries) |shard, *primary| {
+        try stores.options.cancellation.check();
+        const path = try std.fmt.allocPrint(paths, "{s}/" ++ native_backup.manifest_file_name, .{shard.snapshot_path});
+        const bytes = backup_bundle_io.readNativeObjectFromReader(a, archive, root, path, native_backup.max_manifest_bytes) catch |err| switch (err) {
+            error.BackupArtifactMissing => {
+                const logical = try std.fmt.allocPrint(paths, "{s}/store.bin", .{shard.snapshot_path});
+                if (backup_bundle.findObject(root.objects, logical) != null) return false;
+                primary.* = .{ .root = shard.snapshot_path, .named = false };
+                continue;
+            },
+            else => return err,
+        };
+        defer a.free(bytes);
+        var checkpoint = try native_backup.parseManifestBytes(a, bytes);
+        defer checkpoint.deinit();
+        if (native_backup.isLogical(checkpoint.value())) return false;
+        if (checkpoint.value().primary.artifact_version != 1) return error.NativeCheckpointKeyRequired;
+        primary.* = .{
+            .root = try std.fmt.allocPrint(paths, "{s}/" ++ native_backup.primary_lsm_directory_name, .{shard.snapshot_path}),
+            .named = true,
+        };
+    };
+
+    var index = try backup_bundle_io.FileBundleIndex.init(a, archive, max_block_bytes, stores.options.cancellation);
+    defer index.deinit();
+    if (hasActiveMigration(&manifest)) stores.report.restore_blocker = "unsupported_schema_migration";
+    var inspector: preflight.Inspector = .{ .allocator = a, .report = stores.report, .options = stores.options };
+    defer inspector.deinit();
+    try inspector.indexCatalogJson(manifest.indexes_json);
+    try inspector.replicationSourcesJson(manifest.replication_sources_json);
+    if (manifest.content_policy == .complete) for (manifest.shards, primaries) |shard, primary| {
+        const objects = try nativeBundleTree(a, &index, shard);
+        try verifyIndexedNativeShard(a, &index, shard);
+        var view: @import("../native_bundle_storage.zig").View = .{ .index = &index, .objects = objects };
+        try stores.inspectIndexedPrimary(view.storage(), primary.root, primary.named, .{ .indexes_json = manifest.indexes_json });
+    };
+    return true;
 }
 
 fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: preflight.Options, prefix: []const u8) !preflight.Digest {
@@ -602,6 +659,32 @@ pub const StoreInspection = struct {
                 .export_receipt_verified = export_receipt_verified,
             });
         }
+    }
+
+    fn inspectIndexedPrimary(self: *StoreInspection, storage: @import("../lsm_backend.zig").Storage, path: []const u8, named: bool, catalogs: InspectionCatalogs) !void {
+        const a = self.allocator;
+        const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+        const manifest_path = try std.fs.path.join(a, &.{ path, "manifest.bin" });
+        defer a.free(manifest_path);
+        var prefix: [checkpoint.magic.len]u8 = undefined;
+        try storage.readFileRangeInto(a, manifest_path, 0, &prefix);
+        if (checkpoint.version(&prefix) != 1) {
+            if (named) return error.InvalidNativeBackupManifest;
+            return error.NativeCheckpointKeyRequired;
+        }
+        var backend = try @import("../lsm_backend.zig").BackendHandle.open(a, path, .{
+            .backend = .{ .read_only = true, .create_if_missing = false },
+            .storage = storage,
+            .wal_enabled = false,
+        });
+        defer backend.close();
+        var runtime_store = try backend.backend.runtimeStore(a, .{ .name = if (named) "docs" else null });
+        var store = @import("../docstore.zig").DocStore.openRuntime(a, runtime_store) catch |err| {
+            runtime_store.deinit();
+            return err;
+        };
+        defer store.close();
+        self.remaining_logical_bytes -= try self.inspectMountedPrimary(&store, catalogs, self.remaining_logical_bytes);
     }
 
     fn inspectLogicalShard(self: *StoreInspection, path: []const u8, catalogs: InspectionCatalogs) !bool {
@@ -1176,13 +1259,8 @@ fn nativeBundleTree(a: Allocator, index: *const backup_bundle_io.FileBundleIndex
     const prefix = try std.fmt.allocPrint(a, "{s}/", .{shard.snapshot_path});
     defer a.free(prefix);
     const objects = index.manifest.value.objects;
-    var low: usize = 0;
-    var high = objects.len;
-    while (low < high) {
-        const mid = low + (high - low) / 2;
-        if (std.mem.lessThan(u8, objects[mid].logical_path, prefix)) low = mid + 1 else high = mid;
-    }
-    const start = low;
+    const start = backup_bundle.objectLowerBound(objects, prefix);
+    var low = start;
     while (low < objects.len and std.mem.startsWith(u8, objects[low].logical_path, prefix)) : (low += 1) {}
     if (low == start) return error.BackupArtifactMissing;
     return objects[start..low];
@@ -4092,7 +4170,7 @@ test "backup preflight native multishard scans later shards and table producers"
     const encrypted = try encryptPreflightFixture(a, io, root, bundle_path);
     defer a.free(encrypted.archive);
     defer a.free(encrypted.key);
-    const encrypted_json = try inspectInputJsonAlloc(a, encrypted.archive, null, .{ .archive_keyring = encrypted.key, .staging_dir = root });
+    const encrypted_json = try inspectInputJsonAlloc(a, encrypted.archive, null, .{ .archive_keyring = encrypted.key, .staging_dir = bundle_path });
     defer a.free(encrypted_json);
     try std.testing.expectEqualStrings(json, encrypted_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});

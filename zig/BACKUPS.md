@@ -244,8 +244,10 @@ remote repository stores each shard generation under its tree digest so
 competing imports cannot overwrite each other's files. Antfly publishes the
 restore manifest after all shard files are in place.
 
-Offline inspection of native bundles and server input restore of plaintext
-native bundles use `--staging-dir`. Put that directory on an encrypted volume.
+Offline inspection reads ordinary physical checkpoints and schema-only
+bundles directly from AFE. Managed primary audits, legacy logical native
+inspection, and plaintext native bundle processing use `--staging-dir`.
+Put that directory on an encrypted volume.
 A native backup of an UNLOGGED table contains its definition and no shard
 payload. Encrypted export, inspection and restore preserve that distinction.
 

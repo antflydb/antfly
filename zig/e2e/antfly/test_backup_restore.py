@@ -5916,6 +5916,23 @@ def test_bundle_restore_to_s3(
             source.stop()
     shutil.rmtree(repository)
 
+    if archive_format == "afe" and representation == "native":
+        inspected = cli(
+            tmp_path,
+            "backup",
+            "inspect",
+            "--input",
+            archive,
+            "--staging-dir",
+            scratch,
+            *key_args,
+        )
+        report = json.loads(inspected.stdout)
+        assert report["completeness"]["scan_complete"], report
+        assert report["inventory"]["documents"] == len(documents), report
+        assert report["inventory"]["shards"] == shard_count, report
+        assert scratch.read_bytes() == b"reserved"
+
     target = RemoteRecoveryCluster(binary, root_parent=tmp_path)
     try:
         leader = target.metadata_stable_leader_id(timeout_s=30)
