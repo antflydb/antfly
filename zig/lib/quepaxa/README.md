@@ -852,6 +852,12 @@ the reply on Raft and QuePaxa and requires a committed response. With the
 responding metadata voter offline, a cold quorum returns the exact original
 handoff result. Strong reads from both cold data voters verify the source
 document and the new endpoint.
+
+A lost source seal reply can leave a participant durably prepared. The public
+batch reports a retryable abort after the catalog confirms the abort for that
+exact transaction. The hosted test withholds the successful seal reply on
+Raft and QuePaxa, restarts both quorums, checks that the prepared edits stayed
+invisible, and submits the same batch successfully from a surviving gateway.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
 Identified writes first admitted through the DAG coordinator, stale-authority

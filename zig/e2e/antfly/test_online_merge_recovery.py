@@ -435,6 +435,13 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "dag_source_seal_reply":
+            txn = body.get("_transaction", {})
+            return (
+                body.get("_fault_path", "").endswith("/batch-routed-v1")
+                and txn.get("phase") == "external_prepare_dag_seal_v1"
+                and txn.get("txn_id") is not None
+            )
         if self.window in ("completion_commit_reply", "dag_source_commit_reply"):
             txn = body.get("_transaction", {})
             phase = (
@@ -563,6 +570,7 @@ class OwnerLinkFault:
                 "accept",
                 "completion_commit_reply",
                 "dag_source_commit_reply",
+                "dag_source_seal_reply",
             ):
                 self.accepted_request = (index, body.copy())
             if self.window == "accept":
@@ -1343,6 +1351,7 @@ def owner_link_fault(request, monkeypatch):
                                 not in (
                                     "completion_commit_reply",
                                     "dag_source_commit_reply",
+                                    "dag_source_seal_reply",
                                 )
                                 or (
                                     response.status_code == 201

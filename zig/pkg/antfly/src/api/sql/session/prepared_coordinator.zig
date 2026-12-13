@@ -1345,15 +1345,24 @@ pub fn commitGraphMutation(
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
         const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
-        if (pending.phase != .preparing) return error.CommitDecisionUnknown;
-        _ = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
+        const expected_owner = identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        const pending_owner = pending.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        if (pending.phase != .preparing or !pending_owner.eql(expected_owner)) return error.CommitDecisionUnknown;
+        const aborted = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
+        if (aborted.decision == null or aborted.decision.?.status != .aborted) return error.CommitDecisionUnknown;
         // Release every provisional row intent before replying. A durable
         // abort alone leaves an immediately following reparent blocked until
         // the next recovery sweep. Failed deliveries remain in the registry.
         _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
             std.log.warn("DAG abort delivery deferred err={s}", .{@errorName(delivery_err)});
         };
-        return if (err == error.IntentConflict) error.GraphConstraintBusy else err;
+        return switch (err) {
+            error.IntentConflict => error.GraphConstraintBusy,
+            // The participant may have durably prepared, but the catalog
+            // abort makes it impossible for this transaction to commit.
+            error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => error.TransactionPrepareAbortedUnavailable,
+            else => err,
+        };
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
         std.log.debug("DAG transaction delivery failed err={s}", .{@errorName(err)});

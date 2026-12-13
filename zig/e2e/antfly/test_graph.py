@@ -858,6 +858,75 @@ def test_hosted_dag_transactions_across_replica_sets(
                 ), cluster.debug_logs()
 
 
+@_replication_backends()
+@pytest.mark.parametrize("owner_link_fault", ["dag_source_seal_reply"], indirect=True)
+def test_hosted_dag_retry_after_lost_prepare_reply(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = "dag_prepare_reply"
+    prior = {"parents": "target"}
+    updated = {"parents": "new-target"}
+    mutation = {
+        "tables": {table: {"inserts": {"source": updated, "new-target": {}}}},
+        "sync_level": "write",
+    }
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"source": prior, "target": {}}
+        )
+        _add_taxonomy_to_hosted_table(cluster, session, cluster.data_api_urls[0], table)
+
+        # Route the source seal through the proxy from a non-voting gateway.
+        with cluster.additional_data_frontend() as (frontend, log, _):
+            owner_link_fault.heal_with_lost_reply()
+            response = session.post(f"{frontend}/batch", json=mutation, timeout=30)
+            assert owner_link_fault.reply_dropped.is_set(), (
+                response.text,
+                log.read_text(),
+                cluster.debug_logs(),
+            )
+            assert response.status_code == 503, (response.text, log.read_text())
+            aborted = response.json()
+            assert aborted["status"] == "aborted" and aborted["retryable"] is True
+            assert aborted["code"] == "transaction_precommit_aborted", aborted
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        gateway = cluster.data_api_urls[1]
+
+        def lookup(key, status):
+            def attempt():
+                response = session.get(
+                    f"{gateway}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                assert response.status_code == status, response.text
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=30, ready_when=lambda r: r is not None
+            )
+            assert result is not None, cluster.debug_logs()
+            return result
+
+        assert lookup("source", 200).json() == prior
+        lookup("new-target", 404)
+        retried = session.post(f"{gateway}/batch", json=mutation, timeout=30)
+        assert retried.status_code in (201, 202), (retried.text, cluster.debug_logs())
+        assert lookup("source", 200).json() == updated
+        assert lookup("new-target", 200).json() == {}
+
+
 def _add_taxonomy_to_hosted_table(cluster, session, base, table):
     url = f"{base}/tables/{table}/indexes/taxonomy"
     added = session.post(
