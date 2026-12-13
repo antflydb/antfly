@@ -911,6 +911,16 @@ server delayed its response for 31 seconds within a 40-second budget. The
 previous CLI timed out at 30 seconds with the same request. The rebuilt
 CLI also passed the admitted-restore timeout and job observation test.
 
+The first 768-document run with protected replicas on `638601dd3a47`
+stopped during seeding when one uncertain write could not be verified.
+A fresh run captured the protected source snapshot and exported a
+67,315,337-byte AFE archive using the explicit backup deadline. The stopped
+source audit passed. The destination materialized encrypted source spools
+for all three shards. The restore wait reached ten minutes. The admitted
+job was queued with `RestoreValidationPending` and zero published or
+completed tables. Logs recorded owner-routing and apply availability
+errors. Large protected-replica restore qualification remains open.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed

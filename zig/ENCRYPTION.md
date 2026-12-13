@@ -6153,6 +6153,8 @@ acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The local QuePaxa Debug benchmark recovered 768 documents in each
 archive format and verified 2,304 replica reads per format after cold reopen.
+The same workload with engine-level replica protection reached encrypted
+staged import on ReleaseFast and hit the restore deadline before publication.
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
