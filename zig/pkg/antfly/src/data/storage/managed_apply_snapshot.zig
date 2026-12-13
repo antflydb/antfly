@@ -442,10 +442,12 @@ pub const Authority = struct {
         return .{ .materialization = id, .stream = try codec.Sealer.initScoped(a, io, self.provider, payloadIdentity(owner), &id, out) };
     }
 
+    pub const witness_scope = "antfly/data-raft/apply-snapshot-witness/v1";
+
     fn witnessIdentity(self: Authority, buf: []u8, group: u64, index: u64, id: [16]u8) !record.Identity {
         var short: [96]u8 = undefined;
         const owner = try self.name(&short, group, index);
-        return .{ .scope = "antfly/data-raft/apply-snapshot-witness/v1", .key = try std.fmt.bufPrint(buf, "{s}/{x}", .{ owner, &id }), .revision = 1 };
+        return .{ .scope = witness_scope, .key = try std.fmt.bufPrint(buf, "{s}/{x}", .{ owner, &id }), .revision = 1 };
     }
 
     pub fn sealWitness(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, id: [16]u8, bytes: []const u8) ![]u8 {

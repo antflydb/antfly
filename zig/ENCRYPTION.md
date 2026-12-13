@@ -4713,6 +4713,15 @@ The incoming voter returned
 `HandoffUnavailable` during staging, before activation. Full-history
 replacement is the qualified migration path on this package.
 
+Compacted-history enrollment requires a decoder capability agreed by the
+voters before the sealed cut. The snapshot package carries an encrypted
+application image and its encrypted witness. The consensus proof binds the
+package to the sealed history, and the recipient's transfer key verifies
+the image and witness independently of that proof. A protected donor's
+native primary must be transferable under the shared authority. The
+recipient must publish the table and change journal under its own directory
+keys before admitting the new voter.
+
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.
