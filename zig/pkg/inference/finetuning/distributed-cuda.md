@@ -336,6 +336,16 @@ They give no evidence of cluster throughput or real peer connectivity.
   serialized the streams. Both workers used real CUDA training kernels on
   the same GB10. The production build and launcher exclude this library.
   It cannot validate NCCL group scheduling, remote failures, overlap or RDMA.
+- GLiDE-27B vision LoRA through the native one-rank NCCL launcher
+  matched a direct Zig run byte for byte on initial factors, both update
+  captures and the exported adapter. The job used all six projection
+  types, a single image and an ordered image pair in the first batch, then
+  a text-only batch. Both runs excluded Python from `PATH`. This exercises
+  launch and optimizer integration on a GB10. Peer reduction still needs
+  a multi-GPU test. For the two-rank test, use an even number of rows and
+  global batch size two, put an image and a text-only example in the same
+  batch, disable trajectory capture and compare the exported factors and
+  global losses with a direct run of the same job.
 - GLiDE-27B readout and FFN LoRA with one real NCCL rank reproduced both
   saved step tensors and final exports byte for byte against existing
   single-worker controls.
