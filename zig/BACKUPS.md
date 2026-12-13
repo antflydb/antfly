@@ -724,13 +724,16 @@ the input and staging files. Other builds ran on the host.
 | QuePaxa | Plaintext | 820,567 | 0.02 s | 5.25 s | 1.08 s | 2,409 MiB |
 | QuePaxa | AES-256-GCM AFE | 821,018 | 0.03 s | 6.63 s | 1.07 s | 2,555 MiB |
 
-The stripped macOS arm64 Debug package `1be1d2726e56` passed a QuePaxa
-pair with 36 documents and 96 KiB of seeded data per document. Each of
-the three shards crossed the logical page target. The plaintext and
-AES-256-GCM archives were both about 4.53 MiB and restored in 14.92 and
-14.86 seconds, respectively. Both passed all 108 local replica reads
-after cold reopen. The native tests also verify cursor recovery and
-exact timestamps when an individual record exceeds the page target.
+The stripped macOS arm64 Debug package `1be1d2726e56` passed one pair
+per backend with 36 documents and 96 KiB of seeded data per document.
+Each of the three shards crossed the logical page target. The plaintext
+and AES-256-GCM archives were about 4.53 MiB on either backend.
+Raft restored them in 22.85 and 22.43 seconds, respectively. QuePaxa
+restored them in 14.92 and 14.86 seconds. Each of the four runs passed
+all 108 local replica reads after cold reopen. Native tests also verify
+cursor recovery and exact timestamps for an individual record larger
+than the page target. The same package passed encrypted portable recovery
+in both directions between Raft and QuePaxa.
 
 Larger trials used 64 KiB of seeded input per document. The 768-document
 Raft fixture hit a write deadline while seeding. The 384-document
@@ -751,6 +754,11 @@ three voters were still running four minutes into restore. The CLI
 reached its five-minute wait limit during staged import. Owner logs
 reported `QuorumUnavailable` and `RaftBatchWriteOutcomeUnknown` while
 applying import pages. The larger paired benchmark remains unqualified.
+With byte-bounded pages, package `1be1d2726e56` again verified the
+768-document source fixture and exported the plaintext archive. Its
+restore reached the same five-minute wait limit. The run recorded
+`RaftBatchWriteOutcomeUnknown` during page import and repeated
+`QuorumUnavailable` during restore-job state reads.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
