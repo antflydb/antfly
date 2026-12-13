@@ -1372,13 +1372,31 @@ pub const VerifiedReader = struct {
                     progress = true;
                     continue;
                 }
-                if (!self.pending[first].tryLock()) continue;
+                if (!self.pending[first].tryLock()) {
+                    // The owner may still be assembling this range. Do not
+                    // steal its tail one slot at a time. Leave these bits set
+                    // for retry if its selection ends earlier or it cancels.
+                    var skipped = loc.len;
+                    while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                        const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
+                        if (next.offset != loc.offset + skipped or next.len > span_limit - skipped) break;
+                        skipped += next.len;
+                        pos += 1;
+                    }
+                    continue;
+                }
                 defer for (self.pending[first..pos]) |*claim| claim.unlock();
                 if (!self.needsVerificationAt(first)) continue;
                 var length = loc.len;
                 while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
                     const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
                     if (next.offset != loc.offset + length or next.len > span_limit - length or !self.pending[pos].tryLock()) break;
+                    // A previous owner may have finished between the
+                    // eligibility check and the successful claim.
+                    if (!self.needsVerificationAt(pos)) {
+                        self.pending[pos].unlock();
+                        break;
+                    }
                     length += next.len;
                     pos += 1;
                 }
@@ -2391,6 +2409,25 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     const io = std.testing.io;
     try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 0));
     try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024 + 1));
+    // Pause another caller immediately after it claims slot zero.
+    // A competing caller must start at the disjoint range, leaving
+    // slot one for the paused owner. Abort before verifying any slot.
+    {
+        const Probe = struct {
+            offset: ?usize = null,
+            pub fn check(_: *@This()) !void {}
+            pub fn read(self: *@This(), offset: usize, _: []u8) !void {
+                self.offset = offset;
+                return error.InjectedReadError;
+            }
+        };
+        var probe = Probe{};
+        try std.testing.expect(reader.pending[0].tryLock());
+        defer reader.pending[0].unlock();
+        try std.testing.expectError(error.InjectedReadError, reader.readOrdered(alloc, io, &selected, &probe));
+        try std.testing.expectEqual(reader.locationAt(3).?.offset, probe.offset.?);
+        try std.testing.expectEqual(@as(usize, 4), selected.count());
+    }
     try std.testing.expectError(error.InjectedReadError, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024));
     try std.testing.expectError(error.InjectedReadError, reader.readOrdered(alloc, io, &selected, &source));
     source.fault = .cancel;
