@@ -296,8 +296,8 @@ pub const CheckpointedApply = struct {
 
     /// Reopen using an authenticated file from the exclusively owned replica
     /// root. A completed claim needs only the streamed package and WAL proof.
-    /// An incomplete installation hands authenticated bytes to the native ABI.
-    pub fn openNativeSnapshotFile(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize) !CheckpointedApply {
+    /// An incomplete installation borrows a read-only mapping for the native ABI.
+    pub fn openNativeSnapshotFile(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize) !CheckpointedApply {
         try validateRestoreCut(log, verified.cut);
         const claim = snapshotClaim(verified.cut, verified.tag);
         var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
@@ -306,10 +306,14 @@ pub const CheckpointedApply = struct {
             try results_mod.Results.verifySnapshotFile(log, claim.index, io, file, verified.results_offset, verified.results_len, observer.rejection);
             return self;
         }
-        const bytes = try alloc.alloc(u8, verified.length);
-        defer alloc.free(bytes);
-        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
-        const snapshot = try checkedNativeSnapshot(log, bytes, key, limit, claim.index);
+        if (try file.length(io) != verified.length) return error.InvalidApplicationSnapshot;
+        var mapping = try file.createMemoryMap(io, .{
+            .len = verified.length,
+            .protection = .{ .read = true },
+            .populate = false,
+        });
+        defer mapping.destroy(io);
+        const snapshot = try checkedNativeSnapshot(log, mapping.memory, key, limit, claim.index);
         if (!std.meta.eql(claim, snapshotClaim(snapshot.cut, snapshot.tag))) return error.ConflictingApplicationSnapshot;
         try self.restoreOpenedNativeSnapshot(log, snapshot);
         return self;

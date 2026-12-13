@@ -848,7 +848,7 @@ pub fn Replica(comptime voters: usize) type {
                     const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
                     defer file.close(io);
                     const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
-                    break :checkpoint try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
+                    break :checkpoint try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
                 }
                 break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
@@ -1032,7 +1032,7 @@ pub fn Replica(comptime voters: usize) type {
                 // checkpoint claim, which names these exact authenticated bytes.
                 try fs.syncDirectoryHandlePortable(io, dir);
                 try input.context.ensureActive();
-                var checkpoint = try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
                 checkpoint.deinit();
                 return true;
             }
@@ -1071,7 +1071,7 @@ pub fn Replica(comptime voters: usize) type {
             try file.sync(io);
             try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
             try fs.syncDirectoryHandlePortable(io, dir);
-            var checkpoint = try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
             checkpoint.deinit();
             return true;
         }

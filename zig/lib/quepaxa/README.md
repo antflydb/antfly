@@ -168,11 +168,11 @@ ambiguous selection. Staging authenticates the downloaded file and verifies
 the embedded receipts against the WAL in bounded reads. A cold reopen after a
 completed installation authenticates the same durable package claim and
 verifies its receipts from disk. First and interrupted native installations
-still load the package for the storage installer. A subsequent offline
-compaction copies the restored voter's durable cursor and result journal into
-the new generation. Startup
-uses the existing projection and verifies the copied cursor before dropping
-the previous generation. A restart with the original WAL still selected also
+borrow the package from a read-only file mapping for the storage installer.
+A subsequent offline compaction copies the restored voter's durable cursor and
+result journal into the new generation. Startup uses the existing projection
+and verifies the copied cursor before dropping the previous generation. A
+restart with the original WAL still selected also
 clears stages left by crashes before publication. During compaction, recorder
 scans begin after the last durable decision or inherited-prefix activation.
 The compactor still verifies the rewritten history and preserves unresolved
