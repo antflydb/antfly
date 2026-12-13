@@ -6986,12 +6986,22 @@ pub const ManagedRaftRanges = struct {
         return self.beginMountedRead(mount, minimum_index, key);
     }
 
-    fn beginMountedRead(self: *ManagedRaftRanges, mount: *ManagedCohortMount, minimum_index: u64, key: []const u8) !ReadRequest {
+    /// Route authorization opens a barrier for the entire mounted range.
+    /// The selected physical file intersects the scan with its own bounds.
+    pub fn beginRelationalRangeRead(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64) !ReadRequest {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
+        try requirePointMount(mount, route);
+        return self.beginMountedRead(mount, minimum_index, null);
+    }
+
+    fn beginMountedRead(self: *ManagedRaftRanges, mount: *ManagedCohortMount, minimum_index: u64, key: ?[]const u8) !ReadRequest {
         if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
         const group = mount.plan.group.group_id;
         if (mount.physical_file == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
-        try mount.host.replica.requireRowKey(key);
+        if (key) |point| try mount.host.replica.requireRowKey(point);
         return self.beginHostRead(mount.host, group, mount.owner_epoch, minimum_index);
     }
 
@@ -7022,14 +7032,70 @@ pub const ManagedRaftRanges = struct {
         return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
     }
 
-    fn acquireQualifiedRead(self: *ManagedRaftRanges, request: *ReadRequest, key: []const u8) !?QualifiedRead {
+    const ManagedRangeFile = @import("managed_replica.zig").ManagedFileOwnerRef;
+    pub const RelationalRangeRead = struct {
+        ranges: *ManagedRaftRanges,
+        retained: QualifiedRead,
+        cursor: ManagedRangeFile.RangeCursor,
+        prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix,
+        failed: bool = false,
+
+        pub fn close(self: *RelationalRangeRead) void {
+            self.cursor.close();
+            self.ranges.releaseQualifiedRead(self.retained);
+            self.* = undefined;
+        }
+
+        fn check(self: *const RelationalRangeRead, controls: antfly.raft.ReadSafetyBarrier.Controls) !void {
+            if (controls.cancellation.isCancelled()) return error.Cancelled;
+            const ranges = self.ranges;
+            try ranges.mutex.lock(ranges.io);
+            defer ranges.mutex.unlock(ranges.io);
+            const mount = self.retained.mount;
+            const group = mount.plan.group.group_id;
+            if ((ranges.mounts.get(group) orelse return error.NotLeader) != mount) return error.NotLeader;
+            if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed)
+                return error.ReadUnavailable;
+            const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+            _ = (try self.prefix.qualify(ranges.reads.incarnation, mount.owner_epoch, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), self.retained.applied_index, mount.host.replica.wal.completedAppliedIndex())) orelse
+                return error.ReadUnavailable;
+        }
+
+        pub fn next(self: *RelationalRangeRead, a: std.mem.Allocator, grant: []const u8, budget: ManagedRangeFile.RangeCursor.Budget, controls: antfly.raft.ReadSafetyBarrier.Controls) !ManagedRangeFile.RangeCursor.Page {
+            if (self.failed) return error.ReadUnavailable;
+            try self.check(controls);
+            var page = try self.cursor.next(a, grant, budget);
+            errdefer {
+                self.failed = true;
+                page.deinit(a);
+            }
+            // If the host changed while the storage owner produced the page,
+            // discard it before exposing plaintext to the coordinator.
+            try self.check(controls);
+            return page;
+        }
+    };
+
+    /// The returned cursor holds a borrower on the exact file until close.
+    pub fn pollRelationalRangeRead(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, options: ManagedRangeFile.RangeOptions, controls: antfly.raft.ReadSafetyBarrier.Controls) !?RelationalRangeRead {
+        if (controls.cancellation.isCancelled()) return error.Cancelled;
+        const retained = (try self.acquireQualifiedRead(request, null)) orelse return null;
+        errdefer self.releaseQualifiedRead(retained);
+        const cursor = try retained.file.openRange(a, grant, options);
+        errdefer cursor.close();
+        const read: RelationalRangeRead = .{ .ranges = self, .retained = retained, .cursor = cursor, .prefix = request.prefix };
+        try read.check(controls);
+        return read;
+    }
+
+    fn acquireQualifiedRead(self: *ManagedRaftRanges, request: *ReadRequest, key: ?[]const u8) !?QualifiedRead {
         if (request.completed) return error.ReadUnavailable;
         const group = request.token.group_id;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.NotLeader;
         const proof = try self.qualifyHostRead(mount.host, mount.owner_epoch, request);
-        try mount.host.replica.requireRowKey(key);
+        if (key) |point| try mount.host.replica.requireRowKey(point);
         const cut = proof orelse return null;
         const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         mount.readers += 1;

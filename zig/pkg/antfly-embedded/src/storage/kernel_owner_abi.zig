@@ -543,6 +543,50 @@ pub const ManagedFileReadResult = extern struct {
     private_value: OwnedBytes = .{},
 };
 
+pub const ManagedFileRangeValue = enum(u8) { null, text, integer, boolean, _ };
+
+pub const ManagedFileRangeCondition = extern struct {
+    column: BorrowedBytes,
+    collation: BorrowedBytes = .{},
+    text: BorrowedBytes = .{},
+    integer: i64 = 0,
+    value: ManagedFileRangeValue = .null,
+    comparison: u8,
+};
+
+pub const ManagedFileRangeRequest = extern struct {
+    version: u32 = abi_version,
+    lower_inclusive: u8 = 1,
+    upper_inclusive: u8 = 1,
+    token: BorrowedBytes,
+    lower: BorrowedBytes = .{},
+    upper: BorrowedBytes = .{},
+    private_columns: ?[*]const BorrowedBytes = null,
+    private_count: u32 = 0,
+    conditions: ?[*]const ManagedFileRangeCondition = null,
+    condition_count: u32 = 0,
+};
+
+pub const ManagedFileRangeBudget = extern struct {
+    version: u32 = abi_version,
+    rows: u32,
+    records: u32,
+    output_bytes: u32,
+    target_bytes: u32,
+    time_ns: u64,
+    token: BorrowedBytes,
+};
+
+pub const ManagedFileRangeRow = extern struct {
+    key: BorrowedBytes,
+    public_json: BorrowedBytes,
+    private_value: BorrowedBytes = .{},
+    has_private_value: u8 = 0,
+};
+
+/// All row bytes are borrowed for the duration of this callback.
+pub const ManagedFileRangeConsumeFn = *const fn (?*anyopaque, ?[*]const ManagedFileRangeRow, u32, u8) callconv(.c) Status;
+
 pub const ManagedFileReadVersion = extern struct {
     present: u8 = 0,
     value: u64 = 0,
@@ -2821,6 +2865,21 @@ pub extern fn antfly_managed_file_read_versioned(
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read_result_destroy(out_row: *ManagedFileReadResult) callconv(.c) void;
+
+pub extern fn antfly_managed_file_open_range(
+    owner: ?*anyopaque,
+    request: *const ManagedFileRangeRequest,
+    out_cursor: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_range_next(
+    cursor: ?*anyopaque,
+    request: *const ManagedFileRangeBudget,
+    context: ?*anyopaque,
+    consume: ManagedFileRangeConsumeFn,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_range_close(cursor: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_managed_file_read_operation(
     owner: ?*anyopaque,

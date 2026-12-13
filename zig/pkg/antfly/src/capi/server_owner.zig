@@ -4450,6 +4450,17 @@ const ManagedFileHandle = struct {
     context: *StorageOwnerContext,
     node: managed_file_replica.Node,
     owner: *managed_file_replica.ManagedFileOwner,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    fn release(self: *ManagedFileHandle) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const a = std.heap.c_allocator;
+        const context = self.context;
+        self.owner.deinit();
+        a.free(self.node.replica_root_dir);
+        a.destroy(self);
+        context.release();
+    }
 };
 
 fn validManagedFileProofInput(ticket: kernel_owner_abi.BorrowedBytes, secret: kernel_owner_abi.BorrowedBytes) bool {
@@ -4800,14 +4811,119 @@ pub fn managedFileReadResultDestroy(out_row: *kernel_owner_abi.ManagedFileReadRe
     out_row.* = .{};
 }
 
+const ManagedRangeTable = @import("antfly_local_sources").storage_lite_protected_documents.ColumnTable;
+const ManagedRangeHandle = struct {
+    owner: *ManagedFileHandle,
+    cursor: *ManagedRangeTable.RangeCursor,
+    failed: bool = false,
+};
+
+fn validRangeBytes(value: kernel_owner_abi.BorrowedBytes, max: u64) bool {
+    return value.len <= max and (value.len == 0 or value.ptr != null);
+}
+
+pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileRangeRequest, out_cursor: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    out_cursor.* = null;
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const max_fields = @import("antfly_local_sources").storage_lite_protected_documents.definition.max_protected_fields;
+    if (request.token.ptr == null or request.token.len == 0 or request.lower_inclusive > 1 or request.upper_inclusive > 1 or
+        !validRangeBytes(request.lower, 1024) or !validRangeBytes(request.upper, 1024) or
+        request.private_count > max_fields or (request.private_count != 0 and request.private_columns == null) or
+        request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
+    const parent: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    var columns: [max_fields][]const u8 = undefined;
+    const requested = columns[0..request.private_count];
+    if (request.private_columns) |names| for (names[0..requested.len], requested) |name, *out| {
+        if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
+        out.* = name.slice();
+    };
+    const Condition = ManagedRangeTable.RangeOptions.Condition;
+    var conditions: [256]Condition = undefined;
+    const filters = conditions[0..request.condition_count];
+    if (request.conditions) |input| for (input[0..filters.len], filters) |condition, *out| {
+        if (condition.column.len == 0 or !validRangeBytes(condition.column, 1024) or
+            !validRangeBytes(condition.collation, 1024) or !validRangeBytes(condition.text, 256 * 1024)) return .invalid_argument;
+        out.* = .{
+            .column = condition.column.slice(),
+            .collation = if (condition.collation.len != 0) condition.collation.slice() else null,
+            .op = std.enums.fromInt(@FieldType(Condition, "op"), condition.comparison) orelse return .invalid_argument,
+            .value = switch (condition.value) {
+                .null => .null,
+                .text => .{ .string = condition.text.slice() },
+                .integer => .{ .integer = condition.integer },
+                .boolean => .{ .boolean = switch (condition.integer) {
+                    0 => false,
+                    1 => true,
+                    else => return .invalid_argument,
+                } },
+                _ => return .invalid_argument,
+            },
+        };
+    };
+    const a = std.heap.c_allocator;
+    const cursor = parent.owner.openRange(request.token.slice(), .{
+        .lower = if (request.lower.len != 0) .{ .key = request.lower.slice(), .inclusive = request.lower_inclusive != 0 } else null,
+        .upper = if (request.upper.len != 0) .{ .key = request.upper.slice(), .inclusive = request.upper_inclusive != 0 } else null,
+        .private_columns = requested,
+        .conditions = filters,
+    }) catch |err| return storageOwnerStatusFromError(err);
+    const handle = a.create(ManagedRangeHandle) catch {
+        cursor.close();
+        return .out_of_memory;
+    };
+    _ = parent.refs.fetchAdd(1, .monotonic);
+    handle.* = .{ .owner = parent, .cursor = cursor };
+    out_cursor.* = handle;
+    return .ok;
+}
+
+pub fn managedFileRangeNext(cursor: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileRangeBudget, context: ?*anyopaque, consume: kernel_owner_abi.ManagedFileRangeConsumeFn) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.token.ptr == null or request.token.len == 0) return .invalid_argument;
+    const handle: *ManagedRangeHandle = @ptrCast(@alignCast(cursor orelse return .invalid_argument));
+    if (handle.failed) return .invalid_argument;
+    const a = std.heap.c_allocator;
+    var page = handle.cursor.next(a, request.token.slice(), .{
+        .rows = request.rows,
+        .records = request.records,
+        .output_bytes = request.output_bytes,
+        .target_bytes = request.target_bytes,
+        .time_ns = request.time_ns,
+    }) catch |err| return switch (err) {
+        error.InvalidProtectedRangeCursor, error.InvalidRelationalRowsBudget => .invalid_argument,
+        else => storageOwnerStatusFromError(err),
+    };
+    defer page.deinit(a);
+    const rows = a.alloc(kernel_owner_abi.ManagedFileRangeRow, page.rows.len) catch {
+        handle.failed = true;
+        return .out_of_memory;
+    };
+    defer a.free(rows);
+    for (page.rows, rows) |entry, *out| {
+        out.* = .{
+            .key = .fromSlice(entry.key),
+            .public_json = .fromSlice(entry.row.public_json),
+        };
+        if (entry.row.private_value) |value| {
+            out.has_private_value = 1;
+            out.private_value = .fromSlice(value.bytes);
+        }
+    }
+    const status = consume(context, if (rows.len == 0) null else rows.ptr, @intCast(rows.len), @intFromBool(page.more));
+    if (status != .ok) handle.failed = true;
+    return status;
+}
+
+pub fn managedFileRangeClose(cursor: ?*anyopaque) callconv(.c) void {
+    const handle: *ManagedRangeHandle = @ptrCast(@alignCast(cursor orelse return));
+    handle.cursor.close();
+    handle.owner.release();
+    std.heap.c_allocator.destroy(handle);
+}
+
 pub fn managedFileClose(owner: ?*anyopaque) callconv(.c) void {
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return));
-    const a = std.heap.c_allocator;
-    const context = handle.context;
-    handle.owner.deinit();
-    a.free(handle.node.replica_root_dir);
-    a.destroy(handle);
-    context.release();
+    handle.release();
 }
 
 fn openDataApplyStore(

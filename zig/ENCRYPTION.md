@@ -3409,9 +3409,14 @@ explicit private-column projection. Its pages share one ordinal-row
 snapshot. It applies key bounds and public predicates before opening
 selected column envelopes, and checks the current read and decrypt grants
 on each page. An authorization revision or catalog epoch change requires a
-fresh cursor. Query coordination across replicas and derived search
-authorization remain separate work.
-[Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+fresh cursor. The internal storage-kernel interface opens and pages the
+same cursor in split server builds. The file owner intersects requested
+bounds with the range in the authenticated mount ticket. Private values
+are borrowed only while the page callback runs. A Raft range read waits
+for a quorum read barrier and pins its mounted owner. It checks leadership
+and mount state before and after each page. Query coordination across
+replicas and derived search authorization remain open.
+[Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They

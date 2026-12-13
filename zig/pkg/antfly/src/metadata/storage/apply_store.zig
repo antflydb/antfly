@@ -99009,7 +99009,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .{ .key = "rollback", .row = col },
             .{ .key = "invalid", .row = .{ .public_json = "{\"visits\":\"wrong\"}", .private_value = "discard" } },
         }));
-        try table.applyCommitted(position, &.{.{ .key = "ordered-column", .row = col }});
+        try table.applyCommitted(position, &.{
+            // Seed directly in the physical owner to confirm that the range
+            // API fences an out-of-range row even if it exists on disk.
+            .{ .key = "1-outside-range", .row = col },
+            .{ .key = "ordered-column", .row = col },
+            .{ .key = "ordered-column-two", .row = col },
+        });
         try table.applyCommitted(position, &.{.{ .key = "ordered-column", .row = null }});
         var incorrect = tickets[0].file;
         incorrect.reporter += 1;
@@ -99031,6 +99037,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .auth_revision = 1,
         }, def.policy.principalScope(.read), now);
         try std.testing.expect((try table.get(a, read, "rollback", false)) == null);
+        var outside = (try table.get(a, read, "1-outside-range", false)).?;
+        defer outside.deinit(a);
+        try std.testing.expectEqualStrings("{\"visits\":3}", outside.public_json);
         var applied = (try table.get(a, read, "ordered-column", true)).?;
         defer applied.deinit(a);
         try std.testing.expectEqualStrings("{\"visits\":3}", applied.public_json);
@@ -99118,6 +99127,79 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(.ok, server_owner.managedFileAdvanceGrant(handle, 2));
         try std.testing.expect(server_owner.managedFileAdvanceGrant(handle, 1) != .ok);
         try std.testing.expect(server_owner.managedFileRead(handle, &.{ .token = .fromSlice(separate_read), .key = .fromSlice("ordered-column") }, &row) != .ok);
+    }
+    {
+        const def = tickets[0].file.authority.pending.definition;
+        const read = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+            .principal = "abi-range-reader",
+            .roles = &.{ local.system_catalog_privileges.role_alias_prefix ++ "11111111111111111111111111111111", local.system_catalog_privileges.role_alias_prefix ++ "33333333333333333333333333333333" },
+            .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
+            .auth_revision = 1,
+        }, def.policy.principalScope(.read), @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        var open_request = prepare;
+        open_request.has_selection_generation = 0;
+        open_request.selection_generation = 0;
+        open_request.ticket = .fromSlice(try std.json.Stringify.valueAlloc(scratch, tickets[0].file, .{}));
+        var handle: ?*anyopaque = null;
+        defer server_owner.managedFileClose(handle);
+        try std.testing.expectEqual(.ok, server_owner.managedFileOpen(&open_request, &handle));
+
+        const columns = [_]abi.BorrowedBytes{.fromSlice(def.policy.paths()[0])};
+        const predicates = [_]abi.ManagedFileRangeCondition{.{
+            .column = .fromSlice("visits"),
+            .comparison = @backingInt(@as(@FieldType(protected.ColumnTable.RangeOptions.Condition, "op"), .eq)),
+            .value = .integer,
+            .integer = 3,
+        }};
+        var range_request: abi.ManagedFileRangeRequest = .{
+            .token = .fromSlice(read),
+            .lower = .fromSlice("1"),
+            .private_columns = &columns,
+            .private_count = columns.len,
+            .conditions = &predicates,
+            .condition_count = predicates.len,
+        };
+        var cursor: ?*anyopaque = null;
+        defer server_owner.managedFileRangeClose(cursor);
+        range_request.version -= 1;
+        try std.testing.expectEqual(.invalid_abi, server_owner.managedFileOpenRange(handle, &range_request, &cursor));
+        try std.testing.expect(cursor == null);
+        range_request.version = abi.abi_version;
+        try std.testing.expectEqual(.ok, server_owner.managedFileOpenRange(handle, &range_request, &cursor));
+        const Checker = struct {
+            expected: []const u8,
+            seen: usize = 0,
+            fn consume(raw: ?*anyopaque, abi_entries: ?[*]const abi.ManagedFileRangeRow, abi_count: u32, _: u8) callconv(.c) abi.Status {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (abi_count != 1) return .invalid_argument;
+                const range_entry = abi_entries.?[0];
+                if (!std.mem.eql(u8, range_entry.key.slice(), self.expected) or
+                    !std.mem.eql(u8, range_entry.public_json.slice(), "{\"visits\":3}") or range_entry.has_private_value != 1 or
+                    !std.mem.eql(u8, range_entry.private_value.slice(), "relational-bytes\x00\xff")) return .invalid_argument;
+                self.seen += 1;
+                return .ok;
+            }
+        };
+        var budget: abi.ManagedFileRangeBudget = .{
+            .token = .fromSlice("invalid-grant"),
+            .rows = 1,
+            .records = 64,
+            .output_bytes = 1024,
+            .target_bytes = 0,
+            .time_ns = std.time.ns_per_s,
+        };
+        var check: Checker = .{ .expected = "ordered-column" };
+        try std.testing.expect(.ok != server_owner.managedFileRangeNext(cursor, &budget, &check, Checker.consume));
+        try std.testing.expectEqual(@as(usize, 0), check.seen);
+        budget.token = .fromSlice(read);
+        try std.testing.expectEqual(.ok, server_owner.managedFileRangeNext(cursor, &budget, &check, Checker.consume));
+
+        server_owner.managedFileClose(handle);
+        handle = null;
+        try std.testing.expectEqual(.busy, server_owner.storageOwnerContextDestroy(storage_context));
+        check.expected = "ordered-column-two";
+        try std.testing.expectEqual(.ok, server_owner.managedFileRangeNext(cursor, &budget, &check, Checker.consume));
+        try std.testing.expectEqual(@as(usize, 2), check.seen);
     }
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
@@ -99377,6 +99459,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     } else return error.TestUnexpectedResult;
 
     try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true));
+    {
+        var ranged_barrier = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
+        defer mounted_ranges[0].cancelRead(ranged_barrier);
+        for (0..240) |_| {
+            try tap.tick(&mounted_ranges);
+            if (try mounted_ranges[0].pollRelationalRangeRead(a, &ranged_barrier, grant, .{
+                .lower = .{ .key = "replicated-row" },
+                .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 4 } }},
+                .private_columns = def.policy.paths(),
+            }, .{})) |opened| {
+                var range = opened;
+                defer range.close();
+                var range_page = try range.next(a, grant, .{ .time_ns = std.time.ns_per_s }, .{});
+                defer range_page.deinit(a);
+                try std.testing.expectEqual(@as(usize, 1), range_page.rows.len);
+                try std.testing.expectEqualStrings("replicated-row", range_page.rows[0].key);
+                try std.testing.expectEqualStrings(private_value, range_page.rows[0].row.private_value.?.bytes);
+                break;
+            }
+        } else return error.TestUnexpectedResult;
+    }
     try std.testing.expect(mounted_ranges[2].retire(second_group));
     hosts[2] = reopened: {
         const retained_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_nodes[2], tickets[2].file, secret, fields.path, grant_secret);

@@ -173,6 +173,9 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFileRead, "antfly_managed_file_read");
     exportInternal(&storage_kernel_exports.managedFileReadVersioned, "antfly_managed_file_read_versioned");
     exportInternal(&storage_kernel_exports.managedFileReadResultDestroy, "antfly_managed_file_read_result_destroy");
+    exportInternal(&storage_kernel_exports.managedFileOpenRange, "antfly_managed_file_open_range");
+    exportInternal(&storage_kernel_exports.managedFileRangeNext, "antfly_managed_file_range_next");
+    exportInternal(&storage_kernel_exports.managedFileRangeClose, "antfly_managed_file_range_close");
     exportInternal(&storage_kernel_exports.managedFileReadOperation, "antfly_managed_file_read_operation");
     exportInternal(&storage_kernel_exports.nativePrimaryPrepare, "antfly_native_primary_prepare");
     exportInternal(&storage_kernel_exports.nativePrimaryOpen, "antfly_native_primary_open");

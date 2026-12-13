@@ -752,6 +752,8 @@ fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: man
     return parsed.value;
 }
 
+const ManagedColumnTable = local.storage_lite_protected_documents.ColumnTable;
+
 pub const ManagedReadRow = struct {
     const Secret = local.common_secret_record.SecretBytes;
 
@@ -783,6 +785,7 @@ pub const ManagedFileOwner = struct {
     plan: managed_file.Plan,
     reporter: u64,
     row_kind: row_log.Kind,
+    bounds: ByteRange,
 
     pub const Options = struct {
         create_if_missing: bool = true,
@@ -814,6 +817,12 @@ pub const ManagedFileOwner = struct {
         mounted.plan = ticket.entry.plan;
         mounted.reporter = ticket.reporter;
         mounted.row_kind = row_log.Kind.fromDefinition(ticket.authority.pending.definition);
+        const range = ticket.authority.range;
+        const start = try a.dupe(u8, range.start_key);
+        errdefer a.free(start);
+        const end = try a.dupe(u8, range.end_key orelse "");
+        errdefer a.free(end);
+        mounted.bounds = .{ .start = start, .end = end };
         mounted.selected = try node.openManagedFile(a, io, ticket, .{
             .operator_secret = operator_secret,
             .grant_secret = options.grant_secret,
@@ -858,6 +867,24 @@ pub const ManagedFileOwner = struct {
                 };
             },
         };
+    }
+
+    pub fn openRange(self: *ManagedFileOwner, token: []const u8, options: ManagedColumnTable.RangeOptions) !*ManagedColumnTable.RangeCursor {
+        const table = switch (self.selected.owner) {
+            .relational => |table| table,
+            .document => return error.Forbidden,
+        };
+        for ([_]@FieldType(ManagedColumnTable.RangeOptions, "lower"){ options.lower, options.upper }) |maybe| {
+            if (maybe) |bound| if (bound.key.len == 0 or bound.key.len > 1024) return error.InvalidArgument;
+        }
+        var bounded = options;
+        if (self.bounds.start.len != 0 and
+            (options.lower == null or std.mem.order(u8, options.lower.?.key, self.bounds.start) == .lt))
+            bounded.lower = .{ .key = self.bounds.start };
+        if (self.bounds.end.len != 0 and
+            (options.upper == null or std.mem.order(u8, options.upper.?.key, self.bounds.end) != .lt))
+            bounded.upper = .{ .key = self.bounds.end, .inclusive = false };
+        return table.openRange(token, bounded);
     }
 
     pub fn authorizeRows(self: *ManagedFileOwner, token: []const u8, bytes: []const u8) !void {
@@ -1121,6 +1148,7 @@ pub const ManagedFileOwner = struct {
     pub fn deinit(self: *ManagedFileOwner) void {
         const a = self.fields.alloc;
         self.selected.deinit();
+        self.bounds.deinit(a);
         a.free(self.fields.path);
         if (self.fields.wrapping_key_id) |id| a.free(id);
         a.destroy(self);
@@ -1202,6 +1230,120 @@ pub const ManagedFileOwnerRef = struct {
         if (row.has_private_value != 0) result.private_value = .{ .bytes = try a.dupe(u8, row.private_value.slice()) };
         return result;
     }
+
+    pub const RangeOptions = ManagedColumnTable.RangeOptions;
+
+    pub fn openRange(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, options: RangeOptions) !RangeCursor {
+        if (!linked) return .{ .native = try self.native.openRange(token, options) };
+        const abi = @import("kernel_owner_abi");
+        if (options.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or
+            options.conditions.len > 256) return error.InvalidArgument;
+        if (options.lower) |bound| if (bound.key.len == 0) return error.InvalidArgument;
+        if (options.upper) |bound| if (bound.key.len == 0) return error.InvalidArgument;
+        const names = try a.alloc(abi.BorrowedBytes, options.private_columns.len);
+        defer a.free(names);
+        for (options.private_columns, names) |name, *out| out.* = .fromSlice(name);
+        const conditions = try a.alloc(abi.ManagedFileRangeCondition, options.conditions.len);
+        defer a.free(conditions);
+        for (options.conditions, conditions) |condition, *out| {
+            out.* = .{
+                .column = .fromSlice(condition.column),
+                .collation = .fromSlice(condition.collation orelse ""),
+                .comparison = @backingInt(condition.op),
+                .value = switch (condition.value) {
+                    .null => .null,
+                    .string => .text,
+                    .integer => .integer,
+                    .boolean => .boolean,
+                    else => return error.InvalidArgument,
+                },
+                .text = .fromSlice(if (condition.value == .string) condition.value.string else ""),
+                .integer = switch (condition.value) {
+                    .integer => |number| number,
+                    .boolean => |flag| @intFromBool(flag),
+                    else => 0,
+                },
+            };
+        }
+        var cursor: ?*anyopaque = null;
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_open_range(self.native, &.{
+            .token = .fromSlice(token),
+            .lower = .fromSlice(if (options.lower) |bound| bound.key else ""),
+            .upper = .fromSlice(if (options.upper) |bound| bound.key else ""),
+            .lower_inclusive = @intFromBool(if (options.lower) |bound| bound.inclusive else true),
+            .upper_inclusive = @intFromBool(if (options.upper) |bound| bound.inclusive else true),
+            .private_columns = if (names.len != 0) names.ptr else null,
+            .private_count = @intCast(names.len),
+            .conditions = if (conditions.len != 0) conditions.ptr else null,
+            .condition_count = @intCast(conditions.len),
+        }, &cursor));
+        return .{ .native = cursor orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub const RangeCursor = struct {
+        native: if (linked) *anyopaque else *ManagedColumnTable.RangeCursor,
+
+        pub const Page = ManagedColumnTable.RangeCursor.Page;
+        pub const Budget = ManagedColumnTable.RangeCursor.Budget;
+        const abi = @import("kernel_owner_abi");
+
+        pub fn close(self: RangeCursor) void {
+            if (linked) abi.antfly_managed_file_range_close(self.native) else self.native.close();
+        }
+
+        pub fn next(self: RangeCursor, a: std.mem.Allocator, token: []const u8, budget: Budget) !Page {
+            if (!linked) return self.native.next(a, token, budget);
+            try budget.validate();
+            if (budget.native_cells) return error.InvalidArgument;
+            var output: PageReceiver = .{ .alloc = a, .row_limit = budget.rows };
+            errdefer if (output.page) |*page| page.deinit(a);
+            try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_range_next(self.native, &.{
+                .token = .fromSlice(token),
+                .rows = @intCast(budget.rows),
+                .records = @intCast(budget.records),
+                .output_bytes = @intCast(budget.output_bytes),
+                .target_bytes = @intCast(budget.target_bytes),
+                .time_ns = budget.time_ns,
+            }, &output, PageReceiver.consume));
+            return output.page orelse error.BackendRuntimeUnavailable;
+        }
+
+        const PageReceiver = struct {
+            alloc: std.mem.Allocator,
+            row_limit: usize,
+            page: ?Page = null,
+
+            fn consume(raw: ?*anyopaque, records: ?[*]const abi.ManagedFileRangeRow, count: u32, more: u8) callconv(.c) abi.Status {
+                const self: *PageReceiver = @ptrCast(@alignCast(raw orelse return .invalid_argument));
+                if (self.page != null or more > 1 or count > self.row_limit or (count != 0 and records == null)) return .invalid_argument;
+                const input = if (records) |rows| rows[0..count] else &.{};
+                self.page = self.copy(input, more != 0) catch |err| return @import("kernel_error_identity").statusFromError(err);
+                return .ok;
+            }
+
+            fn copy(self: *PageReceiver, input: []const abi.ManagedFileRangeRow, more: bool) !Page {
+                const a = self.alloc;
+                const rows = try a.alloc(ManagedColumnTable.RangeCursor.Entry, input.len);
+                errdefer a.free(rows);
+                var copied: usize = 0;
+                errdefer for (rows[0..copied]) |*row| row.deinit(a);
+                for (input, rows) |source, *row| {
+                    if (source.key.ptr == null or source.key.len == 0 or source.key.len > 1024 or
+                        source.public_json.ptr == null or source.public_json.len == 0 or source.has_private_value > 1 or
+                        (source.private_value.len != 0 and (source.has_private_value == 0 or source.private_value.ptr == null)))
+                        return error.InvalidArgument;
+                    const key = try a.dupe(u8, source.key.slice());
+                    errdefer a.free(key);
+                    var value: ManagedColumnTable.Row = .{ .public_json = try a.dupe(u8, source.public_json.slice()), .private_value = null };
+                    errdefer value.deinit(a);
+                    if (source.has_private_value == 1) value.private_value = .{ .bytes = try a.dupe(u8, source.private_value.slice()) };
+                    row.* = .{ .key = key, .row = value };
+                    copied += 1;
+                }
+                return .{ .rows = rows, .more = more };
+            }
+        };
+    };
 
     pub fn authorizeRows(self: ManagedFileOwnerRef, token: []const u8, bytes: []const u8) !void {
         if (!linked) return self.native.authorizeRows(token, bytes);

@@ -2865,9 +2865,11 @@ pub const ColumnTable = opaque {
     const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
 
     pub const RangeOptions = struct {
+        pub const Condition = RelationalRows.Condition;
+
         lower: ?RelationalRows.PrimaryBound = null,
         upper: ?RelationalRows.PrimaryBound = null,
-        conditions: []const RelationalRows.Condition = &.{},
+        conditions: []const Condition = &.{},
         private_columns: []const []const u8 = &.{},
     };
 
@@ -2877,8 +2879,10 @@ pub const ColumnTable = opaque {
     pub fn openRange(self: *ColumnTable, token: []const u8, options: RangeOptions) !*RangeCursor {
         const s = self.table().state();
         const grant = try s.admit(token, .read, options.private_columns.len != 0);
-        if (options.lower) |bound| try checkRow(bound.key);
-        if (options.upper) |bound| try checkRow(bound.key);
+        for ([_]?RelationalRows.PrimaryBound{ options.lower, options.upper }) |maybe| {
+            const bound = maybe orelse continue;
+            if (bound.key.len == 0 or bound.key.len > 1024) return error.InvalidProtectedDocumentKey;
+        }
         const schema = s.column_schema.?;
         for (options.conditions) |condition| {
             const kind = schema.columns.get(condition.column) orelse return error.InvalidArgument;
@@ -2917,6 +2921,8 @@ pub const ColumnTable = opaque {
     }
 
     pub const RangeCursor = opaque {
+        pub const Budget = RelationalRows.Budget;
+
         const Cursor = struct {
             state: *State,
             reader: RelationalRows.Reader,
@@ -2930,7 +2936,7 @@ pub const ColumnTable = opaque {
             key: []u8,
             row: Row,
 
-            fn deinit(self: *Entry, a: A) void {
+            pub fn deinit(self: *Entry, a: A) void {
                 self.row.deinit(a);
                 a.free(self.key);
             }
@@ -2957,7 +2963,7 @@ pub const ColumnTable = opaque {
             c.state.alloc.destroy(c);
         }
 
-        pub fn next(self: *RangeCursor, a: A, token: []const u8, budget: RelationalRows.Budget) !Page {
+        pub fn next(self: *RangeCursor, a: A, token: []const u8, budget: Budget) !Page {
             const c = self.inner();
             if (c.failed) return error.InvalidProtectedRangeCursor;
             try budget.validate();
