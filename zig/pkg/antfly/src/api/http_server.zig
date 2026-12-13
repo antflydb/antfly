@@ -17471,7 +17471,7 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
             error.RequestConflict => return error.RequestConflict,
-            error.IdentifiedBatchUnsupported, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
+            error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
                 public_table_http.setLastBatchFailureName(err);
                 return error.InternalFailure;

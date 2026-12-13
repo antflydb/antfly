@@ -41,6 +41,10 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
+    const graph_required = statusFromError(error.IdentifiedGraphRequired);
+    try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
+    try std.testing.expectEqual(@as(c_int, 1239), graph_required.detail);
+    try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
 }
 
 test "artifact seed rejections keep their identity across runtime callbacks" {
@@ -1339,6 +1343,7 @@ pub const Detail = enum(c_int) {
     request_conflict = 1236,
     sql_dependent_objects_exist = 1237,
     upstream_response_truncated = 1238,
+    identified_graph_required = 1239,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2416,6 +2421,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
+        error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
@@ -3771,6 +3777,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
+        .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",

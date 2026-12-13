@@ -4409,6 +4409,11 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
+            if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphRequired")) {
+                if (request_id != null and outcome != null and
+                    std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)) return error.IdentifiedGraphRequired;
+                return error.RaftBatchWriteOutcomeUnknown;
+            }
             if (request_id != null and outcome == null) {
                 if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
@@ -6438,6 +6443,30 @@ test "online merge catalog rejection requires a not-proposed receipt before canc
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
     executor.certified = true;
     try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
+}
+
+test "identified DAG routing requires a matching not-proposed receipt" {
+    const alloc = std.testing.allocator;
+    const Executor = struct {
+        outcome: ?[]const u8 = null,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "IdentifiedGraphRequired", if (self.outcome) |outcome| &.{.{
+                .name = internal_batch_forwarding.outcome_header,
+                .value = outcome,
+            }} else &.{});
+        }
+    };
+    var executor: Executor = .{};
+    var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const forwarding: internal_batch_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false };
+    const uri = "http://node:8080";
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    executor.outcome = internal_batch_forwarding.outcome_unknown_v1;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    executor.outcome = internal_batch_forwarding.outcome_not_proposed_v1;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, forwarding, null, "{}"));
+    try std.testing.expectError(error.IdentifiedGraphRequired, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
 }
 
 fn isRetainedPreDecisionPressure(resp: http_common.HttpResponse) bool {

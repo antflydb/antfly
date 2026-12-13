@@ -1158,6 +1158,10 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     table.routing_has_dag = true;
                 }
                 const after_ordinary = replica_log.committed;
+                if (first) {
+                    try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
+                    try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                }
                 try std.testing.expectEqual(.ordinary_applied, try mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, ordinary_id));
                 try std.testing.expectEqual(after_ordinary, replica_log.committed);
                 try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
@@ -1165,7 +1169,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
                 try std.testing.expectEqual(after_claim, replica_log.committed);
                 try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
-                try std.testing.expectError(error.IdentifiedBatchUnsupported, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
                 try std.testing.expectError(error.RequestConflict, mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, reserved_id));
                 try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
                 try std.testing.expectEqual(after_claim, replica_log.committed);

@@ -1736,7 +1736,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
             original.requireFingerprint(fingerprint) catch |err| {
                 if (std.meta.eql(original.fingerprint, @as(?request_identity.Digest, request_identity.graphReservation(fingerprint))))
-                    return error.IdentifiedBatchUnsupported;
+                    return error.IdentifiedGraphRequired;
                 return err;
             };
         }
@@ -2177,6 +2177,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 return error.RaftBatchWriteOutcomeUnknown;
                             _ = try result.requireSuccess();
                             return;
+                        }
+                        if (routing.has_dag and !self.binding.native_first) {
+                            // A matching ordinary receipt takes precedence over
+                            // current topology. A new DAG write needs a claim.
+                            try checkRouteScope(fence, &routing);
+                            try checkRowKeys(&routing, fence, req);
+                            return error.IdentifiedGraphRequired;
                         }
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
