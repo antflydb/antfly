@@ -50150,6 +50150,12 @@ pub const DB = struct {
         if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
         // Default-deny future request fields.
         var remaining = req;
+        // Retained HTTP requests explicitly bind the unprotected serving
+        // version. Never normalize a real policy digest (including ASCII 0).
+        if (req.privacy_policy_version) |version| {
+            if (!std.mem.allEqual(u8, &version, 0)) return "privacy_policy_version";
+            remaining.privacy_policy_version = null;
+        }
         if (req.include_stored) remaining.fields = &.{};
         const defaults: types.SearchRequest = .{};
         inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
@@ -50258,10 +50264,6 @@ pub const DB = struct {
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
-        var privacy_arena = std.heap.ArenaAllocator.init(alloc);
-        defer privacy_arena.deinit();
-        const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return null;
         const manager = self.async_context.resource_manager orelse return null;
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
@@ -50276,6 +50278,12 @@ pub const DB = struct {
         defer if (apply_held) self.core.unlockApplyShared();
         if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
         defer self.endPublishedDenseSearch();
+        // Bind the actual policy under the same catalog lease as the index.
+        // A zero transport version alone never proves eligibility.
+        var privacy_arena = std.heap.ArenaAllocator.init(alloc);
+        defer privacy_arena.deinit();
+        const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
+        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return declineDenseSnapshot("privacy_policy");
         const admitted = if (include_profile) platform_time.monotonicNs() else 0;
         // Publication can close admission while this query waits for apply.
         // Recheck under the same fence as the ordinary dense search path.
@@ -147869,6 +147877,10 @@ test "query snapshot eligibility declines residual and future request features" 
     decoded.fields = empty_fields[0..0];
     decoded.filter_prefix = empty_prefix[0..0];
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.privacy_policy_version = @splat(0);
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.privacy_policy_version = @splat('0');
+    try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);
     var changed = req;
     changed.include_stored = true;
     try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
