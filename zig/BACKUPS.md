@@ -228,9 +228,12 @@ For a single portable shard, offline inspection and server input restore read
 the AFB and its companion from authenticated frames. Server restore writes the
 ordinary portable shard and manifest to the configured backup repository. Use
 an encrypted filesystem or an encrypted object-store destination for that copy.
-For encrypted portable multi-shard bundles, Antfly verifies every blob and the
-footer index, then reads each logical shard directly from authenticated frames.
-Server restore validates every shard before publishing any to the repository.
+For portable multi-shard bundles, Antfly verifies every blob and the footer
+index, then reads each shard from the open archive without extracting a
+scratch tree. AFE reads authenticate the encrypted frames as needed. For
+plaintext bundles, Antfly checks archive identity during publication and
+verifies each local copy against the shard digest. Server restore validates
+every shard before publishing any to the repository.
 Native bundles materialize their component files under
 `--staging-dir` (the working directory by default for AFE). Put that directory
 on an encrypted volume. Before publishing the restore manifest, Antfly checks
@@ -652,7 +655,8 @@ AES-256-GCM exports from the same retained snapshot. Each sample restores
 into a fresh cluster, checks all document values, and checks that the archive
 digest stays stable. The plaintext restore uses an empty scratch directory.
 The AFE restore receives a regular file as its scratch path so the run verifies
-that the portable reader can restore without a scratch directory.
+that the portable reader can restore without a scratch directory. Pass
+`--scratchless-plaintext` to enforce the same condition for plaintext.
 
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.

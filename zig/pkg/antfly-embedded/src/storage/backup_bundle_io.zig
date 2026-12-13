@@ -897,7 +897,6 @@ pub const PortableBundleIndex = struct {
     cancellation: @import("antfly_cancellation").CancellationToken,
 
     pub fn init(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize, cancellation: @import("antfly_cancellation").CancellationToken) !PortableBundleIndex {
-        const encrypted = source.encrypted orelse return error.InvalidBackupRequest;
         try cancellation.check();
         var reader = source;
         const trailer = try readTrailerFromReader(&reader);
@@ -913,7 +912,7 @@ pub const PortableBundleIndex = struct {
         var self: PortableBundleIndex = .{ .alloc = alloc, .source = source, .manifest = manifest, .spans = spans, .cancellation = cancellation };
         errdefer self.anchors.deinit(alloc);
         try scanIncludedBlobs(alloc, source.io, &reader, trailer, manifest.value, cancellation, .{ .index = &self });
-        try encrypted.checkUnchanged();
+        if (source.encrypted) |encrypted| try encrypted.checkUnchanged();
         return self;
     }
 
@@ -1109,7 +1108,7 @@ fn scanIncludedBlobs(alloc: std.mem.Allocator, io: std.Io, reader: *backup_codec
                     return error.InvalidNativeFileChunk;
                 switch (output) {
                     .directory => try active.file.?.writePositionalAll(io, chunk.bytes, active.written),
-                    .index => |index| try index.noteChunk(chunk.ordinal, chunk.offset, block_offset, reader.plain_payload_offset, chunk.bytes.len),
+                    .index => |index| try index.noteChunk(chunk.ordinal, chunk.offset, block_offset, if (index.source.encrypted != null) reader.plain_payload_offset else null, chunk.bytes.len),
                 }
                 active.hasher.update(chunk.bytes);
                 active.written += chunk.bytes.len;

@@ -204,9 +204,11 @@ def run(args, root):
                 sample_root = Path(directory)
                 archive = sample_root / f"snapshot.{mode}"
                 key_args = ["--keyring", recovery_key] if mode == "afe" else []
-                scratch = sample_root / "scratch" if mode == "afb" else staging
-                if mode == "afb":
+                if mode == "afb" and not args.scratchless_plaintext:
+                    scratch = sample_root / "scratch"
                     scratch.mkdir()
+                else:
+                    scratch = staging
                 export = measure_cli(
                     args.binary,
                     "backup",
@@ -256,7 +258,7 @@ def run(args, root):
                             response.raise_for_status()
                             assert response.json() == expected, name
                 assert staging.read_bytes() == b"reserved"
-                assert mode == "afe" or not any(scratch.iterdir()), scratch
+                assert scratch == staging or not any(scratch.iterdir()), scratch
                 assert archive_sha256(archive) == digest
                 samples[mode].append(
                     {
@@ -291,6 +293,11 @@ def main():
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=32768)
     parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument(
+        "--scratchless-plaintext",
+        action="store_true",
+        help="Require the CLI to restore plaintext bundles without scratch as well",
+    )
     args = parser.parse_args()
     if args.rows < 3 or min(args.value_bytes, args.trials) < 1:
         parser.error("provide at least three rows and positive value bytes and trials")
