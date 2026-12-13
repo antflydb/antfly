@@ -1701,9 +1701,60 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
 def test_online_merge_recovers_cold_donor_after_cutover(
     faulted_merge_cluster, owner_link_fault
 ):
+    cluster = faulted_merge_cluster
     fault = owner_link_fault
-    data_voters = len(faulted_merge_cluster.data_procs)
+    data_voters = len(cluster.data_procs)
     restarted = 3 if data_voters == 5 else data_voters
+    offline_data = tuple(range(restarted, data_voters))
+    documents = {
+        "0:large": {"title": "immutable source", "payload": "x" * (2 * 1024 * 1024)},
+        "0:small": {"title": "source companion", "counter": 0},
+        "8:base": {"title": "receiver base", "counter": 0},
+        "z:untouched": {"title": "unrelated range"},
+    }
+    keys = ("0:small", "8:base")
+    request_headers = {}
+
+    def update_counter(session, api_url, table_name, key, value):
+        return session.post(
+            f"{api_url}/tables/{table_name}/batch",
+            headers=request_headers[key],
+            json={
+                "sync_level": "write",
+                "transforms": [
+                    {
+                        "key": key,
+                        "operations": [
+                            {"op": "$set", "path": "counter", "value": value}
+                        ],
+                    }
+                ],
+            },
+            timeout=30,
+        )
+
+    def write_identified_batches(cluster, session, table_name, documents):
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        ranges = sorted(
+            (
+                record
+                for record in snapshot["ranges"]
+                if int(record["table_id"]) == cluster.table_ids[table_name]
+            ),
+            key=lambda record: record["start_key"],
+        )
+        assert len(ranges) == 3, ranges
+        for key, shard in zip(keys, ranges[:2], strict=True):
+            assert shard["start_key"] <= key < shard["end_key"], (key, shard)
+            request_headers[key] = {
+                "Idempotency-Key": f"{shard['group_id']}:before-merge"
+            }
+            response = update_counter(
+                session, cluster.data_api_urls[0], table_name, key, 1
+            )
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed", response.text
+            documents[key]["counter"] = 1
 
     def interrupt(cluster, table_id, donor, receiver, _table_name, _documents):
         assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
@@ -1762,11 +1813,50 @@ def test_online_merge_recovers_cold_donor_after_cutover(
             fault.heal()
         return online
 
-    backups._exercise_online_document_merge(
-        faulted_merge_cluster,
+    table_name = backups._exercise_online_document_merge(
+        cluster,
+        documents=documents,
+        before_merge=write_identified_batches if cluster.backend == "quepaxa" else None,
         after_accept=interrupt,
-        offline_data_after_accept=tuple(range(restarted, data_voters)),
+        offline_data_after_accept=offline_data,
     )
+
+    with requests.Session() as session:
+        # After release and donor retirement, both keys use the receiver. A
+        # newly admitted transform would overwrite this later acknowledged write.
+        latest = {key: {**documents[key], "counter": 2} for key in keys}
+        written = backups._batch_cluster_docs_when_writable(
+            cluster, session, table_name, inserts=latest, offline_data=offline_data
+        )
+        assert written is not None and written["inserted"] == 2, written
+
+        api_url = cluster.data_api_urls[1]
+        if request_headers:
+            donor_key, receiver_key = keys
+            replay = update_counter(session, api_url, table_name, receiver_key, 1)
+            assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+            assert replay.json()["status"] == "committed", replay.text
+            conflict = update_counter(session, api_url, table_name, receiver_key, 3)
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+            retired_route = update_counter(session, api_url, table_name, donor_key, 1)
+            assert retired_route.status_code == 409, (
+                retired_route.text,
+                cluster.debug_logs(),
+            )
+            assert retired_route.text == "batch transaction conflicted"
+
+        for key, expected in latest.items():
+            response = session.get(
+                f"{api_url}/tables/{table_name}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            assert response.json() == expected, response.text
 
 
 @pytest.mark.parametrize(

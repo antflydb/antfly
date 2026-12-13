@@ -705,6 +705,12 @@ preserve claims, references, and retained cascades during copy. They also
 complete a new cascade after cutover. QuePaxa orders a receiver publication
 receipt before retiring the catalog transition. Its five-voter cold recovery
 test completes with three voters and a lost release reply.
+
+After donor retirement, the cold recovery test updates rows from both original
+ranges through the receiver and checks them with strong reads. In the QuePaxa
+variants, a retry of the receiver's pre-merge identified batch returns its
+original outcome and leaves the later update intact. Changing the payload
+conflicts, and the retired donor's shard-scoped key fails on the new route.
 [Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production
