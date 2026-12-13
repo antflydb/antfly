@@ -96,7 +96,7 @@ def measure_cli(binary, *args, stdout=subprocess.DEVNULL):
     )
 
 
-def add_restore_failure_evidence(exc, binary, url, receipt, sample_root):
+def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root):
     receipt.seek(0)
     try:
         admitted = json.load(receipt)
@@ -106,26 +106,39 @@ def add_restore_failure_evidence(exc, binary, url, receipt, sample_root):
     if not isinstance(job_id, str) or not job_id:
         return
     exc.add_note(f"Restore admitted as job {job_id}")
-    with tempfile.TemporaryFile(dir=sample_root) as observation:
-        try:
-            measure_cli(
-                binary, "restore", "--job-id", job_id, "--url", url, stdout=observation
-            )
-            observation.seek(0)
-            job = json.load(observation)
-        except (
-            subprocess.CalledProcessError,
-            json.JSONDecodeError,
-        ) as observation_error:
-            exc.add_note(f"Restore job observation failed: {observation_error}")
-            return
-    if not isinstance(job, dict) or job.get("job_id") != job_id:
-        exc.add_note("Restore observation did not return the admitted job")
+    failures = []
+    for url in coordinators:
+        with tempfile.TemporaryFile(dir=sample_root) as observation:
+            try:
+                measure_cli(
+                    binary,
+                    "restore",
+                    "--job-id",
+                    job_id,
+                    "--url",
+                    url,
+                    stdout=observation,
+                )
+                observation.seek(0)
+                job = json.load(observation)
+            except (
+                subprocess.CalledProcessError,
+                json.JSONDecodeError,
+            ) as observation_error:
+                failures.append(f"{url}: {type(observation_error).__name__}")
+                continue
+        if isinstance(job, dict) and job.get("job_id") == job_id:
+            break
+        failures.append(f"{url}: response did not identify the admitted job")
+    else:
+        exc.add_note(f"Restore job observation failed at {', '.join(failures)}")
         return
     status = {
         key: job.get(key)
         for key in (
             "phase",
+            "attempt_id",
+            "error",
             "published_table_count",
             "completed_table_count",
             "durability_pending_table_count",
@@ -322,8 +335,11 @@ def run(args, root):
                             )
                         except subprocess.CalledProcessError as exc:
                             exc.add_note(f"{mode.upper()} archive size: {size} bytes")
+                            coordinators = dict.fromkeys(
+                                (url, *cluster.metadata_admin_urls)
+                            )
                             add_restore_failure_evidence(
-                                exc, args.binary, url, receipt, sample_root
+                                exc, args.binary, coordinators, receipt, sample_root
                             )
                             raise
                         receipt.seek(0)
@@ -350,14 +366,18 @@ def run(args, root):
                     cold_recovery_seconds = time.monotonic() - started
                     _assert_group_local_rows(cluster, topology, documents)
                     verified_replica_rows = len(documents) * len(cluster.data_procs)
-                samples[mode].append(
-                    {
-                        "archive_bytes": size,
-                        "export": export,
-                        "restore": restore | server_rss,
-                        "cold_recovery_seconds": cold_recovery_seconds,
-                        "verified_replica_rows": verified_replica_rows,
-                    }
+                sample = {
+                    "archive_bytes": size,
+                    "export": export,
+                    "restore": restore | server_rss,
+                    "cold_recovery_seconds": cold_recovery_seconds,
+                    "verified_replica_rows": verified_replica_rows,
+                }
+                samples[mode].append(sample)
+                print(
+                    json.dumps({"trial": trial + 1, "archive": mode, **sample}),
+                    file=sys.stderr,
+                    flush=True,
                 )
     return {
         "binary_sha256": archive_sha256(args.binary),

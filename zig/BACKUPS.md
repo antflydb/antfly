@@ -668,9 +668,12 @@ that the portable reader can restore without a scratch directory. Pass
 `--scratchless-plaintext` to enforce the same condition for plaintext.
 Use `--first-archive afe` to start the first pair with encrypted restore.
 `--restore-wait-seconds` sets the restore observation deadline and defaults
-to 300 seconds. If the CLI exits after admission, the benchmark fetches the
-existing job once and records its latest phase and recovery counts before
-stopping the fixture. A timed-out sample still fails qualification.
+to 300 seconds. If the CLI exits after admission, the benchmark reads the
+existing job and checks alternate coordinators if needed. It records the job's
+phase and recovery counts before stopping the fixture. Each verified sample
+is also written to standard error,
+so its measurements survive a failure in a later sample. A timed-out sample
+still fails qualification.
 
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
@@ -834,6 +837,20 @@ encrypted five-voter restore and the encrypted cold restore after index
 creation also passed. Two native unit tests checked read transport error
 classification, including that cancellation and local admission failures
 do not put an endpoint in backoff.
+
+An encrypted-first 768-document run on `119c4580b848` exported a
+67,315,086-byte AES-256-GCM archive. The restore used the scratchless CLI
+path and reached staged import. A read-only observation saw the job running
+with zero tables published or complete. The CLI reached its five-minute
+wait limit, and the original metadata endpoint returned HTTP 503 on the
+follow-up lookup. Data-owner logs recorded uncertain import-page writes
+on all three shards. The run produced no paired timings.
+
+On the same package, a 36-document pair with 16 KiB of input per document
+restored in 5.58 seconds for AFE and 5.30 seconds for AFB. Each verified all
+108 local replica reads after cold reopen. A separate one-second wait
+timed out after admission and reported the existing job as queued with zero
+published tables. The forced timeout remained a failed benchmark sample.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
