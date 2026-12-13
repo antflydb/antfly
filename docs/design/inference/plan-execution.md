@@ -64,17 +64,30 @@ the guide off for that forward.
 
 ## Executor
 
-`flush` runs a segment in three passes:
+`flush` runs a segment in four passes:
 
 1. Dead nodes. A pure operator whose result was freed unread is dropped, in
-   reverse order so its producers go with it.
-2. Fusion. `traits.fusion_rules` pairs (`linear`+`relu`, `linear`+`gelu`,
-   `linear`+`quickGelu`, `add`+`layerNorm`) run as the fused entry when the
-   first result feeds only the second, the backend has the entry, and it does
-   not return null.
-3. Replay. Nodes run in order; a tensor is freed after its last consumer.
+   reverse order so its producers go with it. Writes into an operand
+   (`traits.writesOperand`, such as `cacheWrite`) are never dead.
+2. Backend rewrites (`Options.rewrites`, from `rewrites.forBackend`). Each
+   rule is a small pattern, fan-in allowed, plus an `apply` function that
+   runs the backend's fused entry. Every result inside the pattern except the
+   output's must be read only along the pattern's edges.
+   - Output nodes are matched from the end of the segment, so a larger
+     pattern claims its nodes before a smaller one ending inside it.
+   - A matched subgraph runs where its output node would, when every free
+     operand exists.
+   - `Match.args` hands `apply` each node's operands as backend tensors, with
+     `chain_value` for results that are never materialized.
+   - `apply` returning null declines, and the nodes run as recorded.
+3. Fusion. `traits.fusion_rules` pairs (`linear`+`relu`, `linear`+`gelu`,
+   `linear`+`quickGelu`, `linear`+`silu`, `add`+`layerNorm`) run as the fused
+   entry when the first result feeds only the second, the backend has the
+   entry, and it does not return null.
+4. Replay. Nodes run in order; a tensor is freed after its last consumer.
 
-The fusion rules also cover `linear`+`silu`.
+A backend's fast path belongs in a rewrite rule, not in a `kind()` branch of
+model code. The model writes plain operators, and the backend picks.
 
 Backends take part in three ways:
 
@@ -185,22 +198,56 @@ squares; a pointwise `conv1d` applies the mel filters with the log guard as
 bias; then `primLog`, a transpose to `[frames, mels]` and optional per-feature
 normalization. Against the host front end the largest difference is 5e-5.
 
+## Caches and device decisions
+
+- **Caches.** `cacheWrite(cache, values, row, rows, cols)` writes rows into a
+  long-lived cache in place. The plan defers it as a node with no result and
+  keeps it in order. `cacheAttention(q, k_cache, v_cache, length, ...)`
+  attends over the first `length` rows; without a backend entry,
+  `ComputeBackend.cacheAttention` slices the live rows and runs cross or
+  causal attention. A cache comes into a plan through `adopt`, so the plan
+  never owns or frees it. Native, Metal, CUDA and WASM implement
+  `cacheWrite` over `copyRows2D`. A decode step of writes and attention is
+  then one segment up to its readback.
+- **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
+  backend's `argmaxOp` (native, Metal) inside the plan and reads back T
+  indices instead of T x V logits. Collapsing repeats and blanks stays a
+  host pass over T integers. CUDA has no `argmaxOp` and keeps the host
+  argmax.
+
 ## Users
 
 Plans are on by default for the models below; `ANTFLY_INFERENCE_PLAN=0` runs
 them eagerly. In the browser, `loadDiarizationBundle` and `loadParakeetBundle`
-take `{ plans: false }`. TransNet V2 stays opt-in: the server shares one
-loaded copy across requests, and a plan session runs one forward at a time.
+take `{ plans: false }`.
 
-`plan.Session` holds a model's plan and its retry rules:
+`plan.Session` holds a model's plan and its rules:
 
 - rerun once after `PlanDiverged`;
 - rerun a forward whose frame failed, up to `max_frame_retries`;
-- turn the plan off for good after `PlanUnsupportedOp`.
+- turn the plan off for good after `PlanUnsupportedOp`;
+- run one forward through the plan at a time. A forward that finds the plan
+  busy runs on the wrapped backend instead of waiting, so a shared model
+  (the server's TransNet V2) still serves concurrent requests. Model code
+  asks `Session.planned(cb)` which backend its forward got, and touches
+  plan-only state only under the plan.
+
+On the shared execution path (`execution/architecture_session.zig`), native
+and Metal backends are made per request, so a long-lived `Session` cannot
+hold the plan.
+- `plan.runOnce` runs one forward through a plan made for it.
+- The plans of one model share their recorded call sequences through
+  `plan.Guides`, so a model's requests are guided from its second one.
+- An architecture runs this way once it is declared plan-safe
+  (`plan_safe_architectures`): it keeps no tensor of a request past it, and
+  takes its fast paths through rewrites rather than regions.
+- `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` adds architectures for trials.
+- A forward that needs an entry plans cannot represent runs eagerly, and the
+  model's later requests skip the plan.
 
 | Model | Forwards | Switch |
 |---|---|---|
-| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --plan` |
+| TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
 | Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
 | Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
 
@@ -278,11 +325,16 @@ The gain is memory on host backends:
 
 ## Not done
 
-- Parakeet decoding (CTC and TDT) is eager: it makes a host decision per
-  token.
-- Whisper and the other architectures are not converted.
-- Entries inside `VTable.regions` are not deferred.
-- Metal runs segments unframed: its frames hold buffers until submission,
-  and plans measure even with eager there.
-- TransNet V2 plans are opt-in until the server serializes forwards on its
-  shared copy.
+- **Decoders.** GPT, the Gemma family and Whisper's decoder don't run
+  through plans yet. The pieces they need are in place: cache writes,
+  attention over a cache, device argmax, and per-request plans with shared
+  guides. Each decoder still has to be rewritten onto them, its region and
+  `kind()` paths replaced by rewrite rules, with the decode step replayed as
+  one keyed forward. That replaces `regions.replay` and `regions.decoder`.
+- **TDT.** Parakeet's TDT loop makes a host decision per step: token and
+  duration argmax, the LSTM gates and dictionary biasing.
+- **Plan-safe architectures.** None yet on the shared path; each needs its
+  region fast paths moved into rewrite rules and its speed checked.
+- **Regions.** Entries inside `VTable.regions` are not deferred.
+- **Metal.** Segments run unframed: Metal frames hold buffers until
+  submission, and plans measure even with eager there.
