@@ -694,6 +694,14 @@ The same package passed one QuePaxa pair using `--backend quepaxa`, with
 for the metadata restore owner before starting the timer. Both restores
 verified every document across the three shards.
 
+On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
+with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
+192 documents with 64 KiB of seeded input each, and each shard crossed
+an archive chunk boundary. The QuePaxa run restored 36 documents with
+16 KiB of seeded input each. The native preflight suite also rejected a
+damaged later shard before creating the repository in either format and
+rejected changed or mismatched plaintext during shard publication.
+
 ### Durable Restore Jobs
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
