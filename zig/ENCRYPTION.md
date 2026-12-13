@@ -946,6 +946,25 @@ byte for byte, and restored the row with the recovery identity after the
 fixture denied both original keys.
 [SDK and packaged directory tests](../py/packages/embedded/tests/test_kms_encryption.py)
 
+The stripped macOS arm64 CLI `3441d63ba31b` verified and restored a
+multi-frame AES-256-GCM archive against the loopback KMS fixture using
+`require_mlkem1024_mldsa87` and a private CA. The fixture verified the
+writer and recovery signatures and denied the recovery identity access to
+the writer key. The P-384-only endpoint presented the same certificate and
+received no key request. The strict proxy logged SecP384r1MLKEM1024 for
+every KMS request. Verification and restore each issued one archive unwrap,
+and the restored Lite file reopened using only its destination key after
+removing the source and archive. The proxy terminated TLS before the local
+emulator.
+
+To run this packaged case, set `ANTFLY_BINARY` and
+`ANTFLY_KMS_TEST_TLS_PROXY` to the built CLI and
+[TLS proxy](e2e/antfly/README.md#objectstore-integration). Set
+`ANTFLY_KMS_TEST_TLS_CERT`, `ANTFLY_KMS_TEST_TLS_KEY`, and
+`ANTFLY_KMS_TEST_TLS_CA` to the test server certificate, seed-only key,
+and CA files. The test starts both proxy variants against the same signed
+KMS emulator.
+
 To exercise a deployment, set `ANTFLY_QUALIFY_AWS_KMS=1` and supply three
 dedicated ARNs in `ANTFLY_TEST_KMS_WRITER_ARN`, `ANTFLY_TEST_KMS_ARCHIVE_ARN`
 and `ANTFLY_TEST_KMS_RECOVERY_ARN`. Set `ANTFLY_TEST_KMS_WRITER_PROFILE`

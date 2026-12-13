@@ -26,8 +26,10 @@ import ssl
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from test_file_encryption import write_ring
@@ -79,38 +81,77 @@ def kms_reject():
     return []
 
 
+def _start_kms_tls_proxy(stack, tmp_path, upstream, *, classical=False):
+    proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
+    settings = [os.environ.get(f"ANTFLY_KMS_TEST_TLS_{name}") for name in ("CERT", "KEY", "CA")]
+    if not proxy or not all(settings):
+        pytest.skip("set the KMS test TLS proxy, certificate, key, and CA paths")
+    cert, key, ca = map(Path, settings)
+    log = tmp_path / ("classical-tls.log" if classical else "hybrid-tls.log")
+    stream = stack.enter_context(log.open("w"))
+    process = subprocess.Popen(
+        [
+            proxy,
+            "--upstream",
+            upstream,
+            "--cert",
+            str(cert),
+            "--key",
+            str(key),
+            *(["--classical"] if classical else []),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=stream,
+        text=True,
+    )
+
+    def stop():
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=15)
+        process.stdout.close()
+
+    stack.callback(stop)
+    endpoint = process.stdout.readline().strip()
+    assert endpoint.startswith("https://localhost:"), log.read_text()
+    return endpoint, ca.resolve()
+
+
 @pytest.fixture
 def kms(tmp_path, monkeypatch, request, kms_reject):
+    mode = getattr(request, "param", None)
+    strict_pq = mode == "strict_pq"
     # Trust a per-run loopback certificate and provision only synthetic credentials.
     cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
-    config = tmp_path / "tls.conf"
-    config.write_text(
-        "[req]\ndistinguished_name=dn\nx509_extensions=server\n[dn]\n[server]\n"
-        "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
-    )
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-config",
-            str(config),
-            "-subj",
-            "/CN=localhost",
-            "-keyout",
-            str(private),
-            "-out",
-            str(cert),
-        ],
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
+    if not strict_pq:
+        config = tmp_path / "tls.conf"
+        config.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=server\n[dn]\n[server]\n"
+            "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-config",
+                str(config),
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                str(private),
+                "-out",
+                str(cert),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
     secret, token = secrets.token_hex(32), secrets.token_hex(12)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret)
@@ -131,7 +172,7 @@ def kms(tmp_path, monkeypatch, request, kms_reject):
             try:
                 assert self.path == "/"
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
-                assert self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
+                assert self.headers.get_all("Host") == [authority]
                 access = verify_signature(self.headers, raw, credentials)
                 request = json.loads(raw)
                 operation = self.headers["X-Amz-Target"]
@@ -176,19 +217,32 @@ def kms(tmp_path, monkeypatch, request, kms_reject):
         def log_message(self, *args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_2
-        if getattr(request, "param", None) is not None:
-            tls.maximum_version = request.param
-        tls.load_cert_chain(cert, private)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ExitStack() as proxies:
+        endpoint = f"https://127.0.0.1:{server.server_port}"
+        if strict_pq:
+            upstream = f"http://127.0.0.1:{server.server_port}"
+            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream)
+            classical_endpoint, _ = _start_kms_tls_proxy(proxies, tmp_path, upstream, classical=True)
+        else:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            if mode is not None:
+                tls.maximum_version = mode
+            tls.load_cert_chain(cert, private)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        authority = urlsplit(endpoint).netloc
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def ring(name, arn, *, cipher=None):
+        def ring(name, arn, *, cipher=None, classical=False):
             path = tmp_path / f"{name}.json"
-            options = {"endpoint": f"https://127.0.0.1:{server.server_port}", "ca_file": str(cert)}
+            assert not classical or strict_pq
+            options = {
+                "endpoint": classical_endpoint if classical else endpoint,
+                "ca_file": str(cert),
+            }
+            if strict_pq:
+                options["tls_key_exchange"] = "require_mlkem1024_mldsa87"
             entry = {"id": arn, "aws_kms": options}
             if cipher is not None:
                 entry["cipher"] = cipher
@@ -224,6 +278,98 @@ def test_kms_requires_hybrid_before_sending_keys(require_native, tmp_path, kms):
     with pytest.raises(af.errors.AntflyError):
         af.create(tmp_path / "new.aflite", file_keyring=keyring)
     assert calls == before
+
+
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
+    binary = os.environ.get("ANTFLY_BINARY")
+    if not binary:
+        pytest.skip("set ANTFLY_BINARY to the packaged CLI")
+    binary = str(Path(binary).resolve())
+    ring, calls, _, _, _, recovery_env = kms
+    writer = ring("writer", WRITER)
+    archive_key = ring("archive", BACKUP, cipher="aes256-gcm")
+    recovery = ring("destination", RECOVERY)
+    classical = ring("classical", BACKUP, classical=True)
+    source = tmp_path / "source.aflite"
+    restored = tmp_path / "restored.aflite"
+    archive = tmp_path / "archive.afe"
+    scratch = tmp_path / "scratch-unavailable"
+    scratch.write_bytes(b"reserved")
+    batch = tmp_path / "batch.json"
+    document = {"body": secrets.token_hex(32), "payload": secrets.token_hex(160 * 1024)}
+    batch.write_text(json.dumps({"inserts": {"row": document}}))
+
+    def cli(*args, env=None):
+        return subprocess.run(
+            [binary, *map(str, args)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=90,
+        )
+
+    def checked(*args, env=None):
+        result = cli(*args, env=env)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    writer_args = ("lite", "--file-keyring", writer)
+    checked(*writer_args, "init", source)
+    checked(*writer_args, "batch", source, "--file", batch)
+    checked(
+        *writer_args,
+        "backup",
+        source,
+        "--out",
+        archive,
+        "--keyring",
+        archive_key,
+        "--cipher",
+        "aes256-gcm",
+    )
+    assert ("TrentService.Encrypt", WRITER) in calls
+    assert calls.count(("TrentService.Encrypt", BACKUP)) == 1
+
+    before = len(calls)
+    verify = ("--no-agent", "backup", "verify", "--input", archive, "--keyring")
+    assert cli(*verify, classical, env=recovery_env).returncode
+    assert len(calls) == before
+    report = json.loads(checked(*verify, archive_key, env=recovery_env))
+    assert report["cipher"] == "aes256-gcm"
+    assert report["wrapping_key_id"] == BACKUP
+    assert report["payload_bytes"] > 256 * 1024
+    assert calls[before:] == [("TrentService.Decrypt", BACKUP)]
+    assert cli(*writer_args, "status", source, env=recovery_env).returncode
+    source.unlink()
+    writer.unlink()
+
+    target = ("lite", "--file-keyring", recovery)
+    before = len(calls)
+    checked(
+        *target,
+        "restore",
+        archive,
+        "--out",
+        restored,
+        "--keyring",
+        archive_key,
+        "--staging-dir",
+        scratch,
+        env=recovery_env,
+    )
+    assert calls[before:].count(("TrentService.Decrypt", BACKUP)) == 1
+    archive.unlink()
+    archive_key.unlink()
+    before = len(calls)
+    row = json.loads(checked(*target, "lookup", restored, "--key", "row", env=recovery_env))
+    assert row["_source"] == document
+    assert calls[before:] == [("TrentService.Decrypt", RECOVERY)]
+    assert scratch.read_bytes() == b"reserved"
+    hybrid_log = (tmp_path / "hybrid-tls.log").read_text()
+    classical_log = (tmp_path / "classical-tls.log").read_text()
+    assert hybrid_log.count("POST SecP384r1MLKEM1024") == len(calls)
+    assert "POST " not in classical_log
 
 
 def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
