@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -25,6 +26,7 @@ from threading import Barrier
 
 import pytest
 import requests
+from catalog_mutations import mutate_owned_resource
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     internal_service_headers,
@@ -37,6 +39,8 @@ from helpers import (
     upsert,
     wait_until,
 )
+
+from replication_recovery_workload import assert_workload_state, withhold_batch_reply
 
 from test_backup_restore import (
     _batch_cluster_docs_when_writable,
@@ -949,6 +953,19 @@ def _add_taxonomy_to_hosted_table(cluster, session, base, table):
     assert wait_until(ready, timeout_s=120), cluster.debug_logs()
 
 
+def _remove_hosted_taxonomy(cluster, session, base, table):
+    def verify(index):
+        assert ready_index_status(index, until="queryable"), index
+
+    mutate_owned_resource(
+        session,
+        f"{base}/tables/{table}/indexes/taxonomy",
+        method="DELETE",
+        verify=verify,
+        assert_alive=cluster.assert_processes_alive,
+    )
+
+
 def _add_hosted_dag_index(cluster, session, table, documents):
     _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
     assert wait_until(
@@ -1296,8 +1313,7 @@ def test_identified_batch_replays_across_dag_index_activation(
             return response.json()
 
         rejection = reject_cycle()
-        deleted = session.delete(f"{base}{path}/indexes/taxonomy", timeout=30)
-        assert deleted.ok, (deleted.text, cluster.debug_logs())
+        _remove_hosted_taxonomy(cluster, session, base, table)
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[2]
@@ -1321,6 +1337,128 @@ def test_identified_batch_replays_across_dag_index_activation(
             timeout=10,
         )
         assert target.status_code == 200 and target.json() == {}, target.text
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
+    indirect=True,
+)
+@pytest.mark.parametrize("touch_both_ranges", [False, True], ids=["moved", "spanning"])
+def test_identified_dag_receipt_survives_source_shard_split(
+    three_by_three_backup_cluster,
+    touch_both_ranges,
+):
+    cluster = three_by_three_backup_cluster
+    table = "identified_dag_split"
+    parent, child = "0:parent", "z:child"
+    keys = (parent, child) if touch_both_ranges else (child,)
+
+    def increment(value):
+        return {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": key,
+                    "operations": [{"op": "$inc", "path": "counter", "value": value}],
+                }
+                for key in keys
+            ],
+        }
+
+    with requests.Session() as session:
+        base = cluster.data_api_urls[0]
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert initial is not None, cluster.debug_logs()
+        table_id, (group,) = initial
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {parent: {"counter": 0}, child: {"counter": 0, "parents": [parent]}},
+        )
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{group}:graph-before-split"}
+        response = withhold_batch_reply(
+            session, base, table, increment(1), headers=headers
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        expected_receipt = response.json()
+        assert expected_receipt["status"] == "committed", response.text
+        _remove_hosted_taxonomy(cluster, session, base, table)
+
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {
+                f"doc:{i:03d}": {
+                    "payload": hashlib.shake_256(str(i).encode()).hexdigest(1024)
+                }
+                for i in range(96)
+            },
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=180,
+        ), cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(0)
+        routed_groups = {
+            key: int(shard["group_id"])
+            for key in (parent, child)
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == table_id
+            and shard["start_key"] <= key
+            and (shard["end_key"] is None or key < shard["end_key"])
+        }
+        assert routed_groups[parent] == group != routed_groups[child], routed_groups
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        for base in cluster.data_api_urls[1:]:
+            path = f"{base}/tables/{table}"
+            replay = session.post(
+                f"{path}/batch", json=increment(1), headers=headers, timeout=30
+            )
+            assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+            assert replay.json() == expected_receipt
+            conflict = session.post(
+                f"{path}/batch", json=increment(2), headers=headers, timeout=30
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+            unclaimed = session.post(
+                f"{path}/batch",
+                json=increment(2),
+                headers={"Idempotency-Key": f"{group}:never-admitted"},
+                timeout=30,
+            )
+            assert unclaimed.status_code == (400 if touch_both_ranges else 409), (
+                unclaimed.text
+            )
+            if touch_both_ranges:
+                assert (
+                    "Idempotency-Key requires a single document shard" in unclaimed.text
+                )
+            else:
+                assert unclaimed.text == "batch transaction conflicted"
+            assert_workload_state(
+                session,
+                base,
+                table,
+                table_id,
+                rows={
+                    parent: {"counter": int(touch_both_ranges)},
+                    child: {"counter": 1, "parents": [parent]},
+                },
+            )
 
 
 @pytest.mark.parametrize(
@@ -1370,8 +1508,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
             assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
             assert pending.json()["retryable"] is True, pending.text
         cluster.restart_crashed_node(metadata=True, index=0)
-        deleted = session.delete(f"{base}{path}/indexes/taxonomy", timeout=30)
-        assert deleted.ok, (deleted.text, cluster.debug_logs())
+        _remove_hosted_taxonomy(cluster, session, base, table)
 
         def rejection(origin):
             def attempt():

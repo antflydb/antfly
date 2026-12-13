@@ -847,9 +847,12 @@ receipt after activation and a cold restart of both quorums. The test discards
 the first successful reply, verifies that the replay leaves the increment
 applied once, and rejects a changed payload under the same key. Fresh writes
 still require the graph coordinator when a DAG constraint is active. The
-coordinator allocates an internal transaction ID. A public idempotency key
-for a write first admitted through that coordinator still needs a durable
-binding to its request and terminal outcome.
+coordinator binds the shard-scoped idempotency key to the request fingerprint
+and records the terminal outcome in metadata. That receipt survives removing
+the index and restarting both quorums. If a split moves the rows or divides
+the original batch across shards, retrying with the original key recovers its
+recorded outcome. A changed payload gets a conflict. Fresh requests still
+have to meet the current single-shard routing requirement.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 When the DAG coordinator loses the successful metadata handoff reply, it
@@ -873,9 +876,8 @@ with retries disabled. In both cases a cold metadata majority recovers the exact
 abort receipt and cold data voters preserve the original rows.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
-Identified writes first admitted through the DAG coordinator, stale-authority
-retry across disjoint voter sets, and recovery through concurrent placement
-changes remain release gates.
+Stale-authority retries across disjoint voter sets and recovery through
+concurrent placement changes remain release gates.
 
 The routed writer can coalesce distinct ordinary document mutations on
 default-schema tables with uncustomized full-text indexes, including

@@ -17208,13 +17208,23 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        const graph = @import("sql/session/prepared_coordinator.zig");
+        const credential: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        const user = if (credential) |value| value.* else null;
         if (request.batch_identity) |identity| {
             if (source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity)) |outcome| {
                 return outcome;
-            } else |err| if (err != error.IdentifiedGraphRequired) return err;
+            } else |err| switch (err) {
+                error.IdentifiedGraphRequired => {},
+                error.TopologyChanged, error.IdentifiedBatchUnsupported => {
+                    if (err == error.IdentifiedBatchUnsupported and self.cfg.graph_request_claim == null) return err;
+                    if (try graph.recoverIdentifiedGraphAfterRouteChange(self, alloc, user, request, tables, sync_level, identity)) |outcome| return outcome;
+                    return err;
+                },
+                else => return err,
+            }
         }
-        const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
+        if (try graph.commitGraphMutation(self, alloc, user, request, tables, sync_level)) |outcome| return outcome;
         if (request.batch_identity != null) return error.GraphConstraintNotReady;
         return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
     }

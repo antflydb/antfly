@@ -1284,15 +1284,17 @@ fn identifiedGraphOutcome(decision: registry.Decision, participant_count: usize)
     return error.TransactionPrepareAbortedUnavailable;
 }
 
+fn graphReceiptOutcome(source: *const Registry, request: registry.GraphRequest, receipt: registry.GraphReceipt) !distributed.CommitOutcome {
+    receipt.requireRequest(request, source.actor.principal(), source.database_id) catch |err| return switch (err) {
+        error.ExternalTransactionDecisionChanged => error.RequestConflict,
+        else => err,
+    };
+    if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
+    return identifiedGraphOutcome(receipt.decision, receipt.participant_count);
+}
+
 fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest, cut: registry.Snapshot) !?distributed.CommitOutcome {
-    if (cut.graph_receipt) |receipt| {
-        receipt.requireRequest(request, source.actor.principal(), source.database_id) catch |err| return switch (err) {
-            error.ExternalTransactionDecisionChanged => error.RequestConflict,
-            else => err,
-        };
-        if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
-        return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
-    }
+    if (cut.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
     if (cut.records.len == 0) return null;
     const pending = cut.records[0];
     if (!pending.identity.principal.eql(source.actor.principal()) or pending.identity.database_id != source.database_id) return error.Forbidden;
@@ -1305,11 +1307,7 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
         .external_deadline_ns = deadline.deadline_ns,
     }) catch {
         const refreshed = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
-        if (refreshed.graph_receipt) |receipt| {
-            try receipt.requireRequest(request, source.actor.principal(), source.database_id);
-            if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
-            return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
-        }
+        if (refreshed.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
         return error.CommitDecisionUnknown;
     };
     if (recovered.phase != .retired or recovered.decision == null) return error.CommitDecisionUnknown;
@@ -1382,6 +1380,43 @@ fn rejectUnadmittedGraph(source: *Registry, a: A, table: []const u8, table_id: u
     return error.IdentifiedGraphIndexRemoved;
 }
 
+fn identifiedGraphRequest(a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, key: local.api_operation.ShardWriteIdentity) !registry.GraphRequest {
+    const bytes = try @import("../../../data/raft_batch.zig").encodeIdentifiedRows(a, table, batch);
+    defer a.free(bytes);
+    return .{
+        .shard_group = key.group,
+        .request_id = key.id,
+        .fingerprint = @import("../../../replication/request_identity.zig").digest(bytes),
+    };
+}
+
+/// A merge or split can invalidate the shard named by a retry. Its durable
+/// graph outcome is still in the metadata registry and can be recovered
+/// without reserving the key on the new route.
+pub fn recoverIdentifiedGraphAfterRouteChange(
+    server: *http.ApiHttpServer,
+    a: A,
+    user: ?http.AuthenticatedIdentity,
+    context: local.api_operation.RequestContext,
+    tables: []const distributed.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+    key: local.api_operation.ShardWriteIdentity,
+) !?distributed.CommitOutcome {
+    if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
+    var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+    batch.seed_report = null;
+    if (!batch.hasOnlyOrdinaryDocumentEffects()) return null;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
+    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
+    const cut = source.snapshot(scratch, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
+    return resumeIdentifiedGraph(&source, scratch, request, cut);
+}
+
 /// Commit an already authorized public mutation through the DAG authority.
 pub fn commitGraphMutation(
     server: *http.ApiHttpServer,
@@ -1430,12 +1465,7 @@ pub fn commitGraphMutation(
         var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
         batch.seed_report = null;
         if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
-        const bytes = try @import("../../../data/raft_batch.zig").encodeIdentifiedRows(scratch, tables[0].table_name, batch);
-        const request: registry.GraphRequest = .{
-            .shard_group = key.group,
-            .request_id = key.id,
-            .fingerprint = @import("../../../replication/request_identity.zig").digest(bytes),
-        };
+        const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
         id = request.operationId();
         const cut = try source.snapshot(scratch, .{ .graph_request = id });
         if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
