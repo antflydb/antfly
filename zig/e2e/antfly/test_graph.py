@@ -286,6 +286,28 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
 
 
+def _generated_dag_index_config():
+    return {
+        "type": "graph",
+        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        "source": {
+            "artifact": "relations",
+            "path": "$",
+            "nodes": {
+                "source": "{{ _item.source }}",
+                "target": "{{ _item.target }}",
+            },
+            "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+        },
+        "artifact": {
+            "name": "relations",
+            "kind": "asset",
+            "source": {"type": "field", "value": "relations"},
+            "content_type": "application/json",
+        },
+    }
+
+
 @pytest.fixture
 def generated_dag(dag_raft_api):
     api = dag_raft_api
@@ -299,25 +321,7 @@ def generated_dag(dag_raft_api):
         api,
         table,
         "taxonomy",
-        {
-            "type": "graph",
-            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-            "source": {
-                "artifact": "relations",
-                "path": "$",
-                "nodes": {
-                    "source": "{{ _item.source }}",
-                    "target": "{{ _item.target }}",
-                },
-                "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
-            },
-            "artifact": {
-                "name": "relations",
-                "kind": "asset",
-                "source": {"type": "field", "value": "relations"},
-                "content_type": "application/json",
-            },
-        },
+        _generated_dag_index_config(),
     )
 
     def ready():
@@ -733,6 +737,119 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             )
             assert target.status_code == 200, (target.text, cluster.debug_logs())
             assert "parents" not in target.json(), target.text
+
+
+@both_replication_backends
+def test_hosted_generated_dag_publication(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "generated_dag_publication"
+    root, leaf, fact, other = "root", "leaf", "fact", "other"
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        index = f"/tables/{table}/indexes/taxonomy"
+        base = cluster.data_api_urls[0]
+        added = session.post(
+            f"{base}{index}", json=_generated_dag_index_config(), timeout=30
+        )
+        assert added.status_code == 201, (added.text, cluster.debug_logs())
+
+        def ready():
+            response = session.get(f"{base}{index}", timeout=10)
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+
+        def write(key, value):
+            def attempt():
+                response = session.post(
+                    f"{base}/tables/{table}/batch",
+                    json={"inserts": {key: value}},
+                    timeout=30,
+                )
+                if (
+                    response.status_code == 503
+                    and response.json().get("code") == "graph_constraint_not_ready"
+                ):
+                    return False
+                assert response.status_code == 201, (
+                    f"{response.text}\n{cluster.debug_logs()}"
+                )
+                return True
+
+            assert wait_until(attempt, timeout_s=60), cluster.debug_logs()
+
+        def output(voter, state):
+            response = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/documents/{fact}/artifacts/taxonomy",
+                params={"detail": "raw"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            manifest = response.json()
+            if manifest.get("route_type") != "graph_publication_inspection":
+                return None
+            report = json.loads(manifest["manifest_json"])
+            return report if report["output_status"] == state else None
+
+        write(root, {"parents": leaf, "relations": []})
+        write(leaf, {"relations": []})
+        write(other, {"relations": []})
+        write(fact, {"relations": [{"source": leaf, "target": root}]})
+        rejected = wait_until(lambda: output(0, "missing"), timeout_s=120)
+        assert rejected, cluster.debug_logs()
+        assert rejected["latest_rejection"]["code"] == "graph_cycle", rejected
+
+        write(fact, {"relations": [{"source": leaf, "target": other}]})
+        assert wait_until(lambda: output(0, "repaired"), timeout_s=120), (
+            cluster.debug_logs()
+        )
+        query = {
+            "graph_queries": {
+                "generated": {
+                    "index": "taxonomy",
+                    "traverse": {
+                        "start": {"keys": [leaf]},
+                        "edge_types": ["broader"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+        def visible(voter):
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json=query,
+                timeout=10,
+            )
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, (
+                f"{response.text}\n{cluster.debug_logs()}"
+            )
+            graph = _graph_result(response.json(), "generated")
+            return graph is not None and {
+                node["key"] for node in graph.get("nodes", [])
+            } == {other}
+
+        assert wait_until(lambda: visible(0), timeout_s=90), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(lambda: visible(voter), timeout_s=90), (
+                cluster.debug_logs()
+            )
 
 
 @both_replication_backends

@@ -10079,10 +10079,16 @@ pub const DataServer = struct {
             .unavailable => unreachable,
             .mounted => work: {
                 if (authored_work != null) break :work false;
+                if (recovery) |hint| {
+                    // Storage identifies the durable upload and the ordered
+                    // command revalidates that incarnation before consuming it.
+                    if (!std.mem.eql(u8, &namespace, &hint.namespace)) return error.IdentityNamespaceMismatch;
+                    break :work true;
+                }
                 // Catalog and receipt-guarded control pages can take a fresh
                 // assignment here. Inference results carry their own proof.
                 if (!catalog_proposal and !legacy_catalog) {
-                    if (class != .control or recovery != null or command.len > local.storage_db_artifact_publication_transport_codec.chunk_bytes)
+                    if (class != .control or command.len > local.storage_db_artifact_publication_transport_codec.chunk_bytes)
                         return error.ArtifactPublicationPending;
                     var decoded = try local.storage_db_artifact_publication_transport_codec.decodeBorrowed(self.alloc, command);
                     defer decoded.deinit();
@@ -10231,7 +10237,9 @@ pub const DataServer = struct {
         budget.cancellation = cancellation;
         var snapshot = (try table_catalog.captureTableRouting(self.alloc, self.write_source.catalog, job.table_name.?, budget, true)) orelse return error.TopologyChanged;
         defer snapshot.deinit(self.alloc);
-        if (snapshot.execution != .raft or snapshot.has_dag) return error.UnsupportedTableCommand;
+        if (snapshot.execution != .raft or
+            (snapshot.has_dag and (snapshot.ranges.len != 1 or !snapshot.coversKeyspace())))
+            return error.UnsupportedTableCommand;
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         const namespace = publication.namespaceFromBytes(job.proposal.namespace);
         const range = for (snapshot.ranges) |range| {

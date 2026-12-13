@@ -736,8 +736,15 @@ data proposals enforce the shared DAG command floor. Both engines commit
 an acyclic field update and reject cycles submitted through field and
 explicit-edge writes. After cold metadata and data restarts, another
 reversal is rejected and both surviving data voters return the original
-target row. Identified DAG writes, generated graph publication, and
-cross-shard enforcement remain release gates.
+target row. Single-shard generated graph publication also uses the
+committed shard assignment. The asset producer retains its token across
+execution. The graph producer holds a token while planning and staging an
+upload. The recovery worker validates the durable upload incarnation under
+the current assignment and the ordered writer enforces cycle constraints.
+The shared hosted test observes rejection of a generated cycle, acceptance
+of a corrected edge, and traversal on both survivors after a cold data
+restart. Identified DAG writes and cross-shard enforcement remain release
+gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

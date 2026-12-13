@@ -26,6 +26,7 @@ pub const Token = struct {
     producer_name: []const u8,
     producer_kind: @FieldType(publication.Command, "producer_kind"),
     producer_generation: u64,
+    work_token: ?publication.WorkToken = null,
     artifact_name: []const u8,
     source: publication.Source,
     inherited_sources: std.ArrayList(publication.Source) = .empty,

@@ -2762,7 +2762,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (routing.has_dag and !isDagActivationCommand(req)) {
                 // Admit the shared DAG transaction workflow for a single
                 // complete shard, where source and authority are co-located.
-                if (req.transaction == null or routing.ranges.len != 1 or !routing.coversKeyspace())
+                if (routing.ranges.len != 1 or !routing.coversKeyspace() or
+                    (req.transaction == null and !isLocalDagPublication(req)))
                     return error.UnsupportedTableCommand;
             }
             if (record.sql_persistence != null or record.sql_materialized_view_id != null or
@@ -3186,6 +3187,14 @@ fn checkKey(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: me
 
 fn isDagActivationCommand(req: types.BatchRequest) bool {
     return req.dag_source_fence != null or (if (req.artifact_catalog) |command| command.dag_activations != null else false);
+}
+
+fn isLocalDagPublication(req: types.BatchRequest) bool {
+    // Graph effects enter through the durable upload finalizer, which checks
+    // the exact upload and the co-located graph authority.
+    if (req.artifact_publication) |command|
+        return command.mode != .publish or command.producer_kind != .graph;
+    return req.artifact_catalog != null or req.artifact_publication_transport != null;
 }
 
 fn ownedControlNamespace(req: types.BatchRequest) ?[24]u8 {
