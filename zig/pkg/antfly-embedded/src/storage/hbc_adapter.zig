@@ -5654,6 +5654,7 @@ pub const HBCIndex = struct {
     // racing the mutation owner's scan cursor. Reopen starts uncertified.
     posting_refresh_clean_epoch: @import("antfly_platform").atomic.Value(u64) = .init(std.math.maxInt(u64)),
     posting_refresh_scan_changed: bool = false,
+    posting_repair_batch: @import("posting_refresh_progress.zig").RepairBatch = .{},
     /// Publication commits may include durable I/O. Readers of an odd
     /// generation retain the active flight and sleep on its runtime event
     /// instead of occupying an OS thread with an unbounded seqlock spin.
@@ -13525,6 +13526,15 @@ pub const HBCIndex = struct {
             self.experimentalPostingCheckpointBuildPresent()) return false;
         if (!self.nativePostingAccelerationPending()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
+        const store = &self.experimental_posting_write_store.?;
+        if (store.wal_committed_bytes < managedPostingIdleCheckpointWalBytes and self.posting_repair_batch.count != 0) {
+            const pressure = if (self.resource_manager) |manager|
+                manager.shouldDeferSoftCompactionForDerivedReplay() or manager.shouldDeferOptionalMaintenanceForForegroundTraffic()
+            else
+                false;
+            if (self.posting_repair_batch.shouldWait(store.covered_source_sequence, store.latestSegmentGeneration() orelse 0, nowNs(), pressure))
+                return false;
+        }
         const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
         // The current base is already searchable. Let acceleration catch up
         // in bounded slices during foreground traffic; WAL capacity recovery
@@ -20468,6 +20478,12 @@ pub const HBCIndex = struct {
         return result;
     }
 
+    fn noteCommittedPostingRepair(self: *HBCIndex) void {
+        const store = if (self.experimental_posting_write_store) |*value| value else return;
+        if (store.wal_committed_bytes == 0) return;
+        self.posting_repair_batch.record(store.covered_source_sequence, store.latestSegmentGeneration() orelse 0, nowNs());
+    }
+
     /// Only the immutable outputs are installed here. Source loading, centroid
     /// reconstruction, quantization and encoding have already completed.
     pub fn publishPreparedPostingRefresh(self: *HBCIndex, prepared: *PreparedPostingRefresh) !bool {
@@ -20499,6 +20515,7 @@ pub const HBCIndex = struct {
         try commitTxn(&txn);
         self.noteExperimentalPostingWalAuthorityCommit();
         if (capture) |value| try self.finishExperimentalPostingMaintenanceCapture(value);
+        if (capture != null) self.noteCommittedPostingRepair();
         prepared.published = true;
         self.posting_refresh_next_node = prepared.leaf_id + 1;
         self.posting_refresh_scan_changed = true;
@@ -20634,6 +20651,7 @@ pub const HBCIndex = struct {
         self.noteExperimentalPostingWalAuthorityCommit();
         self.write_profile.insert_commit_ns += elapsedSince(commit_start);
         if (posting_capture) |capture| try self.finishExperimentalPostingMaintenanceCapture(capture);
+        if (posting_capture != null and result.repaired_postings != 0) self.noteCommittedPostingRepair();
         return result;
     }
 
@@ -28496,6 +28514,13 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(idx.experimental_posting_write_store == null);
         try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     }
+    // Simulate optional maintenance debt on an already searchable base.
+    // Deferral must keep the acceleration obligation live and the slot free.
+    idx.noteCommittedPostingRepair();
+    try std.testing.expect(!try idx.requestNativePostingAcceleration());
+    try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+    try std.testing.expect(idx.nativePostingAccelerationPending());
+    idx.posting_repair_batch.first_ns -|= 5 * std.time.ns_per_s;
     try std.testing.expect(try idx.requestNativePostingAcceleration());
     try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
     try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
