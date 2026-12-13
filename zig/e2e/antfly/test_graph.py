@@ -46,6 +46,7 @@ from test_backup_restore import (
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _create_full_roster_table,
+    _exercise_online_document_merge,
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
@@ -1463,6 +1464,167 @@ def test_identified_dag_receipt_survives_source_shard_split(
                     child: {"counter": 1, "parents": [parent]},
                 },
             )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_dag_receipt_survives_online_merge(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    key = "0:small"
+    documents = {
+        "0:large": {"title": "donor companion"},
+        key: {"counter": 0, "parents": ["8:base"]},
+        "8:base": {"title": "receiver"},
+        "z:untouched": {"title": "unrelated range"},
+    }
+    donor = None
+    donor_admission = None
+    transition_id = None
+    receiver_id = None
+    headers = None
+    receipt = None
+
+    def increment(amount):
+        return {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": key,
+                    "operations": [{"op": "$inc", "path": "counter", "value": amount}],
+                }
+            ],
+        }
+
+    def commit_before_merge(cluster, session, table, rows):
+        nonlocal donor, donor_admission, headers, receipt
+        base = cluster.data_api_urls[0]
+
+        def find_donor_placement():
+            for snapshot in cluster.metadata_snapshots():
+                if snapshot is None:
+                    continue
+                for shard in snapshot["ranges"]:
+                    if (
+                        int(shard["table_id"]) == cluster.table_ids[table]
+                        and shard["start_key"] <= key
+                        and (shard["end_key"] is None or key < shard["end_key"])
+                    ):
+                        group = int(shard["group_id"])
+                        for intent in snapshot["placement_intents"]:
+                            record = intent["record"]
+                            if (
+                                int(record["group_id"]) == group
+                                and int(record["local_node_id"])
+                                == cluster.data_node_ids[1]
+                            ):
+                                return group, int(intent["store_id"])
+            return None
+
+        placement = wait_until(find_donor_placement, timeout_s=20)
+        assert placement is not None, cluster.debug_logs()
+        donor, store_id = placement
+        donor_admission = {
+            "group_id": donor,
+            "node_id": cluster.data_node_ids[1],
+            "store_id": store_id,
+        }
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{donor}:dag-before-merge"}
+        response = withhold_batch_reply(
+            session, base, table, increment(1), headers=headers
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        receipt = response.json()
+        assert receipt["status"] == "committed", receipt
+        rows[key]["counter"] = 1
+        _remove_hosted_taxonomy(cluster, session, base, table)
+
+    def observe_admitted_merge(
+        cluster, _table_id, actual_donor, receiver, _table, _rows
+    ):
+        nonlocal transition_id, receiver_id
+        assert actual_donor == donor
+        receiver_id = receiver
+
+        def find_transition():
+            for snapshot in cluster.metadata_snapshots():
+                if snapshot is None:
+                    continue
+                for merge in snapshot["merge_transitions"]:
+                    if (
+                        int(merge["donor_group_id"]) == donor
+                        and int(merge["receiver_group_id"]) == receiver
+                    ):
+                        return merge
+            return None
+
+        merge = wait_until(find_transition, timeout_s=30)
+        assert merge is not None, cluster.debug_logs()
+        transition_id = int(merge["transition_id"])
+        return merge.get("online")
+
+    table = _exercise_online_document_merge(
+        cluster,
+        documents=documents,
+        before_merge=commit_before_merge,
+        after_accept=observe_admitted_merge,
+    )
+    table_id = cluster.table_ids[table]
+    assert receipt is not None and headers is not None
+    assert (
+        donor_admission is not None
+        and transition_id is not None
+        and receiver_id is not None
+    )
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    with requests.Session() as session:
+
+        def replica_admission(placement):
+            admission = session.post(
+                f"{cluster.metadata_admin_urls[1]}/internal/v1/system-catalog",
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                json={"quepaxa_replica_admission": placement},
+                timeout=10,
+            )
+            assert admission.status_code == 200, (admission.text, cluster.debug_logs())
+            return admission.json()
+
+        # Observe a live placement on this cold store before checking that
+        # neither the public route nor the retained merge can reopen the donor.
+        live = replica_admission({**donor_admission, "group_id": receiver_id})
+        assert live is not None and int(live["genesis"]["group_id"]) == receiver_id, (
+            live
+        )
+        assert replica_admission(donor_admission) is None
+        assert (
+            replica_admission({**donor_admission, "retained_merge": transition_id})
+            is None
+        )
+
+        for base in cluster.data_api_urls[1:]:
+            assert_workload_state(session, base, table, table_id, rows=documents)
+            path = f"{base}/tables/{table}/batch"
+            replay = session.post(path, headers=headers, json=increment(1), timeout=30)
+            assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+            assert replay.json() == receipt
+            conflict = session.post(
+                path, headers=headers, json=increment(2), timeout=30
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+            assert_workload_state(session, base, table, table_id, rows=documents)
 
 
 @pytest.mark.parametrize(

@@ -731,6 +731,10 @@ catalog. The receiver certifies the final page when its witness set is empty
 or it has durable coverage for every witness. Native apply verifies that
 proof before publishing the completed page. Unsupported evidence keeps
 the receiver in the final tail until it can account for that evidence.
+The graph-index retirement regression verifies that the donor's public and
+retained admissions are gone after a cold restart of both quorums. A retry
+returns the original DAG mutation receipt and rejects a changed payload.
+[Graph merge recovery test](../../e2e/antfly/test_graph.py)
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
