@@ -980,6 +980,8 @@ fn AdapterFor(comptime Group: type) type {
                     return operations.storeRootMutation(&session, a, request, input);
                 },
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
+                .fk_initial_retirement_signed_page => |page| return operations.storeRootPage(&session, a, request, page),
+                .fk_initial_retirement_ack => return retryUnapplied(&session, request, operations.storeRootMutation, .{ a, request, input }),
                 .native_raft_return_cutover => |command| {
                     if (!request.setting_admin) return error.Forbidden;
                     try session.ensureSubmissionDecoder(request, topology_protocol.lake_index_catalog_version);

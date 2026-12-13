@@ -2039,12 +2039,14 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
     try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
     try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    const root_seed: [32]u8 = @splat(7);
+    const root_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(root_seed);
     var registration: antfly.metadata.table_manager.StoreRecord = .{
         .store_id = 99,
         .node_id = 99,
         .reporter_incarnation = 8,
         .replica_root_incarnation = 17,
-        .replica_root_public_key = @splat(7),
+        .replica_root_public_key = root_pair.public_key.toBytes(),
         .api_url = "http://data.local:8080",
         .failure_domain = "rack-1",
     };
@@ -2059,6 +2061,78 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     _ = try catalog.waitForApplied(shutdown_node);
     registration.reporter_incarnation += 1;
     try client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, registration, .{}));
+    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const Enrollment = @FieldType(CatalogCall, "store_root_enroll");
+    const enrollment = try Enrollment.sign(.{
+        .metadata_incarnation = profile.incarnation,
+        .node_id = registration.node_id,
+        .store_id = registration.store_id,
+        .root_incarnation = registration.replica_root_incarnation,
+        .public_key = root_pair.public_key.toBytes(),
+    }, root_seed);
+    const SignedPage = @FieldType(CatalogCall, "fk_initial_retirement_signed_page");
+    const signed_retirement_page = try SignedPage.sign(enrollment.identity, registration.reporter_incarnation, .{
+        .store_id = registration.store_id,
+        .root_incarnation = registration.replica_root_incarnation,
+        .limit = 1,
+    }, root_seed);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, client.retirementPage(follower_uri, signed_retirement_page, 5000));
+    _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
+    const enrolled = try client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = enrollment }, .{
+        .remaining_ms = 5000,
+        .forwards_remaining = 0,
+        .campaign_allowed = false,
+    }, true);
+    a.free(enrolled);
+    {
+        // A current, enrolled reporter still cannot acknowledge work the
+        // catalog never issued. Check the exact rejection and unchanged cut.
+        const Ack = @FieldType(CatalogCall, "fk_initial_retirement_ack");
+        const SignedReceipt = @FieldType(Ack, "signed");
+        const Receipt = @FieldType(SignedReceipt, "receipt");
+        const receipt = try Receipt.fromUnlinkedIntent(.{
+            .phase = .unlinked,
+            .ticket = .{
+                .metadata_incarnation = profile.incarnation,
+                .cancel_revision = 1,
+                .replica = .{
+                    .plan_id = @splat(1),
+                    .plan_digest = @splat(2),
+                    .child_table_id = 701,
+                    .group_id = 700,
+                    .range_id = 700,
+                    .node_id = registration.node_id,
+                    .store_id = registration.store_id,
+                    .store_incarnation = registration.reporter_incarnation,
+                    .store_root_incarnation = registration.replica_root_incarnation,
+                    .replica_id = 1,
+                    .root_generation = 1,
+                    .canceled = true,
+                },
+            },
+        }, registration.reporter_incarnation);
+        const ack: CatalogCall = .{ .fk_initial_retirement_ack = .{ .signed = try SignedReceipt.sign(.{
+            .root_incarnation = registration.replica_root_incarnation,
+            .seed = root_seed,
+            .public_key = root_pair.public_key.toBytes(),
+        }, receipt) } };
+        const before_ack = try catalog.readCut();
+        var rejected = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+            .method = .POST,
+            .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/system-catalog", .{follower_uri}),
+            .headers = &.{
+                .{ .name = "X-Antfly-Raft-Mutation-Remaining-Ms", .value = "5000" },
+                .{ .name = "X-Antfly-Raft-Mutation-Forwards-Remaining", .value = "0" },
+                .{ .name = "X-Antfly-Raft-Mutation-Campaign-Allowed", .value = "false" },
+            },
+            .body = try std.json.Stringify.valueAlloc(tmp, ack, .{}),
+            .content_type = "application/json",
+        }, credentials.primary);
+        defer rejected.deinit(a);
+        try std.testing.expectEqual(409, rejected.status);
+        try std.testing.expectEqualStrings("InitialFkRetirementPublicationChanged", rejected.body);
+        try std.testing.expectEqualDeep(before_ack, try catalog.readCut());
+    }
     var group_facts = [_]antfly.metadata.table_manager.GroupStatusReport{.{ .group_id = 700, .raft_term = 1 }};
     var report: antfly.metadata.table_manager.StoreStatusReport = .{
         .store_id = registration.store_id,
@@ -2084,7 +2158,6 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const stale = try std.json.Stringify.valueAlloc(tmp, .{ .sequence = 3, .report = old }, .{});
     try std.testing.expectError(error.StoreReportBaseMismatch, client.reportNodeUpdate(leader_uri, registration.store_id, stale));
     try std.testing.expectEqual(patch_cut.index, (try catalog.readCut()).index);
-    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
     const parent_decision: CatalogCall = .{ .fk_generation_publication_decision = .{
         .plan_id = @as([16]u8, @splat(3)),
         .parent_table_id = @as(u64, 71),
@@ -2161,6 +2234,14 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, alias, .raft));
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
+    const retirement_page = try client.retirementPage(follower_uri, signed_retirement_page, 5000);
+    defer retirement_page.deinit(a);
+    try std.testing.expectEqualDeep(profile.incarnation, retirement_page.metadata_incarnation);
+    const retirement_work = try std.json.parseFromSliceLeaky(struct {
+        items: []const std.json.Value,
+        next_key: ?[]const u8 = null,
+    }, tmp, retirement_page.body, .{});
+    try std.testing.expectEqual(0, retirement_work.items.len);
     var catalog_snapshot = try client.readSystemCatalog(follower_uri, .snapshot, 5000, null);
     defer catalog_snapshot.deinit(a);
     const catalog_state = try std.json.parseFromSliceLeaky(std.json.Value, tmp, catalog_snapshot.body, .{});
