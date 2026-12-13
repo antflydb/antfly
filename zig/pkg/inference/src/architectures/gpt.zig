@@ -661,6 +661,64 @@ pub const PackedTerminalRows = struct {
     }
 };
 
+/// Per-layer key and value rows of one sequence in plain tensors, written
+/// with `cacheWrite` and read with `cacheAttention`: the cached decode a
+/// plan can hold, where paged KV goes through a `KvManager` it cannot.
+/// Batch 1, without sinks, sliding windows or masks.
+pub const PlainKvCache = struct {
+    allocator: std.mem.Allocator,
+    k: []CT,
+    v: []CT,
+    capacity: usize,
+    kv_width: usize,
+    /// Rows written so far; the driver advances it after each forward.
+    positions: usize = 0,
+
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, capacity: usize, kv_width: usize) !PlainKvCache {
+        const zeros = try allocator.alloc(f32, capacity * kv_width);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        const k = try allocator.alloc(CT, layers);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(CT, layers);
+        errdefer allocator.free(v);
+        var made: usize = 0;
+        errdefer for (k[0..made], v[0..made]) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        };
+        const shape = [_]i32{ @intCast(capacity), @intCast(kv_width) };
+        while (made < layers) : (made += 1) {
+            k[made] = try cb.fromFloat32Shape(zeros, &shape);
+            v[made] = cb.fromFloat32Shape(zeros, &shape) catch |err| {
+                cb.free(k[made]);
+                return err;
+            };
+        }
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
+    }
+
+    pub fn deinit(self: *PlainKvCache, cb: *const ComputeBackend) void {
+        for (self.k, self.v) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        }
+        self.allocator.free(self.k);
+        self.allocator.free(self.v);
+    }
+
+    /// Write this forward's rows of `layer` at `positions`, then attend over
+    /// everything cached so far.
+    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool) !CT {
+        if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
+        if (!skip_write) {
+            try cb.cacheWrite(self.k[layer], k, self.positions, q_rows, self.kv_width);
+            try cb.cacheWrite(self.v[layer], v, self.positions, q_rows, self.kv_width);
+        }
+        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true);
+    }
+};
+
 pub const DecodeContext = struct {
     pub const SelectionQueryCapture = struct {
         pub const Metrics = struct {
@@ -699,6 +757,8 @@ pub const DecodeContext = struct {
 
     /// Actual caller B for this synchronous decoder invocation only. Never
     /// retained in a model, graph cache, KV cache or prepared numerical program.
+    /// Plain per-layer KV for batch-1 cached decode (`PlainKvCache`).
+    plain_kv: ?*const PlainKvCache = null,
     cleanup: @import("../execution/cleanup_context.zig").Context = .{},
 
     /// Set only by a reader whose admission includes retained decode plans.
@@ -770,6 +830,51 @@ pub const DecodeContext = struct {
         return batch[0].per_item_query_len != null;
     }
 };
+
+test "GPT plain KV cache steps match full recomputation, eager and through a plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvSteps);
+}
+
+fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0, 1, 1, 0, 0 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |planned| {
+        var cache = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = if (planned) try plan_mod.PlanCompute.create(a, cb, options) else null;
+        defer if (plan) |p| p.destroy();
+        const forward_cb = if (plan) |p| p.backend() else cb;
+        // A two-token prefill, then one token per step.
+        var position: usize = 0;
+        while (position < ids.len) {
+            const rows: usize = if (position == 0) 2 else 1;
+            const step_ids = ids[position..][0..rows];
+            const ctx = DecodeContext{ .total_sequence_len = position + rows, .query_sequence_len = rows, .kv_sequence_len = position + rows, .plain_kv = &cache };
+            if (plan) |p| p.beginDynamic(plan_mod.key("gpt-step", &.{rows}), &.{ position, position + rows });
+            const logits = try forward(&forward_cb, a, cfg, step_ids, 1, rows, &ctx);
+            defer a.free(logits);
+            if (plan) |p| try p.end();
+            const want = try fixture.eager(cb, cfg, ids[0 .. position + rows]);
+            defer a.free(want);
+            const got = logits[(rows - 1) * cfg.vocab_size ..][0..cfg.vocab_size];
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+            cache.positions += rows;
+            position += rows;
+        }
+        if (plan) |p| {
+            try std.testing.expect(p.stats.guided_forwards >= 1);
+            std.debug.print("gpt plain kv plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.segments, p.stats.nodes, p.stats.eager_calls });
+        }
+    }
+}
 
 test "Gemma4LayerSpecCache matches only exact spec shape" {
     var layers: [35]backend_contracts.DecoderRuntimeLayerSpec = undefined;
@@ -11371,6 +11476,11 @@ fn applyAttentionWithSinkWithCleanup(
         try maybeDebugLayerTensor(cb, std.heap.page_allocator, layer, "k_rope", K_rope);
         if (!config.layerUsesSlidingAttention(layer))
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
+        if (decode_context) |dc| if (dc.plain_kv) |plain| {
+            if (batch == 1 and !sink_metadata.hasMetadata() and attention.sliding_window == 0 and attention.attn_or_mask == null)
+                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write);
+            return error.UnsupportedPlainKvAttention;
+        };
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {
             const gqa_started_at = monotonicNowNs();
             const result = try cb.gqaCausalAttention(Q_rope, K_rope, V, null, batch, attention.query_sequence_len, num_heads, num_kv_heads, head_dim);
