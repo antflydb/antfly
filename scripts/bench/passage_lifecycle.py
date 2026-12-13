@@ -108,6 +108,41 @@ def reported_error_tokens(message):
     )
 
 
+# Never retain the raw profile. Candidate pairs, vector identities and
+# debug payloads can contain private workload data. Timings can overlap.
+_DENSE_COUNTERS = (
+    "db_request_ns",
+    "db_access_wait_ns",
+    "request_prepare_ns",
+    "total_ns",
+    "index_lookup_ns",
+    "hbc_search_ns",
+    "hbc_index_search_ns",
+    "hbc_setup_ns",
+    "hbc_root_load_ns",
+    "hbc_runtime_txn_ns",
+    "hbc_admission_wait_ns",
+    "hbc_native_leaf_lookup_ns",
+    "hbc_leaf_score_ns",
+    "hbc_leaf_scan_bytes",
+    "hbc_native_leaf_scan_fallbacks",
+    "hbc_rerank_ns",
+    "hbc_rerank_candidate_count",
+    "hbc_rerank_metadata_lookup_ns",
+    "hbc_rerank_artifact_read_ns",
+    "hbc_rerank_vector_load_ns",
+    "hbc_rerank_distance_ns",
+    "exact_candidate_count",
+    "exact_metadata_lookup_ns",
+    "exact_artifact_read_ns",
+    "doc_key_resolve_ns",
+    "doc_ordinal_lookup_ns",
+    "result_finalize_ns",
+    "load_projected_document_ns",
+    "postprocess_ns",
+)
+
+
 def observe(query, expected, *, targeted):
     """query returns (outer HTTP status, inner Antfly query response)."""
     result = dict(
@@ -129,6 +164,14 @@ def observe(query, expected, *, targeted):
             result["match"] = False
             result["duration_s"] = time.monotonic() - begin
             return result
+        profile = reply.get("profile")
+        dense = profile.get("dense_search") if isinstance(profile, dict) else None
+        if isinstance(dense, dict):
+            result["dense_counters"] = {
+                k: dense[k]
+                for k in _DENSE_COUNTERS
+                if type(dense.get(k)) is int and dense[k] >= 0
+            }
         hits = reply["hits"]["hits"]
         if not isinstance(hits, list):
             raise TypeError("hits")
@@ -605,6 +648,7 @@ def run_http(
     timeout=120,
     write_schedule=None,
     preflight_absent_ids=(),
+    profile_replacement=False,
     scheduled=False,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
@@ -640,6 +684,9 @@ def run_http(
             filter_query={"conjuncts": predicates},
             embeddings={"vec": row["vec"]},
         )
+
+        if profile_replacement and table == b:
+            body["profile"] = True
 
         def query():
             http, reply = request("/query", auth, body, after_write=table == b)
@@ -711,6 +758,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Schedule two active reads per second with at most eight outstanding",
     )
+    parser.add_argument(
+        "--profile-replacement",
+        action="store_true",
+        help="Diagnostic only. Request dense timing counters on replacement queries.",
+    )
     args = parser.parse_args()
     result = run_http(
         args.url,
@@ -721,6 +773,7 @@ if __name__ == "__main__":
         writer_auth=os.environ["ANTFLY_WRITER_AUTH"],
         timeout=args.timeout,
         scheduled=args.scheduled,
+        profile_replacement=args.profile_replacement,
     )
     print(json.dumps(result))
     if (

@@ -624,6 +624,12 @@ class ProbeTest(unittest.TestCase):
             self.assertNotIn("ack", events)
 
     def test_http_entry_point_uses_active_and_replacement_credentials(self):
+        self.check_http(False)
+
+    def test_only_replacement_queries_request_diagnostic_counters(self):
+        self.check_http(True)
+
+    def check_http(self, profile):
         from io import BytesIO
         from urllib.error import HTTPError
         from unittest.mock import patch
@@ -659,12 +665,26 @@ class ProbeTest(unittest.TestCase):
             else:
                 self.assertEqual(auth, body["table"])
                 calls.append(body["table"])
+                if profile and auth == "replacement":
+                    self.assertIs(body["profile"], True)
+                else:
+                    self.assertNotIn("profile", body)
                 hit = row if body["table"] == "active" else fresh
                 _, inner = (
                     response(hit)
                     if committed or body["table"] == "active"
                     else response()
                 )
+                if body.get("profile"):
+                    inner["profile"] = dict(
+                        dense_search=dict(
+                            db_request_ns=7,
+                            hbc_leaf_scan_bytes=0,
+                            hbc_search_ns=True,
+                            exact_candidate_count=-1,
+                            hbc_boundary_pair="private",
+                        )
+                    )
                 reply = {"responses": [inner]}
             r = BytesIO(json.dumps(reply).encode())
             r.status = 200
@@ -683,7 +703,24 @@ class ProbeTest(unittest.TestCase):
                 active_auth="active",
                 replacement_auth="replacement",
                 writer_auth="writer",
+                profile_replacement=profile,
             )
+            events = [
+                json.loads(line)
+                for line in (Path(td) / "receipt").read_text().splitlines()
+            ]
+            for event in events:
+                if profile and event["probe"] in (
+                    "replacement_targeted",
+                    "replacement_broad",
+                    "replacement_preflight",
+                ):
+                    self.assertEqual(
+                        event["dense_counters"],
+                        {"db_request_ns": 7, "hbc_leaf_scan_bytes": 0},
+                    )
+                else:
+                    self.assertNotIn("dense_counters", event)
         self.assertTrue(result["active_verified"])
         self.assertEqual(result["scope_violations"], 0)
         self.assertEqual(result["sequence_samples"], 2)
