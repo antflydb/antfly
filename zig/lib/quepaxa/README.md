@@ -860,6 +860,10 @@ search results after cold Raft and QuePaxa metadata and data quorum restarts.
 Both engines create the index on populated data before the fault. The hot
 standby fixture seeds the index through a checkpoint and runs the same search
 assertions after promotion, including removal of a deleted document.
+The QuePaxa case withholds a successful identified document write reply before
+creating the index. After a later update and both cold restarts, each surviving
+gateway returns the original public receipt and rejects a changed payload with
+the same key. The document and index still reflect the later update.
 [Quorum recovery tests](../../e2e/antfly/test_replication_recovery.py) ·
 [Standby promotion tests](../../e2e/antfly/test_standby.py)
 
