@@ -371,6 +371,10 @@ an exact receipt before the shared cold recovery check verifies all sequences.
 The metadata-crash workload uses one catalog client so the crash falls between
 its middle two creates.
 
+Add `--mixed-catalog-kind enum` to issue `CREATE TYPE ... AS ENUM` instead.
+The harness verifies the retained operation receipts and checks the object
+identities in the named-type catalog on both sides of the metadata restart.
+
 Three matched pairs on stripped macOS arm64 server builds ran 16 data clients
 with 24 named-full-text row lifecycle cycles each and four catalog clients. Run
 the same command for `engine=raft` and `engine=quepaxa` from `zig/`.
@@ -417,6 +421,24 @@ completed without client admission retries and recovered all 192 catalog
 receipts after cold data and metadata quorum restarts. The lost-reply sequence
 test also recovered the exact original receipt on both Raft and QuePaxa.
 [Per-trial results and executable digests](results/hosted-sequence-read-reuse-2026-12-13-macos-arm64.jsonl)
+
+The same preflight now reuses the decoder read for coordinated catalog
+mutations, including enums, roles, native indexes, and sequence counters.
+Three alternating pairs used the four-client workload with
+`--mixed-catalog-kind enum` and the sequence-only build as the control.
+
+| Pair | Control creates/s | Reused read creates/s | Control create p99 | Reused read create p99 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 94.07 | 72.37 | 68 ms | 162 ms |
+| 2 | — | 69.74 | — | 107 ms |
+| 3 | 49.95 | 77.36 | 200 ms | 92 ms |
+
+The two complete pairs moved in opposite directions. In the second pair,
+the control exhausted its 25-second receipt lookup budget with the outcome
+still unknown. All five completed trials confirmed all 32 enum identities
+and exact receipts after cold quorum recovery. Both cold data voters
+verified all 16 counters and 16 deletions in each completed trial.
+[Per-trial results and executable digests](results/hosted-enum-catalog-read-reuse-2026-12-13-macos-arm64.jsonl)
 
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set

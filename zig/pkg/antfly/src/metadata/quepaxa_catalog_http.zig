@@ -353,7 +353,7 @@ fn AdapterFor(comptime Group: type) type {
                 self.cut = observed;
             }
 
-            pub fn ensureTableDefinitionReadWithContext(self: *@This(), request: operation.RequestContext) !void {
+            pub fn ensureCatalogMutationReadWithContext(self: *@This(), request: operation.RequestContext) !void {
                 try request.ensureActive();
                 // Refreshing here would detach earlier validation from the
                 // prefix that the conditional proposal checks.
@@ -361,7 +361,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
-                try self.ensureTableDefinitionReadWithContext(request);
+                try self.ensureCatalogMutationReadWithContext(request);
                 _ = try self.ensureDecoderActivation(required);
             }
 
@@ -393,7 +393,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn tableRecord(self: *@This(), a: std.mem.Allocator, name: []const u8) !?manager.TableRecord {
-                try self.ensureTableDefinitionReadWithContext(self.request);
+                try self.ensureCatalogMutationReadWithContext(self.request);
                 return self.group.store.tableByName(a, self.metadata_group_id, name);
             }
 
@@ -747,7 +747,7 @@ fn AdapterFor(comptime Group: type) type {
             if (!request.setting_admin) return error.Forbidden;
             session.restore_control = input == .restore_coordinator_apply or input == .restore_coordinator_ack;
             // Mutations condition their proposal on a current catalog prefix.
-            try session.ensureTableDefinitionReadWithContext(request);
+            try session.ensureCatalogMutationReadWithContext(request);
             return @import("../system_catalog/operations.zig").callBackupRestore(session, a, request, input);
         }
 
@@ -755,7 +755,7 @@ fn AdapterFor(comptime Group: type) type {
             if (!request.setting_admin) return error.Forbidden;
             session.restore_control = true;
             session.restore_worker = input.owner;
-            try session.ensureTableDefinitionReadWithContext(request);
+            try session.ensureCatalogMutationReadWithContext(request);
             return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
         }
 
@@ -1170,7 +1170,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn upsertSchemaProgressBatch(raw: *anyopaque, request: operation.RequestContext, records: []const manager.SchemaProgressRecord) !void {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            try session.ensureTableDefinitionReadWithContext(request);
+            try session.ensureCatalogMutationReadWithContext(request);
             try service.applySchemaProgressBatch(&session, request, records);
         }
 

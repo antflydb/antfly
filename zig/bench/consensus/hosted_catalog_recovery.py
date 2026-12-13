@@ -585,7 +585,7 @@ def verify_relocated_transactions(api_url, tables, attempts):
     return visible
 
 
-def mixed_catalog_sequences(count):
+def mixed_catalog_names(count):
     return [f"mixed_catalog_{index:04d}" for index in range(count)]
 
 
@@ -640,7 +640,7 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
     )
 
 
-def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
+def create_mixed_catalog_objects(api, observer, names, ready, crash=None, *, kind):
     samples = []
     receipts = []
     outcomes = Counter()
@@ -652,6 +652,11 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
         if crash is not None and index == len(names) // 2:
             fault = crash()
         begin = time.monotonic_ns()
+        statement = (
+            f"CREATE SEQUENCE {name} START 100 CACHE 1"
+            if kind == "sequence"
+            else f"CREATE TYPE {name} AS ENUM ('queued', 'done')"
+        )
         deadline = time.monotonic() + 25
         while True:
             remaining = deadline - time.monotonic()
@@ -659,7 +664,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
             status, body, headers = json_response(
                 endpoint,
                 "POST",
-                {"statement": f"CREATE SEQUENCE {name} START 100 CACHE 1"},
+                {"statement": statement},
                 timeout=remaining,
             )
             if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
@@ -693,6 +698,9 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
             )
         samples.append((begin, time.monotonic_ns()))
         assert receipt["name"] == name, receipt
+        assert receipt["kind"] == ("sequence" if kind == "sequence" else "type"), (
+            receipt
+        )
         receipts.append(receipt)
     return samples, outcomes, admission_reasons, receipts, fault
 
@@ -907,6 +915,7 @@ def measure_public_mixed_rows(
     row_lifecycle=False,
     catalog_creates=0,
     catalog_concurrency=1,
+    catalog_kind="sequence",
     catalog_crash=None,
 ):
     table_path = "/db/v1/tables/placed"
@@ -957,7 +966,7 @@ def measure_public_mixed_rows(
         assert result["inserted"] == 1, result
         assert_mixed_document(readers[voter], key, 0, indexed)
 
-    catalog_names = mixed_catalog_sequences(catalog_creates)
+    catalog_names = mixed_catalog_names(catalog_creates)
     catalog_workers = min(catalog_concurrency, len(catalog_names))
     ready = Barrier(clients + catalog_workers + 1)
     lifecycle_operations = (
@@ -1046,12 +1055,13 @@ def measure_public_mixed_rows(
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
         catalog_futures = [
             pool.submit(
-                create_mixed_catalog_sequences,
+                create_mixed_catalog_objects,
                 writer,
                 readers[0],
                 catalog_names[worker::catalog_workers],
                 ready,
                 catalog_crash,
+                kind=catalog_kind,
             )
             for worker in range(catalog_workers)
         ]
@@ -1131,6 +1141,7 @@ def measure_public_mixed_rows(
         latencies["catalog_creates"] = {
             **summarize_latency_ns(finish - start for start, finish in catalog_samples),
             "concurrency": catalog_workers,
+            "kind": catalog_kind,
             "operations_per_s": round(
                 len(catalog_samples)
                 * 1e9
@@ -1349,6 +1360,7 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
             "store_root_enroll",
             "store_root_enrollment_status",
             "sql_sequence_snapshot",
+            "sql_type_snapshot",
             "sql_sequence_counter_mutate",
             "sql_sequence_counter_outcome",
             "table_retirement_queue",
@@ -2674,6 +2686,7 @@ def assert_initial_placement(
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
     mixed_catalog_concurrency=1,
+    mixed_catalog_kind="sequence",
     mixed_catalog_crash=None,
     follower_data_binary=None,
     write_admission_limit=None,
@@ -5578,13 +5591,14 @@ def assert_initial_placement(
 
     def verify_mixed_catalog(api_url, catalog_receipts):
         if catalog_receipts:
-            verify_cold_catalog_sequences(
+            verify_cold_catalog_objects(
                 cluster,
                 api_url,
                 catalog_receipts,
                 metadata_backend,
                 "quepaxa" if quepaxa_data else "raft",
                 crashed=mixed_catalog_crash is not None,
+                kind=mixed_catalog_kind,
             )
 
     try:
@@ -5816,6 +5830,7 @@ def assert_initial_placement(
                                 row_lifecycle=mixed_row_lifecycle,
                                 catalog_creates=mixed_catalog_creates,
                                 catalog_concurrency=mixed_catalog_concurrency,
+                                catalog_kind=mixed_catalog_kind,
                                 catalog_crash=mixed_catalog_crash,
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
@@ -5994,6 +6009,7 @@ def assert_initial_placement(
                             row_lifecycle=mixed_row_lifecycle,
                             catalog_creates=mixed_catalog_creates,
                             catalog_concurrency=mixed_catalog_concurrency,
+                            catalog_kind=mixed_catalog_kind,
                             catalog_crash=mixed_catalog_crash,
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
@@ -6680,8 +6696,20 @@ def catalog_sequence_identities(cluster, voter, names):
     return identities
 
 
-def verify_cold_catalog_sequences(
-    cluster, api_url, receipts, metadata_backend, placement_backend, *, crashed
+def catalog_enum_identities(cluster, voter, names):
+    identities = {}
+    for name in names:
+        snapshot = catalog_call(
+            cluster, voter, {"sql_type_snapshot": {"targets": [{"table": name}]}}
+        )
+        assert snapshot["scopes"][0]["target"]["table"] == name, snapshot
+        identities[name] = snapshot["found"]["record"]["identity"]["id"]
+    assert len(set(identities.values())) == len(names) and all(identities.values())
+    return identities
+
+
+def verify_cold_catalog_objects(
+    cluster, api_url, receipts, metadata_backend, placement_backend, *, crashed, kind
 ):
     names = [receipt["name"] for receipt in receipts]
     live = (
@@ -6689,7 +6717,10 @@ def verify_cold_catalog_sequences(
         if metadata_backend == "raft"
         else min(cluster.processes)
     )
-    identities = catalog_sequence_identities(cluster, live, names)
+    read_identities = (
+        catalog_sequence_identities if kind == "sequence" else catalog_enum_identities
+    )
+    identities = read_identities(cluster, live, names)
     assert identities == {
         receipt["name"]: int(receipt["object_id"]) for receipt in receipts
     }, identities
@@ -6706,19 +6737,20 @@ def verify_cold_catalog_sequences(
         if metadata_backend == "raft"
         else survivors[0]
     )
-    assert catalog_sequence_identities(cluster, voter, names) == identities
+    assert read_identities(cluster, voter, names) == identities
     catalog_verified = time.monotonic_ns()
     endpoint = api_url + "/db/v1/sql"
     for original in receipts:
         recovered = observe_sql_catalog_operation(endpoint, original)
         assert recovered == original, (original["name"], recovered["state"])
-    # A new nonce for an existing sequence must still yield an unknown outcome.
+    # A new nonce for an existing object must still yield an unknown outcome.
     assert_exact_sql_catalog_receipt(api_url, receipts[0])
     print(
         json.dumps(
             {
                 "phase": "cold_metadata_majority",
                 "metadata_backend": metadata_backend,
+                "catalog_kind": kind,
                 "verified_catalog_creates": len(identities),
                 "verified_catalog_receipts": len(receipts),
                 "catalog_verified_ms": round(
@@ -7551,14 +7583,20 @@ if __name__ == "__main__":
         type=int,
         default=0,
         metavar="COUNT",
-        help="Time public CREATE SEQUENCE while the data workload runs and verify the cold metadata majority",
+        help="Time public catalog creates while the data workload runs and verify the cold metadata majority",
+    )
+    parser.add_argument(
+        "--mixed-catalog-kind",
+        choices=("sequence", "enum"),
+        default="sequence",
+        help="Catalog object created by each mixed catalog operation",
     )
     parser.add_argument(
         "--mixed-catalog-concurrency",
         type=int,
         default=1,
         metavar="CLIENTS",
-        help="Run this many concurrent CREATE SEQUENCE clients on the same writer",
+        help="Run this many concurrent catalog clients on the same writer",
     )
     parser.add_argument(
         "--mixed-metadata-crash",
@@ -7741,6 +7779,8 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-catalog-creates requires --mixed-rows and a count from 0 to 64"
         )
+    if args.mixed_catalog_kind != "sequence" and not args.mixed_catalog_creates:
+        parser.error("--mixed-catalog-kind requires --mixed-catalog-creates")
     if not 1 <= args.mixed_catalog_concurrency <= max(1, args.mixed_catalog_creates):
         parser.error(
             "--mixed-catalog-concurrency must be between 1 and the number of creates"
@@ -7867,6 +7907,7 @@ if __name__ == "__main__":
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
                 mixed_catalog_creates=args.mixed_catalog_creates,
                 mixed_catalog_concurrency=args.mixed_catalog_concurrency,
+                mixed_catalog_kind=args.mixed_catalog_kind,
                 mixed_metadata_crash=args.mixed_metadata_crash,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary

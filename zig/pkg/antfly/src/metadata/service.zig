@@ -679,9 +679,9 @@ fn commentColumnWithContextReceipt(service: anytype, context: api_operation.Requ
     return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
 }
 
-pub fn ensureTableDefinitionRead(service: anytype, context: api_operation.RequestContext) !void {
-    if (comptime @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext"))
-        return service.ensureTableDefinitionReadWithContext(context);
+pub fn ensureCatalogMutationRead(service: anytype, context: api_operation.RequestContext) !void {
+    if (comptime @hasDecl(@TypeOf(service.*), "ensureCatalogMutationReadWithContext"))
+        return service.ensureCatalogMutationReadWithContext(context);
     return service.ensureLinearizableReadWithContext(context);
 }
 
@@ -693,7 +693,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     context: api_operation.RequestContext,
 ) !metadata_api.CatalogMutationStamp {
     const separate_replay_position = @hasDecl(@TypeOf(service.*), "tableDefinitionApplyPosition");
-    const validate_projection = @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext") or @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService;
+    const validate_projection = @hasDecl(@TypeOf(service.*), "ensureCatalogMutationReadWithContext") or @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService;
     var replacement = proposed;
     // Names are authority attached to the native configuration, not a separate
     // lifecycle. Dropping via /indexes must withdraw the SQL relation atomically.
@@ -712,11 +712,11 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
         return error.InvalidTableDefinitionReplacement;
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     if (comptime validate_projection) {
-        try ensureTableDefinitionRead(service, context);
+        try ensureCatalogMutationRead(service, context);
         if (!try store.resolverProjectionValid(service.alloc, service.metadata_group_id, replacement)) return error.ResolverCurationConflict;
         try store.validateTableIndexMutation(service.metadata_group_id, expected, replacement);
         if (replacement.lake_index_catalog_json.len != 0 or expected.lake_index_catalog_json.len != 0) {
-            try ensureTableDefinitionRead(service, context);
+            try ensureCatalogMutationRead(service, context);
             var arena = std.heap.ArenaAllocator.init(service.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -735,7 +735,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
         // relational index/schema DDL before proposing a metadata mutation;
         // apply repeats the guard at its authoritative table-record writer.
         if (comptime validate_projection) {
-            try ensureTableDefinitionRead(service, context);
+            try ensureCatalogMutationRead(service, context);
             try store.requirePolicyIndexMutationAllowed(service.metadata_group_id, expected.table_id);
         }
     }
@@ -744,7 +744,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
             // Reuse indexed occupancy and the existing guarded writer rather
             // than fencing ordinary indexes through UNIQUE publication.
             try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.constraint_occupancy_version);
-            try ensureTableDefinitionRead(service, context);
+            try ensureCatalogMutationRead(service, context);
             try store.validateRelationReplacement(service.metadata_group_id, guard, expected, replacement);
         }
     }

@@ -135,7 +135,7 @@ pub fn mutateSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operat
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_sequence_catalog_version);
     // QuePaxa's decoder check already obtains an applied prefix for this
     // request. Keep preflight bound to that prefix until conditional proposal.
-    try @import("../metadata/service.zig").ensureTableDefinitionRead(svc, context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const preview = try store.sqlSequencePreflight(alloc, svc.metadata_group_id, request);
     if (preview == .rejected) return std.json.Stringify.valueAlloc(alloc, preview, .{});
@@ -225,7 +225,7 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
     }
     if (command.sql_publication_ddl != null) try @import("../metadata/service.zig").ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (command.sql_publication_ddl != null) protocol.sql_publication_capture_version else if (command.sql_subscription_ddl != null) catalog.subscriptionDecoderVersion(command) else if (command.sql_collation_ddl != null) protocol.sql_collation_catalog_version else label_version orelse protocol.sql_catalog_journal_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const observation = try catalog.observation(alloc, command);
     const previous = try store.sqlCatalogOutcome(alloc, svc.metadata_group_id, observation);
@@ -270,7 +270,7 @@ pub fn mutateSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: ope
     const required = protocol.sql_gin_index_version;
     try @import("../metadata/service.zig").ensureSqlNativeIndexNamespaceCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = routines.command(request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -313,7 +313,7 @@ pub fn mutateSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: opera
     try @import("../metadata/service.zig").ensureSqlExtensionCapabilityWithContext(svc, context);
     const required = protocol.sql_extension_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = routines.command(request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -356,7 +356,7 @@ pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operati
     const required = routines.decoderVersion(request);
     if (required == protocol.sql_trigger_function_version) try @import("../metadata/service.zig").ensureSqlTriggerFunctionCapabilityWithContext(svc, context) else try @import("../metadata/service.zig").ensureSqlRoutineCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = routines.command(request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -494,7 +494,7 @@ pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (request.standalone) return error.InvalidCatalogMutation;
     const required = try @import("../metadata/service.zig").ensureSqlPreparedPublicationCapabilityWithContext(svc, context, request);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const previous = try store.sqlPreparedOutcome(alloc, svc.metadata_group_id, request);
     defer alloc.free(previous);
@@ -532,7 +532,7 @@ pub fn mutateSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: o
     try request.validate();
     try @import("../metadata/service.zig").ensureSqlAuthorizationCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_authorization_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = types.command(request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -581,7 +581,7 @@ pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.
     else
         try @import("../metadata/service.zig").ensureSqlTypeCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.operation == .set_domain_not_null) protocol.sql_domain_epoch_version else if (request.operation == .create_domain) protocol.sql_domain_version else if (request.operation == .comment) protocol.sql_type_comment_version else protocol.sql_type_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = types.command(request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -623,7 +623,7 @@ pub fn mutateSqlCast(svc: anytype, alloc: std.mem.Allocator, context: operation.
     try request.validate();
     try @import("../metadata/service.zig").ensureSqlCastCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_cast_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const command = try casts.command(alloc, request);
     if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
@@ -665,7 +665,7 @@ pub fn mutateSqlSequenceCounter(svc: anytype, alloc: std.mem.Allocator, context:
     try request.validate();
     try svc.ensureSqlSequenceDecoderReadyWithContext(context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.request.command_fence != null) protocol.sql_command_fence_version else protocol.sql_sequence_catalog_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     switch (try store.sqlSequenceCounterPreflight(alloc, svc.metadata_group_id, request)) {
         .unknown => return error.MetadataMutationOutcomeUnknown,
