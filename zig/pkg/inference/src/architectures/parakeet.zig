@@ -1260,15 +1260,14 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var w = Weights{ .cb = cb };
     const logits_ct = try w.linear(encoded, t, config.hidden_size, v, true, "ctc_head", .{});
     defer cb.free(logits_ct);
-    const logits = try cb.toFloat32(logits_ct, allocator);
-    defer allocator.free(logits);
-    if (logits.len != t * v) return error.InvalidOutputShape;
+    const ids = try rowArgmax(cb, allocator, logits_ct, t, v);
+    defer allocator.free(ids);
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     errdefer tokens.deinit(allocator);
     var previous: u32 = config.blank_token_id;
     for (0..t) |frame| {
         if (frame % 32 == 0) if (options.control) |active| try active.check();
-        const id: u32 = @intCast(argmax(logits[frame * v ..][0..v]));
+        const id = ids[frame];
         if (id != config.blank_token_id and id != previous) {
             try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame) });
@@ -1276,6 +1275,32 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         previous = id;
     }
     return tokens.toOwnedSlice(allocator);
+}
+
+/// The index of each row's largest value. With a backend argmax (`argmaxOp`)
+/// it runs on the device, inside the forward's plan, and only `rows`
+/// indices are read back instead of every logit. Ties take the first index
+/// either way. Caller frees.
+pub fn rowArgmax(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, rows: usize, cols: usize) ![]u32 {
+    const ids = try allocator.alloc(u32, rows);
+    errdefer allocator.free(ids);
+    if (cb.vtable.argmaxOp != null) {
+        const indices = try cb.primArgMax(logits, 1, false, &.{ @intCast(rows), @intCast(cols) });
+        defer cb.free(indices);
+        const values = try cb.toFloat32(indices, allocator);
+        defer allocator.free(values);
+        if (values.len != rows) return error.InvalidOutputShape;
+        for (ids, values) |*id, value| {
+            if (!(value >= 0 and value < @as(f32, @floatFromInt(cols)))) return error.InvalidOutputShape;
+            id.* = @intFromFloat(value);
+        }
+        return ids;
+    }
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    if (values.len != rows * cols) return error.InvalidOutputShape;
+    for (ids, 0..) |*id, row| id.* = @intCast(argmax(values[row * cols ..][0..cols]));
+    return ids;
 }
 
 fn argmax(values: []const f32) usize {
@@ -1656,6 +1681,43 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
     if (config.head == .ctc) timing.decode_steps = t;
     return .{ .tokens = tokens, .timing = timing };
+}
+
+test "row argmax on the device matches the host, ties included, inside a plan" {
+    const plan_mod = @import("../plan/root.zig");
+    const a = std.testing.allocator;
+    var native = try plan_mod.TestBackend.init(a);
+    defer native.deinit(a);
+    const rows = 5;
+    const cols = 7;
+    var values: [rows * cols]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 1.7);
+    // A tie: the first index wins.
+    values[2 * cols + 1] = 3;
+    values[2 * cols + 4] = 3;
+    var expected: [rows]u32 = undefined;
+    for (&expected, 0..) |*id, row| id.* = @intCast(argmax(values[row * cols ..][0..cols]));
+    try std.testing.expectEqual(@as(u32, 1), expected[2]);
+    {
+        const logits = try native.cb.fromFloat32Shape(&values, &.{ rows, cols });
+        defer native.cb.free(logits);
+        const ids = try rowArgmax(&native.cb, a, logits, rows, cols);
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(u32, &expected, ids);
+    }
+    const plan = try plan_mod.PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    plan.begin(plan_mod.key("ctc-argmax", &.{rows}));
+    const logits = try cb.fromFloat32Shape(&values, &.{ rows, cols });
+    defer cb.free(logits);
+    const ids = try rowArgmax(&cb, a, logits, rows, cols);
+    defer a.free(ids);
+    try plan.end();
+    try std.testing.expectEqualSlices(u32, &expected, ids);
+    // The upload and the argmax ran as one segment ending at the readback
+    // of `rows` indices.
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.segments);
 }
 
 test "relative positions interleave sin and cos from T-1 down to -(T-1)" {

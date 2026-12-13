@@ -630,6 +630,42 @@ test "transnetv2 accelerated backends match native" {
     if (checked == 0) return error.SkipZigTest;
 }
 
+test "row argmax on Metal and CUDA breaks ties like the host" {
+    const a = std.testing.allocator;
+    const rowArgmax = @import("architectures/parakeet.zig").rowArgmax;
+    const rows = 4;
+    const cols = 9;
+    var values: [rows * cols]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @cos(@as(f32, @floatFromInt(i)) * 0.9);
+    values[1 * cols + 2] = 5;
+    values[1 * cols + 7] = 5;
+    values[3 * cols + 0] = 4;
+    values[3 * cols + 8] = 4;
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        const attempt: anyerror!Model.OpenedBackend = switch (backend) {
+            .metal => Model.openMetal(a, null),
+            .cuda => Model.openCuda(a),
+            else => unreachable,
+        };
+        const opened: ?Model.OpenedBackend = attempt catch |err| switch (err) {
+            error.MetalNotEnabled, error.CudaNotEnabled => null,
+            else => return err,
+        };
+        if (opened) |value| {
+            defer value.owner.deinit(a, value.compute);
+            const logits = try value.compute.fromFloat32Shape(&values, &.{ rows, cols });
+            defer value.compute.free(logits);
+            const ids = try rowArgmax(&value.compute, a, logits, rows, cols);
+            defer a.free(ids);
+            try std.testing.expectEqual(@as(u32, 2), ids[1]);
+            try std.testing.expectEqual(@as(u32, 0), ids[3]);
+            checked += 1;
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
 test "transnetv2 finds the hard cuts of a three-shot clip" {
     const a = std.testing.allocator;
     const path = (try testModelPath(a)) orelse return error.SkipZigTest;
