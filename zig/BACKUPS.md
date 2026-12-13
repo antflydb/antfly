@@ -683,6 +683,13 @@ timers. The CLI peak RSS comes from the operating system. The
 server RSS figure sums samples from all six server processes every 250 ms
 and can miss shorter spikes. It may count shared pages in multiple processes.
 
+Staged snapshot import targets 1 MiB of logical key and value bytes per
+page for primary rows and artifact and projection scans. A larger supported
+record gets its own page. The durable cursor advances with the page's
+effects, so a restart resumes at the next uncommitted record. This bounds
+the replication and index work submitted together when an archive
+contains large values.
+
 Two pairs ran on encrypted APFS with the stripped macOS arm64 Debug CLI
 `1b5d7fc63c29`. Raft captured the snapshot in 2.64 seconds. Each shard
 contained 128 documents with 32 KiB of seeded input per document before
@@ -716,6 +723,14 @@ the input and staging files. Other builds ran on the host.
 | Raft | AES-256-GCM AFE | 821,007 | 0.03 s | 11.43 s | 5.21 s | 1,832 MiB |
 | QuePaxa | Plaintext | 820,567 | 0.02 s | 5.25 s | 1.08 s | 2,409 MiB |
 | QuePaxa | AES-256-GCM AFE | 821,018 | 0.03 s | 6.63 s | 1.07 s | 2,555 MiB |
+
+The stripped macOS arm64 Debug package `1be1d2726e56` passed a QuePaxa
+pair with 36 documents and 96 KiB of seeded data per document. Each of
+the three shards crossed the logical page target. The plaintext and
+AES-256-GCM archives were both about 4.53 MiB and restored in 14.92 and
+14.86 seconds, respectively. Both passed all 108 local replica reads
+after cold reopen. The native tests also verify cursor recovery and
+exact timestamps when an individual record exceeds the page target.
 
 Larger trials used 64 KiB of seeded input per document. The 768-document
 Raft fixture hit a write deadline while seeding. The 384-document

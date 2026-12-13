@@ -53201,7 +53201,7 @@ pub const DB = struct {
             // they often emit no writes. Give a bounded cursor turn enough
             // time to amortize reopening the decoder and committing its
             // continuation, while retaining per-record cancellation and the
-            // 1024-record/128-artifact/16 MiB page ceilings below.
+            // scan, count and byte bounds below.
             const artifact_deadline = monotonicTimeNs() +| 100 * std.time.ns_per_ms;
             while (artifact_entry) |row| : (artifact_entry = try artifacts_cursor.next()) {
                 _ = record_arena.reset(.retain_capacity);
@@ -53217,7 +53217,7 @@ pub const DB = struct {
                     try audience.validatePublicationAudienceEntry(row.key, row.value);
                     const scoped = try audience.rebindRestoredAudience(scratch, row.key, scope, archive_scope);
                     if (scoped.len > 1024 * 1024) return error.TransactionTooLarge;
-                    if (artifacts.items.len != 0 and artifact_bytes + scoped.len > 16 * 1024 * 1024) break;
+                    if (artifacts.items.len != 0 and artifact_bytes + scoped.len > staging.snapshot_page_target_bytes) break;
                     try artifacts.append(owned, .{ .key = try owned.dupe(u8, scoped), .value = "" });
                     artifact_bytes += scoped.len;
                 } else if (if (projections) isMergeArtifactKey(row.key) else isRestoreArtifactKey(row.key)) {
@@ -53276,7 +53276,7 @@ pub const DB = struct {
                     } else row.value;
                     const size = std.math.add(usize, row.key.len, value.len) catch return error.TransactionTooLarge;
                     if (size > 16 * 1024 * 1024) return error.TransactionTooLarge;
-                    if (artifacts.items.len != 0 and artifact_bytes + size > 16 * 1024 * 1024) break;
+                    if (artifacts.items.len != 0 and artifact_bytes + size > staging.snapshot_page_target_bytes) break;
                     try artifacts.append(owned, .{ .key = try owned.dupe(u8, row.key), .value = try owned.dupe(u8, value) });
                     artifact_bytes += size;
                 }
@@ -53396,6 +53396,7 @@ pub const DB = struct {
                 examined += 1;
                 continue;
             };
+            if (bytes >= staging.snapshot_page_target_bytes) break;
             if (!self.core.byteRange().contains(document_key)) return error.RestoreStagingScopeChanged;
             var timestamp: u64 = 0;
             var ttl_source_ns: ?i128 = null;
@@ -53435,7 +53436,7 @@ pub const DB = struct {
             };
             const row_bytes = std.math.add(usize, document_key.len, json.len) catch return error.TransactionTooLarge;
             if (row_bytes > 16 * 1024 * 1024) return error.RelationalRowResultTooLarge;
-            if (writes.items.len != 0 and bytes + row_bytes > 16 * 1024 * 1024) break;
+            if (writes.items.len != 0 and bytes + row_bytes > staging.snapshot_page_target_bytes) break;
             bytes += row_bytes;
             // The import-page admission below selects preserved-value row
             // preparation. These historical logical values must be validated,

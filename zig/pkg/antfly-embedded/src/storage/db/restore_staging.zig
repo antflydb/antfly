@@ -34,6 +34,9 @@ pub const Timestamp = @import("restore_staging_contract.zig").Timestamp;
 pub const Artifact = @import("restore_staging_contract.zig").Artifact;
 pub const ImportPage = @import("restore_staging_contract.zig").ImportPage;
 pub const Control = @import("restore_staging_contract.zig").Control;
+/// Target for the key and value bytes in one logical snapshot proposal.
+/// A legal record larger than this target gets a page of its own.
+pub const snapshot_page_target_bytes = 1024 * 1024;
 pub const PreparedPage = struct {
     arena: std.heap.ArenaAllocator,
     phase: Phase,
@@ -472,5 +475,88 @@ test "relational integrity restore staging imports typed and document rows with 
         try std.testing.expect(std.mem.indexOf(u8, row.json, "beta") != null);
         try std.testing.expectError(error.RestoreStagingScopeChanged, target.lookup(alloc, "b", .{ .restore_staging_scope = scope.digest() }));
         _ = types;
+    }
+}
+
+test "relational integrity restore staging pages large rows by bytes across restart" {
+    const db = @import("antfly_source_root").antfly_sources.physical_db;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/large-source", .{tmp.sub_path});
+    defer alloc.free(source_path);
+    const target_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/large-target", .{tmp.sub_path});
+    defer alloc.free(target_path);
+    var source_opts: db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const target_opts: db.OpenOptions = .{ .identity_namespace = .{ .table_id = 3, .shard_id = 4, .range_id = 4 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const keys = [_][]const u8{ "a", "b", "c" };
+    const payload = try alloc.alloc(u8, snapshot_page_target_bytes + 1);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const medium = try std.fmt.allocPrint(alloc, "{{\"payload\":\"{s}\"}}", .{payload[0 .. snapshot_page_target_bytes / 2]});
+    defer alloc.free(medium);
+    const oversized = try std.fmt.allocPrint(alloc, "{{\"payload\":\"{s}\"}}", .{payload});
+    defer alloc.free(oversized);
+    const values = [_][]const u8{ medium, medium, oversized };
+    const versions = [_]u64{ 123, 456, 789 };
+    {
+        var source = try db.DB.open(alloc, source_path, source_opts);
+        defer source.close();
+        try source.setSchemaJson(alloc, "{}");
+        for (keys, values, versions) |document, value, timestamp| {
+            try source.batch(.{ .writes = &.{.{ .key = document, .value = value }}, .timestamp_ns = timestamp });
+        }
+    }
+    source_opts.open_mode = .query_readonly;
+    var source = try db.DB.open(alloc, source_path, source_opts);
+    defer source.close();
+
+    var scope: Scope = undefined;
+    {
+        var target = try db.DB.open(alloc, target_path, target_opts);
+        defer target.close();
+        try target.setSchemaJson(alloc, "{}");
+        const schema = try @import("../schema.zig").serializeSchema(alloc, target.core.schema orelse .{});
+        defer alloc.free(schema);
+        scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = @splat(3), .source_namespace = source_opts.identity_namespace.?, .target_namespace = target_opts.identity_namespace.?, .target_schema_digest = digest(schema) };
+        try target.reserveRestoreStaging(alloc, scope.plan_id, scope.plan_digest, scope.target_namespace);
+        try target.beginRestoreStaging(alloc, scope);
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        const request = page.batch.?;
+        try std.testing.expectEqual(@as(usize, 1), request.writes.len);
+        try std.testing.expectEqualStrings(keys[0], request.writes[0].key);
+        try target.batchReplicatedApply(request);
+    }
+    var target = try db.DB.open(alloc, target_path, target_opts);
+    defer target.close();
+    for (keys[1..]) |document| {
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        const request = page.batch.?;
+        try std.testing.expectEqual(@as(usize, 1), request.writes.len);
+        try std.testing.expectEqualStrings(document, request.writes[0].key);
+        try target.batchReplicatedApply(request);
+    }
+    for (0..8) |_| {
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        if (page.batch) |request| {
+            try std.testing.expectEqual(@as(usize, 0), request.writes.len);
+            try target.batchReplicatedApply(request);
+        }
+        if (page.phase == .imported) break;
+    } else return error.TestUnexpectedResult;
+    var state = (try target.restoreStagingStatus(alloc)).?;
+    defer state.deinit();
+    try std.testing.expectEqual(Phase.imported, state.value.phase);
+    try std.testing.expectEqual(@as(u64, keys.len), state.value.rows);
+    _ = try target.finishRestoreStaging(alloc, scope.digest(), .validated);
+    _ = try target.finishRestoreStaging(alloc, scope.digest(), .published);
+    for (keys, values, versions) |document, value, timestamp| {
+        var stored = (try target.lookup(alloc, document, .{ .include_all_fields = true })).?;
+        defer stored.deinit(alloc);
+        try std.testing.expectEqualStrings(value, stored.json);
+        try std.testing.expectEqual(timestamp, try target.getTimestamp(alloc, document));
     }
 }
