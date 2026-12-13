@@ -2513,7 +2513,7 @@ pub const Store = struct {
         }
     }
 
-    fn reserveBaseRewrite(self: *Store, input: *const native.Store, bytes: u64) !?resources.CapacityReservation {
+    fn reserveCheckpointGrowth(self: *Store, input: *const native.Store, bytes: u64, wal_limit: ?u64) !?resources.CapacityReservation {
         const manager = self.preparation_manager orelse return null;
         const probe = self.capacity_source orelse manager.capacitySource();
         var observation: resources.CapacityObservation = .{};
@@ -2530,7 +2530,25 @@ pub const Store = struct {
             const capacity = try @import("antfly_platform").filesystem.capacity(input.root_dir);
             observation = .{ .available_bytes = capacity.available_bytes, .capacity_bytes = capacity.total_bytes };
         } else return null;
-        return try manager.reserveCapacity(self.alloc, domain, bytes, observation, time.monotonicNs());
+        const claim = if (wal_limit) |limit| @import("wal_io_policy.zig").extent(bytes, limit, observation.available_bytes) else bytes;
+        if (wal_limit != null and claim == 0) return null;
+        return try manager.reserveCapacity(self.alloc, domain, claim, observation, time.monotonicNs());
+    }
+
+    fn reserveSuccessorWal(self: *Store, input: *const native.Store, limit: u64) void {
+        if (comptime @import("builtin").os.tag != .linux) return;
+        if (!experimentEnabled("ANTFLY_EXPERIMENT_WAL_EXTENTS")) return;
+        const sealed = input.manifest.?.sealed_wals;
+        if (sealed.count == 0) return;
+        const prior = sealed.items[sealed.count - 1].committed_bytes;
+        var lease = (self.reserveCheckpointGrowth(input, prior, limit) catch return) orelse return;
+        defer lease.release();
+        const path = native.checkpointWalPathAlloc(self.alloc, input.root_dir, input.wal_generation) catch return;
+        defer self.alloc.free(path);
+        const ok = input.storage.reserveWalExtent(path, lease.bytes);
+        if (@import("db/write_stall_trace.zig").enabled()) {
+            std.log.info("antfly_wal_extent generation={d} requested={d} reserved={}", .{ input.wal_generation, lease.bytes, ok });
+        }
     }
 
     /// Called with SourceLock held, and returns with it held on every path.
@@ -2542,7 +2560,8 @@ pub const Store = struct {
         // Seal the cut so publication can retain later WAL extents without
         // reading and copying their payloads. This is an authority update,
         // not a new artifact version, and existing read views remain valid.
-        _ = self.opened.store.sealWal() catch |err| {
+        const wal_limit = self.wal_admission_bytes;
+        const rotated = self.opened.store.sealWal() catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
         };
@@ -2581,7 +2600,7 @@ pub const Store = struct {
         if (online) if (base_shards) |shards| {
             const copies: u64 = if (shards == input.store.manifest.?.shard_count) 1 else 2;
             const estimated = (input_bytes +| @as(u64, shards) * 4096) *| copies;
-            disk_reservation = self.reserveBaseRewrite(&input.store, estimated) catch |err| {
+            disk_reservation = self.reserveCheckpointGrowth(&input.store, estimated, null) catch |err| {
                 // Sync already made the WAL durable. Leave the optional base
                 // pending even when the capacity probe itself is unavailable.
                 if (maintenance_stop != null) return err;
@@ -2589,6 +2608,10 @@ pub const Store = struct {
                 return;
             };
         };
+        // The previous prefix and successor are now pinned. Perform optional
+        // capacity checks and physical allocation outside source admission,
+        // after accounting for competing base output on this filesystem.
+        if (rotated) self.reserveSuccessorWal(&input.store, wal_limit);
         var sharing = native.CheckpointSharing.init(self.alloc);
         defer if (sharing) |*c| c.deinit();
         const capture = if (sharing) |*c| c else null;
