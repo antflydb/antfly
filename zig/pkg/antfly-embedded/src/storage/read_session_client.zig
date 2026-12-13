@@ -202,6 +202,9 @@ pub const RelationalRows = struct {
             contract.call("close", .reader, self.handle, .{self.handle}) catch @panic("incompatible read owner");
             self.* = undefined;
         }
+        pub fn orderedApplyReceipt(self: *Reader) !?Types.types.OrderedApplyReceipt {
+            return contract.call("reader_ordered_apply_receipt", .reader, self.handle, .{self.handle});
+        }
         pub fn seekPrefix(self: *Reader, values: []const Types.reader_values.Value, after: ?[]const u8) !void {
             return contract.call("reader_seek_prefix", .reader, self.handle, .{ self.handle, values, after });
         }

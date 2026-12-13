@@ -26,7 +26,7 @@ pub const path = @import("../internal/routes.zig").managed_range_read;
 pub const content_type = "application/vnd.antfly.managed-range-v1";
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const timeout_ms = 25 * 1000;
-const magic = "AFRNGE01";
+const magic = "AFRNGE02";
 const field_limit = @import("managed_point_operations.zig").max_response_bytes;
 const key_limit = birth.PointRouteRequest.max_key_bytes;
 const absent = std.math.maxInt(u32);
@@ -130,24 +130,50 @@ pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Con
 
 pub const Prefix = struct {
     group: u64,
+    incarnation: u128,
+    mount_epoch: u64,
     term: u64,
     applied_index: u64,
-    const wire_len = magic.len + 24;
+    /// Durable row-apply receipt in the exact retained primary snapshot.
+    /// An empty primary may have no ordered row apply yet.
+    primary_position: ?local.storage_db_types.OrderedApplyReceipt,
+    const wire_len = magic.len + 6 * @sizeOf(u64) + @sizeOf(u128);
 
     pub fn write(self: Prefix, writer: *std.Io.Writer) !void {
+        try self.validate();
         try writer.writeAll(magic);
         try writer.writeInt(u64, self.group, .little);
+        try writer.writeInt(u128, self.incarnation, .little);
+        try writer.writeInt(u64, self.mount_epoch, .little);
         try writer.writeInt(u64, self.term, .little);
         try writer.writeInt(u64, self.applied_index, .little);
+        try writer.writeInt(u64, if (self.primary_position) |position| position.term else 0, .little);
+        try writer.writeInt(u64, if (self.primary_position) |position| position.index else 0, .little);
     }
 
     fn decode(bytes: *const [wire_len]u8) !Prefix {
         if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidManagedReadResult;
-        return .{
+        const primary_term = std.mem.readInt(u64, bytes[56..64], .little);
+        const primary_index = std.mem.readInt(u64, bytes[64..72], .little);
+        const proof: Prefix = .{
             .group = std.mem.readInt(u64, bytes[8..16], .little),
-            .term = std.mem.readInt(u64, bytes[16..24], .little),
-            .applied_index = std.mem.readInt(u64, bytes[24..32], .little),
+            .incarnation = std.mem.readInt(u128, bytes[16..32], .little),
+            .mount_epoch = std.mem.readInt(u64, bytes[32..40], .little),
+            .term = std.mem.readInt(u64, bytes[40..48], .little),
+            .applied_index = std.mem.readInt(u64, bytes[48..56], .little),
+            .primary_position = if (primary_term == 0 and primary_index == 0) null else .{ .term = primary_term, .index = primary_index },
         };
+        try proof.validate();
+        return proof;
+    }
+
+    fn validate(self: Prefix) !void {
+        if (self.group == 0 or self.incarnation == 0 or self.mount_epoch == 0 or self.term == 0 or self.applied_index == 0)
+            return error.InvalidManagedReadResult;
+        if (self.primary_position) |position| {
+            if (position.term == 0 or position.index == 0 or position.term > self.term or position.index > self.applied_index)
+                return error.InvalidManagedReadResult;
+        }
     }
 };
 
@@ -271,7 +297,7 @@ pub const Decoder = struct {
             self.fixed_used = 0;
             if (self.prefix == null) {
                 const prefix = try Prefix.decode(&self.fixed);
-                if (prefix.group != self.group or prefix.term == 0 or prefix.applied_index < @max(self.minimum_index, 1))
+                if (prefix.group != self.group or prefix.applied_index < self.minimum_index)
                     return error.InvalidManagedReadResult;
                 self.prefix = prefix;
             } else {
@@ -447,7 +473,17 @@ test "managed relational range stream requires an ordered complete binary respon
     };
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
-    const proof: Prefix = .{ .group = 10, .term = 2, .applied_index = 12 };
+    const proof: Prefix = .{
+        .group = 10,
+        .incarnation = 0x1234_5678_9abc_def0_0000_0000_0000_0001,
+        .mount_epoch = 4,
+        .term = 2,
+        .applied_index = 12,
+        .primary_position = .{ .term = 1, .index = 10 },
+    };
+    var invalid = proof;
+    invalid.primary_position.?.index = 13;
+    try std.testing.expectError(error.InvalidManagedReadResult, invalid.write(&output.writer));
     try proof.write(&output.writer);
     try (Row{ .key = "k", .json = "{}", .private_value = "\x00\xff" }).write(&output.writer);
     try (Row{ .key = "y", .json = "{}", .private_value = "" }).write(&output.writer);

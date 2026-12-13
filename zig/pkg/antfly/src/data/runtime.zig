@@ -7038,6 +7038,7 @@ pub const ManagedRaftRanges = struct {
         retained: QualifiedRead,
         cursor: ManagedRangeFile.RangeCursor,
         prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix,
+        position: ?@import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
         failed: bool = false,
 
         pub fn close(self: *RelationalRangeRead) void {
@@ -7046,7 +7047,7 @@ pub const ManagedRaftRanges = struct {
             self.* = undefined;
         }
 
-        fn check(self: *const RelationalRangeRead, controls: antfly.raft.ReadSafetyBarrier.Controls) !void {
+        fn check(self: *const RelationalRangeRead, controls: antfly.raft.ReadSafetyBarrier.Controls) !u64 {
             if (controls.cancellation.isCancelled()) return error.Cancelled;
             const ranges = self.ranges;
             try ranges.mutex.lock(ranges.io);
@@ -7057,13 +7058,15 @@ pub const ManagedRaftRanges = struct {
             if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed)
                 return error.ReadUnavailable;
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
-            _ = (try self.prefix.qualify(ranges.reads.incarnation, mount.owner_epoch, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), self.retained.applied_index, mount.host.replica.wal.completedAppliedIndex())) orelse
+            const required = @max(self.retained.applied_index, if (self.position) |position| position.index else 0);
+            const proof = (try self.prefix.qualify(ranges.reads.incarnation, mount.owner_epoch, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), required, mount.host.replica.wal.completedAppliedIndex())) orelse
                 return error.ReadUnavailable;
+            return proof.applied_index;
         }
 
         pub fn next(self: *RelationalRangeRead, a: std.mem.Allocator, grant: []const u8, budget: ManagedRangeFile.RangeCursor.Budget, controls: antfly.raft.ReadSafetyBarrier.Controls) !ManagedRangeFile.RangeCursor.Page {
             if (self.failed) return error.ReadUnavailable;
-            try self.check(controls);
+            _ = try self.check(controls);
             var page = try self.cursor.next(a, grant, budget);
             errdefer {
                 self.failed = true;
@@ -7071,7 +7074,7 @@ pub const ManagedRaftRanges = struct {
             }
             // If the host changed while the storage owner produced the page,
             // discard it before exposing plaintext to the coordinator.
-            try self.check(controls);
+            _ = try self.check(controls);
             return page;
         }
     };
@@ -7083,8 +7086,16 @@ pub const ManagedRaftRanges = struct {
         errdefer self.releaseQualifiedRead(retained);
         const cursor = try retained.file.openRange(a, grant, options);
         errdefer cursor.close();
-        const read: RelationalRangeRead = .{ .ranges = self, .retained = retained, .cursor = cursor, .prefix = request.prefix };
-        try read.check(controls);
+        const position = try cursor.orderedApplyReceipt();
+        if (position) |receipt| if (receipt.term > request.prefix.term) return error.InvalidManagedApplyIdentity;
+        const read: RelationalRangeRead = .{
+            .ranges = self,
+            .retained = retained,
+            .cursor = cursor,
+            .prefix = request.prefix,
+            .position = position,
+        };
+        _ = try read.check(controls);
         return read;
     }
 
@@ -13152,14 +13163,18 @@ pub const DataServer = struct {
         var page = try cursor.next(a, request.grant, .{}, controls);
         defer page.deinit(a);
         try context.ensureActive();
+        const applied_index = try cursor.check(controls);
         try sink.start();
         var output: managed_range.Sink.Writer = undefined;
         output.init(sink);
         defer std.crypto.secureZero(u8, &output.buffer);
         const proof: managed_range.Prefix = .{
             .group = request.expected.group_id,
+            .incarnation = cursor.prefix.incarnation,
+            .mount_epoch = cursor.prefix.replica_epoch,
             .term = cursor.prefix.term,
-            .applied_index = cursor.retained.applied_index,
+            .applied_index = applied_index,
+            .primary_position = cursor.position,
         };
         proof.write(&output.writer) catch |err| return output.failure orelse err;
         while (true) {
@@ -13184,7 +13199,7 @@ pub const DataServer = struct {
         defer current.deinit();
         if (!request.matches(current.value.?)) return error.CatalogGenerationChanged;
         try context.ensureActive();
-        try cursor.check(controls);
+        _ = try cursor.check(controls);
         managed_range.finish(&output.writer) catch |err| return output.failure orelse err;
         try output.finish();
     }

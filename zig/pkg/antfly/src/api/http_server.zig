@@ -45177,7 +45177,14 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
             var wire: std.Io.Writer.Allocating = .init(alloc);
             defer wire.deinit();
-            const proof: range.Prefix = .{ .group = read.expected.group_id, .term = 3, .applied_index = 8 };
+            const proof: range.Prefix = .{
+                .group = read.expected.group_id,
+                .incarnation = 55,
+                .mount_epoch = 1,
+                .term = 3,
+                .applied_index = 8,
+                .primary_position = null,
+            };
             try proof.write(&wire.writer);
             try range.finish(&wire.writer);
             try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });

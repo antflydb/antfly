@@ -1287,6 +1287,15 @@ pub const ManagedFileOwnerRef = struct {
         pub const Budget = ManagedColumnTable.RangeCursor.Budget;
         const abi = @import("kernel_owner_abi");
 
+        pub fn orderedApplyReceipt(self: RangeCursor) !?local.storage_db_types.OrderedApplyReceipt {
+            if (!linked) return self.native.orderedApplyReceipt();
+            var position: abi.ManagedFileRangePosition = .{};
+            try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_range_position(self.native, &position));
+            if (position.term == 0 and position.index == 0) return null;
+            if (position.term == 0 or position.index == 0) return error.InvalidManagedApplyIdentity;
+            return .{ .term = position.term, .index = position.index };
+        }
+
         pub fn close(self: RangeCursor) void {
             if (linked) abi.antfly_managed_file_range_close(self.native) else self.native.close();
         }

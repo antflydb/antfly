@@ -248,7 +248,7 @@ fn issue(comptime kind: contract.Kind, value: anytype) contract.Handle {
 const Outcome = @import("read_session_types").types.contract.NativeOutcome;
 const statement_ops: contract.Operations = .{ .close = Adapters.closeStatement };
 const relational_ops: contract.Operations = .{ .normalize_domains = Adapters.normalizeDomains, .metadata = Adapters.metadata, .set_read_time = Adapters.setReadTime, .next_page = Adapters.relationalNextPage, .seek_prefix = Adapters.seekPrefix, .visit_cypher = Adapters.visitCypher, .close = Adapters.closeRelational, .checkpoint = Adapters.checkpoint, .range_proofs = Adapters.relationalProofs, .normalize = Adapters.normalizeRelational, .next_typed = Adapters.nextTyped, .next_view = Adapters.nextView };
-const reader_ops: contract.Operations = .{ .nullability_page = Adapters.nullability_page, .nullability_replay = Adapters.nullability_replay, .foreign_validation_page = Adapters.foreign_validation_page, .foreign_validation_replay = Adapters.foreign_validation_replay, .resume_nullability = Adapters.resume_nullability, .resume_foreign_validation = Adapters.resume_foreign_validation, .reader_seek_prefix = Adapters.readerSeekPrefix, .close = Adapters.closeReader, .next_page = Adapters.readerNextPage, .next_typed = Adapters.readerNextTyped, .lookup_batch = Adapters.readerLookupBatch, .lookup_one = Adapters.readerLookupOne };
+const reader_ops: contract.Operations = .{ .nullability_page = Adapters.nullability_page, .nullability_replay = Adapters.nullability_replay, .foreign_validation_page = Adapters.foreign_validation_page, .foreign_validation_replay = Adapters.foreign_validation_replay, .resume_nullability = Adapters.resume_nullability, .resume_foreign_validation = Adapters.resume_foreign_validation, .reader_seek_prefix = Adapters.readerSeekPrefix, .close = Adapters.closeReader, .next_page = Adapters.readerNextPage, .next_typed = Adapters.readerNextTyped, .lookup_batch = Adapters.readerLookupBatch, .lookup_one = Adapters.readerLookupOne, .reader_ordered_apply_receipt = Adapters.readerOrderedApplyReceipt };
 const document_ops: contract.Operations = .{ .document_metadata = Adapters.documentMetadata, .close = Adapters.closeDocument, .range_proofs = Adapters.documentProofs, .normalize = Adapters.normalizeDocument, .next_view = Adapters.nextDocument };
 const provider = @This();
 const Adapters = struct {
@@ -356,6 +356,10 @@ const Adapters = struct {
     }
     fn readerLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) Outcome(ReaderValues.Hydrated) {
         return .{ .value = provider.readerLookupBatch(h, a, keys, layout, max_bytes) catch |err| return failure(ReaderValues.Hydrated, err) };
+    }
+    fn readerOrderedApplyReceipt(h: contract.Handle) Outcome(?types.OrderedApplyReceipt) {
+        const owner = h.resolve(.reader, ReaderOwner) catch |err| return failure(?types.OrderedApplyReceipt, err);
+        return .{ .value = owner.value.orderedApplyReceipt() catch |err| return failure(?types.OrderedApplyReceipt, err) };
     }
     fn readerLookupOne(h: contract.Handle, a: A, key: []const u8, native_cells: bool, shared: ?*?*const ReaderValues.TypedLayout) Outcome(?Rows.Row) {
         return .{ .value = provider.readerLookupOne(h, a, key, native_cells, shared) catch |err| return failure(?Rows.Row, err) };

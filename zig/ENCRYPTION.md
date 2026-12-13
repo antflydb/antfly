@@ -3418,10 +3418,13 @@ and mount state before and after each page. An internal catalog operation
 plans the primary-key span in one metadata transaction. It reads live role
 membership and the publication and cohort records for the selected
 shards, and shares replica endpoints across shards. An authenticated
-internal stream reads one shard through one of those voters. It sends a
-Raft read proof and primary-key-ordered rows with binary private values.
-The voter rechecks the publication, cohort, and leadership before writing
-the completion marker. The client validates the proof, key bounds, and
+internal stream reads one shard through one of those voters. It sends the
+leader and mount identity, the completed Raft apply position, and the last
+ordered row receipt from the same authenticated primary transaction that
+holds the rows. The owner checks that completed Raft apply covers that
+receipt before exposing the cursor. Rows arrive in primary-key order with
+binary private values. The voter rechecks the publication, cohort, and
+leadership before writing the completion marker. The client validates the proof, key bounds, and
 row order and requires that marker before it can accept the rows. It can
 try another voter before a successful stream starts. The coordinator can
 admit the plan through the live SQL principal and delegate the requested

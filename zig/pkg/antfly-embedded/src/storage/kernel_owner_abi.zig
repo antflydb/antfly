@@ -567,6 +567,11 @@ pub const ManagedFileRangeRequest = extern struct {
     condition_count: u32 = 0,
 };
 
+pub const ManagedFileRangePosition = extern struct {
+    term: u64 = 0,
+    index: u64 = 0,
+};
+
 pub const ManagedFileRangeBudget = extern struct {
     version: u32 = abi_version,
     rows: u32,
@@ -2870,6 +2875,11 @@ pub extern fn antfly_managed_file_open_range(
     owner: ?*anyopaque,
     request: *const ManagedFileRangeRequest,
     out_cursor: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_range_position(
+    cursor: ?*anyopaque,
+    out_position: *ManagedFileRangePosition,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_range_next(

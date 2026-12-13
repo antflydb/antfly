@@ -27,7 +27,7 @@ const ReaderValues = @import("read_reader_values.zig");
 const View = @import("relational_read_view.zig").View;
 const Types = @import("db/types.zig");
 const Proof = @import("range_protection.zig").Proof;
-pub const abi_version: u32 = 7;
+pub const abi_version: u32 = 8;
 pub const Kind = enum(u32) { statement = 1, relational = 2, document = 3, reader = 4, document_reader = 5, statement_fence = 6, schema_preparation = 7, _ };
 pub const DocumentMetadata = struct { text_filter_digest: ?[32]u8, required_indexes_digest: ?[32]u8 = null };
 pub const Operations = struct {
@@ -58,6 +58,7 @@ pub const Operations = struct {
     foreign_validation_replay: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, ReaderValues.ForeignKeyReplayBoundary, *ReaderValues.foreign_validation.ChildPlan, ReaderValues.nullability.Control) Outcome(ReaderValues.ForeignKeyValidationPage) = null,
     resume_nullability: ?*const fn (Handle, *const ReaderValues.nullability.Plan, ReaderValues.NullabilityResume, ReaderValues.nullability.Control) Outcome(void) = null,
     resume_foreign_validation: ?*const fn (Handle, *const ReaderValues.foreign_validation.ChildPlan, ReaderValues.NullabilityResume, ReaderValues.nullability.Control) Outcome(void) = null,
+    reader_ordered_apply_receipt: ?*const fn (Handle) Outcome(?Types.OrderedApplyReceipt) = null,
     normalize_domains: ?*const fn (Handle, std.mem.Allocator, []const Types.BatchWrite, []const ?ReaderValues.domain_row.Admission, *ReaderValues.domain_handoff.Contract) Outcome([]Types.BatchWrite) = null,
 };
 pub const Boundary = callback.Boundary(Operations);

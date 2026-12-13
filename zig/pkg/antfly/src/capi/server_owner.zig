@@ -4881,6 +4881,12 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     return .ok;
 }
 
+pub fn managedFileRangePosition(cursor: ?*anyopaque, out: *kernel_owner_abi.ManagedFileRangePosition) callconv(.c) kernel_owner_abi.Status {
+    const handle: *ManagedRangeHandle = @ptrCast(@alignCast(cursor orelse return .invalid_argument));
+    out.* = if (handle.cursor.orderedApplyReceipt()) |position| .{ .term = position.term, .index = position.index } else .{};
+    return .ok;
+}
+
 pub fn managedFileRangeNext(cursor: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileRangeBudget, context: ?*anyopaque, consume: kernel_owner_abi.ManagedFileRangeConsumeFn) callconv(.c) kernel_owner_abi.Status {
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.token.ptr == null or request.token.len == 0) return .invalid_argument;

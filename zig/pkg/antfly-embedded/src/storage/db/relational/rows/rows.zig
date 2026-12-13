@@ -59,6 +59,10 @@ pub const ForeignKeyReplayBoundary = Types.reader_values.ForeignKeyReplayBoundar
 pub const NullabilityReplayBoundary = Types.reader_values.NullabilityReplayBoundary;
 
 pub const Reader = struct {
+    pub fn orderedApplyReceipt(self: *Reader) !?Types.types.OrderedApplyReceipt {
+        return Source.apply_receipts.readOrderedApplyReceiptTxn(&self.read);
+    }
+
     cypher_projection: []const Source.cypher.read_fields.Projection = &.{},
     cypher_presence_fields: []const []const u8 = &.{},
     row_policy_lease: ?Source.row_policy_gate.Gate.Lease = null,

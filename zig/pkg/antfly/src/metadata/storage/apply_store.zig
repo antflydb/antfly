@@ -98168,6 +98168,8 @@ fn verifyManagedRangeStreamForTest(
     const proof = try client.fetch(a, plan, 0, request, 4096, .{ .ptr = &mock, .row = Mock.observe }, .{});
     try std.testing.expectEqual(request.expected.group_id, proof.group);
     try std.testing.expect(proof.applied_index >= request.minimum_index);
+    try std.testing.expect(proof.primary_position.?.index >= request.minimum_index);
+    try std.testing.expect(proof.primary_position.?.index <= proof.applied_index);
     try std.testing.expectEqual(@as(usize, 2), mock.attempts);
     try std.testing.expectEqual(@as(usize, 1), mock.rows);
     mock.truncate = true;

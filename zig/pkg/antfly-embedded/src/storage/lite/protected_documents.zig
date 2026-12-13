@@ -2909,9 +2909,13 @@ pub const ColumnTable = opaque {
             .conditions = options.conditions,
         });
         errdefer read.deinit();
+        // The position belongs to this reader's authenticated transaction.
+        // A separate live lookup could advance between open and capture.
+        const position = if (s.config.replica != null) try read.orderedApplyReceipt() else null;
         try grant.check(s);
         cursor.* = .{
             .state = s,
+            .position = position,
             .reader = read,
             .selected = selected,
             .revision = grant.revision,
@@ -2926,6 +2930,7 @@ pub const ColumnTable = opaque {
         const Cursor = struct {
             state: *State,
             reader: RelationalRows.Reader,
+            position: ?db_types.OrderedApplyReceipt,
             selected: State.FieldMask,
             revision: u64,
             epoch: u64,
@@ -2955,6 +2960,10 @@ pub const ColumnTable = opaque {
 
         fn inner(self: *RangeCursor) *Cursor {
             return @ptrCast(@alignCast(self));
+        }
+
+        pub fn orderedApplyReceipt(self: *RangeCursor) ?db_types.OrderedApplyReceipt {
+            return self.inner().position;
         }
 
         pub fn close(self: *RangeCursor) void {
@@ -4111,7 +4120,24 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             }
             try std.testing.expectError(error.IndexNotFound, reopened.publicEqual(replica_reader, "notes", .{ .keyword = marker }));
         }
-        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+        {
+            const old = try reopened.openRange(replica_reader, .{ .lower = .{ .key = "new" }, .upper = .{ .key = "new" } });
+            defer old.close();
+            try std.testing.expectEqual(@as(u64, 10), old.orderedApplyReceipt().?.index);
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+            const current = try reopened.openRange(replica_reader, .{ .lower = .{ .key = "new" }, .upper = .{ .key = "new" } });
+            defer current.close();
+            try std.testing.expectEqual(deferred_insert.index, current.orderedApplyReceipt().?.index);
+            try std.testing.expectEqual(@as(u64, 10), old.orderedApplyReceipt().?.index);
+            var before = try old.next(a, replica_reader, .{ .time_ns = std.time.ns_per_s });
+            defer before.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), before.rows.len);
+            try std.testing.expect(!before.more);
+            var after = try current.next(a, replica_reader, .{ .time_ns = std.time.ns_per_s });
+            defer after.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), after.rows.len);
+            try std.testing.expectEqualStrings("new", after.rows[0].key);
+        }
         const replica_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, replica_cfg.policy.principalScope(.read), now);
         var version: u64 = undefined;
         var recovered = (try reopened.getVersioned(a, replica_doctor, "visit", true, &version)).?;
