@@ -499,6 +499,48 @@ and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
 and 657 ms on QuePaxa.
 [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
+#### Indexed lifecycle scaling with concurrent DDL
+
+At revision `27604e952e`, two alternating pairs at each concurrency
+compared the complete Raft and QuePaxa stacks on one macOS arm64 workstation
+with 14 logical CPUs. Both server roles were built with `-Dstrip=true`.
+The workload above used `--mixed-rows 32 24` or `--mixed-rows 64 12`,
+`--mixed-read-concurrency 16`, and the same write admission limit of 32.
+Each trial completed 768 cycles of three writes and three strong reads,
+alongside 32 sequence creates from four catalog clients.
+
+| Data clients | Stack | Data ops/s | Creates/s | Update p99 | Read-after-update p99 | DDL p99 | First cold read |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Raft | 258 | 9.24 | 1,404 ms | 302 ms | 2,326 ms | 3.73 s |
+| 32 | QuePaxa | 392 | 35.15 | 762 ms | 164 ms | 456 ms | 1.84 s |
+| 64 | Raft | 288 | 11.80 | 1,558 ms | 1,804 ms | 1,177 ms | 3.69 s |
+| 64 | QuePaxa | 499 | 10.65 | 537 ms | 206 ms | 1,429 ms | 2.68 s |
+
+Table values are medians of individual trial summaries. QuePaxa delivered
+1.52× the Raft data throughput at 32 clients and 1.74× at 64. At 64
+clients it also recorded 8,586 and 9,982 HTTP write dispatch retries across
+its two trials. Four concurrent catalog clients completed all 32 creates
+during each timed data run. Both cold data voters verified every counter
+and deletion, and all 256 catalog receipts survived cold metadata restart.
+[Per-trial results and executable digests](results/hosted-stack-indexed-catalog-scaling-2026-12-13-macos-arm64.jsonl)
+
+The same 64-client profile also exercised a temporary 25 ms wait for a
+buffered HTTP/1 request to obtain a handler permit. The experiment set
+`h1_request_admission_wait_ms` in the public data listener and kept its 32
+handler permits. Metadata used the same stripped binary throughout.
+
+| Stack | Pair | Data ops/s, control to wait | Write dispatch retries, control to wait | Creates/s, control to wait |
+| --- | ---: | ---: | ---: | ---: |
+| QuePaxa | 1 | 456 to 483 | 11,530 to 3,234 | 12.41 to 9.13 |
+| QuePaxa | 2 | 471 to 509 | 12,056 to 2,138 | 8.11 to 7.32 |
+| Raft | 1 | 285 to 250 | 1,189 to 722 | 11.65 to 9.46 |
+
+All six trials passed the cold data and metadata checks. The wait reduced
+write dispatch retries in each pair. Both QuePaxa pairs lost catalog
+throughput, and the Raft pair lost data and catalog throughput. The
+experiment was reverted after these runs.
+[Per-trial results and executable digests](results/hosted-stack-http-admission-wait-2026-12-13-macos-arm64.jsonl)
+
 #### Indexed updates and catalog creates during a metadata crash
 
 Build both server roles with `-Dstrip=true`. From `zig/`, set `engine` to
