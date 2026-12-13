@@ -70,6 +70,7 @@ pub const ProjectionArtifactState = enum {
 };
 
 pub const writeUnpublishedManagedPrimary = @import("managed_primary_transfer.zig").writeUnpublished;
+pub const enrollPinnedPrimary = @import("managed_primary_transfer.zig").enrollPinnedPrimary;
 pub const PortablePrimary = @import("managed_primary_transfer.zig").PortablePrimary;
 pub const republishManagedPrimary = @import("managed_primary_transfer.zig").republish;
 pub const verifyManagedPrimaryCheckpoint = @import("managed_primary_transfer.zig").verifyCheckpoint;

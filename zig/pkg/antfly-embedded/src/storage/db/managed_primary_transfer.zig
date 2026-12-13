@@ -225,6 +225,62 @@ fn encodeEnrolledManifest(a: Allocator, parsed: manifest.BorrowedManifest, scope
     return checkpoint.seal(a, scope, raw);
 }
 
+/// Enroll a stopped owner's pinned plaintext image without writing a
+/// plaintext checkpoint to scratch. Pin paths refer to immutable runs.
+pub fn enrollPinnedPrimary(a: Allocator, io: std.Io, pin: *const @import("../lsm_backend.zig").Backend.NativeCheckpoint, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
+    if (pin.directory_key_envelope != null or !std.mem.startsWith(u8, pin.manifest_bytes, manifest.magic) or
+        !pin.storage.supportsHostPathGenerationPublication()) return error.InvalidNativeCheckpoint;
+    var entries = output.iterate();
+    if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
+    const raw = try a.dupe(u8, pin.manifest_bytes);
+    var parsed = manifest.decodeBorrowedOwnedAlloc(a, raw) catch |err| {
+        std.crypto.secureZero(u8, raw);
+        a.free(raw);
+        return err;
+    };
+    defer {
+        std.crypto.secureZero(u8, parsed.raw);
+        parsed.deinit(a);
+    }
+    if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0 or parsed.runs.len != pin.run_ids.len) return error.InvalidNativeCheckpoint;
+    const managed = @import("../lsm_backend/managed_directory.zig");
+    var material = try managed.createMaterial(destination_key, null);
+    defer material.deinit();
+    var protection = wal.Protection.initForManaged(destination_key.io, &material);
+    defer protection.deinit();
+    protection.setWriteSuite(try managed.writeSuite(destination_key, material.required_wal_cipher));
+    const sealed = try encodeEnrolledManifest(a, parsed, &protection);
+    defer a.free(sealed);
+    const wrapped = try material.wrap(a, destination_key.io, destination_key);
+    defer a.free(wrapped);
+
+    try output.createDir(io, "runs", .default_dir);
+    const runs = try output.openDir(io, "runs", .{ .follow_symlinks = false });
+    defer runs.close(io);
+    const buffer = try a.create(PortablePrimary.RunBuffer);
+    defer a.destroy(buffer);
+    defer std.crypto.secureZero(u8, &buffer.input);
+    for (parsed.runs, pin.run_ids, pin.run_paths) |run, id, path| {
+        try cancellation.check();
+        if (id != run.id or id == 0 or id >= parsed.next_run_id) return error.InvalidNativeCheckpoint;
+        const input = try Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer input.close(io);
+        const stat = try input.stat(io);
+        if (stat.kind != .file) return error.InvalidNativeCheckpoint;
+        try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
+        var reader = input.reader(io, &buffer.input);
+        const source = @import("../../segment_source.zig").Source.borrowedFileReader(&reader, stat.size);
+        var name: [32]u8 = undefined;
+        const file = try runs.createFile(io, try std.fmt.bufPrint(&name, "{d}.tbl", .{id}), .{ .exclusive = true });
+        defer file.close(io);
+        var writer = file.writer(io, &.{});
+        try buffer.writer.encryptPlaintext(source, &writer.interface, &protection.runs.?, id, cancellation);
+        try writer.end();
+    }
+    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+    try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
+}
+
 pub const CipherInventory = struct {
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,

@@ -75,6 +75,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer parent.close(io);
             self.genesis = try Voter.openDirectory(io, parent, std.fs.path.basename(root), cfg, if (profile.mode == .provision) .provision else .recover);
             errdefer self.genesis.deinit();
+            const migration = @import("../replication/replica_root.zig").metadata_migration_pending;
+            if (self.genesis.dir.access(io, migration, .{})) |_| {
+                return error.MetadataEncryptionMigrationPending;
+            } else |err| if (err != error.FileNotFound) return err;
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
             defer a.free(path);
             self.journal = try replica_wal.open(path.ptr, cfg, self.genesis.pending);

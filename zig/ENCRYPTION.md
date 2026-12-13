@@ -4602,6 +4602,36 @@ Both settings reject a published store that is missing its original envelope
 while a keyring is configured. A store with an enrolled envelope also
 requires its configured keyring when reopened.
 
+For an existing QuePaxa catalog or agent voter, stop that process and use
+`antfly storage migrate-quepaxa-metadata` on the voter directory containing
+`quepaxa-serving.v1`. Pass the incarnation and roster from its deployment
+profile. The command checks the genesis claim, recovers the existing WAL,
+and verifies each encrypted replacement against the source records before
+publishing it. It reuses the voter identity and catalog history.
+
+```sh
+antfly storage migrate-quepaxa-metadata "$VOTER_DIR" catalog \
+  "$NODE_ID" "$GROUP_ID" "$INCARNATION" "$VOTER_IDS" \
+  "$WAL_KEYRING" "$METADATA_KEYRING"
+```
+
+Use `agent` for a QuePaxa agent group. Pass the voter IDs as a comma-separated
+list. Restart with `ANTFLY_QUEPAXA_WAL_KEYRING` and
+`ANTFLY_QUEPAXA_METADATA_KEYRING` pointing to the same keyrings. Wait for the
+voter to rejoin before taking another voter offline. If migration stops during
+publication, retry the same command. The metadata host rejects startup while
+the migration marker is present. A completed retry authenticates already
+enrolled stores and reports which directories it changed.
+
+The stripped macOS arm64 CLI `fd152e09da36` passed rolling migration on
+encrypted APFS for three- and five-voter catalogs and a three-voter agent
+group. In each drill, the migration stopped after publishing the encrypted
+journal for one voter. Startup refused that voter until a retry protected
+its projection. The drills rejected a wrong projection key, authenticated
+each voter's independent envelopes, and preserved catalog table IDs or job
+receipts across cold quorum recovery. The cold quorums also accepted new
+writes. [Metadata migration drill](bench/consensus/hosted_metadata_encryption_migration.py)
+
 To rotate one voter's wrapping key, stop that voter and run
 `antfly storage rewrap-directory-primary` on its journal or projection
 directory with the current and replacement keyrings. Restart the voter with
@@ -6306,8 +6336,9 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 
 The stripped CLI qualified migration of the complete data voter roster
 in a plaintext QuePaxa group through full-history and compacted handoff.
-Remaining migration work includes metadata replicas and earlier directory
-enrollments. Antfly also owns general SQL
+Rolling migration of existing QuePaxa catalog and agent replicas is qualified
+on encrypted APFS. Earlier directory enrollments remain migration work.
+Antfly also owns general SQL
 over protected values and inherited authorization across graph, search,
 snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and

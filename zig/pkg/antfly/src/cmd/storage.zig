@@ -339,6 +339,39 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
     }
+    if (std.mem.eql(u8, kind, "migrate-quepaxa-metadata")) {
+        const metadata_migration = @import("../storage/quepaxa_metadata_migration.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const role = std.meta.stringToEnum(metadata_migration.Kind, iterator.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        const node = try readPositiveId(iterator);
+        const group = try readPositiveId(iterator);
+        const identity = iterator.next() orelse return error.InvalidArguments;
+        if (identity.len != 32) return error.InvalidArguments;
+        var words = std.mem.splitScalar(u8, iterator.next() orelse return error.InvalidArguments, ',');
+        var members: [5]u64 = undefined;
+        var count: usize = 0;
+        while (words.next()) |word| {
+            if (count == members.len) return error.InvalidArguments;
+            members[count] = std.fmt.parseUnsigned(u64, word, 10) catch return error.InvalidArguments;
+            count += 1;
+        }
+        const wal_keyring = iterator.next() orelse return error.InvalidArguments;
+        const metadata_keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try metadata_migration.migrate(init.gpa, init.io, .{
+            .path = path,
+            .kind = role,
+            .node = node,
+            .group = group,
+            .incarnation = identity[0..32].*,
+            .members = members[0..count],
+            .wal_keyring = wal_keyring,
+            .metadata_keyring = metadata_keyring,
+        });
+        const json = try std.json.Stringify.valueAlloc(init.gpa, report, .{});
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
     if (std.mem.eql(u8, kind, "recover-vector-block")) {
         const damaged = iterator.next() orelse return error.InvalidArguments;
         const references = iterator.next() orelse return error.InvalidArguments;
@@ -635,6 +668,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
+    std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});
     std.debug.print(
