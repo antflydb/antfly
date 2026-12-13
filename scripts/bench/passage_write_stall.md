@@ -4003,3 +4003,18 @@ to 345–594 ms from 1,344–2,320 ms. These data justify testing larger
 reservations under a disk budget. They cannot establish the cost of
 reserving space for many mostly idle WALs. Reopening verifies bytes
 and logical length, without simulating a power failure.
+
+### Generation-scoped projection experiment
+
+`ANTFLY_EXPERIMENT_PROJECTION_COVER=1` allows the DB to retain one
+immutable batch of single-field projections per owner. It checks exact
+keys and field names, primary and replay revisions, store generation,
+schema, catalog and owner incarnation. Active row policy, privacy policy,
+special fields and incompatible requests use ordinary materialization.
+Filtering, presence and TTL checks still run. Updates and deletes
+invalidate the read cut. Held images remain charged to a shared 64 MiB
+budget until the last reader releases them.
+
+This measures reuse. It cannot make the first request hit an image
+built in advance. The earlier read-only fixture precomputed every key
+and also tested presence proofs. Report its results separately.

@@ -1202,6 +1202,8 @@ pub const ShadowState = struct {
 };
 
 pub const LocalExecutionState = struct {
+    projection_cover_enabled: bool = false,
+    projection_cover: @import("projection_generation.zig").Owner = .{},
     /// Optional generation hint, accessed only under the physical query-pin guard.
     native_query_reuse: ?@import("native_query_reuse.zig").State = null,
     native_query_reuse_epoch: [16]u8 = @splat(0),
