@@ -437,7 +437,14 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
     var reader = Source.init(a, root, catalog, barrier);
     _ = reader.withRuntimeStatusCache(&cache);
     defer reader.deinit();
-    try reader.startApplyControl(io);
+    if (startup or publish_restore) {
+        try reader.startApplyControl(io);
+    } else {
+        // Standalone has no Raft control worker. Its initiating request
+        // must borrow the primary before the recovery task is released.
+        reader.configureStandalonePointOpens(io);
+        try std.testing.expect(!reader.apply_control_started.load(.acquire));
+    }
     const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
     var routed = coordinator.ProvisionedTableReadSource.init(root, catalog, barrier);
     _ = routed.withLocalReadSource(reader.readSource());
@@ -1460,7 +1467,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     mutex: OwnerRegistryMutex = .{},
     physical_catalogs: @import("owner_catalog_projection.zig").Cache = .{},
     cold_open: ColdOwnerOpen = .{},
-    point_opens: [2]PointOpen = @splat(.{}),
+    point_opens: [point_open_capacity]PointOpen = @splat(.{}),
+    standalone_point_io: ?std.Io = null,
     quiescing: bool = false,
     entries: std.ArrayListUnmanaged(*Entry) = .empty,
     // Retain per-group admission watermarks across owner close/reopen gaps. Otherwise
@@ -1856,7 +1864,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn stopApplyControl(self: *ProvisionedKernelOwnerSource) void {
         self.beginApplyControlShutdown();
         const io = self.apply_control_io;
-        if (io) |executor| for (&self.point_opens) |*task| task.join(executor);
+        if (self.standalone_point_io orelse io) |executor| for (&self.point_opens) |*task| task.join(executor);
         if (self.apply_control_future) |*future| future.await(io.?);
         self.apply_control_future = null;
         // Keep the borrowed Io value stable until source destruction: an
@@ -4818,6 +4826,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    pub const point_open_capacity = 2;
+
+    /// Install before exposing the source. The server keeps this bounded
+    /// executor alive through stopApplyControl, including on standalone.
+    pub fn configureStandalonePointOpens(self: *ProvisionedKernelOwnerSource, io: std.Io) void {
+        std.debug.assert(self.standalone_point_io == null and self.apply_control_io == null);
+        self.standalone_point_io = io;
+    }
+
     const PointOpen = struct {
         group: u64 = 0,
         future: ?std.Io.Future(void) = null,
@@ -6350,10 +6367,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (controls.point_request != null and self.apply_control_stopping) return error.Canceled;
         // At most one task per group, bounded by the two cold-open slots.
         // A foreground lookup can borrow either primary during dense recovery.
-        if (controls.point_request) |point| if (self.apply_control_started.load(.acquire) and
+        if (controls.point_request) |point| if ((self.standalone_point_io != null or self.apply_control_started.load(.acquire)) and
             controls.catalog_observation != null and OpeningLookup.ordinary(raw_descriptor))
         {
-            const io = self.apply_control_io.?;
+            const io = self.standalone_point_io orelse self.apply_control_io.?;
             var free: ?*PointOpen = null;
             for (&self.point_opens) |*task| {
                 if (task.finished.load(.acquire)) task.join(io);

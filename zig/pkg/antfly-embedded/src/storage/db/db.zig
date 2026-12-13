@@ -4329,7 +4329,7 @@ pub const DB = struct {
                 db.source_pin_cleanup.epoch.store(0, .release);
             }
             const table_storage_started_ns = monotonicTimeNs();
-            try db.initializeTableStorage(opts.table_storage);
+            try db.initializeTableStorage(opts.table_storage, if (opts.open_mode == .writer) opts.primary_open_observer else null);
             profile.table_storage_ns = elapsedSince(table_storage_started_ns);
             if (opts.physical_root_mode == .filesystem_managed) {
                 if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
@@ -4697,7 +4697,7 @@ pub const DB = struct {
         };
     }
 
-    fn initializeTableStorage(self: *DB, requested: ?table_storage_mod.Settings) !void {
+    fn initializeTableStorage(self: *DB, requested: ?table_storage_mod.Settings, observer: ?PrimaryOpenObserver) !void {
         var migration_job = try vector_migration.load(self.alloc, self.core.store);
         defer if (migration_job) |*job| job.deinit();
         const raw = self.core.store.get(self.alloc, &internal_keys.table_storage_settings_key) catch |err| switch (err) {
@@ -4721,7 +4721,7 @@ pub const DB = struct {
             self.local_execution.table_storage = parsed.value;
             if (self.local_execution.table_storage.dense_embeddings == .vector_store) {
                 const source_open_started = monotonicTimeNs();
-                try self.openSourceVectors(false);
+                try self.openSourceVectorsObserved(false, if (migration_job == null) observer else null);
                 const source_open_ns = elapsedSince(source_open_started);
                 const source_recovery_started = monotonicTimeNs();
                 // Source/primary WAL recovery establishes durable authority.
@@ -5251,6 +5251,27 @@ pub const DB = struct {
     }
 
     fn openSourceVectors(self: *DB, create: bool) !void {
+        return self.openSourceVectorsObserved(create, null);
+    }
+
+    // This is earlier than the usual restore/child flag installation.
+    // Read both durable fences directly. Only an already matching catalog
+    // may serve primary rows before physical vector recovery.
+    fn sourceOpenReaderAllowed(self: *DB, observer: PrimaryOpenObserver) !bool {
+        if (self.open_mode != .writer or self.local_execution.initial_child_bootstrap != null or
+            !try observer.matches(self)) return false;
+        if (try self.restoreStagingStatus(self.alloc)) |value| {
+            var status = value;
+            defer status.deinit();
+            if (status.value.phase != .published) return false;
+        }
+        var txn = try self.core.store.beginReadTxn();
+        defer txn.abort();
+        if (try @import("relational_initial_child_publication.zig").load(&txn)) |child| return child.phase == .released;
+        return true;
+    }
+
+    fn openSourceVectorsObserved(self: *DB, create: bool, primary_observer: ?PrimaryOpenObserver) !void {
         if (self.local_execution.source_vectors.load(.acquire) != null) return;
         const external_read = self.open_mode == .query_readonly and
             self.physical_root_mode == .external_backend and !create;
@@ -5289,7 +5310,33 @@ pub const DB = struct {
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
-        source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
+        {
+            // The worker opens private vector files only. Withdraw and drain
+            // every borrower before publishing the payload interface, changing
+            // catalog state or unwinding an open failure.
+            const observer = if (primary_observer) |candidate|
+                (if (try self.sourceOpenReaderAllowed(candidate)) candidate else null)
+            else
+                null;
+            var window: PrimaryOpenObserver.Window = undefined;
+            const prior_secret = self.local_execution.row_policy_authority_secret;
+            const prior_issuer = self.local_execution.row_policy_authority_issuer;
+            const prior_table = self.local_execution.row_policy_table_name;
+            if (observer) |o| {
+                self.local_execution.row_policy_authority_secret = o.policy_secret;
+                self.local_execution.row_policy_authority_issuer = o.policy_issuer;
+                self.local_execution.row_policy_table_name = o.table;
+                window = .{ .db = self, .observer = o };
+                PrimaryOpenObserver.Window.change(&window, true);
+            }
+            defer if (observer != null) {
+                PrimaryOpenObserver.Window.change(&window, false);
+                self.local_execution.row_policy_authority_secret = prior_secret;
+                self.local_execution.row_policy_authority_issuer = prior_issuer;
+                self.local_execution.row_policy_table_name = prior_table;
+            };
+            source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
+        }
         errdefer source.deinit();
         source.capacity_source = self.capacity_source;
         source.checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
@@ -109595,59 +109642,68 @@ test "db reopen replays pending derived embeddings from durable log" {
 
 test "resident writer resumes derived embeddings with a scoped primary reader during physical open" {
     const alloc = std.testing.allocator;
-    var tmp = try TestDirectory.init("opening-lookup");
-    defer tmp.cleanup();
-    const path = std.mem.span(tmp.path().ptr);
-    const indexes = "{\"dense\":{}}";
-    const Probe = struct {
-        publications: usize = 0,
-        withdrawals: usize = 0,
-        version: u64 = 0,
-        failure: ?anyerror = null,
+    for ([_]table_storage_mod.Settings{ .{}, .{ .dense_embeddings = .vector_store } }) |settings| {
+        var tmp = try TestDirectory.init("opening-lookup");
+        defer tmp.cleanup();
+        const path = std.mem.span(tmp.path().ptr);
+        const indexes = "{\"dense\":{}}";
+        const Probe = struct {
+            publications: usize = 0,
+            before_source: usize = 0,
+            withdrawals: usize = 0,
+            version: u64 = 0,
+            failure: ?anyerror = null,
 
-        fn change(ptr: *anyopaque, reader: ?*const PrimaryOpenObserver.Reader) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (reader) |cap| {
-                self.publications += 1;
-                self.check(cap.*) catch |err| {
-                    self.failure = err;
-                };
-            } else self.withdrawals += 1;
-        }
+            fn change(ptr: *anyopaque, reader: ?*const PrimaryOpenObserver.Reader) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (reader) |cap| {
+                    self.publications += 1;
+                    self.check(cap.*) catch |err| {
+                        self.failure = err;
+                    };
+                } else self.withdrawals += 1;
+            }
 
-        fn check(self: *@This(), reader: PrimaryOpenObserver.Reader) !void {
-            const a = std.testing.allocator;
-            var doc = (try reader.lookup(a, "ack", .{ .include_all_fields = true })) orelse return error.MissingDocument;
-            defer doc.deinit(a);
-            try std.testing.expectEqual(self.version, doc.version.?);
-            try std.testing.expectEqualStrings("{\"title\":\"acknowledged\"}", doc.json);
-            try std.testing.expect((try reader.lookup(a, "absent", .{})) == null);
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, "ack", .{ .fields = &.{"_embeddings"} }));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, public_schema_json_key, .{}));
+            fn check(self: *@This(), reader: PrimaryOpenObserver.Reader) !void {
+                const a = std.testing.allocator;
+                const owner: *DB = @ptrCast(@alignCast(reader.ptr));
+                if (owner.local_execution.table_storage.dense_embeddings == .vector_store and
+                    owner.local_execution.source_vectors.load(.acquire) == null) self.before_source += 1;
+                var doc = (try reader.lookup(a, "ack", .{ .include_all_fields = true })) orelse return error.MissingDocument;
+                defer doc.deinit(a);
+                try std.testing.expectEqual(self.version, doc.version.?);
+                try std.testing.expectEqualStrings("{\"title\":\"acknowledged\"}", doc.json);
+                try std.testing.expect((try reader.lookup(a, "absent", .{})) == null);
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, "ack", .{ .fields = &.{"_embeddings"} }));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, public_schema_json_key, .{}));
+            }
+        };
+        const early: usize = @intFromBool(settings.dense_embeddings == .vector_store);
+        var probe: Probe = .{};
+        var observer: PrimaryOpenObserver = undefined;
+        {
+            var db = try DB.open(alloc, path, .{ .table_storage = settings });
+            defer db.close();
+            try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2}" });
+            try db.batch(.{ .writes = &.{.{ .key = "ack", .value = "{\"title\":\"acknowledged\"}" }}, .sync_level = .write });
+            probe.version = try db.getTimestamp(alloc, "ack");
+            try db.core.store.put(internal_keys.owner_catalog_initialized_key, indexes);
+            observer = .{ .ptr = &probe, .change = Probe.change, .table = "docs", .namespace = db.core.identity_namespace, .root_generation = db.core.root_generation, .schema_json = "", .indexes_json = indexes };
         }
-    };
-    var probe: Probe = .{};
-    var observer: PrimaryOpenObserver = undefined;
-    {
-        var db = try DB.open(alloc, path, .{});
-        defer db.close();
-        try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2}" });
-        try db.batch(.{ .writes = &.{.{ .key = "ack", .value = "{\"title\":\"acknowledged\"}" }}, .sync_level = .write });
-        probe.version = try db.getTimestamp(alloc, "ack");
-        try db.core.store.put(internal_keys.owner_catalog_initialized_key, indexes);
-        observer = .{ .ptr = &probe, .change = Probe.change, .table = "docs", .namespace = db.core.identity_namespace, .root_generation = db.core.root_generation, .schema_json = "", .indexes_json = indexes };
+        {
+            var db = try DB.open(alloc, path, .{ .primary_open_observer = observer });
+            defer db.close();
+            if (probe.failure) |err| return err;
+            try std.testing.expectEqual(early, probe.before_source);
+            try std.testing.expectEqual(1 + early, probe.publications);
+            try std.testing.expectEqual(probe.publications, probe.withdrawals);
+        }
+        observer.indexes_json = "{\"different\":{}}";
+        var stale = try DB.open(alloc, path, .{ .primary_open_observer = observer });
+        defer stale.close();
+        try std.testing.expectEqual(early, probe.before_source);
+        try std.testing.expectEqual(1 + early, probe.publications);
     }
-    {
-        var db = try DB.open(alloc, path, .{ .primary_open_observer = observer });
-        defer db.close();
-        if (probe.failure) |err| return err;
-        try std.testing.expectEqual(@as(usize, 1), probe.publications);
-        try std.testing.expectEqual(probe.publications, probe.withdrawals);
-    }
-    observer.indexes_json = "{\"different\":{}}";
-    var stale = try DB.open(alloc, path, .{ .primary_open_observer = observer });
-    defer stale.close();
-    try std.testing.expectEqual(@as(usize, 1), probe.publications);
 }
 
 test "resident writer resumes derived embeddings at the latest acknowledged version after SIGKILL" {
