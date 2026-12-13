@@ -7872,6 +7872,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
+    .cacheAttention = &cacheAttentionOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -41184,6 +41185,55 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
         if (written != target.data.len) return error.InvalidPhysicalTransferSize;
     }
     return true;
+}
+
+/// Attention over the first `length` rows of a KV cache, grouped-query:
+/// query head h reads key head `h / (heads / kv_heads)`. Declines caches
+/// that are not dense f32.
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (heads == 0 or kv_heads == 0 or head_dim == 0 or heads % kv_heads != 0 or q_rows == 0 or length == 0) return error.InvalidTensorShape;
+    if (causal and q_rows > length) return error.InvalidTensorShape;
+    const queries = getDataChecked(q) catch return null;
+    const keys = getDataChecked(k_cache) catch return null;
+    const values = getDataChecked(v_cache) catch return null;
+    const q_width = heads * head_dim;
+    const kv_width = kv_heads * head_dim;
+    if (queries.len != q_rows * q_width or keys.len < length * kv_width or values.len < length * kv_width) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, q_rows * q_width);
+    defer owned_output.deinit();
+    const output = owned_output.storage.?;
+    const scores = try self.allocator.alloc(f32, length);
+    defer self.allocator.free(scores);
+    const group = heads / kv_heads;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    for (0..q_rows) |row| {
+        const visible = if (causal) length - q_rows + row + 1 else length;
+        for (0..heads) |head| {
+            const query = queries[row * q_width + head * head_dim ..][0..head_dim];
+            const kv_offset = (head / group) * head_dim;
+            var best: f32 = -std.math.inf(f32);
+            for (scores[0..visible], 0..) |*score, key_row| {
+                const key = keys[key_row * kv_width + kv_offset ..][0..head_dim];
+                var dot: f32 = 0;
+                for (query, key) |a, b| dot += a * b;
+                score.* = dot * scale;
+                best = @max(best, score.*);
+            }
+            var total: f32 = 0;
+            for (scores[0..visible]) |*score| {
+                score.* = @exp(score.* - best);
+                total += score.*;
+            }
+            const out = output[row * q_width + head * head_dim ..][0..head_dim];
+            @memset(out, 0);
+            for (scores[0..visible], 0..) |weight, key_row| {
+                const value = values[key_row * kv_width + kv_offset ..][0..head_dim];
+                for (out, value) |*o, v| o.* += weight / total * v;
+            }
+        }
+    }
+    return try owned_output.intoShape(&.{ @intCast(q_rows), @intCast(q_width) });
 }
 
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {

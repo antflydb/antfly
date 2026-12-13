@@ -918,7 +918,7 @@ fn decodeStep(cb: *const ops.ComputeBackend, a: std.mem.Allocator, k_cache: ops.
     try cb.cacheWrite(v_cache, v, step, 1, width);
     const q = try cb.fromFloat32Shape(&.{ 0.5, -0.25, 1, 0.75 }, &.{ 1, width });
     defer cb.free(q);
-    const out = try cb.cacheAttention(a, q, k_cache, v_cache, step + 1, 1, heads, dim, true);
+    const out = try cb.cacheAttention(a, q, k_cache, v_cache, step + 1, 1, heads, heads, dim, true);
     defer cb.free(out);
     return cb.toFloat32(out, a);
 }
@@ -1064,6 +1064,50 @@ test "plan compute guides decode steps whose position is a dynamic input" {
     // Steps 6 to 11 follow the plan step 5 recorded under one key.
     try std.testing.expectEqual(@as(u64, 6), plan.stats.guided_forwards);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+}
+
+test "plan compute cache attention with grouped key heads matches causal attention" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const cb = native.cb;
+    const rows = 5;
+    const heads = 4;
+    const kv_heads = 2;
+    const dim = 3;
+    var q_values: [rows * heads * dim]f32 = undefined;
+    var k_values: [rows * kv_heads * dim]f32 = undefined;
+    var v_values: [rows * kv_heads * dim]f32 = undefined;
+    for (&q_values, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.7);
+    for (&k_values, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.3);
+    for (&v_values, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 1.1) + 0.5;
+    const q = try cb.fromFloat32Shape(&q_values, &.{ rows, heads * dim });
+    defer cb.free(q);
+    const k = try cb.fromFloat32Shape(&k_values, &.{ rows, kv_heads * dim });
+    defer cb.free(k);
+    const v = try cb.fromFloat32Shape(&v_values, &.{ rows, kv_heads * dim });
+    defer cb.free(v);
+    const reference = try cb.gqaCausalAttention(q, k, v, null, 1, rows, heads, kv_heads, dim);
+    defer cb.free(reference);
+    const expected = try cb.toFloat32(reference, a);
+    defer a.free(expected);
+    // Prefill over the whole cache.
+    const prefill = try cb.cacheAttention(a, q, k, v, rows, rows, heads, kv_heads, dim, true);
+    defer cb.free(prefill);
+    const got = try cb.toFloat32(prefill, a);
+    defer a.free(got);
+    for (expected, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+    // Each decode step: one query row over the rows cached so far.
+    for (1..rows + 1) |length| {
+        const row = length - 1;
+        const q_row = try cb.fromFloat32Shape(q_values[row * heads * dim ..][0 .. heads * dim], &.{ 1, heads * dim });
+        defer cb.free(q_row);
+        const step = try cb.cacheAttention(a, q_row, k, v, length, 1, heads, kv_heads, dim, true);
+        defer cb.free(step);
+        const step_values = try cb.toFloat32(step, a);
+        defer a.free(step_values);
+        for (expected[row * heads * dim ..][0 .. heads * dim], step_values) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+    }
 }
 
 test "plan compute defers request structs and outlives the caller's copy" {

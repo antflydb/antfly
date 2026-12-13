@@ -3532,10 +3532,12 @@ pub const ComputeBackend = struct {
         /// `writesOperand`); the cache itself enters a plan through `adopt`.
         cacheWrite: ?*const fn (ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
         /// Attention of `q` (`q_rows` rows of `heads * head_dim`) over the
-        /// first `length` rows of `k_cache` and `v_cache`. With `causal`,
-        /// query row i sees cache rows up to `length - q_rows + i`. Null
-        /// declines; `ComputeBackend.cacheAttention` then reads a slice.
-        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, head_dim: usize, causal: bool) anyerror!?CT = null,
+        /// first `length` rows of `k_cache` and `v_cache` (rows of
+        /// `kv_heads * head_dim`; each key head serves `heads / kv_heads`
+        /// query heads). With `causal`, query row i sees cache rows up to
+        /// `length - q_rows + i`. Null declines;
+        /// `ComputeBackend.cacheAttention` then reads a slice.
+        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT = null,
 
         /// Concatenate two rank-2 tensors along rows:
         /// a:[rows_a, cols], b:[rows_b, cols] -> [rows_a + rows_b, cols]
@@ -5125,13 +5127,15 @@ pub const ComputeBackend = struct {
     }
 
     /// Attention over the first `length` rows of a KV cache
-    /// (`VTable.cacheAttention`). Otherwise the live rows are sliced out and
-    /// attended to: every query row sees them all, or, with `causal`, a
-    /// prefill over the whole cache (`q_rows == length`) is causal.
-    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, head_dim: usize, causal: bool) !CT {
+    /// (`VTable.cacheAttention`). Otherwise, with one key head per query
+    /// head, the live rows are sliced out and attended to: every query row
+    /// sees them all, or, with `causal`, a prefill over the whole cache
+    /// (`q_rows == length`) is causal.
+    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) !CT {
         if (self.vtable.cacheAttention) |attend| {
-            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, head_dim, causal)) |out| return out;
+            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, kv_heads, head_dim, causal)) |out| return out;
         }
+        if (kv_heads != heads) return error.UnsupportedOperation;
         const width = heads * head_dim;
         const k = try self.sliceRows2D(allocator, k_cache, 0, length, width);
         defer self.free(k);
