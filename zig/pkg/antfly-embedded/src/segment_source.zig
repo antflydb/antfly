@@ -26,6 +26,9 @@ const Crc32 = @import("antfly_hash").Crc32;
 /// An immutable mapping plus an optional independent accounting lease. The
 /// lease must outlive its provider and is released after the inode mapping.
 pub const MappedArtifact = struct {
+    /// Optional cache identity sampled from the mapped descriptor. Never
+    /// re-resolve the pathname to identify bytes owned by an existing lease.
+    file_stamp: ?[32]u8 = null,
     bytes: []align(std.heap.page_size_min) u8,
     context: ?*anyopaque = null,
     release: ?*const fn (*anyopaque) void = null,

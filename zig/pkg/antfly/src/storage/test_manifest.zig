@@ -272,6 +272,10 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_core;
     _ = @import("antfly_local_sources").storage_db_db;
     _ = @import("antfly_local_sources").storage_db_commit_integration;
+    _ = @import("antfly_local_sources").storage_db_catalog_filter_ordinals;
+    _ = @import("antfly_local_sources").storage_db_derived_replay_quantum;
+    _ = @import("antfly_local_sources").storage_db_passage_cold_cover;
+    _ = @import("antfly_local_sources").storage_db_passage_cover;
     _ = @import("antfly_local_sources").storage_db_dense_exact;
     _ = @import("antfly_local_sources").storage_db_derived_apply_state;
     _ = @import("antfly_local_sources").storage_db_derived_backlog_tracker;
@@ -555,6 +559,16 @@ comptime {
     _ = @import("antfly_local_sources").storage_object_storage;
     _ = @import("antfly_local_sources").storage_persistent;
     _ = @import("antfly_local_sources").storage_posting_directory_reads_bench;
+    _ = @import("antfly_local_sources").storage_benchmark_device_io;
+    _ = @import("antfly_local_sources").storage_benchmark_payload_aliases;
+    _ = @import("antfly_local_sources").storage_dense_perf_experiments;
+    _ = @import("antfly_local_sources").storage_posting_refresh_progress;
+    _ = @import("antfly_local_sources").storage_primary_ranges_bench;
+    _ = @import("antfly_local_sources").storage_projection_ranges;
+    _ = @import("antfly_local_sources").storage_refinement_blocks_bench;
+    _ = @import("antfly_local_sources").storage_vector_admission_bench;
+    _ = @import("antfly_local_sources").storage_vector_segment_membership;
+    _ = @import("antfly_local_sources").storage_wal_io_policy;
     _ = @import("antfly_local_sources").storage_posting_segment_store;
     _ = @import("persistent_vopr.zig");
     _ = @import("antfly_local_sources").storage_portable_backup;

@@ -10431,6 +10431,20 @@ pub const DataServer = struct {
                 _ = owner_source.withSchemaEntryStore(if (self.data_raft_apply) |apply_sm| apply_sm.topology_apply_store else null);
                 try owner_source.startApplyControl(control_lease.io());
                 self.owner_apply_control_lease = control_lease;
+            } else if (owner_source.online_source_authority == .native) {
+                // Standalone has no Raft apply loop. Give its two cold-open
+                // slots a server-owned executor so the initiating document
+                // request can use the same primary window as later arrivals.
+                const runtime = try self.ensureBackendRuntime();
+                const capacity = antfly.public_api.ProvisionedKernelOwnerSource.point_open_capacity;
+                if (runtime.acquireWorkers(.{ .capacity = capacity })) |lease| {
+                    self.owner_apply_control_lease = lease;
+                    owner_source.configureStandalonePointOpens(lease.io());
+                } else |err| switch (err) {
+                    // Preserve compatibility with deliberately tiny runtimes.
+                    error.WorkerCapacityExceeded => if (runtime.io()) |io| owner_source.configureStandalonePointOpens(io),
+                    else => return err,
+                }
             }
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());

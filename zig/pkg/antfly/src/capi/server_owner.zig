@@ -6659,10 +6659,23 @@ pub fn storageOwnerReconcile(
 ) callconv(.c) kernel_owner_abi.Status {
     const staged = request.version == kernel_owner_abi.staged_reconcile_version;
     if (staged and (request.repair_controls.activation_allowed == null or request.repair_only != 0)) return .invalid_argument;
-    if (!staged and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const inspect = request.version == kernel_owner_abi.inspect_reconcile_version;
+    if (inspect and (request.repair_only != 1 or request.advance_index_repair != 0 or
+        request.schema_json.len == 0 or request.target_index_name.len != 0)) return .invalid_argument;
+    if (!staged and !inspect and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out_result.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    if (inspect) {
+        // A current catalog token cannot rule out a durable child or restore
+        // fence. Leave those transitions to a normal exclusive turn.
+        const blocked = handle.db.ownerReconcileMustDefer(request.schema_json.slice()) catch |err| return storageOwnerStatusFromError(err);
+        const restore = handle.db.restoreRuntimeRepairNeeded() catch |err| return storageOwnerStatusFromError(err);
+        if (blocked or restore) {
+            out_result.state = .busy;
+            return .ok;
+        }
+    }
     var controls = OwnerRepairControls{ .wire = request.repair_controls };
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
@@ -11469,12 +11482,7 @@ pub fn storageOwnerRuntimeStatusJson(
         // waiting for an apply writer: structural reconciliation may need its
         // exclusive lease to advance the exact work holding that writer.
         .stats = observation.stats,
-        .lsm_storage_stats = .{
-            .maintenance = handle.db.snapshotLsmMaintenanceStats(),
-            .write = handle.db.snapshotLsmWriteStats(),
-            .maintenance_score = handle.db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = handle.db.lsmMaintenanceDebtHint(),
-        },
+        .lsm_storage_stats = handle.db.trySnapshotLsmStatus(),
     };
     observation_owned = false;
     defer status.deinit(handle.alloc);

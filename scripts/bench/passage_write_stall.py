@@ -72,11 +72,106 @@ def check_budgets(receipt, budgets):
     return failures
 
 
+def checkpoint_profile(lines):
+    """Summarize one server lifetime. Overlap is evidence, not attribution."""
+    events = {}
+    readers = {}
+    stages = {}
+    incomplete = staged = installed = checkpoints = 0
+    for line in lines:
+        if "antfly_stall_" not in line:
+            continue
+        # Concurrent stderr writers can splice two events together. Never
+        # combine the lock from one event with the timestamp of another.
+        if line.count("antfly_") > 1 and (
+            "antfly_stall_checkpoint " in line
+            or "antfly_stall_reader " in line
+            or ("antfly_stall_apply " in line and "operation=batch " in line)
+        ):
+            incomplete += 1
+            continue
+        fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+        try:
+            if "antfly_stall_checkpoint " in line:
+                times = {
+                    k: int(fields[k])
+                    for k in ("total_ns", "publish_ns", "file_ns", "status_ns")
+                }
+                if "stage_file_ns" in fields:
+                    times["stage_file_ns"] = int(fields["stage_file_ns"])
+                    if fields["installed"] not in ("true", "false"):
+                        raise ValueError
+                    staged += times["stage_file_ns"] > 0
+                    installed += fields["installed"] == "true"
+                checkpoints += 1
+                for name, value in times.items():
+                    stages.setdefault(name, []).append(value / 1e6)
+            elif "antfly_stall_reader " in line:
+                if fields["operation"] == "flushPendingAppliedSequencesLocked":
+                    interval = int(fields["start_ns"]), int(fields["end_ns"])
+                    if interval[0] >= interval[1]:
+                        raise ValueError
+                    readers.setdefault(fields["lock"], []).append(interval)
+            elif "antfly_stall_apply " in line and fields.get("operation") == "batch":
+                key = fields["lock"], fields["op"]
+                event = fields["event"]
+                if event in ("queued", "acquired"):
+                    pair = events.setdefault(key, {})
+                    if event in pair:
+                        raise ValueError
+                    pair[event] = int(fields["at_ns"])
+        except (KeyError, ValueError):
+            incomplete += 1
+
+    # Reader releases can be logged after a writer has acquired the lock.
+    # Merge overlapping holds before measuring the fraction of each wait.
+    merged = {}
+    for lock, intervals in readers.items():
+        spans = merged.setdefault(lock, [])
+        for start, end in sorted(intervals):
+            if spans and start <= spans[-1][1]:
+                spans[-1] = spans[-1][0], max(end, spans[-1][1])
+            else:
+                spans.append((start, end))
+    waits = []
+    slow = overlapping = 0
+    for (lock, _), pair in events.items():
+        if pair.keys() != {"queued", "acquired"} or pair["queued"] > pair["acquired"]:
+            incomplete += 1
+            continue
+        start, end = pair["queued"], pair["acquired"]
+        duration = end - start
+        waits.append(duration / 1e6)
+        if duration >= 100_000_000:
+            slow += 1
+            covered = sum(
+                max(0, min(end, b) - max(start, a)) for a, b in merged.get(lock, ())
+            )
+            overlapping += 10 * covered > 9 * duration
+    return {
+        "incomplete": incomplete,
+        "admissions": len(waits),
+        "wait_ms": summary(waits),
+        "waits_at_least_100ms": slow,
+        "slow_over_90pct_flush_overlap": overlapping,
+        "checkpoints": checkpoints,
+        "file_stage_attempts": staged,
+        "installed": installed,
+        "checkpoint_ms": {k[:-3]: summary(v) for k, v in stages.items()},
+    }
+
+
 def write_trace(path, batch):
     """Join holder releases using exclusive group ownership and log order."""
     pending_holders = {}
     active_apply = {}
     waiting_apply = set()
+    shared_intervals = []
+    last_readers = []
+    publications = {}
+    exclusive_intervals = {}
+    queued_at = {}
+    waits = []
     waiting_capacity = set()
     trace = []
     batch = str(batch)
@@ -88,10 +183,55 @@ def write_trace(path, batch):
             line = line.rstrip()
             ours = fields.get("batch") == batch
             include = ours
+            if (
+                "antfly_stall_last_reader " in line
+                or "antfly_stall_text_publish " in line
+            ):
+                if line.count("antfly_") != 1 or "lock" not in fields:
+                    continue
+                if "antfly_stall_last_reader " in line:
+                    if fields.get("at_ns", "").isdecimal():
+                        last_readers.append(
+                            (fields["lock"], int(fields["at_ns"]), line)
+                        )
+                elif fields.get("op", "").isdecimal():
+                    publications[fields["lock"], fields["op"]] = line
+                    if fields.get("finish_op", "").isdecimal():
+                        publications[fields["lock"], fields["finish_op"]] = line
+                continue
+            if "antfly_stall_reader " in line:
+                # Release logging happens after wakeup, possibly after the
+                # queued writer logged acquisition. Join by monotonic time.
+                try:
+                    start = int(fields["start_ns"])
+                    end = int(fields["end_ns"])
+                    if start < end:
+                        shared_intervals.append((fields["lock"], start, end, line))
+                except (KeyError, ValueError):
+                    pass  # Incomplete or interleaved diagnostic line.
+                continue
             if "antfly_stall_apply " in line:
                 lock, event = fields.get("lock"), fields.get("event")
                 if lock is None or event is None:
                     continue
+                timestamp = fields.get("at_ns", "")
+                if (
+                    event in ("acquired", "released")
+                    and fields.get("op", "").isdecimal()
+                    and timestamp.isdecimal()
+                    and line.count("antfly_") == 1
+                ):
+                    pair = exclusive_intervals.setdefault((lock, fields["op"]), {})
+                    pair[event] = int(timestamp)
+                if ours:
+                    if event == "queued":
+                        queued_at[lock] = (
+                            int(timestamp) if timestamp.isdecimal() else None
+                        )
+                    elif event in ("acquired", "abandoned"):
+                        start = queued_at.pop(lock, None)
+                        if start is not None and timestamp.isdecimal():
+                            waits.append((lock, start, int(timestamp)))
                 if ours and event == "queued":
                     waiting_apply.add(lock)
                     if lock in active_apply:
@@ -132,19 +272,51 @@ def write_trace(path, batch):
                     waiting_capacity.remove(wake)
             if include:
                 trace.append(line)
+    # Both diagnostic messages can be emitted after the writer wakes.
+    # Attribute a merge by its actual hold, never just by log adjacency.
+    for key, line in publications.items():
+        span = exclusive_intervals.get(key, {})
+        if "acquired" in span and "released" in span:
+            shared_intervals.append((key[0], span["acquired"], span["released"], line))
+    for lock, at, line in last_readers:
+        if any(lock == key and queued <= at <= done for key, queued, done in waits):
+            trace.append(line)
+    for lock, start, end, line in shared_intervals:
+        if any(
+            lock == key and max(start, queued) < min(end, done)
+            for key, queued, done in waits
+        ):
+            if line not in trace:
+                trace.append(line)
     return trace
 
 
-def prepare(root, name, rows, dims, batch, seed, filtered=False):
+def prepare(root, name, rows, dims, batch, seed, filtered=False, distribution="unique"):
     directory = root / name
     directory.mkdir()
     rng = random.Random(f"{seed}/{name}")
+    hot = random.Random(f"{seed}/{name}/hot")
+    pool = (
+        [[v - 128 for v in hot.randbytes(dims)] for _ in range(64)]
+        if distribution != "unique"
+        else []
+    )
+
     paths = []
     for first in range(0, rows, batch):
         inserts = {}
         for i in range(first, min(first + batch, rows)):
             # Exactly representable f32 values, including after JSON round-trip.
             vector = [v - 128 for v in rng.randbytes(dims)]
+            # Keep the first queries and the final rank-one witness unique.
+            # Cycle hot payloads across both filter cohorts and distinct IDs.
+            if (
+                pool
+                and 32 <= i < rows - 1
+                and (distribution == "duplicate" or (i + i // 64) % 4 == 0)
+            ):
+                index = i if distribution == "duplicate" else i // 4
+                vector = pool[(index + index // 64) % 64]
             key = f"{name}-{i:09d}"
             inserts[key] = {"label": key, "_embeddings": {name: vector}}
             if filtered:
@@ -165,6 +337,7 @@ class Server:
         self.splits = 0
         self.seen_counter = False
         self.leaf_splits = 0
+        self.incomplete_split_logs = 0
         self.sequence_floor = None
         self.process = None
 
@@ -217,8 +390,13 @@ class Server:
                                 "blocker": m[3],
                             }
                 elif "antfly_bench_derived_worker_hbc index=build_vec " in line:
-                    fields = dict(re.findall(r"(\w+)=(\d+)", line))
+                    # Concurrent writers can interleave diagnostic lines. Never
+                    # let a partial sample close the child's stdout pipe.
+                    fields = dict(re.findall(r"\b(\w+)=(\d+)(?=\s|$)", line))
                     with self.lock:
+                        if not {"sequence", "split_leaf_calls"} <= fields.keys():
+                            self.incomplete_split_logs += 1
+                            continue
                         if (
                             self.sequence_floor is not None
                             and int(fields["sequence"]) > self.sequence_floor
@@ -517,8 +695,16 @@ def run(args):
     root.mkdir(parents=True, exist_ok=False)
     if args.preload % args.batch or args.rows % args.batch:
         raise ValueError("preload and rows must be divisible by batch size")
+    distribution = getattr(args, "payload_distribution", "unique")
     serve = prepare(
-        root, "serve_vec", args.preload, args.dims, args.batch, args.seed, args.filtered
+        root,
+        "serve_vec",
+        args.preload,
+        args.dims,
+        args.batch,
+        args.seed,
+        args.filtered,
+        distribution,
     )
     build = prepare(
         root,
@@ -528,6 +714,7 @@ def run(args):
         args.batch,
         args.seed,
         args.filtered,
+        distribution,
     )
     first = json.loads(serve[0].read_bytes())["inserts"]
     queries = []
@@ -549,6 +736,9 @@ def run(args):
         "preload_per_table": args.preload,
         "filtered": args.filtered,
         "dense_embeddings": args.dense_embeddings,
+        "payload_distribution": distribution,
+        "source_sharing": os.getenv("ANTFLY_EXPERIMENT_SOURCE_SHARING"),
+        "vector_metadata": os.getenv("ANTFLY_EXPERIMENT_VECTOR_METADATA"),
         "read_rate_hz": 2,
         "read_start_after_batches": args.read_start_after_batches,
         "binary": str(args.binary),
@@ -733,6 +923,7 @@ def run(args):
             receipt.update(
                 nonroot_splits=server.splits if server.seen_counter else None,
                 measured_leaf_splits=server.leaf_splits,
+                incomplete_split_logs=server.incomplete_split_logs,
             )
         receipt.update(
             write_ms=summary(latencies),
@@ -750,6 +941,10 @@ def run(args):
             and initial["root_node"] == final["root_node"]
         )
         server.stop()
+        # Lock IDs may be reused by the restarted process.
+        if (root / "server.log").is_file():
+            with (root / "server.log").open() as stream:
+                receipt["checkpoint_profile"] = checkpoint_profile(stream)
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
         last_batch = json.loads(build[-1].read_bytes())["inserts"]
@@ -833,6 +1028,26 @@ def run(args):
             for key in ("worst_write", "failed_write"):
                 if write := receipt.get(key):
                     write["trace"] = write_trace(root / "server.log", write["batch"])
+            if (root / "server.log").is_file():
+                with (root / "server.log").open() as stream:
+                    checkpoints = [
+                        {
+                            k: int(v) if v.isdecimal() else v
+                            for k, v in re.findall(r"(\w+)=(\w+)", line)
+                        }
+                        for line in stream
+                        if "antfly_bench_source_sharing " in line
+                    ]
+                receipt["sharing_checkpoints"] = [
+                    c
+                    for c in checkpoints
+                    if all(
+                        isinstance(c.get(k), int) for k in ("rows", "directory_bytes")
+                    )
+                ]
+                receipt["incomplete_sharing_logs"] = len(checkpoints) - len(
+                    receipt["sharing_checkpoints"]
+                )
             budgets = {
                 metric: limit
                 for metric in LATENCY_METRICS
@@ -873,6 +1088,11 @@ if __name__ == "__main__":
         "--verify-replacement",
         action="store_true",
         help="Verify same-process catch-up and last-write rank while the replacement serves reads",
+    )
+    parser.add_argument(
+        "--payload-distribution",
+        choices=("unique", "mixed", "duplicate"),
+        default="unique",
     )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)

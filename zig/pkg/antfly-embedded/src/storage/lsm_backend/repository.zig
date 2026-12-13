@@ -1150,6 +1150,7 @@ pub const ManifestJournal = struct {
         self.bytes += charged_header;
         self.edit_bytes += charged_header;
         backend.write_stats.manifest_bytes += 2 * manifest_set.segmentHeaderLen(scope);
+        backend.publishManifestHint();
         backend.manifest_checkpoint_build_in_flight = true;
         defer backend.manifest_checkpoint_build_in_flight = false;
         backend.manifest_checkpoint_build_id = id;
@@ -1253,6 +1254,7 @@ pub const ManifestJournal = struct {
         backend.write_stats.manifest_checkpoints += 1;
         backend.write_stats.manifest_writes += 1;
         backend.write_stats.manifest_bytes += checkpoint_bytes + manifest_set.descriptorLen(scope);
+        backend.publishManifestHint();
         return true;
     }
 

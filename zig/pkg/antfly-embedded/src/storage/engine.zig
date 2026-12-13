@@ -237,6 +237,7 @@ pub const VTable = struct {
     snapshotLsmMaintenanceStats: *const fn (self: *DB) Outcome(@import("lsm_backend/mod.zig").Backend.MaintenanceStats),
     snapshotLsmOwnerStatsAlloc: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome([]DB.LsmOwnerStats),
     trySnapshotLsmOwnerStatsAlloc: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(?[]DB.LsmOwnerStats),
+    trySnapshotLsmStatus: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.Status),
     trySnapshotLsmMaintenanceStats: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.MaintenanceStats),
     snapshotLsmWriteStats: *const fn (self: *DB) Outcome(@import("lsm_backend/mod.zig").Backend.WriteStats),
     trySnapshotLsmWriteStats: *const fn (self: *DB) Outcome(?@import("lsm_backend/mod.zig").Backend.WriteStats),
@@ -696,7 +697,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 87 carries the single-table check in portable export options.
 /// Version 88 adds per-operation protection for the split destination.
 /// Version 89 adds encrypted positional portable import into an unpublished generation.
-pub const descriptor_version: u32 = 93;
+/// Version 94 adds optional, combined LSM status sampling.
+pub const descriptor_version: u32 = 94;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

@@ -4261,16 +4261,65 @@ pub const PersistentIndex = struct {
         );
     }
 
+    pub const TestMergeCommit = struct {
+        fail: bool = false,
+        entered: std.Io.Event = .unset,
+        resume_commit: std.Io.Event = .unset,
+    };
+    pub threadlocal var test_merge_commit: if (builtin.is_test) ?*TestMergeCommit else void = if (builtin.is_test) null else {};
+
+    fn pauseMergeCommitForTest() !void {
+        if (builtin.is_test) {
+            if (test_merge_commit) |pause| {
+                if (pause.fail) return error.PersistentDescriptorAdmissionExhausted;
+                pause.entered.set(std.testing.io);
+                pause.resume_commit.waitUncancelable(std.testing.io);
+            }
+        }
+    }
+
     /// Heap-backed merge publication with caller-budgeted transient staging.
     /// `scratch_alloc` owns the consumed input list and its segment buffers as
     /// well as arrays and serialized tombstones that die before return. The
     /// durable segment copy and published snapshot use the persistent allocator.
+    // Passed explicitly across storage calls so a yielding transaction
+    // cannot charge a different task on the same worker.
+    pub const MergePublicationProfile = struct {
+        last_ns: u64,
+        validation_ns: u64 = 0,
+        storage_wait_ns: u64 = 0,
+        materialize_ns: u64 = 0,
+        txn_open_validate_ns: u64 = 0,
+        prepare_writer_ns: u64 = 0,
+        metadata_ns: u64 = 0,
+        commit_ns: u64 = 0,
+        swap_ns: u64 = 0,
+        rejoin_ns: u64 = 0,
+
+        fn mark(self: *@This(), field: *u64) void {
+            const now = platform_time.monotonicNs();
+            field.* = now -| self.last_ns;
+            self.last_ns = now;
+        }
+    };
+
     pub fn replaceSegmentsIfActiveManyOwnedWithDeletesAndScratch(
         self: *PersistentIndex,
         scratch_alloc: Allocator,
         old_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+    ) !bool {
+        return self.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, segment_bytes_list, replacement_deleted, null);
+    }
+
+    pub fn replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
+        self: *PersistentIndex,
+        scratch_alloc: Allocator,
+        old_seg_ids: []const u64,
+        segment_bytes_list: [][]u8,
+        replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
     ) !bool {
         if (old_seg_ids.len == 0) {
             freeOwnedSegmentList(scratch_alloc, segment_bytes_list);
@@ -4285,7 +4334,9 @@ pub const PersistentIndex = struct {
                 return error.InvalidDeletionSnapshot;
             }
         }
+        if (profile) |t| t.mark(&t.validation_ns);
         self.lockStorage();
+        if (profile) |t| t.mark(&t.storage_wait_ns);
         defer self.unlockStorage();
 
         const new_seg_ids = self.reserveSegmentIds(scratch_alloc, segment_bytes_list.len) catch |err| {
@@ -4299,6 +4350,7 @@ pub const PersistentIndex = struct {
             new_seg_ids,
             segment_bytes_list,
             replacement_deleted,
+            profile,
             true,
         );
     }
@@ -4486,6 +4538,17 @@ pub const PersistentIndex = struct {
         prepared_segments: []PreparedMergeSegment,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
     ) !bool {
+        return self.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, prepared_segments, replacement_deleted, null);
+    }
+
+    pub fn replaceSegmentsIfActiveManyPreparedWithDeletesAndScratchProfiled(
+        self: *PersistentIndex,
+        scratch_alloc: Allocator,
+        old_seg_ids: []const u64,
+        prepared_segments: []PreparedMergeSegment,
+        replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
+    ) !bool {
         if (old_seg_ids.len == 0) {
             self.discardPreparedMergeSegments(prepared_segments);
             return false;
@@ -4500,7 +4563,9 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (profile) |t| t.mark(&t.validation_ns);
         self.lockStorage();
+        if (profile) |t| t.mark(&t.storage_wait_ns);
         defer self.unlockStorage();
 
         const staging_alloc = prepared_segments[0].staging_alloc;
@@ -4533,6 +4598,7 @@ pub const PersistentIndex = struct {
             };
         }
 
+        if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
         // Same as `replaceSegmentsWithReservedIdOwned`: the pre-merge
@@ -4554,7 +4620,9 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
+        if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
         for (old_seg_ids) |old_id| {
@@ -4589,10 +4657,14 @@ pub const PersistentIndex = struct {
                 }
             }
         }
+        if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
+        if (profile) |t| t.mark(&t.commit_ns);
         writer_publication.publish();
         if (resolution) |*r| r.install();
+        if (profile) |t| t.mark(&t.swap_ns);
         published_to_writer = true;
         return true;
     }
@@ -4865,6 +4937,7 @@ pub const PersistentIndex = struct {
         new_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
         require_active: bool,
     ) !bool {
         std.debug.assert(new_seg_ids.len == segment_bytes_list.len);
@@ -4909,6 +4982,7 @@ pub const PersistentIndex = struct {
             replacements_initialized += 1;
         }
 
+        if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
         // Multi-segment merge/compaction publication: the same "safe to
@@ -4934,7 +5008,9 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
+        if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
         for (segment_bytes_list, 0..) |segment_bytes, i| {
@@ -4973,10 +5049,14 @@ pub const PersistentIndex = struct {
             try self.saveSegmentRangeWithAllocator(scratch_alloc, &txn, key_range.seg_id, key_range);
             try self.updateActiveSegments(&txn, key_range.seg_id, .add);
         }
+        if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
+        if (profile) |t| t.mark(&t.commit_ns);
         writer_publication.publish();
         if (resolution) |*r| r.install();
+        if (profile) |t| t.mark(&t.swap_ns);
         published_to_writer = true;
         return true;
     }

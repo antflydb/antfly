@@ -575,6 +575,21 @@ pub const Owner = struct {
 
     /// Reconstruction uses a shared generation lease. Configuration is a
     /// separate exclusive operation and cannot change under this invocation.
+    pub fn inspectConfigured(self: *Owner, table_name: []const u8, schema_json: []const u8) !abi.ReconcileResult {
+        var result: abi.ReconcileResult = .{};
+        const status = abi.antfly_storage_owner_reconcile(self.handle, &.{
+            .version = abi.inspect_reconcile_version,
+            .repair_only = 1,
+            .table_name = .fromSlice(table_name),
+            .schema_json = .fromSlice(schema_json),
+        }, &result);
+        // A kernel without shared inspection must wait for exclusive admission.
+        if (status == .invalid_abi) return .{ .state = .busy };
+        try statusToError(status);
+        if (result.version != abi.abi_version) return error.InvalidAbi;
+        return result;
+    }
+
     pub fn repairIndex(self: *Owner, table_name: []const u8, target_index_name: ?[]const u8, controls: abi.RepairControls) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{

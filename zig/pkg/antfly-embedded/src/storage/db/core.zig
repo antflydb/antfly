@@ -767,7 +767,7 @@ pub const DBCore = struct {
     }
 
     pub fn unlockApplyShared(self: *DBCore) void {
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedFrom(@returnAddress());
     }
 
     pub fn byteRange(self: *DBCore) types.ByteRange {

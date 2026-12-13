@@ -1803,6 +1803,17 @@ pub const Backend = struct {
     wal_unrepaired_tail: ?wal_mod.TornTail = null,
     remembered_compaction: ?compaction_mod.RememberedCompaction = null,
     open_stats: OpenStats = .{},
+    // The disk-usage cache needs a change hint, not a consistent copy of
+    // every diagnostic. Mirror just the counters in its fingerprint at
+    // their mutation sites. A poll racing a publication may see a mixed
+    // hint and refresh again, but cannot wait behind backend I/O.
+    disk_usage_hint: struct {
+        wal_append_bytes: CounterU64 = .init(0),
+        wal_resets: CounterU64 = .init(0),
+        table_file_bytes: CounterU64 = .init(0),
+        manifest_writes: CounterU64 = .init(0),
+        manifest_bytes: CounterU64 = .init(0),
+    } = .{},
     write_stats: WriteStats = .{},
     read_stats: AtomicReadStats = .{},
     point_async_batches_active: CounterU64 = .init(0),
@@ -1851,6 +1862,7 @@ pub const Backend = struct {
     bulk_snapshot_accounts: std.AutoHashMapUnmanaged(*state_mod.memory_account.Account, usize) = .empty,
     bulk_snapshot_unshared_bytes: u64 = 0,
     closing: std.atomic.Value(bool) = .init(false),
+    status_pins: std.atomic.Value(usize) = .init(0),
     recovery_replaying_wal: bool = false,
     runs: RunStore = .{ .destroy_run = destroyOwnedRun },
     read_version: ?*runtime_mod.ReadVersion = null,
@@ -2045,7 +2057,45 @@ pub const Backend = struct {
         try recovery_mod.openInto(Backend, self, allocator, root_dir, normalized_options.backend, normalized_options);
     }
 
+    // Only pin under DB apply admission, before removal can detach the
+    // owner. A pin protects lifetime only. Never reacquire DB admission
+    // while pinned, since retirement may already own exclusive admission.
+    pub fn pinStatus(self: *Backend) void {
+        _ = self.status_pins.fetchAdd(1, .monotonic);
+    }
+
+    pub fn unpinStatus(self: *Backend) void {
+        const prev = self.status_pins.fetchSub(1, .release);
+        std.debug.assert(prev != 0);
+    }
+
+    fn drainStatus(self: *Backend) void {
+        while (self.status_pins.load(.acquire) != 0) platform.time.yieldBriefly();
+    }
+
+    pub const Status = struct {
+        maintenance: MaintenanceStats = .{},
+        write: WriteStats = .{},
+        maintenance_score: u64 = 0,
+        maintenance_debt_hint: u64 = 0,
+    };
+
+    pub const StatusMode = enum { maintenance, write, all };
+
+    pub fn tryAccumulateStatus(self: *Backend, out: *Status, comptime mode: StatusMode) bool {
+        if (!self.mu.tryLock()) return false;
+        defer self.mu.unlock();
+        if (mode != .write) accumulateMaintenanceStats(&out.maintenance, self.snapshotMaintenanceStatsLocked());
+        if (mode != .maintenance) accumulateWriteStats(&out.write, self.write_stats);
+        if (mode == .all) {
+            out.maintenance_score = @max(out.maintenance_score, self.maintenanceScoreLocked());
+            out.maintenance_debt_hint = @max(out.maintenance_debt_hint, self.maintenanceDebtHint());
+        }
+        return true;
+    }
+
     pub fn close(self: *Backend) void {
+        self.drainStatus();
         self.closing.store(true, .release);
         self.detachLocalBlockCacheReclaimer();
         self.background_executor.drain();
@@ -2055,6 +2105,7 @@ pub const Backend = struct {
     }
 
     pub fn abandonAfterCrash(self: *Backend) void {
+        self.drainStatus();
         self.closing.store(true, .release);
         self.detachLocalBlockCacheReclaimer();
         self.background_executor.drain();
@@ -2619,6 +2670,25 @@ pub const Backend = struct {
 
     pub fn snapshotReadStats(self: *const Backend) ReadStats {
         return self.read_stats.snapshot();
+    }
+
+    pub const DiskUsageSample = struct {
+        wal_append_bytes: u64 = 0,
+        wal_resets: u64 = 0,
+        table_file_bytes: u64 = 0,
+        manifest_writes: u64 = 0,
+        manifest_bytes: u64 = 0,
+
+        pub fn add(self: *@This(), backend: *const Backend) void {
+            inline for (comptime std.meta.fieldNames(@This())) |field| {
+                @field(self, field) +|= @field(backend.disk_usage_hint, field).load(.monotonic);
+            }
+        }
+    };
+
+    pub fn publishManifestHint(self: *Backend) void {
+        self.disk_usage_hint.manifest_writes.store(self.write_stats.manifest_writes, .monotonic);
+        self.disk_usage_hint.manifest_bytes.store(self.write_stats.manifest_bytes, .monotonic);
     }
 
     pub fn snapshotWriteStats(self: *const Backend) WriteStats {
@@ -6274,6 +6344,7 @@ pub const Backend = struct {
         self.write_stats.manifest_checkpoints += @intFromBool(persisted.checkpoint);
         self.write_stats.manifest_edits += @intFromBool(bytes != 0 and !persisted.checkpoint);
         self.write_stats.manifest_bytes += bytes;
+        if (bytes != 0) self.publishManifestHint();
         self.write_stats.manifest_ns += self.writeStatsElapsedNs(start_ns);
         self.current_manifest_bytes = persisted.total;
         // A successfully published run-set manifest is the durable boundary
@@ -6375,6 +6446,7 @@ pub const Backend = struct {
         self.write_stats.wal_append_records += 1;
         self.write_stats.wal_append_entries += @intCast(state.entryCount());
         self.write_stats.wal_append_bytes += append_result.bytes;
+        self.disk_usage_hint.wal_append_bytes.store(self.write_stats.wal_append_bytes, .monotonic);
         self.write_stats.wal_segment_syncs += append_result.segment_syncs;
         self.write_stats.wal_index_syncs += append_result.index_syncs;
         const append_ns = self.writeStatsElapsedNs(start_ns);
@@ -6547,6 +6619,7 @@ pub const Backend = struct {
         self.wal_unrepaired_tail = null;
         self.syncTrackedWalRetentionUsageCurrentLocked();
         self.write_stats.wal_resets += 1;
+        self.disk_usage_hint.wal_resets.store(self.write_stats.wal_resets, .monotonic);
         self.write_stats.wal_reset_ns += self.writeStatsElapsedNs(start_ns);
         // This operation is only valid after the corresponding state is
         // durably manifested. Keep cleanup-only retry paths and future callers
@@ -6594,6 +6667,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
@@ -6611,6 +6685,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
@@ -6628,6 +6703,7 @@ pub const Backend = struct {
         self.write_stats.compaction_max_ns = @max(self.write_stats.compaction_max_ns, elapsed_ns);
         self.write_stats.table_file_writes +|= files;
         self.write_stats.table_file_bytes +|= file_bytes;
+        self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
         self.recordTableCompressionWriteStats(compression);
     }
 
@@ -6639,6 +6715,7 @@ pub const Backend = struct {
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
+                self.disk_usage_hint.table_file_bytes.store(self.write_stats.table_file_bytes, .monotonic);
                 self.recordTableCompressionWriteStats(run.compression_stats);
             }
         }
@@ -9733,6 +9810,7 @@ pub const BackendHandle = struct {
     }
 
     pub fn close(self: *BackendHandle) void {
+        self.backend.drainStatus();
         if (self.internal_flush_worker) |worker| {
             worker.stopAndJoin(true);
             self.backend.options.maintenance_waker = null;
@@ -9747,6 +9825,7 @@ pub const BackendHandle = struct {
     }
 
     pub fn abandonAfterCrash(self: *BackendHandle) void {
+        self.backend.drainStatus();
         if (self.internal_flush_worker) |worker| {
             worker.stopAndJoin(false);
             self.backend.options.maintenance_waker = null;
@@ -20811,6 +20890,66 @@ fn implementationTests() type {
             const cache_stats = cache.snapshotStats();
             try std.testing.expect(cache_stats.run_table_physical_block.inserts > 0);
             try std.testing.expectEqual(@as(u64, 0), cache_stats.run_table_block.inserts);
+        }
+
+        test "sorted local passage probes reuse a compressed block within the batch" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+
+            const root_dir = "/lsm-local-batch-read-once";
+            const count = 24;
+            var keys: [count][64]u8 = undefined;
+            var key_views: [count][]const u8 = undefined;
+            {
+                var backend = try Backend.open(alloc, root_dir, .{
+                    .storage = storage.storage(),
+                    .flush_threshold = count + 1,
+                    .table_block_compression = .snappy_adaptive,
+                });
+                defer backend.close();
+
+                var txn = try backend.beginWrite();
+                for (&keys, &key_views, 0..) |*key_buf, *key_view, i| {
+                    key_view.* = try std.fmt.bufPrint(
+                        key_buf,
+                        "artifact:shared-prefix:{d:0>8}:dense",
+                        .{i},
+                    );
+                    if (i != 6) try txn.put(.{ .name = "docs" }, key_view.*, key_view.*);
+                }
+                try txn.commit();
+                try backend.sync(true);
+            }
+
+            var backend = try Backend.open(alloc, root_dir, .{
+                .storage = storage.storage(),
+                .flush_threshold = count + 1,
+                .table_block_compression = .snappy_adaptive,
+                .local_block_cache_enabled = false,
+            });
+            defer backend.close();
+            var update = try backend.beginWrite();
+            try update.delete(.{ .name = "docs" }, key_views[10]);
+            try update.put(.{ .name = "docs" }, key_views[11], "new");
+            try update.commit();
+            var runtime = try backend.runtimeStore(alloc, .{ .name = "docs" });
+            defer runtime.deinit();
+
+            var values: [count]?[]const u8 = @as([count]?[]const u8, @splat(null));
+            var probe = try runtime.beginProbe();
+            defer probe.abort();
+            const before = backend.snapshotReadStats();
+            try probe.getManySortedWithBlockCacheAdmission(&key_views, &values, .transient);
+            for (values, 0..) |value, i| switch (i) {
+                6, 10 => try std.testing.expect(value == null),
+                11 => try std.testing.expectEqualStrings("new", value.?),
+                else => try std.testing.expectEqualStrings(key_views[i], value.?),
+            };
+
+            const loads = backend.snapshotReadStats().table_block_loads - before.table_block_loads;
+            std.debug.print("local_batch_reads keys={d} loads={d}\n", .{ count, loads });
+            try std.testing.expect(loads > 0 and loads <= 2);
         }
 
         test "lsm backend erased probe honors transient block cache admission" {

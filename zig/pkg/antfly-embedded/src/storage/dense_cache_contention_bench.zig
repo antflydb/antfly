@@ -116,7 +116,51 @@ fn reverseTrial() !void {
     }
 }
 
+// Full replacement filter size on the retained shard. Separate map and
+// stripe costs from cold primary access, with a nonidentity mapping and
+// a stride of eight ordinals in the sparse control.
+fn broadTrial(stride: u32) !void {
+    const rows = 454665;
+    const factor: u64 = 0x9e3779b97f4a7c15;
+    var cache: Cache = .{};
+    defer cache.deinit(alloc);
+    const keys = try alloc.alloc(u32, rows);
+    defer alloc.free(keys);
+    const ids = try alloc.alloc(u64, rows);
+    defer alloc.free(ids);
+    for (keys, 0..) |*key, i| {
+        key.* = @as(u32, @intCast(i)) * stride + 1;
+        try cache.put(alloc, key.*, @as(u64, key.*) *% factor);
+    }
+    var samples: [11]u64 = undefined;
+    for (&samples) |*ns| {
+        const start = now();
+        const epoch = cache.revision();
+        var pos: usize = 0;
+        while (pos < keys.len) {
+            const part = cache.stripe(keys[pos]);
+            const page = Cache.page(keys[pos]);
+            part.gate.lockShared();
+            defer part.gate.unlockShared();
+            while (pos < keys.len and Cache.page(keys[pos]) == page) : (pos += 1) {
+                ids[pos] = part.values.get(keys[pos]) orelse return error.MissingOrdinal;
+            }
+        }
+        if (cache.revision() != epoch) return error.ChangedOrdinalEpoch;
+        ns.* = now() - start;
+        for (ids, keys) |id, key| {
+            if (id != @as(u64, key) *% factor) return error.WrongVectorId;
+        }
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    std.debug.print("warm_ordinals={} stride={} median_ns={} max_ns={}\n", .{ rows, stride, samples[5], samples[10] });
+}
+
 pub fn main() !void {
+    if (striped and @hasDecl(Cache, "revision")) {
+        try broadTrial(1);
+        try broadTrial(8);
+    }
     try reverseTrial();
     for ([_]bool{ false, true }) |skew| try trial(skew);
 }
