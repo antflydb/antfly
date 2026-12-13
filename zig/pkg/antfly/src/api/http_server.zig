@@ -25595,6 +25595,20 @@ pub const ApiHttpServer = struct {
                 };
                 continue;
             }
+            if (phase == .importing and self.cfg.deployment_mode != .standalone and
+                job.value.plan.targets.len == 1)
+            {
+                const target = job.value.plan.targets[0];
+                if (target.ranges.len > 1 and target.source_artifacts.len == target.ranges.len and
+                    !target.empty_generation and target.population == null and target.table.sql_persistence == null)
+                {
+                    self.importRestoreOwnerWindow(&job, &owner_cursor, context) catch |err| {
+                        zig017_return_error = err;
+                        return err;
+                    };
+                    continue;
+                }
+            }
             if (phase == .published) {
                 const published = self.publishRestoreOwnerWindow(job.value, owner_cursor, context) catch |err| {
                     // A later failed receipt must not discard the completed
@@ -26449,6 +26463,89 @@ pub const ApiHttpServer = struct {
             zig017_return_error = error.RestoreStagingYield;
             break :zig017_failure error.RestoreStagingYield;
         };
+    }
+
+    /// Advance one page per independent shard in this window. Each owner
+    /// resumes from its own durable cursor. Only the contiguous prefix with
+    /// catalog receipts may advance the coordinator cursor.
+    fn importRestoreOwnerWindow(self: *ApiHttpServer, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), cursor: *usize, context: api_operation.RequestContext) !void {
+        const stages = @import("../metadata/restore_staging.zig");
+        const owners = @import("restore_owner.zig");
+        const source_errors = @import("restore_source_errors.zig");
+        const Slot = struct {
+            group_id: u64,
+            range_id: u64,
+            request: ?owners.Request = null,
+            receipt: ?stages.Digest = null,
+            failure: ?anyerror = null,
+
+            fn run(slot: *@This(), server: *ApiHttpServer, table: []const u8, control: api_operation.RequestContext) void {
+                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer arena.deinit();
+                const result = server.executeRestoreOwner(arena.allocator(), table, slot.group_id, slot.request.?, control) catch |err| {
+                    slot.failure = err;
+                    return;
+                };
+                switch (result.phase) {
+                    .imported => slot.receipt = result.receipt,
+                    .importing => {},
+                    else => slot.failure = error.RestoreStagingScopeChanged,
+                }
+            }
+        };
+
+        const target = job.value.plan.targets[0];
+        if (cursor.* >= target.ranges.len) return error.RestoreValidationPending;
+        const capability = context.fanout_io orelse context.deadline_io;
+        var storage: [3]Slot = undefined;
+        const remaining = target.ranges[cursor.*..];
+        const count = @min(remaining.len, if (capability != null) storage.len else 1);
+        const slots = storage[0..count];
+        var requests = std.heap.ArenaAllocator.init(self.alloc);
+        defer requests.deinit();
+        for (slots, remaining[0..count]) |*slot, range| {
+            slot.* = .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id };
+            if (try self.source.getRestoreStagingReceipt(requests.allocator(), job.value.plan.id, .importing, range.group_id, context) != null) continue;
+            const artifact = for (target.source_artifacts) |item| {
+                if (item.target_group_id == range.group_id) break item;
+            } else return error.RestoreSourceProofMissing;
+            slot.request = .{
+                .scope = try stages.ownerScope(requests.allocator(), job.value.plan, job.value.plan_digest, target, range),
+                .action = .import_page,
+                .source = .{ .location = job.value.plan.source_location, .connection = job.value.plan.source_connection, .artifact = artifact },
+            };
+        }
+        if (capability) |borrow| {
+            var receiver = try borrow.receive();
+            const io = receiver.io();
+            var tasks: std.Io.Group = .init;
+            for (slots) |*slot| if (slot.request != null) {
+                tasks.async(io, Slot.run, .{ slot, self, target.table.name, context });
+            };
+            tasks.await(io) catch return error.Cancelled;
+        } else if (slots[0].request != null) Slot.run(&slots[0], self, target.table.name, context);
+        try context.ensureActive();
+
+        const first = cursor.*;
+        var pending: ?anyerror = null;
+        for (slots, first..) |slot, ordinal| {
+            if (slot.failure) |err| {
+                if (permanentStagingFailure(err)) return source_errors.normalizeForTarget(err, .restore);
+                if (pending == null) pending = err;
+                continue;
+            }
+            if (slot.request != null) {
+                const receipt = slot.receipt orelse continue;
+                try self.stagingCommand(job, .imported, .{
+                    .group_id = slot.group_id,
+                    .range_id = slot.range_id,
+                    .plan_digest = job.value.plan_digest,
+                    .completion_digest = receipt,
+                }, context);
+            }
+            if (ordinal == cursor.*) cursor.* += 1;
+        }
+        if (pending) |err| return err;
     }
 
     /// Publication remains a cohort barrier. Only independent owner RPCs
