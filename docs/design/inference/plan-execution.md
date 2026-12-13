@@ -209,6 +209,20 @@ normalization. Against the host front end the largest difference is 5e-5.
   never owns or frees it. Native, Metal, CUDA and WASM implement
   `cacheWrite` over `copyRows2D`. A decode step of writes and attention is
   then one segment up to its readback.
+- **GPT.** `gpt.PlainKvCache` keeps one sequence's per-layer key and value
+  rows in plain tensors for batch-1 decode without sinks, sliding windows or
+  masks. Attention writes them with `cacheWrite` and reads them with
+  `cacheAttention`, which takes grouped key heads (`kv_heads`; native
+  kernel). On the one-layer Llama fixture, cached steps match full
+  recomputation eagerly and through a plan, with 6 of 9 steps guided. Paged
+  KV through a `KvManager` is unchanged and still not plannable.
+- **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
+  so `tdtGreedyWindowed` evaluates the joint network of a window of frames
+  (default 8) in one call with one readback. It then walks the window with
+  the step loop's rules until a token is emitted. The tokens equal the step
+  loop's exactly; dictionary biasing keeps the step loop. On half a minute
+  of speech (48 tokens, 94 steps), decode goes from 31.3 ms to 29.4–31.0 ms
+  on CUDA and from 97.9 ms to 66–82 ms on the GB10 CPU.
 - **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
   backend's `argmaxOp` (native, Metal) inside the plan and reads back T
   indices instead of T x V logits. Collapsing repeats and blanks stays a
@@ -244,6 +258,12 @@ hold the plan.
 - `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` adds architectures for trials.
 - A forward that needs an entry plans cannot represent runs eagerly, and the
   model's later requests skip the plan.
+- **Regions** (`Options.regions`). Converted models see none (`hidden`) and
+  take their generic fallbacks. The shared path uses `fallback`: the
+  regions the backend has are visible, and calling one marks the forward
+  unsupported, so it reruns eagerly with its fast path. An unconverted
+  architecture therefore never silently loses a region fast path under a
+  plan.
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
   run through `plan.runDetached`. The encoder output is detached back to the
   request's own backend (`PlanCompute.detach`), so the resident handoff to
@@ -352,6 +372,15 @@ builds:
 |---|---|---|
 | Metal | 103–105 ms | 13.5–13.7 ms with segment frames; 105 ms unframed |
 | CUDA | 41.7 ms | 41.8 ms with graphs, 42.0 ms without |
+
+Frames don't raise peak memory. The process peak footprint with frames on
+and off: Nemotron 3 bench, 687–693 MB either way; Parakeet encoder, 2.82 GB
+either way.
+
+On Metal, keyed forwards are framed whether or not they are guided. A
+backend with forward hooks (CUDA) frames only forwards that replay their
+device allocations. Unkeyed plans are never framed, since a refused frame
+could not be rerun.
 
 On Metal, eager execution pays a command buffer per operation; a framed
 segment encodes all of its operations into one, which is where the 7.6x
