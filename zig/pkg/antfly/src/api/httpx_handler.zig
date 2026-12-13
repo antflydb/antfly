@@ -10432,6 +10432,7 @@ pub const AntflyApiHandler = struct {
         var context: operation_contract.RequestContext = .{};
         context.deadline_ns = deadline_ns;
         context.row_policy_credential = identity;
+        context.forbid_managed_field_decryption = true;
         context.table_read_authorization = .{
             .ptr = identity,
             .allows = struct {

@@ -397,6 +397,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
+        if (root.context.forbid_managed_field_decryption) return error.Forbidden;
         if (selected.isSet(ordinal)) continue;
         const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
         for (authority.roles) |role| {

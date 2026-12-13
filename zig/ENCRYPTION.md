@@ -2507,6 +2507,19 @@ Suppose `patients.notes` requires a decrypt grant. A user who can search for “
 
 Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
 
+Background SQL and Cypher context reads run with managed-field decryption
+disabled. Managed SQL rejects a protected projection during binding, and
+managed point-read admission checks the same restriction before issuing a
+decrypt grant. The native authorization tests verified this refusal for
+a caller with an interactive decrypt grant and allowed the same caller's
+public projection. Explicit
+producer grants and inherited authorization for their protected outputs
+remain a separate capability to implement. The stripped macOS arm64 CLI
+`d1b430d28b55` passed managed document, managed relational, and ordinary
+SQL enrichment regression cases. A managed document remained unavailable
+to ordinary search and count requests, index creation, and producer
+registration even while an authorized point read decrypted its field.
+
 On package `e6280dd55b`, document, graph traversal and filter-query artifacts
 were withheld after a source-row image changed. A fresh publication
 restored eligible access, and a historical dependency report remained

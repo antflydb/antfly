@@ -1182,6 +1182,65 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 private.headers["X-Antfly-Version"]
                 == public.headers["X-Antfly-Version"]
             )
+            if checkpoint_table_id is None:
+                # Handler authorization must keep ordinary indexing and
+                # enrichment away from this table, including for catalog
+                # administrators and readers who can decrypt point reads.
+                derivative_requests = (
+                    (
+                        "POST",
+                        "/indexes/notes_text",
+                        {"type": "full_text", "field": "notes"},
+                    ),
+                    (
+                        "PUT",
+                        "/artifacts/notes_copy/enrichment",
+                        {
+                            "kind": "asset",
+                            "field": "notes",
+                            "content_type": "text/plain",
+                        },
+                    ),
+                    (
+                        "POST",
+                        "/query",
+                        {
+                            "full_text_search": {
+                                "field": "notes",
+                                "match": "protected-note",
+                            },
+                            "highlight": {"fields": ["notes"]},
+                            "limit": 1,
+                        },
+                    ),
+                    (
+                        "POST",
+                        "/query",
+                        {
+                            "full_text_search": {
+                                "field": "notes",
+                                "match": "protected-note",
+                            },
+                            "count": True,
+                        },
+                    ),
+                    ("GET", "/documents/visit-a/artifacts/notes_copy", None),
+                )
+                for base in (tables, api + "/tables/enrolled_records"):
+                    for method, route, body in derivative_requests:
+                        # Use the decrypting caller for reads and the
+                        # administrator for schema and producer mutations.
+                        credential = (
+                            session.auth
+                            if route.startswith(("/query", "/documents/"))
+                            else admin
+                        )
+                        response = session.request(
+                            method, base + route, auth=credential, json=body, timeout=10
+                        )
+                        assert response.status_code == 404, (route, response.text)
+                        assert notes not in response.text
+
             requests.delete(
                 membership, auth=admin, params={"role": decrypt_role}, timeout=5
             ).raise_for_status()

@@ -10723,7 +10723,7 @@ pub const ApiHttpServer = struct {
         decrypt: bool,
         context: api_operation.RequestContext,
     ) !?managed_client.OwnedRow {
-        if (!lookup.require_serving) return error.Forbidden;
+        if (!lookup.require_serving or (decrypt and context.forbid_managed_field_decryption)) return error.Forbidden;
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt);
         defer {
             std.crypto.secureZero(u8, grant);
@@ -10930,6 +10930,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: ManagedSqlDecryption, tracked: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
+        if (decrypt != .none and context.forbid_managed_field_decryption) return error.Forbidden;
         const sql = @import("antfly_local_sources").system_catalog_privileges;
         const access: usermgr.row_policy_authority.Access = if (privilege == .select) .read else .write;
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
@@ -22930,6 +22931,7 @@ pub const ApiHttpServer = struct {
                 var context: api_operation.RequestContext = .{};
                 context.deadline_ns = deadline_ns;
                 context.row_policy_credential = &identity;
+                context.forbid_managed_field_decryption = true;
                 const body = try std.json.Stringify.valueAlloc(a, .{ .query = parts.statement, .parameters = parts.parameters }, .{});
                 var diagnostic: @import("cypher").compiler.Diagnostic = .{};
                 var outcome: @import("graph_execution.zig").WriteOutcome = .not_started;
@@ -44873,6 +44875,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         defer row.deinit();
         try std.testing.expectEqualStrings("notes\x00\xff", row.row.private_value.?);
     }
+    const producer: api_operation.RequestContext = .{ .forbid_managed_field_decryption = true };
+    try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, producer));
     const receipt = try server.writeManagedDocumentPoint(a, &identity, lookup, null, .{});
     try std.testing.expectEqual(@as(u64, 9), receipt.index);
     fixture.route.grant_authority.?.kind = .relational;
@@ -44903,7 +44907,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.CatalogGenerationChanged, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:8", null, 8, .none, .{}));
     try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, .{}));
     {
-        var row = (try server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .none, .{})).?;
+        var row = (try server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .none, producer)).?;
         defer row.deinit();
         try std.testing.expect(row.row.private_value == null);
         try std.testing.expectEqual(Fixture.observed_version, row.row.version.?);
@@ -44914,6 +44918,10 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         defer row.deinit();
         try std.testing.expectEqualStrings("notes\x00\xff", row.row.private_value.?);
     }
+    var selected: ApiHttpServer.ManagedSqlDecryption.Fields = .empty;
+    selected.set(0);
+    try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .{ .selected = selected }, producer));
+    try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, producer));
     fixture.route.sql_authority.?.principal.instance = @splat(7);
     try std.testing.expectError(error.InvalidSqlGrant, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, .{}));
     try std.testing.expectEqual(@as(usize, 5), fixture.delivered);
@@ -44986,18 +44994,23 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqualStrings("visits", result.columns[0].name);
         try std.testing.expectEqual(before, fixture.decrypted);
     }
-    for ([_][]const u8{
-        "SELECT length(notes) FROM research.records WHERE _id = 'row'",
-        "SELECT notes FROM research.records WHERE _id = 'row' ORDER BY notes",
-        "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL",
+    for ([_]struct { sql: []const u8, predicate: bool = false }{
+        .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'" },
+        .{ .sql = "SELECT notes FROM research.records WHERE _id = 'row' ORDER BY notes" },
+        .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
     }) |statement| {
         const calls_before = fixture.delivered;
-        req.statement = statement;
+        req.statement = statement.sql;
         if (pg_backend.vtable.execute(pg_backend.context, ra, login, req)) |unexpected| {
             var result = unexpected;
             result.deinit();
+            std.debug.print("unexpected managed SQL result: {s}\n", .{statement.sql});
             return error.TestUnexpectedResult;
-        } else |err| try std.testing.expect(err == error.UnknownColumn or err == error.UndefinedColumn);
+        } else |err| {
+            const expected = if (statement.predicate) err == error.Forbidden else err == error.UnknownColumn or err == error.UndefinedColumn;
+            if (!expected) std.debug.print("unexpected managed SQL error {s} for {s}\n", .{ @errorName(err), statement.sql });
+            try std.testing.expect(expected);
+        }
         try std.testing.expectEqual(calls_before, fixture.delivered);
     }
     req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row'";

@@ -170,6 +170,9 @@ pub const RequestContext = struct {
     sql_completion_submission: ?*bool = null,
     /// Optional capability from the same authoritative prepared snapshot.
     sql_scope_supersession_ready: ?*bool = null,
+    /// Background artifact producers cannot turn a declarer's decrypt
+    /// privilege into reusable plaintext. Set by trusted execution ingress.
+    forbid_managed_field_decryption: bool = false,
     /// Borrowed native ingress capability. The coordinator must reserve an
     /// owner proof before sealing a mutation; never deserialize this from SQL.
     sql_completion: ?struct {
