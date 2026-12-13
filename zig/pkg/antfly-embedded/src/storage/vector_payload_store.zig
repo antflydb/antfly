@@ -2850,7 +2850,7 @@ pub const Store = struct {
 
     /// New marks may wait for a gap between readers. Preserve the
     /// admission deadline and let a collection in progress continue.
-    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, required } {
+    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, bounded, required } {
         if (self.backgroundCollectionStepBytes() == 0) return .idle;
         self.lock();
         defer self.mutex.unlock();
@@ -2861,19 +2861,18 @@ pub const Store = struct {
         }
         if (self.poisoned) return .required;
         if (self.migration_retention.load(.acquire) or self.collectionOwnerBusyLocked()) return .opportunistic;
-        if (self.collection != null or self.marking != null) return .required;
-        // A new mark cannot select its primary cut while a payload session
-        // is pinned. Do not queue a writer behind that reader and stall
-        // subsequent searches. Debt regains priority in the first gap or
-        // when the same bounded admission budget expires under steady load.
-        if (self.active_sessions.load(.acquire) == 0 and
-            (self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
-                self.stats.unreferenced_payload_bytes_at_collection != 0)) return .required;
-        // Even an audit with no previously recorded debt eventually runs
-        // under continuous serving. Use the existing storage GC age budget.
+        // The timer survives admission timeouts. A successful turn or an
+        // idle observation resets it. Even continuous contention eventually
+        // grants ordinary fair writer admission using the GC age budget.
         const first = self.background_admission_deferred_ns orelse now;
         self.background_admission_deferred_ns = first;
-        return if (now -| first >= self.garbage_max_age_ns) .required else .opportunistic;
+        if (now -| first >= self.garbage_max_age_ns) return .required;
+        if (self.collection != null or self.marking != null) return .bounded;
+        // A new mark cannot select its primary cut with a pinned session.
+        if (self.active_sessions.load(.acquire) != 0) return .opportunistic;
+        if (self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
+            self.stats.unreferenced_payload_bytes_at_collection != 0) return .bounded;
+        return .opportunistic;
     }
 
     fn shouldDeferMark(self: *const Store, now: u64) bool {
@@ -7472,10 +7471,10 @@ test "background collection admission preserves debt and bounds audit deferral" 
     try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
     try std.testing.expect(store.background_admission_deferred_ns != null);
     store.obsolete_debt = 1;
-    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     store.obsolete_debt = 0;
     store.garbage_deadline_seconds = 1;
-    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     {
         const session = store.interface();
         session.retain();
@@ -7486,7 +7485,7 @@ test "background collection admission preserves debt and bounds audit deferral" 
         try std.testing.expect(store.backgroundCollectionAdmission() == .required);
         store.garbage_max_age_ns = std.math.maxInt(u64);
     }
-    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     store.checkpoint_running = true;
     try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
     store.checkpoint_running = false;
@@ -7496,8 +7495,14 @@ test "background collection admission preserves debt and bounds audit deferral" 
     store.migration_retention.store(true, .release);
     try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
     store.migration_retention.store(false, .release);
-    // Debt regains fair exclusive admission as soon as it can be serviced.
+    // Retry the same debt without restarting the fairness clock.
+    const first = store.background_admission_deferred_ns.?;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
+    try std.testing.expectEqual(first, store.background_admission_deferred_ns.?);
+    store.garbage_max_age_ns = 0;
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.garbage_max_age_ns = std.math.maxInt(u64);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .bounded);
     store.garbage_deadline_seconds = null;
     store.garbage_max_age_ns = 0;
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
