@@ -4821,12 +4821,26 @@ def test_five_voter_cluster_backup_restore_overwrites_public_table(
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=5, protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_five_voter_cluster_restore_reopens_every_replica(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster, overwrite=True, verify_protection=True
+    )
+
+
 def _three_by_three_cluster_backup_restore(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
     overwrite: bool = False,
+    verify_protection: bool = False,
 ) -> None:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
@@ -5237,6 +5251,25 @@ def _three_by_three_cluster_backup_restore(
         "restore reused source shard groups: "
         f"source={original_group_ids}, restored={restored_group_ids}"
     )
+
+    if verify_protection:
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        _assert_quepaxa_table_protection(
+            cluster,
+            restored_group_ids,
+            tuple(doc["content"].encode() for doc in source_docs.values()),
+        )
+        cluster.restart_crashed_nodes(
+            metadata=False, indices=range(len(cluster.data_procs))
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table_name) == restored_topology,
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _assert_group_local_rows(cluster, restored_topology, source_docs)
 
     def restored_docs_visible_from_every_data_node() -> bool | None:
         for api_url in cluster.data_api_urls:
