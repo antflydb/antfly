@@ -5127,9 +5127,8 @@ var hosted_managed_db_cache_registry_mutex: std.atomic.Mutex = .unlocked;
 var hosted_managed_db_cache_registry: std.ArrayListUnmanaged(*HostedManagedDbCache) = .empty;
 
 pub fn closeHostedManagedDbCacheForRoot(replica_root_dir: []const u8) void {
-    // Control-only runtime units never instantiate the legacy physical hosted
-    // DB cache; their lifecycle is owned by ProvisionedKernelOwnerSource.
-    if (comptime control_only_storage_sources) return;
+    // The routed control plane can own background jobs even in a
+    // control-only unit. Join those jobs before releasing the registry entry.
     const alloc = std.heap.page_allocator;
     var removed: ?*HostedManagedDbCache = null;
     lockAtomic(&hosted_managed_db_cache_registry_mutex);
@@ -7069,6 +7068,7 @@ pub const ProvisionedTableWriteSource = struct {
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_backup_source: ?TableWriteSource = null,
+    routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
@@ -7221,6 +7221,7 @@ pub const ProvisionedTableWriteSource = struct {
     context_host: ?*@import("context_host.zig").Host = null,
     entity_sink: ?db_mod.EntitySink = null,
     promotion_leadership_source: ?PromotionLeadershipSource = null,
+    index_activation_ownership: ?PromotionLeadershipSource = null,
     coordinated_ttl: ?server_coordinated_ttl.Port = null,
     replication_write_gate: ?db_mod.ReplicationWriteGate = null,
     hot_standby_async_mirror: ?db_mod.ReplicationAsyncEffectMirror = null,
@@ -19503,8 +19504,8 @@ pub const ProvisionedTableWriteSource = struct {
         request: StructuralReconcileRequest,
     ) bool {
         const group_id = request.group_id orelse return true;
-        const leadership = self.promotion_leadership_source orelse return true;
-        return leadership.isLocalLeader(group_id);
+        const ownership = self.index_activation_ownership orelse self.promotion_leadership_source orelse return true;
+        return ownership.isLocalLeader(group_id);
     }
 
     fn committedActivationOwnershipCurrent(
@@ -20231,6 +20232,8 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed|
+            return try routed.requestTableIndexStructuralReconcile(std.heap.page_allocator, table_name, index_name);
         if (self.localWriteOwnerSource()) |owner| return try owner.requestTableIndexStructuralReconcile(std.heap.page_allocator, table_name, index_name);
         // This queue reconciles desired state in either direction. It owns a
         // dedicated control-plane lane, so activation does not join
@@ -20885,6 +20888,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .create_table = createTable,
                 .update_schema = updateSchema,
                 .create_index = createIndex,
+                .accept_committed_index_mutation = routeCommittedIndexMutation,
                 .put_artifact_enrichment = putArtifactEnrichment,
                 .delete_artifact_enrichment = deleteArtifactEnrichment,
                 .drop_index = dropIndex,
@@ -21672,6 +21676,19 @@ pub const ProvisionedTableWriteSource = struct {
         }
     }
 
+    fn routeCommittedIndexMutation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        index_json: ?[]const u8,
+        stamp: metadata_api.CatalogMutationStamp,
+    ) !?void {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const routed = self.routed_index_activation_source orelse return null;
+        return try routed.acceptCommittedIndexMutation(alloc, table_name, index_name, index_json, stamp);
+    }
+
     pub fn createIndex(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -21680,6 +21697,7 @@ pub const ProvisionedTableWriteSource = struct {
         index_json: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed| return try routed.createIndex(alloc, table_name, index_name, index_json);
         if (comptime control_only_storage_sources) {
             try self.enqueueTableIndexStructuralReconcile(table_name, index_name);
             return {};
@@ -21702,6 +21720,7 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed| return try routed.dropIndex(alloc, table_name, index_name);
         if (comptime control_only_storage_sources) {
             try self.enqueueTableIndexStructuralReconcile(table_name, index_name);
             return {};
@@ -26982,6 +27001,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .sql_maintenance_group_local = sqlMaintenanceGroupLocal,
                 .graph_metric_maintenance_group_local = graphMetricMaintenanceGroupLocal,
                 .resolver_operation_group_local = resolverOperationGroupLocal,
+                .request_table_index_structural_reconcile = requestIndexReconcile,
                 .accept_committed_index_mutation = acceptCommittedIndexMutation,
                 .commit_transaction = commitTransaction,
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
@@ -27466,17 +27486,22 @@ pub const HostedProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         index_name: []const u8,
-        index_json: []const u8,
+        _: []const u8,
+    ) !?void {
+        return try requestIndexReconcile(ptr, alloc, table_name, index_name);
+    }
+
+    fn requestIndexReconcile(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const hosted_cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
-        const control_plane = try self.persistentIndexControlPlane(hosted_cache);
-        // Legacy/local callers have no authoritative catalog receipt. They
-        // may request convergence, but cannot supersede an exact committed
-        // activation owned through acceptCommittedIndexMutation.
+        const cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
+        const control_plane = try self.persistentIndexControlPlane(cache);
+        // A convergence hint cannot supersede an exact committed mutation.
         try control_plane.enqueueTableIndexStructuralReconcile(table_name, index_name);
-        _ = index_json;
-        _ = alloc;
         return {};
     }
 
@@ -27546,14 +27571,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         table_name: []const u8,
         index_name: []const u8,
     ) !?void {
-        const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const hosted_cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
-        const control_plane = try self.persistentIndexControlPlane(hosted_cache);
-        // Without a receipt this is only a convergence hint. Public catalog
-        // mutations use acceptCommittedIndexMutation and carry exact ordering.
-        try control_plane.enqueueTableIndexStructuralReconcile(table_name, index_name);
-        _ = alloc;
-        return {};
+        return try requestIndexReconcile(ptr, alloc, table_name, index_name);
     }
 
     fn activateRangeTrackingHosted(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {

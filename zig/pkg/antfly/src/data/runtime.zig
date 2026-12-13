@@ -6615,6 +6615,7 @@ pub const DataServer = struct {
     read_source: antfly.public_api.ProvisionedTableReadSource,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     routed_backup_source: ?antfly.public_api.table_writes.HostedProvisionedTableWriteSource = null,
+    routed_index_activation: ?antfly.raft.hosted_shard_ops.HostedShardDbAdapter = null,
     replica_catalog_path: ?[]const u8 = null,
     /// Long-lived backing for the cross-shard entity-resolution candidate
     /// source; its `CandidateSource` vtable points into this field, so it must
@@ -9717,7 +9718,23 @@ pub const DataServer = struct {
             const backup = &self.routed_backup_source.?;
             backup.backend_runtime = self.backend_runtime;
             _ = backup.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
-            self.write_source.routed_backup_source = backup.source();
+            self.routed_index_activation = antfly.raft.hosted_shard_ops.HostedShardDbAdapter.init(
+                self.alloc,
+                self.write_source.catalog,
+                router,
+                executor,
+                self.localShardDbAdapter(),
+            );
+            const activation = &self.routed_index_activation.?;
+            _ = activation.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
+            _ = backup.withIndexActivationAdapter(activation.adapter());
+            const routed_source = backup.source();
+            self.write_source.routed_backup_source = routed_source;
+            self.write_source.routed_index_activation_source = routed_source;
+            self.liveRuntimeWriteSource().index_activation_ownership = .{
+                .ptr = self,
+                .vtable = &.{ .is_local_leader = ownsLocalIndexActivation },
+            };
         }
         // Request allocations must share identity with the process allocator
         // used by DB internals (c_allocator when libc is linked): search hits
@@ -13145,6 +13162,8 @@ pub const DataServer = struct {
         self.clearProvisionedStartupCatchUpTarget();
         if (self.http_server) |*http_server| http_server.deinit();
         self.http_server = null;
+        if (self.routed_index_activation != null)
+            antfly.public_api.table_writes.closeHostedManagedDbCacheForRoot(self.write_source.replica_root_dir);
         self.pgwire_spool_store = null;
         if (self.pgwire_spool_files) |*files| files.deinit();
         self.pgwire_spool_files = null;
@@ -23997,15 +24016,26 @@ pub const DataServer = struct {
         );
     }
 
+    fn ownsLocalIndexActivation(ptr: *anyopaque, group_id: u64) bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            // Each mounted voter owns its physical index projection. Its
+            // exact catalog identity and resident root fence publication.
+            .mounted => return true,
+            .unavailable => return false,
+            .raft => {},
+        };
+        const leadership = self.group_leadership_source orelse return true;
+        return leadership.isLocalLeader(group_id);
+    }
+
     fn localAcceptIndexTarget(
         ptr: *anyopaque,
         _: std.mem.Allocator,
         target: antfly.metadata.IndexActivationTarget,
     ) !antfly.metadata.IndexActivationProgress {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.group_leadership_source) |leadership| {
-            if (!leadership.isLocalLeader(target.group_id)) return error.GroupLeaderUnavailable;
-        }
+        if (!ownsLocalIndexActivation(self, target.group_id)) return error.GroupLeaderUnavailable;
         return try self.liveRuntimeWriteSource().acceptIndexActivationTarget(target);
     }
 
