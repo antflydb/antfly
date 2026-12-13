@@ -546,7 +546,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
         }
         // These requests require the activated owner. They must wait on
         // recovery without consuming a borrower or retrying the callback.
-        for ([_]db_types.LookupOptions{ .{ .include_primary_digest = true }, .{ .fields = &.{"_embeddings.vec"} } }) |options| {
+        for ([_]db_types.LookupOptions{ .{ .include_primary_digest = true }, .{ .fields = &.{"_embeddings.*"} } }) |options| {
             var full = options;
             full.execution_deadline_ns = platform_time.monotonicNs() +| 25 * std.time.ns_per_ms;
             try std.testing.expectError(error.Timeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "last", full, .stale));
