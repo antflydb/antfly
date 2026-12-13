@@ -683,6 +683,57 @@ databases, volume snapshots and object-store encryption. A recovery drill
 should exercise access to protected data inside the restored database.
 [Embedded recovery API](../../zig/CAPI.md#encrypted-lite-connections)
 
+### Audit retained GCS generations before retiring a Cloud KMS key
+
+Use the audit workload's Google Application Default Credentials. It needs
+`storage.buckets.get` and `storage.objects.list` for the target scope and
+`storage.buckets.list` on the owning project to check for soft-deleted
+buckets. Hold backup writes, rewrites, and deletions in the scope during
+inventory reconciliation.
+
+Supply a trusted inventory with exact object names and generations from
+the backup catalog and retention records. Run the audit for every retained
+repository and download prefix, or use an empty prefix for the whole
+bucket. Record the state of each generation as `live`, `noncurrent`, or
+`soft_deleted`. Include the provider's `restoreToken` as `restore_token`
+when present.
+
+```json
+{
+  "version": 1,
+  "project_number": "123456789",
+  "bucket": "tenant-backups",
+  "prefix": "tenant-a/",
+  "copies": [
+    {"name": "tenant-a/backup.afe", "generation": "1746201600000000", "state": "live"},
+    {"name": "tenant-a/backup.afe", "generation": "1746115200000000", "state": "soft_deleted"}
+  ]
+}
+```
+
+```sh
+python3 scripts/verify_gcs_retirement.py "$TRUSTED_GCS_INVENTORY" \
+  --retiring-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" > gcs-evidence.json
+```
+
+The read-only audit verifies the bucket project number and reconciles
+separate paginated listings of ordinary and soft-deleted generations.
+A retiring key on any retained generation or as the bucket default
+blocks whole-key retirement. An object that reports only a key resource
+leaves a selected version of that key unverified. A failed soft-delete
+listing or a retained soft-deleted incarnation of the bucket also leaves
+the scope unverified. The report preserves dependencies already observed.
+Exit 0 means coverage in this inventory is clear, 1 means a verified
+dependency remains, and 2 means the audit lacks sufficient evidence.
+
+Use the report as a `gcs-retirement` scope in the shared retirement plan.
+This scope checks provider key metadata. Run the Antfly archive audit for
+wrapping keys inside the files and a separate restore drill with the
+deployed recovery identity.
+[Retirement evidence reconciliation](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+· [GCS object listing](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
+· [GCS soft-deleted buckets](https://docs.cloud.google.com/storage/docs/use-soft-deleted-buckets)
+
 ## Report version 1
 
 - `report_version` and `inspector_version` identify the contract and analysis.

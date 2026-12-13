@@ -23,6 +23,13 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from verify_gcs_retirement import (
+    AUDIT as GCS,
+    KMS_KEY as GCS_KMS_KEY,
+    SCOPE as GCS_SCOPE,
+    identity as gcs_identity,
+    key_dependencies as gcs_key_dependencies,
+)
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     current_generations,
@@ -41,6 +48,7 @@ SCOPE_FIELDS = {
     EBS: ACCOUNT_SCOPE,
     VAULTS: ACCOUNT_SCOPE,
     S3: ("bucket", "bucket_owner", "region", "prefix", "recovery_role_id"),
+    GCS: GCS_SCOPE,
 }
 CLEAR = "verified_clear"
 DEPENDENCY = "retirement_dependency"
@@ -116,7 +124,9 @@ def read_plan(raw, base):
                     raise ValueError("local coverage roots must be absolute")
                 roots.sort()
         elif any(
-            not isinstance(value, str) or not value.strip() for value in scope.values()
+            not isinstance(value, str)
+            or (not value.strip() and (mode, field, value) != (GCS, "prefix", ""))
+            for field, value in scope.items()
         ):
             raise ValueError("invalid cloud scope identity")
         # Repeating a scope must not inflate evidence coverage.
@@ -139,7 +149,8 @@ def read_plan(raw, base):
         if (
             not (keys or ciphers)
             or ciphers.difference(ARCHIVE_CIPHERS)
-            or (ciphers and mode in (EBS, VAULTS))
+            or (ciphers and mode in (EBS, VAULTS, GCS))
+            or (mode == GCS and any(not GCS_KMS_KEY.fullmatch(key) for key in keys))
         ):
             raise ValueError("invalid retirement targets for scope")
         ids.add(identity)
@@ -218,6 +229,35 @@ def cloud_status(mode, report, keys, ciphers):
                 raise ValueError("invalid restore-access vault evidence")
             matches.append(selected(vault, [vault["kms_key_arn"]]))
             matches.extend(selected(point, [point["kms_key_arn"]]) for point in points)
+    elif mode == GCS:
+        if report["incomplete_reasons"] != []:
+            raise ValueError("GCS generation coverage is incomplete")
+        copies = evidence_rows(report["copies"])
+        identities = [gcs_identity(copy) for copy in copies]
+        if len({identity[:3] for identity in identities}) != len(copies) or any(
+            not identity[0].startswith(report["prefix"]) for identity in identities
+        ):
+            raise ValueError("duplicate or out-of-scope GCS generation evidence")
+        matched, unresolved = gcs_key_dependencies(
+            report["bucket_default_kms_key_name"], keys, bucket_default=True
+        )
+        if (
+            unresolved
+            or report["bucket_default_unresolved_retiring_keys"] != []
+            or string_set(report["bucket_default_required_retiring_keys"])
+            != set(matched)
+        ):
+            raise ValueError("GCS bucket default key evidence is inconsistent")
+        matches.append(bool(matched))
+        for copy in copies:
+            matched, unresolved = gcs_key_dependencies(copy["kms_key_name"], keys)
+            if (
+                unresolved
+                or copy["unresolved_retiring_keys"] != []
+                or string_set(copy["required_retiring_keys"]) != set(matched)
+            ):
+                raise ValueError("GCS generation key evidence is inconsistent")
+            matches.append(bool(matched))
     else:
         copies = evidence_rows(report["copies"])
         identities = {(copy["object_key"], copy["version_id"]) for copy in copies}

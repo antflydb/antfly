@@ -6132,12 +6132,17 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-The retirement evidence command binds local, EBS, AWS Backup and S3 audit
+The retirement evidence command binds local, EBS, AWS Backup, S3 and GCS audit
 reports to an independently maintained inventory and audit window. It
 preserves known dependencies when another scope is unverified and
-requires the source-vault audit for restore-access views. Apply the same
-inventory requirement to GCS generations and soft-deleted copies when the
-hosted path uses GCS. That provider needs its own retirement evidence.
+requires the source-vault audit for restore-access views. The GCS command
+reconciles live, noncurrent, and soft-deleted generations against the trusted
+inventory. It keeps a scope unverified when Cloud Storage cannot show the
+selected key version or a soft-deleted bucket needs separate recovery.
+Simulated provider tests cover pagination, retained dependencies and
+incomplete inventories. Hosted GCS identity and restore qualification remain
+deployment gates.
+[GCS key retirement](../docs/reference/backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) ·
 [Retirement evidence reconciliation](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
 
 | Deployment gate | Evidence required |

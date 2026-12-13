@@ -452,8 +452,8 @@ other copies before retiring a key.
 
 Prepare a trusted JSON plan with `version: 1`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
-account and Region, owned backup vault inventory, S3 prefix, and local
-retention inventory. Keep the planned inventory digests independent of
+account and Region, owned backup vault inventory, S3 and GCS prefixes, and
+local retention inventory. Keep the planned inventory digests independent of
 the reports. Collect each required report within the window using audit
 commands that emit the audit type, inventory digest and timestamps. Keep
 the files in a trusted evidence location.
@@ -468,6 +468,7 @@ scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
 | --- | --- |
 | `ebs-retirement` or `backup-vault-retirement` | `account_id`, `region`, and expected `audit_principal` ARN |
 | `s3-retirement` | `bucket`, `bucket_owner`, `region`, `prefix`, and expected `recovery_role_id` |
+| `gcs-retirement` | `project_number`, `bucket` and `prefix` from the [GCS generation audit](backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) |
 | `retained-backup-keys` | `repository_roots` and `directory_envelope_roots`, each with the expected absolute paths or an empty list |
 
 ```sh
