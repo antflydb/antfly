@@ -6140,8 +6140,13 @@ reconciles live, noncurrent, and soft-deleted generations against the trusted
 inventory. It keeps a scope unverified when Cloud Storage cannot show the
 selected key version or a soft-deleted bucket needs separate recovery.
 Simulated provider tests cover pagination, retained dependencies and
-incomplete inventories. Hosted GCS identity and restore qualification remain
-deployment gates.
+incomplete inventories. A separate read-only command pins a GCS
+generation, checks its Cloud KMS metadata and authenticates the AFE
+ciphertext before restoring a document to encrypted Lite. It passed with
+simulated GCS responses and stripped macOS arm64 CLI `689aea8fdf26`,
+including rejection of changed ciphertext and a wrong recovery key. Hosted GCS
+identity and restore qualification remain deployment gates.
+[GCS recovery drill](../docs/reference/backup-preflight.md#recover-a-retained-gcs-generation-to-encrypted-lite) ·
 [GCS key retirement](../docs/reference/backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) ·
 [Retirement evidence reconciliation](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
 

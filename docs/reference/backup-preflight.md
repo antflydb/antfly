@@ -728,11 +728,45 @@ dependency remains, and 2 means the audit lacks sufficient evidence.
 
 Use the report as a `gcs-retirement` scope in the shared retirement plan.
 This scope checks provider key metadata. Run the Antfly archive audit for
-wrapping keys inside the files and a separate restore drill with the
-deployed recovery identity.
+wrapping keys inside the files and the [pinned restore drill](#recover-a-retained-gcs-generation-to-encrypted-lite)
+with the deployed recovery identity.
 [Retirement evidence reconciliation](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
 · [GCS object listing](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
 · [GCS soft-deleted buckets](https://docs.cloud.google.com/storage/docs/use-soft-deleted-buckets)
+
+### Recover a retained GCS generation to encrypted Lite
+
+Run this drill from the recovery workload with its Google Application
+Default Credentials. It needs `storage.buckets.get` for the owning bucket
+and `storage.objects.get` for the selected generation. Use a single-table
+portable AFE backup that can be restored by `antfly lite restore`. Provide
+an encrypted scratch volume with space for the archive and restored database.
+Use separate keyring files for the archive and Lite destination.
+
+Pin the bucket's project number, object generation, expected Cloud KMS
+resource, archive size and ciphertext digest from the recovery catalog.
+Pin a known document by hashing its source JSON with keys sorted, separators
+`(",", ":")` and ASCII escapes for non-ASCII characters.
+
+```sh
+python3 scripts/verify_gcs_backup_recovery.py \
+  --antfly "$ANTFLY_BIN" --project-number "$PROJECT_NUMBER" \
+  --bucket "$BUCKET" --object "$OBJECT" --generation "$GENERATION" \
+  --kms-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --archive-keyring "$ARCHIVE_KEYS" --file-keyring "$LITE_KEYS" \
+  --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256" \
+  --scratch-dir "$ENCRYPTED_SCRATCH"
+```
+
+The drill streams the pinned generation to private scratch, verifies the
+archive before restore, and checks the document after reopening the Lite file.
+It also verifies that the restored file rejects an unkeyed open. It returns
+exit 0 with the authenticated archive and document evidence or exit 2 with
+an unverified result. Retain the recovery workload's identity evidence
+alongside the report. The Cloud Storage media API reads live and noncurrent
+generations. Recovering a soft-deleted generation requires a separate
+provider restore and a new pinned generation. [Cloud Storage object reads](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get)
 
 ## Report version 1
 

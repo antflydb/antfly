@@ -22,6 +22,7 @@ import http.client
 import json
 import re
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -244,7 +245,7 @@ def audit(get, inventory, retiring, report):
     )
 
 
-def gcs_client():
+def gcs_access_token():
     result = subprocess.run(
         ["gcloud", "auth", "application-default", "print-access-token"],
         stdin=subprocess.DEVNULL,
@@ -257,29 +258,40 @@ def gcs_client():
     if result.returncode or not token or any(c.isspace() for c in token):
         raise ValueError("could not acquire a Google application-default access token")
 
-    def get(path, params):
-        connection = http.client.HTTPSConnection("storage.googleapis.com", timeout=30)
-        try:
-            connection.request(
-                "GET",
-                f"{path}?{urlencode(params)}",
-                headers={"Authorization": f"Bearer {token}"},
+    return token
+
+
+@contextmanager
+def gcs_response(token, path, params, *, media=False, timeout=30):
+    connection = http.client.HTTPSConnection("storage.googleapis.com", timeout=timeout)
+    headers = {"Authorization": f"Bearer {token}"}
+    if media:
+        headers["Accept-Encoding"] = "gzip"
+    try:
+        connection.request("GET", f"{path}?{urlencode(params)}", headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(
+                f"GCS {'media' if media else 'metadata'} request failed with HTTP {response.status}"
             )
-            response = connection.getresponse()
-            if response.status != 200:
-                raise ValueError(
-                    f"GCS metadata request failed with HTTP {response.status}"
-                )
+        yield response
+    finally:
+        connection.close()
+
+
+def gcs_client(token=None):
+    token = gcs_access_token() if token is None else token
+
+    def get(path, params):
+        with gcs_response(token, path, params) as response:
             limit = 16 * 1024 * 1024
             body = response.read(limit + 1)
-            if len(body) > limit:
-                raise ValueError("GCS inventory page exceeds limit")
-            payload = json.loads(body, object_pairs_hook=unique_fields)
-            if not isinstance(payload, dict):
-                raise ValueError("invalid GCS metadata response")
-            return payload
-        finally:
-            connection.close()
+        if len(body) > limit:
+            raise ValueError("GCS inventory page exceeds limit")
+        payload = json.loads(body, object_pairs_hook=unique_fields)
+        if not isinstance(payload, dict):
+            raise ValueError("invalid GCS metadata response")
+        return payload
 
     return get
 

@@ -28,6 +28,12 @@ import tempfile
 import time
 from pathlib import Path
 
+from backup_recovery_drill import (
+    VerificationError,
+    recovery_cli,
+    restore_lite_document,
+    verify_recovery_archive,
+)
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     PLAIN_AFE_PAYLOADS,
@@ -39,10 +45,6 @@ from verify_retained_backup_keys import (
     recovery_generation,
     unique_fields,
 )
-
-
-class VerificationError(Exception):
-    pass
 
 
 HYBRID_GROUPS = {
@@ -909,53 +911,6 @@ def verify_s3_recovery(
     return report
 
 
-def recovery_cli(args, work):
-    cli = Path(args.antfly).resolve()
-
-    def antfly(*command):
-        return subprocess.run(
-            [str(cli), *map(str, command)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            cwd=work,
-            env={
-                **os.environ,
-                "TMPDIR": str(work),
-                "TMP": str(work),
-                "TEMP": str(work),
-            },
-            timeout=args.timeout_seconds,
-            check=False,
-        )
-
-    return antfly
-
-
-def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
-    verified = antfly(
-        "backup",
-        "verify",
-        "--input",
-        archive,
-        "--keyring",
-        archive_keyring,
-        "--max-input-bytes",
-        size,
-    )
-    if verified.returncode:
-        raise VerificationError("Antfly could not authenticate the retained archive")
-    protection = json.loads(verified.stdout)
-    if (
-        protection["format"] != "afe"
-        or protection["size_bytes"] != size
-        or protection["sha256"] != digest
-    ):
-        raise VerificationError(
-            "authenticated archive differs from the retained inventory"
-        )
-    return protection
-
-
 def verify_s3_lite_restore(audit, recover, args):
     if args.version_id in ("", "null"):
         raise VerificationError("expected a non-null S3 recovery version ID")
@@ -992,39 +947,15 @@ def verify_s3_lite_restore(audit, recover, args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
-        lite = ("lite", "--file-keyring", file_keyring)
-        restored = antfly(
-            *lite,
-            "restore",
+        restore_lite_document(
+            antfly,
             archive,
-            "--out",
-            destination,
-            "--keyring",
             archive_keyring,
+            destination,
+            file_keyring,
+            args.document_key,
+            args.document_sha256,
         )
-        if restored.returncode:
-            raise VerificationError(
-                "Antfly could not restore the retained archive to Lite"
-            )
-        if not antfly("lite", "status", destination).returncode:
-            raise VerificationError(
-                "restored Lite database opened without its file keyring"
-            )
-        found = antfly(
-            *lite, "lookup", destination, "--key", args.document_key, "--readonly"
-        )
-        if found.returncode:
-            raise VerificationError("Antfly could not read the recovery document")
-        row = json.loads(found.stdout)
-        if row.get("found") is not True or row.get("_id") != args.document_key:
-            raise VerificationError("recovery document was not found")
-        document = json.dumps(
-            row["_source"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        )
-        if hashlib.sha256(document.encode("utf-8")).hexdigest() != args.document_sha256:
-            raise VerificationError(
-                "restored document differs from the expected digest"
-            )
         confirm_recovery_identity(recover, identity)
         if not current_generations(observed):
             raise VerificationError("archive or keyrings changed during verification")
