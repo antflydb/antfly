@@ -847,11 +847,13 @@ binding to its request and terminal outcome.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 When the DAG coordinator loses the successful metadata handoff reply, it
-reads the exact command's durable journal outcome. The same process test drops
-the reply on Raft and QuePaxa and requires a committed response. With the
-responding metadata voter offline, a cold quorum returns the exact original
-handoff result. Strong reads from both cold data voters verify the source
-document and the new endpoint.
+reads the exact command's durable journal outcome. The process test routes
+every data voter through the fault proxy and drops the handoff reply for the
+graph operation admitted after the fault is armed. Raft and QuePaxa must both
+report that the transaction committed, including when visibility is still
+pending. With the responding metadata voter offline, a cold quorum returns
+the exact original handoff result. Strong reads from both cold data voters
+verify the source document and the new endpoint.
 
 A lost source seal reply can leave a participant durably prepared. The public
 batch reports a retryable abort after the catalog confirms the abort for that

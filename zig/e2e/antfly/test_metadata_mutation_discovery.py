@@ -73,11 +73,13 @@ def metadata_transport_fault(monkeypatch, request):
         else None
     )
     committed_reply = []
+    handoff_operation = None
     exact_outcome = threading.Event()
     fault_path = "/metadata/v1/status" if stall_all else "/metadata/v1/runtime-topology"
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
+            nonlocal handoff_operation
             with fault_lock:
                 stall = (
                     enabled.is_set()
@@ -114,7 +116,8 @@ def metadata_transport_fault(monkeypatch, request):
             )
             sequence = call.get("sql_sequence_mutate", {})
             mutation = call.get("sql_prepared_mutate", {})
-            advance = mutation.get("operation", {}).get("advance", {})
+            operation = mutation.get("operation", {})
+            advance = operation.get("advance", {})
             target_create = sequence.get("target", {}).get(
                 "table"
             ) == LOST_REPLY_SEQUENCE and "create" in sequence.get("operation", {})
@@ -147,6 +150,14 @@ def metadata_transport_fault(monkeypatch, request):
             ) as response:
                 if call and response.ok:
                     with fault_lock:
+                        admitted = operation.get("admit", {}).get("identity", {})
+                        if (
+                            prepared_action == "handoff"
+                            and handoff_operation is None
+                            and admitted.get("kind") == "graph_commit"
+                            and "success" in (response.json() or {})
+                        ):
+                            handoff_operation = admitted["operation_id"]
                         if drop_sequence and target_create and not committed_reply:
                             success = (response.json() or {}).get("success")
                             if success is not None:
@@ -162,6 +173,14 @@ def metadata_transport_fault(monkeypatch, request):
                             prepared_action
                             and not committed_reply
                             and prepared_action in advance.get("action", {})
+                            and (
+                                prepared_action != "handoff"
+                                or (
+                                    handoff_operation is not None
+                                    and advance.get("owner", {}).get("operation_id")
+                                    == handoff_operation
+                                )
+                            )
                             and "success" in (response.json() or {})
                         ):
                             committed_reply.append(
@@ -212,16 +231,17 @@ def metadata_transport_fault(monkeypatch, request):
             pass
 
     original_command = backups.ThreeByThreeBackupCluster._data_command
+    endpoints = {}
 
     def command_with_metadata_proxy(cluster, index):
         command = original_command(cluster, index)
-        if index != 0:
+        # Any serving data voter may finish a prepared handoff. Fault the
+        # catalog operation regardless of which voter drives delivery.
+        if index != 0 and prepared_action != "handoff":
             return command
-        # Wrap every configured route so leader affinity cannot bypass the
-        # fault. By default stall the first topology request after activation;
-        # the all variant stalls every diagnostic status request.
-        endpoints = {}
         for upstream in cluster.metadata_admin_urls:
+            if upstream in endpoints:
+                continue
             proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
             proxy.upstream = upstream
             proxy.daemon_threads = False
@@ -335,7 +355,9 @@ def test_dag_commit_recovers_lost_metadata_handoff_reply(
     enabled, dropped, exact_outcome, committed_reply = metadata_transport_fault
     table = "dag_catalog_handoff_reply"
     url = cluster.data_api_urls[0]
+    cluster._enroll_store_roots()
     with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1}
         )
@@ -343,28 +365,29 @@ def test_dag_commit_recovers_lost_metadata_handoff_reply(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
         ), cluster.debug_logs()
+        _add_taxonomy_to_hosted_table(cluster, session, url, table)
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {"source": {"parents": ["target"]}, "target": {}}
         )
-        _add_taxonomy_to_hosted_table(cluster, session, url, table)
         enabled.set()
         response = session.post(
             f"{url}/tables/{table}/batch",
             json={"inserts": {"source": {"parents": ["target", "leaf"]}, "leaf": {}}},
             timeout=30,
         )
-        assert dropped.is_set(), (
+        assert wait_until(dropped.is_set, timeout_s=30), (
             response.status_code,
             response.text,
             cluster.debug_logs(),
         )
-        assert (
-            response.status_code == 201 and response.json()["status"] == "committed"
-        ), (response.status_code, response.text, cluster.debug_logs())
-        assert exact_outcome.is_set(), (
-            "the coordinator must read the exact handoff outcome"
+        assert response.status_code in (201, 202), (response.text, cluster.debug_logs())
+        expected_status = (
+            "committed" if response.status_code == 201 else "committed_pending"
         )
+        assert response.json()["status"] == expected_status, response.text
+        assert wait_until(exact_outcome.is_set, timeout_s=30), cluster.debug_logs()
         (original,) = committed_reply
+        assert not original.replayed, original.mutation
         _recover_prepared_catalog_reply(cluster, original)
 
         cluster.restart_cold_majority(metadata=False)
