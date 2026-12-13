@@ -4707,6 +4707,12 @@ write receipt and the intervening write, queried the index on every voter,
 and committed a fresh write. The same package passed automatic replacement
 for both table types with all voters enrolled from the start.
 
+A document drill that requested compacted-history handoff reached the
+predecessor's sealed cut. The donor reported `UnsupportedSnapshotFormat`.
+The incoming voter returned
+`HandoffUnavailable` during staging, before activation. Full-history
+replacement is the qualified migration path on this package.
+
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.
