@@ -883,9 +883,9 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
     try fs_paths.syncDirPortable(io, staging_root);
 }
 
-/// Logical files in an authenticated portable-shard bundle. The outer
+/// Logical files in a full native or portable-shard bundle. The outer
 /// descriptor and archive key stay mounted for the lifetime of the index.
-pub const PortableBundleIndex = struct {
+pub const FileBundleIndex = struct {
     const Anchor = struct { logical: u64, wire: u64, plain_bytes: u32, data_offset: u64 };
     const Span = struct { first: usize = 0, count: usize = 0 };
 
@@ -896,7 +896,7 @@ pub const PortableBundleIndex = struct {
     anchors: std.ArrayList(Anchor) = .empty,
     cancellation: @import("antfly_cancellation").CancellationToken,
 
-    pub fn init(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize, cancellation: @import("antfly_cancellation").CancellationToken) !PortableBundleIndex {
+    pub fn init(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize, cancellation: @import("antfly_cancellation").CancellationToken) !FileBundleIndex {
         try cancellation.check();
         var reader = source;
         const trailer = try readTrailerFromReader(&reader);
@@ -904,26 +904,41 @@ pub const PortableBundleIndex = struct {
         reader.max_block_bytes = max_block_bytes;
         var manifest = try readManifestAtCursor(alloc, &reader);
         errdefer manifest.deinit();
-        if (manifest.value.mode != .full or manifest.value.representation != .portable_shards) return error.BackupArtifactFormatMismatch;
+        if (manifest.value.mode != .full or manifest.value.representation == .portable) return error.BackupArtifactFormatMismatch;
         try bundle.validateReadablePayloadFeatures(manifest.value);
+        if (manifest.value.representation == .native) {
+            // A file cannot also be a directory in a restored native tree.
+            // Parents precede their children in the canonical object order.
+            var files: std.StringHashMapUnmanaged(void) = .empty;
+            defer files.deinit(alloc);
+            try files.ensureTotalCapacity(alloc, @intCast(manifest.value.objects.len));
+            for (manifest.value.objects) |object| {
+                try cancellation.check();
+                var parent = std.fs.path.dirnamePosix(object.logical_path);
+                while (parent) |path| : (parent = std.fs.path.dirnamePosix(path)) {
+                    if (files.contains(path)) return error.InvalidBackupManifest;
+                }
+                files.putAssumeCapacity(object.logical_path, {});
+            }
+        }
         const spans = try alloc.alloc(Span, manifest.value.blobs.len);
         errdefer alloc.free(spans);
         @memset(spans, .{});
-        var self: PortableBundleIndex = .{ .alloc = alloc, .source = source, .manifest = manifest, .spans = spans, .cancellation = cancellation };
+        var self: FileBundleIndex = .{ .alloc = alloc, .source = source, .manifest = manifest, .spans = spans, .cancellation = cancellation };
         errdefer self.anchors.deinit(alloc);
         try scanIncludedBlobs(alloc, source.io, &reader, trailer, manifest.value, cancellation, .{ .index = &self });
         if (source.encrypted) |encrypted| try encrypted.checkUnchanged();
         return self;
     }
 
-    pub fn deinit(self: *PortableBundleIndex) void {
+    pub fn deinit(self: *FileBundleIndex) void {
         self.manifest.deinit();
         self.alloc.free(self.spans);
         self.anchors.deinit(self.alloc);
         self.* = undefined;
     }
 
-    fn noteChunk(self: *PortableBundleIndex, ordinal: u32, logical: u64, wire: u64, payload_offset: ?u64, len: usize) !void {
+    fn noteChunk(self: *FileBundleIndex, ordinal: u32, logical: u64, wire: u64, payload_offset: ?u64, len: usize) !void {
         const span = &self.spans[ordinal];
         if (span.count == 0) {
             span.first = self.anchors.items.len;
@@ -940,7 +955,7 @@ pub const PortableBundleIndex = struct {
         span.count += 1;
     }
 
-    pub fn openBlob(self: *const PortableBundleIndex, digest: []const u8, size: u64) !Blob {
+    pub fn openBlob(self: *const FileBundleIndex, digest: []const u8, size: u64) !Blob {
         const ordinal = bundle.blobIndex(self.manifest.value.blobs, digest) orelse return error.BackupArtifactMissing;
         if (self.manifest.value.blobs[ordinal].logical_size_bytes != size) return error.BackupArtifactIntegrityMismatch;
         const span = self.spans[ordinal];
@@ -949,7 +964,7 @@ pub const PortableBundleIndex = struct {
     }
 
     pub const Blob = struct {
-        index: *const PortableBundleIndex,
+        index: *const FileBundleIndex,
         anchors: []const Anchor,
         ordinal: usize,
         size: u64,
@@ -1048,7 +1063,7 @@ pub const PortableBundleIndex = struct {
     };
 };
 
-const BlobScanOutput = union(enum) { directory: []const u8, index: *PortableBundleIndex };
+const BlobScanOutput = union(enum) { directory: []const u8, index: *FileBundleIndex };
 
 fn scanIncludedBlobs(alloc: std.mem.Allocator, io: std.Io, reader: *backup_codec.FileReader, trailer: bundle.Trailer, manifest: bundle.Manifest, cancellation: @import("antfly_cancellation").CancellationToken, output: BlobScanOutput) !void {
     var next_blob_index = nextIncludedBlobIndex(manifest.blobs, 0);

@@ -81,12 +81,16 @@ Back up the keyring separately from the encrypted archive.
 Inspection and server input restore read portable AFBs directly from the
 authenticated archive. For a multi-shard bundle they verify the complete
 blob inventory and footer before reading the logical shards. Server restore
-writes the portable shards and manifest to the configured backup repository. Protect that destination with
-filesystem or object-store encryption. For native bundles,
-choose an encrypted volume for `--staging-dir` (the working directory by
-default for encrypted archives). Antfly extracts the component files there
-and removes them on normal completion or handled errors. After a crash, check
-the staging directory for leftover files. The inspector validates each shard
+writes the portable shards and manifest to the configured backup repository.
+Server input restore of a full native bundle inside AFE checks the shard trees
+directly from the authenticated archive and writes the files to that repository.
+Protect the repository with filesystem or object-store encryption.
+
+When inspecting a native bundle, choose an encrypted volume for
+`--staging-dir` (the working directory by default for encrypted archives).
+Antfly extracts the component files there and removes them on normal
+completion or handled errors. After a crash, check the staging directory for
+leftover files. The inspector validates each shard
 tree and visits the primary records directly, including records in coordinated
 Raft checkpoints. This scan produces an inspection report and does not create a
 portable backup. Legacy logical shard images are decoded in a private directory

@@ -336,8 +336,8 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                 for (root.value.objects) |object| try stores.reserveExpansion(object.size_bytes);
                 for (root.value.blobs) |blob| if (blob.included) try stores.reserveExpansion(blob.logical_size_bytes);
             }
-            var indexed: ?backup_bundle_io.PortableBundleIndex = if (positional)
-                try backup_bundle_io.PortableBundleIndex.init(allocator, archive, max_block_bytes, options.cancellation)
+            var indexed: ?backup_bundle_io.FileBundleIndex = if (positional)
+                try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block_bytes, options.cancellation)
             else
                 null;
             defer if (indexed) |*index| index.deinit();
@@ -1111,23 +1111,29 @@ fn checkRestoreArchive(archive: backup_codec.FileReader, initial_stat: std.Io.Fi
     if (!backups_api.localArtifactStatsEqual(try archive.file.stat(archive.io), initial_stat)) return error.SourceFileChanged;
 }
 
+const ArchiveUpload = struct {
+    reader: *const backup_codec.FileReader,
+    archive: backup_codec.FileReader,
+    initial_stat: std.Io.File.Stat,
+
+    fn source(self: *ArchiveUpload) backups_api.UploadSource {
+        return .{ .size = self.reader.size, .ptr = self, .read_at = read, .validate = validate };
+    }
+
+    fn read(ptr: *anyopaque, offset: u64, out: []u8) anyerror!usize {
+        const self: *ArchiveUpload = @ptrCast(@alignCast(ptr));
+        return self.reader.readAt(out, offset);
+    }
+
+    fn validate(ptr: *anyopaque) anyerror!void {
+        const self: *ArchiveUpload = @ptrCast(@alignCast(ptr));
+        try checkRestoreArchive(self.archive, self.initial_stat);
+    }
+};
+
 fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, src: *backup_codec.FileReader, archive: backup_codec.FileReader, initial_stat: std.Io.File.Stat, shard: *const backups_api.ShardSnapshot) !void {
     if (src.size != shard.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
-    const Adapter = struct {
-        reader: *backup_codec.FileReader,
-        archive: backup_codec.FileReader,
-        initial_stat: std.Io.File.Stat,
-
-        fn read(ptr: *anyopaque, offset: u64, out: []u8) anyerror!usize {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.reader.readAt(out, offset);
-        }
-        fn validate(ptr: *anyopaque) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try checkRestoreArchive(self.archive, self.initial_stat);
-        }
-    };
-    var adapter: Adapter = .{ .reader = src, .archive = archive, .initial_stat = initial_stat };
+    var adapter: ArchiveUpload = .{ .reader = src, .archive = archive, .initial_stat = initial_stat };
     try checkRestoreArchive(archive, initial_stat);
     switch (location.*) {
         .file => |root| {
@@ -1153,7 +1159,7 @@ fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.B
                 else => return err,
             };
         },
-        .remote => |*store| try store.uploadSource(a, snapshot_path, .{ .size = src.size, .ptr = &adapter, .read_at = Adapter.read, .validate = Adapter.validate }, "application/vnd.antfly.backup", .none),
+        .remote => |*store| try store.uploadSource(a, snapshot_path, adapter.source(), "application/vnd.antfly.backup", .none),
     }
 }
 
@@ -1174,6 +1180,108 @@ fn publishNativeShard(a: Allocator, io: std.Io, location: *backups_api.BackupLoc
             const relative = try std.fmt.allocPrint(a, "{s}/groups/{d}-{s}", .{ backup_id, shard.group_id, shard.artifact_sha256 });
             errdefer a.free(relative);
             try store.uploadDirectoryRecursive(a, io, source, relative, .none);
+            return relative;
+        },
+    }
+}
+
+fn nativeBundleTree(a: Allocator, index: *const backup_bundle_io.FileBundleIndex, shard: backups_api.ShardSnapshot) ![]const backup_bundle.ObjectDescriptor {
+    const prefix = try std.fmt.allocPrint(a, "{s}/", .{shard.snapshot_path});
+    defer a.free(prefix);
+    const objects = index.manifest.value.objects;
+    var low: usize = 0;
+    var high = objects.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (std.mem.lessThan(u8, objects[mid].logical_path, prefix)) low = mid + 1 else high = mid;
+    }
+    const start = low;
+    while (low < objects.len and std.mem.startsWith(u8, objects[low].logical_path, prefix)) : (low += 1) {}
+    if (low == start) return error.BackupArtifactMissing;
+    return objects[start..low];
+}
+
+fn verifyIndexedNativeShard(a: Allocator, index: *const backup_bundle_io.FileBundleIndex, shard: backups_api.ShardSnapshot) !void {
+    const objects = try nativeBundleTree(a, index, shard);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("antfly-native-backup-tree-v1");
+    backups_api.hashArtifactU64(&hasher, objects.len);
+    var total: u64 = 0;
+    var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    for (objects) |object| {
+        const relative = object.logical_path[shard.snapshot_path.len + 1 ..];
+        try backups_api.validateArtifactRelativePath(relative);
+        total = std.math.add(u64, total, object.size_bytes) catch return error.BackupArtifactTooLarge;
+        backups_api.hashArtifactBytes(&hasher, relative);
+        backups_api.hashArtifactU64(&hasher, object.size_bytes);
+        var blob = try index.openBlob(object.sha256, object.size_bytes);
+        defer blob.deinit();
+        var reader = blob.reader();
+        var offset: u64 = 0;
+        while (offset < object.size_bytes) {
+            const count: usize = @intCast(@min(buffer.len, object.size_bytes - offset));
+            if (try reader.readAt(buffer[0..count], offset) != count) return error.SourceFileChanged;
+            hasher.update(buffer[0..count]);
+            offset += count;
+        }
+    }
+    backups_api.hashArtifactU64(&hasher, total);
+    if (total != shard.artifact_size_bytes or
+        !std.mem.eql(u8, &std.fmt.bytesToHex(hasher.finalResult(), .lower), shard.artifact_sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
+fn publishIndexedNativeShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, index: *const backup_bundle_io.FileBundleIndex, initial_stat: std.Io.File.Stat, backup_id: []const u8, shard: *const backups_api.ShardSnapshot) ![]u8 {
+    const objects = try nativeBundleTree(a, index, shard.*);
+    switch (location.*) {
+        .file => |root| {
+            const relative = try backups_api.shardSnapshotRelPath(a, backup_id, shard.group_id);
+            errdefer a.free(relative);
+            const destination = try std.fs.path.join(a, &.{ root, relative });
+            defer a.free(destination);
+            const parent = std.fs.path.dirname(destination) orelse ".";
+            try backups_api.ensureDirPathWithIo(io, parent);
+            const stage = try temporaryPreparationPathIn(a, io, ".antfly-native-", "", parent);
+            defer a.free(stage);
+            try std.Io.Dir.cwd().createDir(io, stage, .fromMode(0o700));
+            defer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
+            var buffer: [64 * 1024]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buffer);
+            for (objects) |object| {
+                const path = try std.fs.path.join(a, &.{ stage, object.logical_path[shard.snapshot_path.len + 1 ..] });
+                defer a.free(path);
+                try backups_api.ensureDirPathWithIo(io, std.fs.path.dirname(path).?);
+                const file = try fs_paths.createFilePortable(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+                defer file.close(io);
+                var blob = try index.openBlob(object.sha256, object.size_bytes);
+                defer blob.deinit();
+                var reader = blob.reader();
+                var offset: u64 = 0;
+                while (offset < object.size_bytes) {
+                    const count: usize = @intCast(@min(buffer.len, object.size_bytes - offset));
+                    if (try reader.readAt(buffer[0..count], offset) != count) return error.SourceFileChanged;
+                    try file.writePositionalAll(io, buffer[0..count], offset);
+                    offset += count;
+                }
+                try file.sync(io);
+            }
+            try checkRestoreArchive(index.source, initial_stat);
+            try publishLocalNativeShard(a, io, stage, destination, shard);
+            return relative;
+        },
+        .remote => |*store| {
+            const relative = try std.fmt.allocPrint(a, "{s}/groups/{d}-{s}", .{ backup_id, shard.group_id, shard.artifact_sha256 });
+            errdefer a.free(relative);
+            for (objects) |object| {
+                const path = try backups_api.joinPathAlloc(a, relative, object.logical_path[shard.snapshot_path.len + 1 ..]);
+                defer a.free(path);
+                var blob = try index.openBlob(object.sha256, object.size_bytes);
+                defer blob.deinit();
+                const reader = blob.reader();
+                var adapter: ArchiveUpload = .{ .reader = &reader, .archive = index.source, .initial_stat = initial_stat };
+                try store.uploadSource(a, path, adapter.source(), "application/octet-stream", .none);
+            }
             return relative;
         },
     }
@@ -1297,7 +1405,7 @@ fn rebasePortableCompanion(
     shard.snapshot_path = owned_path;
 }
 
-fn readIndexedTableManifest(a: Allocator, index: *const backup_bundle_io.PortableBundleIndex) !backups_api.TableBackupManifest {
+fn readIndexedTableManifest(a: Allocator, index: *const backup_bundle_io.FileBundleIndex) !backups_api.TableBackupManifest {
     const root = index.manifest.value;
     const path = try std.fmt.allocPrint(a, "{s}-metadata.json", .{root.backup_id});
     defer a.free(path);
@@ -1384,8 +1492,8 @@ fn stageFileBundleRestore(
     // The caller holds the shared lock and supplies the stat from before its
     // header/manifest reads. Also reject writers that ignore advisory locks.
     if (!backups_api.localArtifactStatsEqual(try archive.file.stat(io), initial_stat)) return error.SourceFileChanged;
-    const positional = root_manifest.representation == .portable_shards;
-    if (!positional) {
+    const positional = root_manifest.representation == .portable_shards or archive.encrypted != null;
+    if (root_manifest.representation == .native) {
         const metadata_path = try std.fmt.allocPrint(allocator, "{s}-metadata.json", .{root_manifest.backup_id});
         defer allocator.free(metadata_path);
         const bytes = try backup_bundle_io.readNativeObjectFromReader(allocator, archive, root_manifest, metadata_path, backups_api.max_backup_manifest_bytes);
@@ -1397,7 +1505,7 @@ fn stageFileBundleRestore(
         if (hasActiveMigration(&embedded)) return error.UnsupportedBackupMigrationState;
     }
     const max_block = std.math.cast(usize, max_prepared_bytes) orelse std.math.maxInt(usize);
-    var indexed: ?backup_bundle_io.PortableBundleIndex = if (positional) try backup_bundle_io.PortableBundleIndex.init(allocator, archive, max_block, .none) else null;
+    var indexed: ?backup_bundle_io.FileBundleIndex = if (positional) try backup_bundle_io.FileBundleIndex.init(allocator, archive, max_block, .none) else null;
     defer if (indexed) |*index| index.deinit();
     const staging_root = if (!positional) try temporaryPreparationPathIn(allocator, io, "antfly-afb2-", "", scratch_dir) else null;
     defer if (staging_root) |path| {
@@ -1413,7 +1521,7 @@ fn stageFileBundleRestore(
 
     if (!backups_api.localArtifactStatsEqual(try archive.file.stat(io), initial_stat)) return error.SourceFileChanged;
     if (hasActiveMigration(&source_manifest)) return error.UnsupportedBackupMigrationState;
-    if (indexed) |*index| {
+    if (indexed) |*index| if (source_manifest.format == .portable) {
         var remaining = max_prepared_bytes;
         for (source_manifest.shards) |shard| {
             const limits: portable_backup.FileInspectionOptions = .{ .max_input_bytes = shard.artifact_size_bytes, .max_logical_bytes = remaining };
@@ -1422,15 +1530,20 @@ fn stageFileBundleRestore(
             var view = blob.reader();
             remaining -= (try portable_backup.inspectPortableReader(allocator, &view, limits, {}, null)).logical_bytes;
         }
-    }
+    };
     if (source_manifest.format == .native and source_manifest.content_policy == .complete) {
         // Check every tree before the first shard can enter the repository.
         for (source_manifest.shards) |shard| {
-            const extracted = try std.fs.path.join(allocator, &.{ staging_root.?, shard.snapshot_path });
-            defer allocator.free(extracted);
-            try backups_api.verifyShardArtifactIntegrity(allocator, io, .native, extracted, &shard);
+            if (indexed) |*index| {
+                try verifyIndexedNativeShard(allocator, index, shard);
+            } else {
+                const extracted = try std.fs.path.join(allocator, &.{ staging_root.?, shard.snapshot_path });
+                defer allocator.free(extracted);
+                try backups_api.verifyShardArtifactIntegrity(allocator, io, .native, extracted, &shard);
+            }
         }
     }
+    try checkRestoreArchive(archive, initial_stat);
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
     // Server manifests name immutable artifact generations independently of
@@ -1445,6 +1558,9 @@ fn stageFileBundleRestore(
     for (@constCast(target_manifest.shards)) |*shard| {
         if (target_manifest.content_policy == .schema_only) continue;
         const staged_path = if (indexed) |*index| path: {
+            if (target_manifest.format == .native) {
+                break :path try publishIndexedNativeShard(allocator, io, &location, index, initial_stat, target_manifest.backup_id, shard);
+            }
             const relative = try std.fmt.allocPrint(allocator, "{s}/groups/{d}-{s}.afb", .{ target_manifest.backup_id, shard.group_id, shard.artifact_sha256 });
             errdefer allocator.free(relative);
             var blob = try index.openBlob(shard.artifact_sha256, shard.artifact_size_bytes);
@@ -2586,6 +2702,23 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, restored_payload, allocator, .limited(128));
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("native-generation-payload", bytes);
+    const fixture_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(fixture_root);
+    const encrypted = try encryptPreflightFixture(allocator, io, fixture_root, bundle_path);
+    defer allocator.free(encrypted.archive);
+    defer allocator.free(encrypted.key);
+    const encrypted_target = try std.fmt.allocPrint(allocator, "{s}-encrypted", .{target_location});
+    defer allocator.free(encrypted_target);
+    // Use a file as --staging-dir. Positional native restore must never open it.
+    var direct = try stageInputRestoreBackupWithOptions(allocator, encrypted.archive, "restored_docs", "", encrypted_target, .{
+        .archive_keyring = encrypted.key,
+        .staging_dir = encrypted.key,
+    });
+    defer direct.deinit(allocator);
+    try std.testing.expectEqualStrings(canonical_path, direct.snapshot_path);
+    const direct_shard = try std.fs.path.join(allocator, &.{ encrypted_target["file://".len..], direct.snapshot_path });
+    defer allocator.free(direct_shard);
+    try backups_api.verifyShardArtifactIntegrity(allocator, io, .native, direct_shard, &target.shards[0]);
     // A retry of the same package can reuse the tree, and the manifest keeps
     // its original create-only contract. A different tree at that path must
     // survive a retry intact.
@@ -2609,6 +2742,22 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
     const fresh = try std.fmt.allocPrint(allocator, "{s}-unused", .{target_location});
     defer allocator.free(fresh);
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, stageInputRestoreBackup(allocator, bundle_path, "restored_docs", "", fresh));
+    try std.testing.expect(!fileExists(io, fresh["file://".len..]));
+
+    const invalid_root = try std.fs.path.join(allocator, &.{ fixture_root, "invalid" });
+    defer allocator.free(invalid_root);
+    try fs_paths.createDirPathPortable(io, invalid_root);
+    const invalid = try encryptPreflightFixture(allocator, io, invalid_root, bundle_path);
+    defer allocator.free(invalid.archive);
+    defer allocator.free(invalid.key);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, stageInputRestoreBackupWithOptions(
+        allocator,
+        invalid.archive,
+        "restored_docs",
+        "",
+        fresh,
+        .{ .archive_keyring = invalid.key, .staging_dir = invalid.key },
+    ));
     try std.testing.expect(!fileExists(io, fresh["file://".len..]));
 }
 
@@ -3874,7 +4023,7 @@ test "backup preflight encrypted portable blob seeks across chunk boundaries and
     var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = files.key };
     var mounted = try @import("../encrypted_backup.zig").IndexedFile.init(a, io, fd, keys.provider(), 16 << 20, 16 << 20);
     defer mounted.deinit();
-    var index = try backup_bundle_io.PortableBundleIndex.init(a, backup_codec.FileReader.initEncrypted(&mounted), 16 << 20, .none);
+    var index = try backup_bundle_io.FileBundleIndex.init(a, backup_codec.FileReader.initEncrypted(&mounted), 16 << 20, .none);
     defer index.deinit();
     try std.testing.expectEqual(@as(usize, 2), index.manifest.value.blobs.len);
     try std.testing.expectEqual(@as(usize, 2), index.anchors.items.len);

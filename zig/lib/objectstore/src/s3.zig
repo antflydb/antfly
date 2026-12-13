@@ -2340,7 +2340,7 @@ fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
         defer alloc.free(size_raw);
         const size = try std.fmt.parseInt(u64, size_raw, 10);
         const key = try decodeXmlAlloc(alloc, block.inner, "Key");
-        const etag_raw = optionalTagAlloc(alloc, block.inner, "ETag") catch |err| {
+        const etag_raw = optionalDecodedXmlAlloc(alloc, block.inner, "ETag") catch |err| {
             alloc.free(key);
             return err;
         };
@@ -2546,6 +2546,9 @@ fn decodeXmlAlloc(alloc: Allocator, xml: []const u8, tag: []const u8) ![]u8 {
         } else if (std.mem.startsWith(u8, raw[idx..], "&quot;")) {
             try out.append(alloc, '"');
             idx += 6;
+        } else if (std.mem.startsWith(u8, raw[idx..], "&#34;")) {
+            try out.append(alloc, '"');
+            idx += 5;
         } else if (std.mem.startsWith(u8, raw[idx..], "&apos;")) {
             try out.append(alloc, '\'');
             idx += 6;
@@ -2676,7 +2679,7 @@ test "s3 list parser extracts entries and prefixes" {
         \\  <IsTruncated>false</IsTruncated>
         \\  <Contents>
         \\    <Key>a%2Fb.txt</Key>
-        \\    <ETag>"etag-a"</ETag>
+        \\    <ETag>&#34;etag-a&#34;</ETag>
         \\    <Size>5</Size>
         \\  </Contents>
         \\  <CommonPrefixes>

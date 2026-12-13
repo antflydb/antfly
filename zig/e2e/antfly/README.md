@@ -252,7 +252,7 @@ Start the proxies in separate terminals. Set `AWS_ENDPOINT_URL` and
 verification. Start the restore test with
 `ANTFLY_S3_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87` and
 `ANTFLY_S3_TLS_CA_FILE` pointing to the CA PEM file. Select
-`test_scratchless_portable_bundle_restore_to_s3[afe]`. The test requires
+`test_bundle_restore_to_s3[afe]`. The test requires
 the plaintext and classical endpoints to leave the destination
 unpublished before the strict endpoint recovers the table. The proxies
 log the TLS group for each request that reaches HTTP.

@@ -5784,15 +5784,17 @@ def _reject_second_upload_part(endpoint):
 @pytest.mark.objectstore_integration
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "archive_format,multipart",
+    "archive_format,representation,multipart",
     [
-        pytest.param("afb", False, id="afb"),
-        pytest.param("afe", False, id="afe"),
-        pytest.param("afe", True, id="afe-multipart"),
+        pytest.param("afb", "portable", False, id="afb"),
+        pytest.param("afe", "portable", False, id="afe"),
+        pytest.param("afe", "portable", True, id="afe-multipart"),
+        pytest.param("afe", "native", False, id="afe-native"),
+        pytest.param("afb", "native", False, id="afb-native-control"),
     ],
 )
-def test_scratchless_portable_bundle_restore_to_s3(
-    tmp_path, monkeypatch, archive_format, multipart
+def test_bundle_restore_to_s3(
+    tmp_path, monkeypatch, archive_format, representation, multipart
 ):
     from test_encrypted_volume_recovery import keyring, lite_cli, recovery_cli
 
@@ -5840,8 +5842,11 @@ def test_scratchless_portable_bundle_restore_to_s3(
     cli = recovery_cli(binary)
     repository = tmp_path / "backup"
     repository.mkdir()
-    scratch = tmp_path / "unavailable-scratch"
-    scratch.write_bytes(b"reserved")
+    scratch = tmp_path / "restore-scratch"
+    if archive_format == "afb" and representation == "native":
+        scratch.mkdir()
+    else:
+        scratch.write_bytes(b"reserved")
     archive = tmp_path / f"retained.{archive_format}"
     key_args = (
         ["--keyring", keyring(tmp_path / "recovery.json", "recovery")]
@@ -5896,7 +5901,7 @@ def test_scratchless_portable_bundle_restore_to_s3(
                 "--backup-id",
                 "retained",
                 "--format",
-                "portable",
+                representation,
                 "--url",
                 source.metadata_admin_urls[leader - 1],
                 "--location",
@@ -6008,11 +6013,40 @@ def test_scratchless_portable_bundle_restore_to_s3(
                     requests.get(f"{url}/tables/recovered", timeout=5).status_code
                     == 404
                 )
-        cli(tmp_path, *restore, "--input", archive, timeout=timeout)
+        recovered = cli(
+            tmp_path, *restore, "--input", archive, check=False, timeout=timeout
+        )
         manifest = json.loads(download_object("retained-metadata.json").read_bytes())
         assert len(manifest["shards"]) == shard_count
+        native_objects = objects() if representation == "native" else []
         multipart_objects = 0
         for shard in manifest["shards"]:
+            if representation == "native":
+                tree_prefix = f"{prefix}/{shard['snapshot_path']}/"
+                files = sorted(
+                    item["Key"].removeprefix(tree_prefix)
+                    for item in native_objects
+                    if item["Key"].startswith(tree_prefix)
+                )
+                assert files
+                digest = hashlib.sha256(b"antfly-native-backup-tree-v1")
+                digest.update(len(files).to_bytes(8, "little"))
+                total = 0
+                for file in files:
+                    encoded = file.encode()
+                    data = download_object(f"{shard['snapshot_path']}/{file}")
+                    size = data.stat().st_size
+                    digest.update(len(encoded).to_bytes(8, "little"))
+                    digest.update(encoded)
+                    digest.update(size.to_bytes(8, "little"))
+                    with data.open("rb") as stream:
+                        while block := stream.read(256 * 1024):
+                            digest.update(block)
+                    total += size
+                digest.update(total.to_bytes(8, "little"))
+                assert total == shard["artifact_size_bytes"]
+                assert digest.hexdigest() == shard["artifact_sha256"]
+                continue
             data = download_object(shard["snapshot_path"])
             assert data.stat().st_size == shard["artifact_size_bytes"]
             with data.open("rb") as stream:
@@ -6048,7 +6082,17 @@ def test_scratchless_portable_bundle_restore_to_s3(
                 assert 0 < first["ContentLength"] < info["ContentLength"]
                 multipart_objects += 1
         assert multipart_objects == int(multipart)
-        assert scratch.read_bytes() == b"reserved"
+        if recovered.returncode != 0:
+            pytest.fail(
+                recovered.stdout.decode(errors="replace")
+                + recovered.stderr.decode(errors="replace")
+                + target.debug_logs(),
+                pytrace=False,
+            )
+        if scratch.is_dir():
+            assert not list(scratch.iterdir())
+        else:
+            assert scratch.read_bytes() == b"reserved"
         for path in (archive, damaged, *key_args[1:]):
             path.unlink()
         for process in target.data_procs:
