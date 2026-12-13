@@ -49,6 +49,22 @@ class PublicationTest(unittest.TestCase):
         )
         self.assertTrue(any("overlap each other" in note for note in result["notes"]))
 
+    def test_worker_pause_is_nested_in_delta_construction(self):
+        result = summarize_lines(
+            [
+                "dense checkpoint worker generation=69 sequence=9078 kind=delta "
+                "build_wall_ns=60000000 readers_stage_ns=1000000 success=true "
+                "build_pause_ns=50000000 delta_open_ns=1000000 "
+                "delta_append_ns=56000000 delta_finish_ns=2000000",
+                "dense checkpoint worker generation=68 build_wall_ns=1000000",
+            ]
+        )
+        timings = result["groups"]["worker"]["timings"]
+        self.assertEqual(timings["build_wall_ns"]["sum_ms"], 61)
+        self.assertEqual(timings["build_pause_ns"]["sum_ms"], 50)
+        self.assertEqual(timings["build_pause_ns"]["missing_count"], 1)
+        self.assertEqual(timings["delta_append_ns"]["sum_ms"], 56)
+
     def test_nested_timers_and_unknown_cpu_are_not_combined(self):
         result = summarize_lines(
             [
