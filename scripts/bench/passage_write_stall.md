@@ -4222,3 +4222,25 @@ entries. `delta_open_ns` covers temporary output creation and
 `delta_finish_ns` covers final encoding, sink finish and length validation.
 Only completed delta phases have timings. Keep these nested intervals
 separate from handoff and foreground request latencies.
+
+### Dispatch a fresh 4-bit wave during retained recovery
+
+The Linux native frozen DB fixture accepts an optional
+`ANTFLY_BENCH_PASSAGE_RELEASE_FILE` path on tmpfs. Use a new container for
+each run. Do not create the file until the fixture reports
+`passage_wave_ready` after preparing the generation. The fixture rejects
+a stale signal and times out after 120 s. This wait precedes the serving
+I/O counters, reader setup and release clock. Leave the variable unset
+for ordinary runs.
+
+Keep the recovery server dormant during generation preparation. Mount
+its cgroup's io.stat read-only into the fixture and set
+`ANTFLY_BENCH_RECOVERY_IO_STAT` to that mount. Start recovery when the
+fixture signals readiness. Confirm an acknowledged document is readable
+and a positive applied sequence trails the target. Use a common 300 read
+IOPS parent for both cgroups. Pause only the control peer, signal the
+fixture and preserve the frozen offsets for both arms. Require zero peer
+reads in the paused cold wave and positive peer reads in the active cold
+wave. Record the peer's progress through equality separately. The fixture
+runs a warm wave before exit, so external time to resume or poll the peer
+includes that interval. Use the internal cold wave duration for serving.
