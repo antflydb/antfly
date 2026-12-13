@@ -288,6 +288,11 @@ pub const Options = struct {
     /// Recorded plans shared with other plans over the same model; the
     /// plan keeps its own when null.
     guides: ?*Guides = null,
+    /// Take tensors of the wrapped backend as operands, as `adopt` would
+    /// (long-lived caches, weights a model made before the plan). Off by
+    /// default: then a tensor that is not the plan's is an error, which
+    /// also catches tensors of a destroyed plan.
+    adopt_foreign: bool = false,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -315,6 +320,7 @@ fn monotonicNs() u64 {
 }
 
 pub const Error = error{
+    OutOfMemory,
     /// The forward used a backend entry the plan layer cannot represent.
     /// Run the model on the wrapped backend directly.
     PlanUnsupportedOp,
@@ -363,6 +369,9 @@ pub const PlanCompute = struct {
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
+    /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
+    /// address; never freed by the plan.
+    foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
     /// Nodes of the rewrite being applied: their intermediates translate to
     /// `chain_value`.
     rewrite_chain: []const *Node = &.{},
@@ -410,6 +419,9 @@ pub const PlanCompute = struct {
         var weight_it = self.weights.valueIterator();
         while (weight_it.next()) |handle| self.destroyHandle(handle.*);
         self.weights.deinit(allocator);
+        var foreign_it = self.foreign.valueIterator();
+        while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
+        self.foreign.deinit(allocator);
         self.trace.deinit(allocator);
         self.nodes.deinit(allocator);
         self.lifetimes.deinit(allocator);
@@ -1044,6 +1056,26 @@ pub const PlanCompute = struct {
         self.allocator.destroy(handle);
     }
 
+    /// The handle of an operand: the plan's own, or, with `adopt_foreign`,
+    /// one standing for a tensor of the wrapped backend.
+    fn operandHandle(self: *PlanCompute, tensor: CT) Error!*Handle {
+        return handleOf(tensor) catch |err| {
+            if (err != error.PlanForeignTensor or !self.options.adopt_foreign) return err;
+            const address = @intFromPtr(tensor);
+            if (self.foreign.get(address)) |handle| return handle;
+            const handle = try self.allocator.create(Handle);
+            errdefer self.allocator.destroy(handle);
+            handle.* = .{
+                .id = (std.hash.Wyhash.hash(0x61646f7074, std.mem.asBytes(&address)) >> 2) | (@as(u64, 1) << 62),
+                .inner = tensor,
+                .external = true,
+                .fixed_identity = true,
+            };
+            try self.foreign.put(self.allocator, address, handle);
+            return handle;
+        };
+    }
+
     fn handleOf(tensor: CT) Error!*Handle {
         const handle: *Handle = @ptrCast(@alignCast(tensor));
         if (handle.magic != handle_magic) return error.PlanForeignTensor;
@@ -1252,10 +1284,10 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
 
 fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
-        .tensor => hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(value)))),
-        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
-        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))),
-        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
+        .tensor => hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(value)))),
+        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
+        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
+        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .plain => hashPlain(hasher, value),
         .slice => hashSlice(hasher, value),
         .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
@@ -1271,18 +1303,18 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
     const scratch = self.scratch.allocator();
     switch (comptime paramKind(T)) {
         .tensor => {
-            const handle = try PlanCompute.handleOf(value);
+            const handle = try self.operandHandle(value);
             return handle.inner orelse if (self.inChain(handle)) chain_value else error.PlanValueUnavailable;
         },
-        .opt_tensor => return if (value) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null,
+        .opt_tensor => return if (value) |tensor| (try self.operandHandle(tensor)).inner orelse return error.PlanValueUnavailable else null,
         .tensors => {
             const list = try scratch.alloc(CT, value.len);
-            for (list, value) |*slot, tensor| slot.* = (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable;
+            for (list, value) |*slot, tensor| slot.* = (try self.operandHandle(tensor)).inner orelse return error.PlanValueUnavailable;
             return list;
         },
         .opt_tensors => {
             const list = try scratch.alloc(?CT, value.len);
-            for (list, value) |*slot, maybe| slot.* = if (maybe) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null;
+            for (list, value) |*slot, maybe| slot.* = if (maybe) |tensor| (try self.operandHandle(tensor)).inner orelse return error.PlanValueUnavailable else null;
             return list;
         },
         .request => {
@@ -1317,30 +1349,30 @@ fn countOperand(comptime T: type, value: T) usize {
 }
 
 /// Copy an operand into the segment arena and append its tensors to `inputs`.
-fn storeOperand(arena: std.mem.Allocator, comptime T: type, value: T, inputs: []*Handle, at: *usize) !T {
+fn storeOperand(self: *PlanCompute, arena: std.mem.Allocator, comptime T: type, value: T, inputs: []*Handle, at: *usize) !T {
     switch (comptime paramKind(T)) {
         .tensor => {
-            inputs[at.*] = try PlanCompute.handleOf(value);
+            inputs[at.*] = try self.operandHandle(value);
             at.* += 1;
             return value;
         },
         .opt_tensor => {
             if (value) |tensor| {
-                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                inputs[at.*] = try self.operandHandle(tensor);
                 at.* += 1;
             }
             return value;
         },
         .tensors => {
             for (value) |tensor| {
-                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                inputs[at.*] = try self.operandHandle(tensor);
                 at.* += 1;
             }
             return try arena.dupe(CT, value);
         },
         .opt_tensors => {
             for (value) |maybe| if (maybe) |tensor| {
-                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                inputs[at.*] = try self.operandHandle(tensor);
                 at.* += 1;
             };
             return try arena.dupe(?CT, value);
@@ -1351,7 +1383,7 @@ fn storeOperand(arena: std.mem.Allocator, comptime T: type, value: T, inputs: []
             const S = @typeInfo(T).pointer.child;
             const copy = try arena.create(S);
             copy.* = value.*;
-            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try storeOperand(arena, field_type, @field(value.*, field_name), inputs, at);
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try storeOperand(self, arena, field_type, @field(value.*, field_name), inputs, at);
             return copy;
         },
         else => return value,
@@ -1727,7 +1759,7 @@ fn Wrapper(comptime op: Op) type {
             stored.* = args.*;
             const inputs = try arena.alloc(*Handle, countTensors(args));
             var at: usize = 0;
-            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(arena, P(i), args[i], inputs, &at);
+            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(self, arena, P(i), args[i], inputs, &at);
             const out = try self.newHandle();
             out.pending = true;
             out.freed = true;
@@ -1760,7 +1792,7 @@ fn Wrapper(comptime op: Op) type {
             stored.* = args.*;
             const inputs = try arena.alloc(*Handle, countTensors(args));
             var at: usize = 0;
-            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(arena, P(i), args[i], inputs, &at);
+            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(self, arena, P(i), args[i], inputs, &at);
             const out = try self.newHandle();
             errdefer self.destroyHandle(out);
             out.pending = true;

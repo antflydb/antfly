@@ -983,6 +983,41 @@ test "plan compute shares recorded plans across plans made per call" {
     }
 }
 
+test "plan compute takes the wrapped backend's tensors with adopt_foreign" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const zeros: [16]f32 = @splat(0);
+    const eager_k = try native.cb.fromFloat32Shape(&zeros, &.{ 4, 4 });
+    defer native.cb.free(eager_k);
+    const eager_v = try native.cb.fromFloat32Shape(&zeros, &.{ 4, 4 });
+    defer native.cb.free(eager_v);
+    const k_cache = try native.cb.fromFloat32Shape(&zeros, &.{ 4, 4 });
+    defer native.cb.free(k_cache);
+    const v_cache = try native.cb.fromFloat32Shape(&zeros, &.{ 4, 4 });
+    defer native.cb.free(v_cache);
+    // Without the option, a tensor that is not the plan's is refused.
+    {
+        const strict = try PlanCompute.create(a, native.cb, .{});
+        defer strict.destroy();
+        const cb = strict.backend();
+        try std.testing.expectError(error.PlanForeignTensor, decodeStep(&cb, a, k_cache, v_cache, 0));
+        strict.abandon();
+    }
+    const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for (0..3) |step| {
+        const want = try decodeStep(&native.cb, a, eager_k, eager_v, step);
+        defer a.free(want);
+        plan.begin(key("foreign-step", &.{step}));
+        const got = try decodeStep(&cb, a, k_cache, v_cache, step);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+}
+
 test "plan compute defers request structs and outlives the caller's copy" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
