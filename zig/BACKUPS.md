@@ -948,6 +948,27 @@ all 576 replica rows after deleting the archive and recovery inputs and
 cold-starting the voters. These are single Debug measurements on encrypted
 APFS.
 
+The sharded importer can advance one page on each of up to three owners
+in a wave. It records each completed shard independently and still waits
+for every import and validation receipt before publishing. A focused
+test verified that an unavailable first shard leaves the coordinator
+cursor at that shard while a later shard records its receipt. On retry,
+the coordinator skipped the completed shard. The stripped macOS arm64
+Debug package `148b02f41a95` also passed eight packaged cases covering
+Raft and QuePaxa restore, coordinator crash, damaged archive rejection,
+five-voter protected recovery, and protected recovery after index
+creation.
+
+The same stripped package restored 768 documents of 64 KiB raw input
+each across three shards to engine-encrypted QuePaxa voters. The
+67,315,342-byte AES-256-GCM AFE archive restored in 269.41 seconds and
+the 67,309,551-byte AFB archive in 336.88 seconds. For each format the
+stopped stores passed the protection audit and all 2,304 replica row
+reads passed after a cold restart without the archive, its recovery key
+when applicable, or the restore repository. These are single Debug
+measurements with the source on encrypted APFS. The engine-encrypted
+source and destination pair still needs qualification at this size.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
