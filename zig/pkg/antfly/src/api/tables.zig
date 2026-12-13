@@ -2056,7 +2056,7 @@ fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_t
 
     if (table.read_schema_json.len == 0) {
         const normalized_read_schema_json = if (table.schema_json.len > 0)
-            try normalizeSchemaRecord(alloc, table.schema_json, current_version, null, format)
+            try pinnedReadSchema(alloc, table.schema_json, current_version)
         else
             try normalizeSchemaVersion(alloc, "{}", 0);
         alloc.free(updated.read_schema_json);
@@ -4574,6 +4574,13 @@ test "SQL index DDL birth survives compatible updates and resets after removal o
 
 pub fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
     return normalizeSchemaRecord(alloc, schema_json, version, predecessor, .lineage_v1);
+}
+
+/// The read layout pins the predecessor schema exactly, binding history
+/// included. Lineage normalization would strip column lineage and index
+/// lifetimes with no predecessor to restamp them from.
+fn pinnedReadSchema(alloc: std.mem.Allocator, schema_json: []const u8, version: u32) ![]u8 {
+    return normalizeSchemaRecord(alloc, schema_json, version, null, .legacy);
 }
 
 fn normalizeSchemaRecord(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8, format: SchemaRecordFormat) ![]u8 {
@@ -7511,4 +7518,18 @@ test "schema patch preserves and clears stored v0.3 TTL" {
     try std.testing.expect(!result.value.object.contains("ttl_duration_ns"));
     try std.testing.expect((result.value.object.get("ttl") orelse .null) == .null);
     try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(alloc, old, "{\"ttl_field\":\"other\"}"));
+}
+
+test "pinned read schema keeps binding history that lineage normalization would strip" {
+    const a = std.testing.allocator;
+    const schema =
+        \\{"version":3,"x-antfly-column-lineage":{"version":2,"start":0},"x-antfly-index-lifetimes":{"version":2,"births":{"shared_check_name":1}}}
+    ;
+    const pinned = try pinnedReadSchema(a, schema, 3);
+    defer a.free(pinned);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-column-lineage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-index-lifetimes") != null);
+    const stripped = try normalizeSchemaRecord(a, schema, 3, null, .lineage_v1);
+    defer a.free(stripped);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "x-antfly-index-lifetimes") == null);
 }
