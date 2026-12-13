@@ -1268,7 +1268,7 @@ pub const Operations = struct {
                         defer parsed.deinit();
                         const reads = try self.routedReads(alloc, request, input.group_id);
                         const fence = reads.route_fence orelse return error.InvalidArgument;
-                        if (fence.route.execution != .raft) return error.InvalidArgument;
+                        if (fence.route.execution != .replicated) return error.InvalidArgument;
                         const readiness = self.graph_upload_journal_readiness orelse return error.Unsupported;
                         const ready = readiness.check(readiness.ptr, alloc, request, input.table_name, fence, parsed.value.role) catch |err|
                             return mapCommonReadError(err) orelse mapLookupError(err);

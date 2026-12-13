@@ -14858,7 +14858,7 @@ pub const DataServer = struct {
 
     fn graphUploadJournalReady(self: *DataServer, a: std.mem.Allocator, table: []const u8, snapshot: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, source: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) !bool {
         const metadata = self.remote_metadata orelse return false;
-        if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return false;
+        if (snapshot.execution != .replicated or !snapshot.coversKeyspace()) return false;
         const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
         const token = deadline.token();
         if (!try self.readDagActivationControl(a, table, token, bool, source, UploadJournalReadiness{ .role = .source })) return false;
@@ -22954,7 +22954,7 @@ pub const DataServer = struct {
     fn checkGraphUploadJournalReadiness(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, role: UploadJournalReadiness.Role) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const raft = self.data_raft orelse return false;
-        if (fence.route.execution != .raft) return error.InvalidArgument;
+        if (fence.route.execution != .replicated) return error.InvalidArgument;
         const normalized = try context.platformDeadline();
         const deadline = normalized.deadline_ns orelse platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const catalog = antfly.public_api.table_catalog;
