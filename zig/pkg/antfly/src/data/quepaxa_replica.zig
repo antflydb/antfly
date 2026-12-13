@@ -490,11 +490,11 @@ pub fn Replica(comptime voters: usize) type {
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, donor.snapshot, compaction);
                 defer log.deinit();
-                const bytes = try readVoterSnapshot(a, io, dir, &log, generation, key);
-                defer a.free(bytes);
-                const image = try Checkpoint.checkedNativeSnapshot(&log, bytes, key, staged_snapshot_limit, donor.snapshot.index);
+                const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try checkedVoterSnapshot(io, file, &log, generation, key);
                 const Results = @import("../quepaxa/results.zig").Results;
-                try Results.verifySnapshot(&log, image.cut.index, image.results, TableApply.QuePaxaResults.rejection);
+                try Results.verifySnapshotFile(&log, image.cut.index, io, file, image.results_offset, image.results_len, TableApply.QuePaxaResults.rejection);
                 // The application checkpoint and outcomes start in the private
                 // generation. The existing physical projection is untouched
                 // until the selector has become durable.
@@ -782,14 +782,10 @@ pub fn Replica(comptime voters: usize) type {
                 };
             }
             errdefer self.log.deinit();
-            const voter_snapshot = if (generation) |selected| snapshot: {
-                const dir = generation_dir.?;
-                if (selected.checkpoint == .install_snapshot)
-                    break :snapshot try readVoterSnapshot(a, io, dir, &self.log, selected, peer_config.key);
-                try verifyVoterSnapshot(io, dir, &self.log, selected, peer_config.key);
-                break :snapshot null;
-            } else null;
-            defer if (voter_snapshot) |bytes| a.free(bytes);
+            if (generation) |selected| {
+                if (selected.checkpoint != .install_snapshot)
+                    try verifyVoterSnapshot(io, generation_dir.?, &self.log, selected, peer_config.key);
+            }
             if (ready_cut) |ready| try self.log.requirePredecessorPlan(a, ready.plan_digest);
             if (generation == null) if (successor) |input| if (input.retained) |prior| {
                 if (!prior.application_quiesced or prior.mount.apply != options.apply)
@@ -848,8 +844,12 @@ pub fn Replica(comptime voters: usize) type {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
                 const observer = self.results.observer();
-                if (generation.?.checkpoint == .install_snapshot)
-                    try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, voter_snapshot.?, peer_config.key, staged_snapshot_limit, generation.?.snapshot.index);
+                if (generation.?.checkpoint == .install_snapshot) {
+                    const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+                    defer file.close(io);
+                    const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
+                    break :checkpoint try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
+                }
                 break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
@@ -916,24 +916,15 @@ pub fn Replica(comptime voters: usize) type {
         fn verifyVoterSnapshot(io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
             const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
             defer file.close(io);
-            const cut = try Snapshot.verifyNativeFile(io, file, key, log.config.incarnation, staged_snapshot_limit);
-            try Checkpoint.verifySnapshotCut(log, cut, generation.cut.index);
-            const anchor: qp.membership.Anchor = .{ .index = cut.index, .hash = cut.prefix };
-            if (!std.meta.eql(anchor, generation.snapshot)) return error.WrongApplicationHistory;
+            _ = try checkedVoterSnapshot(io, file, log, generation, key);
         }
 
-        fn readVoterSnapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) ![]u8 {
-            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
-            defer file.close(io);
-            const length = try file.length(io);
-            if (length > staged_snapshot_limit) return error.SnapshotTooLarge;
-            const bytes = try a.alloc(u8, @intCast(length));
-            errdefer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
-            const image = try Checkpoint.checkedNativeSnapshot(log, bytes, key, staged_snapshot_limit, generation.cut.index);
+        fn checkedVoterSnapshot(io: std.Io, file: std.Io.File, log: *Log, generation: voter_wal.Generation, key: [32]u8) !Snapshot.NativeFile {
+            const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, staged_snapshot_limit);
+            try Checkpoint.verifySnapshotCut(log, image.cut, generation.cut.index);
             const anchor: qp.membership.Anchor = .{ .index = image.cut.index, .hash = image.cut.prefix };
             if (!std.meta.eql(anchor, generation.snapshot)) return error.WrongApplicationHistory;
-            return bytes;
+            return image;
         }
 
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
@@ -967,9 +958,10 @@ pub fn Replica(comptime voters: usize) type {
                 capability.deinit(a);
             }
             if (try self.hasStagedSnapshot()) {
-                const bytes = try dir.readFileAlloc(io, staged_snapshot_name, a, .limited(staged_snapshot_limit + 1));
-                defer a.free(bytes);
-                return Peer.archiveCompaction(try snapshotAnchor(bytes, config, input.cut, peer.key), peer.key);
+                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
+                return Peer.archiveCompaction(try snapshotAnchor(image.cut, config, input.cut), peer.key);
             }
             const partial = staged_snapshot_name ++ ".partial";
             const file = try dir.createFile(io, partial, .{ .read = true });
@@ -983,12 +975,8 @@ pub fn Replica(comptime voters: usize) type {
                 if (input.compacted_history) return error.ApplicationSnapshotRecoveryRequired;
                 return null;
             }
-            const length = try file.length(io);
-            if (length > staged_snapshot_limit) return error.SnapshotTooLarge;
-            const bytes = try a.alloc(u8, @intCast(length));
-            defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
-            const anchor = try snapshotAnchor(bytes, config, input.cut, peer.key);
+            const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
+            const anchor = try snapshotAnchor(image.cut, config, input.cut);
             try input.context.ensureActive();
             try file.sync(io);
             try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
@@ -996,11 +984,23 @@ pub fn Replica(comptime voters: usize) type {
             return Peer.archiveCompaction(anchor, peer.key);
         }
 
-        fn snapshotAnchor(bytes: []const u8, config: Log.Config, seal: qp.membership.Anchor, key: [32]u8) !qp.membership.Anchor {
-            const image = try Snapshot.open(bytes, key, config.incarnation, staged_snapshot_limit);
-            if (image.images.native_manifest == null or image.cut.index == 0 or image.cut.index > seal.index or
-                image.cut.group != config.group or image.cut.application != config.application) return error.InvalidApplicationSnapshot;
-            return .{ .index = image.cut.index, .hash = image.cut.prefix };
+        fn snapshotAnchor(cut: Snapshot.Cut, config: Log.Config, seal: qp.membership.Anchor) !qp.membership.Anchor {
+            if (cut.index > seal.index or cut.group != config.group or cut.application != config.application)
+                return error.InvalidApplicationSnapshot;
+            return .{ .index = cut.index, .hash = cut.prefix };
+        }
+
+        fn requireExactSnapshot(io: std.Io, file: std.Io.File, length: usize, expected: []const u8) !void {
+            if (length != expected.len) return error.ConflictingApplicationSnapshot;
+            var buffer: [64 * 1024]u8 = undefined;
+            var offset: usize = 0;
+            while (offset < length) {
+                const chunk = buffer[0..@min(buffer.len, length - offset)];
+                if (try file.readPositionalAll(io, chunk, offset) != chunk.len or
+                    !std.mem.eql(u8, chunk, expected[offset..][0..chunk.len]))
+                    return error.ConflictingApplicationSnapshot;
+                offset += chunk.len;
+            }
         }
 
         fn hasStagedSnapshot(self: *const Self) !bool {
@@ -1022,16 +1022,18 @@ pub fn Replica(comptime voters: usize) type {
             const observer = self.results.observer();
             const fs = @import("antfly_runtime_fs").fs_paths;
             if (try self.hasStagedSnapshot()) {
-                const bytes = try dir.readFileAlloc(io, staged_snapshot_name, a, .limited(staged_snapshot_limit));
-                defer a.free(bytes);
-                if (input.application_snapshot) |explicit| {
-                    if (!std.mem.eql(u8, explicit.bytes, bytes)) return error.ConflictingApplicationSnapshot;
-                }
+                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
+                try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
+                if (input.application_snapshot) |explicit|
+                    try requireExactSnapshot(io, file, image.length, explicit.bytes);
                 // Settle an interrupted publication before resuming the
                 // checkpoint claim, which names these exact authenticated bytes.
                 try fs.syncDirectoryHandlePortable(io, dir);
                 try input.context.ensureActive();
-                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, bytes, peer.key, staged_snapshot_limit, input.cut.index);
+                var checkpoint = try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+                checkpoint.deinit();
                 return true;
             }
 
@@ -1061,19 +1063,16 @@ pub fn Replica(comptime voters: usize) type {
                 else => return err,
             };
             if (!downloaded) return false;
-            const len = try file.length(io);
-            if (len > staged_snapshot_limit) return error.SnapshotTooLarge;
-            const bytes = try a.alloc(u8, @intCast(len));
-            defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
-            _ = try Checkpoint.checkedNativeSnapshot(&self.log, bytes, peer.key, staged_snapshot_limit, input.cut.index);
+            const image = try Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
+            try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
             try input.context.ensureActive();
             // Persist the verified package before storage installation. The
             // donor can disappear while the installer is recovering.
             try file.sync(io);
             try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
             try fs.syncDirectoryHandlePortable(io, dir);
-            try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, bytes, peer.key, staged_snapshot_limit, input.cut.index);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(a, io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+            checkpoint.deinit();
             return true;
         }
 

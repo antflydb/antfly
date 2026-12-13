@@ -2579,6 +2579,17 @@ const QuePaxaWorkHandoff = struct {
         const restored = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(restored.checkpoint == .install_snapshot);
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, voter_wal.wal_name, .{}));
+        var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
+        reopened_options.mode = .recover;
+        {
+            // A completed claim must reopen without calling the installer.
+            lagging.host.retire(group);
+            interrupt.original = lagging.projection.native_snapshot_delegate.?;
+            lagging.projection.native_snapshot_delegate = .{ .ptr = &interrupt, .capture = Interrupt.capture, .install = Interrupt.install, .install_quepaxa = Interrupt.install };
+            defer lagging.projection.native_snapshot_delegate = interrupt.original;
+            lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
+            lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        }
         const image = try lagging.replica.captureApplicationSnapshot(a, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes);
         defer a.free(image);
         const image_cut = try lagging.replica.appliedIndex();
@@ -2589,9 +2600,6 @@ const QuePaxaWorkHandoff = struct {
             break :pinned try lagging.replica.checkpoint.pinNativeSnapshot(a, &lagging.replica.log, image_cut, snapshot_limit);
         };
         defer pin.deinit();
-        var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
-        reopened_options.mode = .recover;
-
         image[image.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidApplicationSnapshot, lagging.replica.prepareMountedCompaction(image));
         image[image.len - 1] ^= 1;

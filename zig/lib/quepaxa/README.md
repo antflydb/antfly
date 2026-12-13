@@ -164,8 +164,13 @@ one repair in the background while reconciliation continues. A later
 reconciliation round rechecks the placement version and catalog incarnation
 before selecting the replacement WAL. The host reopens the voter through
 normal startup, which installs the selected native image and resolves any
-ambiguous selection. A subsequent offline compaction copies the restored
-voter's durable cursor and result journal into the new generation. Startup
+ambiguous selection. Staging authenticates the downloaded file and verifies
+the embedded receipts against the WAL in bounded reads. A cold reopen after a
+completed installation authenticates the same durable package claim and
+verifies its receipts from disk. First and interrupted native installations
+still load the package for the storage installer. A subsequent offline
+compaction copies the restored voter's durable cursor and result journal into
+the new generation. Startup
 uses the existing projection and verifies the copied cursor before dropping
 the previous generation. A restart with the original WAL still selected also
 clears stages left by crashes before publication. During compaction, recorder

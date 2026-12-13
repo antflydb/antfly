@@ -167,6 +167,16 @@ pub const Results = struct {
         try verifySnapshotReader(log, index, bytes.len, &reader, rejection, null);
     }
 
+    pub fn verifySnapshotFile(log: anytype, index: u64, io: std.Io, file: std.Io.File, position: usize, len: usize, rejection: *const fn ([]const u8) anyerror) !void {
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        try reader.seekTo(position);
+        verifySnapshotReader(log, index, len, &reader.interface, rejection, null) catch |err| switch (err) {
+            error.ReadFailed => return reader.err orelse err,
+            else => return err,
+        };
+    }
+
     fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, digest: ?*std.crypto.hash.Blake3) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (index < base or len != try std.math.mul(u64, index - base, @sizeOf(Frame)))

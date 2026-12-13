@@ -289,6 +289,33 @@ pub const CheckpointedApply = struct {
     /// The retained log supplies both the history proof and replay term.
     pub fn restoreNativeSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !void {
         const snapshot = try checkedNativeSnapshot(log, encoded, key, limit, max_index);
+        var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
+        defer self.deinit();
+        return self.restoreOpenedNativeSnapshot(log, snapshot);
+    }
+
+    /// Reopen using an authenticated file from the exclusively owned replica
+    /// root. A completed claim needs only the streamed package and WAL proof.
+    /// An incomplete installation hands authenticated bytes to the native ABI.
+    pub fn openNativeSnapshotFile(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize) !CheckpointedApply {
+        try validateRestoreCut(log, verified.cut);
+        const claim = snapshotClaim(verified.cut, verified.tag);
+        var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
+        errdefer self.deinit();
+        if (self.snapshot_state == .restored) {
+            try results_mod.Results.verifySnapshotFile(log, claim.index, io, file, verified.results_offset, verified.results_len, observer.rejection);
+            return self;
+        }
+        const bytes = try alloc.alloc(u8, verified.length);
+        defer alloc.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
+        const snapshot = try checkedNativeSnapshot(log, bytes, key, limit, claim.index);
+        if (!std.meta.eql(claim, snapshotClaim(snapshot.cut, snapshot.tag))) return error.ConflictingApplicationSnapshot;
+        try self.restoreOpenedNativeSnapshot(log, snapshot);
+        return self;
+    }
+
+    fn restoreOpenedNativeSnapshot(checkpoint: *CheckpointedApply, log: anytype, snapshot: Snapshot) !void {
         const position = try log.committedPosition(snapshot.cut.index);
 
         const Installer = struct {
@@ -306,8 +333,8 @@ pub const CheckpointedApply = struct {
                 }, &.{}, &.{});
             }
         };
-        var installer: Installer = .{ .machine = machine, .group = snapshot.cut.group, .term = position.epoch };
-        return restorePackage(io, dir, log, machine, observer, snapshot, .{ .ptr = &installer, .install = Installer.install });
+        var installer: Installer = .{ .machine = checkpoint.machine, .group = snapshot.cut.group, .term = position.epoch };
+        return checkpoint.restoreOpenedPackage(log, snapshot, .{ .ptr = &installer, .install = Installer.install });
     }
 
     pub fn checkedNativeSnapshot(log: anytype, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !Snapshot {
@@ -332,11 +359,20 @@ pub const CheckpointedApply = struct {
         if (!std.mem.eql(u8, &cut.prefix, &try log.prefixHash(cut.index))) return error.WrongApplicationHistory;
     }
 
+    fn snapshotClaim(cut: Snapshot.Cut, tag: [32]u8) SnapshotClaim {
+        return .{ .index = cut.index, .tag = tag };
+    }
+
     fn restorePackage(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, snapshot: Snapshot, installer: SnapshotInstaller) !void {
-        const index = snapshot.cut.index;
-        const claim: SnapshotClaim = .{ .index = index, .tag = snapshot.tag };
-        var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
+        var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
         defer self.deinit();
+        return self.restoreOpenedPackage(log, snapshot, installer);
+    }
+
+    fn restoreOpenedPackage(self: *CheckpointedApply, log: anytype, snapshot: Snapshot, installer: SnapshotInstaller) !void {
+        const index = snapshot.cut.index;
+        const claim = snapshotClaim(snapshot.cut, snapshot.tag);
+        const io = self.io;
         const results = self.results.?;
         try results.validatePrefix(log, index, snapshot.results);
         switch (self.snapshot_state) {
@@ -358,6 +394,8 @@ pub const CheckpointedApply = struct {
         try results.file.sync(io);
         self.snapshot_state = .{ .restored = claim };
         try self.publish(index, snapshot.cut.prefix, true);
+        self.index = index;
+        self.hash = snapshot.cut.prefix;
     }
 
     const SnapshotClaim = struct {

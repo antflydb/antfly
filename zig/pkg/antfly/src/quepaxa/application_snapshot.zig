@@ -203,9 +203,17 @@ pub const Snapshot = struct {
         };
     }
 
+    pub const NativeFile = struct {
+        cut: Cut,
+        tag: [tag_len]u8,
+        length: usize,
+        results_offset: usize,
+        results_len: usize,
+    };
+
     /// Authenticate an immutable native package without loading its image.
     /// The caller independently verifies the returned cut against the WAL.
-    pub fn verifyNativeFile(io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !Cut {
+    pub fn openNativeFile(io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !NativeFile {
         const length = try file.length(io);
         if (length > limit) return error.SnapshotTooLarge;
         if (length <= header_len + tag_len) return error.InvalidApplicationSnapshot;
@@ -223,7 +231,13 @@ pub const Snapshot = struct {
         var buffer: [64 * 1024]u8 = undefined;
         const expected = try authenticateFile(io, file, &buffer, layout.tag_at, key, incarnation);
         if (!std.crypto.timing_safe.eql([tag_len]u8, tag, expected)) return error.InvalidApplicationSnapshot;
-        return layout.cut;
+        return .{
+            .cut = layout.cut,
+            .tag = tag,
+            .length = @intCast(length),
+            .results_offset = layout.results_at,
+            .results_len = layout.tag_at - layout.results_at,
+        };
     }
 
     fn authenticateFile(io: std.Io, file: std.Io.File, buffer: []u8, payload_size: usize, key: [32]u8, incarnation: ?[32]u8) ![tag_len]u8 {
