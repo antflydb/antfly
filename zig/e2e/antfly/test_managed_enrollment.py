@@ -4888,3 +4888,192 @@ def test_clustered_relational_column_replacement(
                 base64.b64encode(attachment_marker),
             ),
         )
+
+
+def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    cluster = managed_enrollment_cluster
+    origin = cluster.current_metadata_leader()
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    writer = ("range_writer", secrets.token_hex(16))
+    reader = ("range_reader", secrets.token_hex(16))
+    target = {"database": "default", "namespace": "public", "table": "range_records"}
+    role_names = ["range_read", "range_write", "range_decrypt"]
+    policy_id = secrets.token_hex(16)
+    keyring_id = secrets.token_hex(16)
+
+    def connect(auth):
+        return psycopg.connect(
+            host=cluster.host,
+            port=cluster.pgwire_ports[origin - 1],
+            user=auth[0],
+            password=auth[1],
+            dbname="default",
+            autocommit=True,
+            connect_timeout=10,
+        )
+
+    api = cluster.metadata_public_urls[origin - 1]
+    tablespace = "managed_ranges"
+    requests.post(
+        f"{api}/tablespaces/{tablespace}",
+        auth=admin,
+        json={
+            "placement_policy_json": json.dumps(
+                {"min_ranges": 2, "desired_replica_count": 3}
+            )
+        },
+        timeout=15,
+    ).raise_for_status()
+    requests.put(
+        f"{api}/databases/default/namespaces/public/tablespace",
+        auth=admin,
+        json={"tablespace_name": tablespace},
+        timeout=15,
+    ).raise_for_status()
+
+    with connect(admin) as conn:
+        for name in role_names:
+            conn.execute(f"CREATE ROLE {name}")
+    authority = wait_until(
+        lambda: cluster.catalog_read(
+            {"sql_authorization_read": {"role_names": role_names}}
+        ),
+        timeout_s=30,
+    )
+    assert authority is not None, cluster.debug_logs()
+    assert [role["name"] for role in authority["roles"]] == role_names
+    read_role, write_role, decrypt_role = (
+        _binary_hex(role["instance"]) for role in authority["roles"]
+    )
+    grants = json.dumps(
+        {
+            "field": "notes",
+            "read_role": read_role,
+            "write_role": write_role,
+            "decrypt_role": decrypt_role,
+        }
+    )
+    statement = (
+        "CREATE TABLE range_records (visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+        f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
+        f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
+    )
+    with connect(admin) as conn:
+        _reserve_enrollment_through_pgwire(conn, statement, policy_id)
+    _write_keyring(cluster.primary_keyrings / f"{keyring_id}.json")
+    enrollment = {
+        "managed_table_enrollment_status": {
+            "target": target,
+            "policy_id": list(bytes.fromhex(policy_id)),
+        }
+    }
+    published = wait_until(
+        lambda: cluster.catalog_read(enrollment),
+        ready_when=lambda value: value is not None and value["state"] == "published",
+        timeout_s=120,
+    )
+    assert published is not None, cluster.debug_logs()
+
+    rows = [
+        ("0-lower", 3, b"range-lower\x00\xff" + secrets.token_bytes(16)),
+        ("z-upper", 5, b"range-upper\xff\x00" + secrets.token_bytes(16)),
+    ]
+    lookups = [
+        {"target": target, "key_hex": key.encode().hex(), "require_serving": True}
+        for key, _, _ in rows
+    ]
+    routes = []
+    for lookup in lookups:
+        route = wait_until(
+            lambda: cluster.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        **lookup,
+                        "include_data_urls": True,
+                        "include_grant_authority": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route is not None, cluster.debug_logs()
+        routes.append(route)
+    assert len({int(route["range"]["group_id"]) for route in routes}) == 2, routes
+
+    for credentials, access in ((writer, "write"), (reader, "read")):
+        requests.post(
+            cluster.metadata_admin_urls[origin - 1]
+            + f"/auth/v1/users/{credentials[0]}",
+            auth=admin,
+            json={
+                "password": credentials[1],
+                "initial_policies": [
+                    {"resource_type": "table", "table_target": target, "type": access}
+                ],
+            },
+            timeout=10,
+        ).raise_for_status()
+    with connect(admin) as conn:
+        conn.execute(f"GRANT {role_names[0]} TO {writer[0]}")
+        conn.execute(f"GRANT {role_names[1]} TO {writer[0]}")
+        conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
+
+    public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
+    private = "SELECT _id, visits, notes FROM range_records WHERE visits >= %s"
+    with connect(writer) as writes, connect(reader) as reads, connect(admin) as control:
+        for row in rows:
+            assert (
+                writes.execute(
+                    "INSERT INTO range_records (_id, visits, notes) VALUES (%s, %s, %s)",
+                    row,
+                    prepare=True,
+                ).statusmessage
+                == "INSERT 0 1"
+            )
+
+        def public_rows():
+            return reads.execute(public, (3,), prepare=True).fetchall()
+
+        def private_rows():
+            cursor = reads.execute(private, (3,), prepare=True)
+            assert cursor.description[2].type_code == 17
+            return sorted(cursor.fetchall())
+
+        assert public_rows() == [("z-upper", 5)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            private_rows()
+
+        control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+        assert private_rows() == rows
+
+        leader = wait_until(
+            lambda: cluster.managed_row_leader(routes[0], lookups[0]),
+            ready_when=lambda value: value is not None,
+            timeout_s=20,
+        )
+        assert leader is not None, cluster.debug_logs()
+        stopped = cluster.data_procs[leader]
+        stopped.kill()
+        stopped.wait(timeout=10)
+        for route, lookup in zip(routes, lookups, strict=True):
+            successor = wait_until(
+                lambda: cluster.managed_row_leader(route, lookup),
+                ready_when=lambda value: value is not None and value != leader,
+                timeout_s=30,
+            )
+            assert successor is not None, cluster.debug_logs()
+        assert public_rows() == [("z-upper", 5)]
+        assert private_rows() == rows
+
+        control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            private_rows()
+        assert public_rows() == [("z-upper", 5)]
+
+    markers = tuple(notes for _, _, notes in rows)
+    for node in range(4, 7):
+        assert_no_cleartext(
+            cluster.root / f"data-{node}-replicas",
+            markers + tuple(base64.b64encode(notes) for notes in markers),
+        )

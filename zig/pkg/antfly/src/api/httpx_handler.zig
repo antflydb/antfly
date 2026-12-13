@@ -2101,6 +2101,8 @@ pub const AntflyApiHandler = struct {
         const range_read = @import("managed_range_operations.zig");
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(range_read.path, range_read.max_request_bytes, httpx.Handler.bind(self, internalManagedRangeRead))
+        else if (comptime @hasDecl(@TypeOf(server.*), "postResponseStreaming"))
+            try server.postResponseStreaming(range_read.path, httpx.Handler.bind(self, internalManagedRangeRead))
         else
             try server.post(range_read.path, httpx.Handler.bind(self, internalManagedRangeRead));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
