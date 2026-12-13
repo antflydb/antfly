@@ -827,7 +827,7 @@ with the index supplied at table creation and after shard placement.
 
 The stripped macOS arm64 Debug package `119c4580b848` passed seven
 packaged cases with unreachable-peer routing enabled. The shared
-workload verified full-text, sparse, and dense index recovery after cold
+workload verified full-text index recovery after cold
 Raft and QuePaxa quorum restarts and fenced standby promotion. Both
 disjoint QuePaxa graph cases passed with cold peers unreachable. The
 encrypted five-voter restore and the encrypted cold restore after index
