@@ -6132,17 +6132,44 @@ classes, mount key references, run isolated restore drills and coordinate
 migration or rotation one voter at a time. Quorum health and successful Antfly
 verification gate the next voter.
 
+### Remaining Antfly work
+
+The combined Raft and QuePaxa branch has packaged evidence for encrypted
+portable recovery in both directions and a cold reopen of all five QuePaxa
+data voters after an encrypted table restore. Separate packaged drills cover
+replacement voters, an online split, and a data-key replacement using a
+native backup. The remaining engine qualification covers the full set of
+secondary indexes, derived artifacts, checkpoint staging, and membership
+changes on the combined build. Use portable restore to move tables between
+the two consensus backends.
+[Combined restore tests](BACKUPS.md#clustered-portable-archive-benchmark) ·
+[Encrypted voter replacement](#replacing-an-encrypted-quepaxa-data-voter) ·
+[QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
+
+Antfly still owns migration of existing plaintext replicas and earlier
+directory enrollments, general SQL over protected values, and inherited
+authorization across graph, search, snippet, and embedding paths. Engine
+acceptance also requires release-build measurements for large backups and
+indexes, released SDK and filesystem qualification, and rolling compatibility
+tests. Antfly owns the remaining Ed25519 proof migrations and must verify that
+retained archives still recover under their enrolled historical verification
+policy.
+
+### Operator and hosted acceptance
+
 Colony's operator already resolves backup and restore storage through
 named server connections and selects each PVC's StorageClass. Wire the
 encryption policy into those existing reconciliation paths. The current
 restore controller passes `--wait` to the CLI and reports completion from
-the Kubernetes Job condition. For an encrypted recovery drill, use a
-stable restore `--idempotency-key` for retries of the same request, retain
-Antfly's opaque `job_id` in status, and reconcile the result of that job.
+the Kubernetes Job condition. For an encrypted recovery drill, submit
+without `--wait` and use a stable restore `--idempotency-key` for retries
+of the same request. Retain Antfly's opaque `job_id` as a string in
+status and reconcile that job until it reaches a terminal phase.
 Bind the verified archive identity to the result. Before reporting the
-drill as verified, require durable publication and completed replica
-recovery for every table intended for the drill. Record a key wait as a
-recoverable condition while the Antfly job is still pending.
+drill as verified, require `phase` to be `succeeded`, both
+`published_table_count` and `completed_table_count` to match the expected
+table count, and `durability_pending_table_count` to be zero. Record a key
+wait as a recoverable condition while the Antfly job is still pending.
 [Colony restore controller](https://github.com/antflydb/colony/blob/2d9f74b25c612e23fc2e89f951e8a636583e5a18/go/pkg/operator/controllers/antfly/antflyrestore_controller.go) ·
 [Observe an Antfly restore job](../docs/reference/backup-preflight.md#resume-observation-of-an-admitted-restore)
 
@@ -6227,7 +6254,7 @@ identity and restore qualification remain deployment gates.
 | Deployment gate | Evidence required |
 |---|---|
 | Fresh and replacement storage | Colony records the encryption key on each attached volume and retained source snapshot, plus the key policy for backup buckets. The operator verifies that each replacement PVC uses the approved storage class and gates voter admission on quorum health and Antfly recovery verification. |
-| Retained backup recovery | Antfly verifies the archive and reports whether the restored generation is ready to publish. The operator runs the drill in an isolated cluster. Colony verifies that the recovery identity can read the retained copy and unwrap its key from that environment. |
+| Retained backup recovery | Antfly verifies the archive and reports durable publication and completed replica recovery. The operator runs the drill in an isolated cluster and records the terminal restore result. Colony verifies that the recovery identity can read the retained copy and unwrap its key from that environment. |
 | Key retirement | Antfly identifies the key versions required by live generations and retained artifacts. The operator verifies every affected voter after rotation and reopen. Colony reconciles retained snapshots, object versions, replicas, and recovery grants before removing the old key. Copies within their retention window must remain recoverable. |
 | Post-quantum rollout | Antfly enforces and reports the configured peer protocol minimums. The operator stages changes across voters and verifies health after each rollout step. Colony records the negotiated protection from deployed clients through proxies and on storage and KMS connections wherever the endpoint exposes that evidence. |
 
