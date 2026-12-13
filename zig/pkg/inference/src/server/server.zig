@@ -14212,7 +14212,28 @@ pub const Node = struct {
         if (!test_qualification) {
             // Reject exact artifact/backend/features before creating request
             // device state. Geometry is mandatory in executeQualified below.
-            _ = try @import("../extractors/gliner_boundary_qualification.zig").Admission.initResolved(execution_options.identity.?, try @import("../extractors/gliner_boundary_qualification.zig").backendForSession(loaded.session), &request, execution_options.pipeline, model_path_selection_control);
+            const qualification = @import("../extractors/gliner_boundary_qualification.zig");
+            const policy = @import("../models/gliner_boundary_qualification.zig");
+            const device = try qualification.backendForSession(loaded.session);
+            const identity = execution_options.identity.?;
+            _ = qualification.Admission.initResolved(identity, device, &request, execution_options.pipeline, model_path_selection_control) catch |err| {
+                if (err == error.UnsupportedGlinerBoundaryRuntime) {
+                    // Distinguish an unknown artifact from a missing feature or
+                    // a combination unsupported by any single qualified row.
+                    policy.supportsFeatures(identity, device, .empty) catch return err;
+                    const required = try qualification.requiredFeaturesResolved(&request, execution_options.pipeline, model_path_selection_control);
+                    var iter = required.iterator();
+                    while (iter.next()) |feature| {
+                        policy.supportsFeatures(identity, device, .initOne(feature)) catch failure.missing.insert(feature);
+                    }
+                    if (failure.missing.count() == 0) {
+                        failure.combination = true;
+                        failure.missing = required;
+                    }
+                    failure.input_index = null;
+                }
+                return err;
+            };
         }
         const microbatch = if (test_qualification) null else try self.tryBoundaryRequestMicrobatch(scratch, io, loaded, &request, request_json, execution_options, working_bytes, budget);
         const json = microbatch orelse try self.executeBoundaryLoaded(scratch, loaded, &request, execution_options, budget, working_bytes, test_qualification);
@@ -28529,8 +28550,13 @@ pub const Node = struct {
                 .{ .legacy_classification_json = effective_request_json }
             else
                 .{ .json = effective_request_json };
-            var response = self.extractV2WithAdmission(ctx.allocator, v2_input, .http_route, execution_control, &failure, null, "extract") catch |err|
+            var response = self.extractV2WithAdmission(ctx.allocator, v2_input, .http_route, execution_control, &failure, null, "extract") catch |err| {
+                if (extraction_v2.errorDetails(err)) |details| {
+                    if (std.mem.eql(u8, details.code, "UNSUPPORTED_EXTRACTION_FEATURE"))
+                        return unsupportedFeatureResponse(ctx, effective_request_json, err, failure, details.code, details.message);
+                }
                 return extractionV2FailureResponse(ctx, err, failure);
+            };
             defer response.deinit();
             try ctx.setHeader("content-type", "application/json");
             _ = ctx.response.body(response.json);
@@ -28814,10 +28840,11 @@ pub const Node = struct {
     /// Embedded callers use the same validated contract and admission path as
     /// HTTP. The returned JSON is owned by `allocator`.
     pub fn decideDirectJsonWithControl(self: *Node, allocator: std.mem.Allocator, request_json: []const u8, control: ?InferenceExecutionControl) ![]u8 {
-        return self.decideJsonWithAdmission(allocator, request_json, .direct, control);
+        var failure = extraction_v2.FailureContext{};
+        return self.decideJsonWithAdmission(allocator, request_json, .direct, control, &failure);
     }
 
-    fn decideJsonWithAdmission(self: *Node, allocator: std.mem.Allocator, request_json: []const u8, owner: ExtractionAdmissionOwner, control: ?InferenceExecutionControl) ![]u8 {
+    fn decideJsonWithAdmission(self: *Node, allocator: std.mem.Allocator, request_json: []const u8, owner: ExtractionAdmissionOwner, control: ?InferenceExecutionControl, failure: *extraction_v2.FailureContext) ![]u8 {
         const glide_trace = @import("../pipelines/glide.zig").trace;
         glide_trace.begin();
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -28868,12 +28895,11 @@ pub const Node = struct {
             for (public_request.items, texts) |item, *text| text.* = item.input;
             try validateTextExecutorInvocation(contract, texts.len, texts, 0, 0, max_labels, glide_input.schema_bytes);
             glide_trace.mark("contract");
-            var failure = extraction_v2.FailureContext{};
             var extraction = try self.extractV2WithAdmission(a, .{ .decide_glide = .{
                 .request = public_request,
                 .selected = selected,
                 .max_input_tokens = contract.batch.max_input_tokens_per_item,
-            } }, owner, selected_control, &failure, null, "decide");
+            } }, owner, selected_control, failure, null, "decide");
             defer extraction.deinit();
             glide_trace.mark("admission teardown");
             return allocator.dupe(u8, extraction.json);
@@ -28886,13 +28912,12 @@ pub const Node = struct {
         const texts = try a.alloc([]const u8, public_request.items.len);
         for (public_request.items, texts) |item, *text| text.* = item.input;
         try validateTextExecutorInvocation(contract, texts.len, texts, 0, 0, max_labels, extraction_input.schema_bytes);
-        var failure = extraction_v2.FailureContext{};
         const typed_span = public_request.items.len == 1 and decision_contract == .span_marker and usesDeclaredSpanV2Route(manifest);
         const input: ExtractionV2Input = if (typed_span)
             .{ .decide_span = .{ .request = public_request, .envelope = extraction_input.value, .resolved_path = path } }
         else
             .{ .json = try std.json.Stringify.valueAlloc(a, extraction_input.value, .{}) };
-        var extraction = try self.extractV2WithAdmission(a, input, owner, selected_control, &failure, null, "decide");
+        var extraction = try self.extractV2WithAdmission(a, input, owner, selected_control, failure, null, "decide");
         defer extraction.deinit();
         const response_json = if (typed_span) extraction.json else try decision_api.trainedResponse(a, public_request, extraction.json, decision_contract);
         return allocator.dupe(u8, response_json);
@@ -29517,7 +29542,13 @@ pub const Node = struct {
         try admission_failure.bind(ctx);
         defer admission_failure.unbind(ctx);
         const request_json = (try ctx.body()) orelse return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Request body required" });
-        const response_json = self.decideJsonWithAdmission(ctx.allocator, request_json, .http_route, httpInferenceExecutionControl(self, ctx)) catch |err| return decideFailureResponse(ctx, err);
+        var failure = extraction_v2.FailureContext{};
+        const response_json = self.decideJsonWithAdmission(ctx.allocator, request_json, .http_route, httpInferenceExecutionControl(self, ctx), &failure) catch |err| {
+            if (failure.limit != null) return extractionV2FailureResponse(ctx, err, failure);
+            if (err == error.UnsupportedEmbeddingDecisionKind)
+                return unsupportedFeatureResponse(ctx, request_json, err, .{}, "INVALID_REQUEST", "Embedding similarity supports single and multi label sets");
+            return decideFailureResponse(ctx, err);
+        };
         defer ctx.allocator.free(response_json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(response_json);
@@ -32282,6 +32313,22 @@ fn extractionSchemaVersion(node: *Node, bytes: []const u8, max_request_bytes: us
     return memory.version(bytes, max_request_bytes);
 }
 
+fn unsupportedFeatureResponse(ctx: *httpx.Context, body: []const u8, err: anyerror, failure: extraction_v2.FailureContext, code: []const u8, message: []const u8) !httpx.Response {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const features = try extraction_v2.featureDiagnostics(arena.allocator(), body, err, failure);
+    return ctx.status(400).json(.{
+        .@"error" = code,
+        .message = message,
+        .reason = @errorName(err),
+        .schema_version = if (err == error.UnsupportedEmbeddingDecisionKind) @as(?u32, null) else @as(u32, 2),
+        .input_index = failure.input_index,
+        .stage = failure.stage,
+        .unsupported_features = features,
+        .unsupported_combination = failure.combination,
+    });
+}
+
 fn extractionV2FailureResponse(ctx: *httpx.Context, err: anyerror, failure: extraction_v2.FailureContext) !httpx.Response {
     if (err == error.MemoryBudgetExceeded) return ctx.status(507).json(.{
         .@"error" = "MEMORY_BUDGET_EXCEEDED",
@@ -32290,6 +32337,14 @@ fn extractionV2FailureResponse(ctx: *httpx.Context, err: anyerror, failure: extr
         .schema_version = @as(u32, 2),
         .input_index = failure.input_index,
         .stage = failure.stage,
+    });
+    if (failure.limit) |limit| return ctx.status(413).json(.{
+        .@"error" = "EXTRACTION_LIMIT_EXCEEDED",
+        .message = "Encoded input exceeds the specified limit",
+        .schema_version = @as(u32, 2),
+        .input_index = failure.input_index,
+        .stage = failure.stage,
+        .limit = limit,
     });
     if (extraction_v2.errorDetails(err)) |details| return ctx.status(details.status).json(.{
         .@"error" = details.code,
@@ -42380,6 +42435,35 @@ test "catalog model resolution preserves timeout and scopes generation listing" 
     try std.testing.expectEqual(@as(usize, 1), generators.count());
     const selected = generators.get("selected") orelse return error.MissingGenerator;
     try std.testing.expectEqual(@as(usize, 64), selected.object.get("model_revision").?.string.len);
+}
+
+test "extraction diagnostics preserve error codes and report limit counts and feature pointers" {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/extract");
+    defer request.deinit();
+    {
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try extractionV2FailureResponse(&ctx, error.ExtractionRequestLimitExceeded, .{
+            .input_index = 3,
+            .stage = "tokenizing",
+            .limit = .{ .name = "request_tokens", .used = 65539, .allowed = 65536 },
+        });
+        defer response.deinit();
+        try std.testing.expectEqual(413, response.status.code);
+        var payload = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqual(65539, payload.value.object.get("limit").?.object.get("used").?.integer);
+    }
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try unsupportedFeatureResponse(&ctx,
+        \\{"questions":[{"type":"predicate","instructions":"sensitive"}]}
+    , error.UnsupportedEmbeddingDecisionKind, .{}, "INVALID_REQUEST", "Unsupported question");
+    defer response.deinit();
+    try std.testing.expectEqual(400, response.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "/questions/0/type") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "sensitive") == null);
 }
 
 test "decide maps model resolution errors to client responses" {

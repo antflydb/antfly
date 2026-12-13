@@ -28678,7 +28678,10 @@ export interface components {
             actor?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -28862,7 +28865,10 @@ export interface components {
             reason?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -28916,7 +28922,10 @@ export interface components {
             relevant_ids?: string[];
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -29652,6 +29661,13 @@ export interface components {
              * @default null
              */
             expires_at?: number | null;
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
         };
         MemoryAssertion: {
             id: string;
@@ -29696,7 +29712,10 @@ export interface components {
             valid_to?: number | null;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -29708,7 +29727,10 @@ export interface components {
             support_sets?: {
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29746,6 +29768,13 @@ export interface components {
             } | null;
             /** @default null */
             reconciliation_reason?: string | null;
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
         };
         MemoryObservationRequest: {
             /**
@@ -29835,7 +29864,10 @@ export interface components {
                 visibility?: "private" | "team";
                 evidence?: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29854,7 +29886,10 @@ export interface components {
                 entity_id: string;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29878,7 +29913,10 @@ export interface components {
                 expected_revision: number;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -29902,7 +29940,10 @@ export interface components {
             reason: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30122,7 +30163,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30134,7 +30178,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30172,6 +30219,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             input_hash?: string;
             /**
@@ -30188,7 +30242,10 @@ export interface components {
                     recorded_at: number;
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30262,7 +30319,10 @@ export interface components {
             visibility?: "private" | "team";
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30507,7 +30567,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -30519,7 +30582,10 @@ export interface components {
             }[] | null;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30583,7 +30649,10 @@ export interface components {
             actor?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30607,7 +30676,10 @@ export interface components {
             reason?: string;
             evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30653,7 +30725,10 @@ export interface components {
                 visibility?: "private" | "team";
                 evidence?: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30688,7 +30763,10 @@ export interface components {
                 };
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -30711,7 +30789,10 @@ export interface components {
             entity_id: string;
             evidence: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -30864,6 +30945,13 @@ export interface components {
                          * @default null
                          */
                         expires_at?: number | null;
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                     };
                     owner: string;
                     /** Format: int64 */
@@ -31006,6 +31094,13 @@ export interface components {
                              * @default null
                              */
                             expires_at?: number | null;
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                         };
                         owner: string;
                         /** Format: int64 */
@@ -31078,7 +31173,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31090,7 +31188,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31128,6 +31229,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             actor?: string;
         };
@@ -31156,7 +31264,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31210,7 +31321,10 @@ export interface components {
                 valid_to?: number | null;
                 evidence: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31222,7 +31336,10 @@ export interface components {
                 support_sets?: {
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31260,6 +31377,13 @@ export interface components {
                 } | null;
                 /** @default null */
                 reconciliation_reason?: string | null;
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
             };
             owner: string;
             actor: string;
@@ -31294,7 +31418,10 @@ export interface components {
             } | null;
             verdict_evidence?: {
                 id: string;
-                /** @default null */
+                /**
+                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                 * @default null
+                 */
                 span?: {
                     /** Format: uint32 */
                     start: number;
@@ -31324,6 +31451,13 @@ export interface components {
         };
         MemoryRecallResult: {
             items: {
+                evidence_metadata?: {
+                    id: string;
+                    /** @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object. */
+                    metadata: {
+                        [key: string]: unknown;
+                    };
+                }[];
                 memory: {
                     assertion: {
                         id: string;
@@ -31368,7 +31502,10 @@ export interface components {
                         valid_to?: number | null;
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31380,7 +31517,10 @@ export interface components {
                         support_sets?: {
                             evidence: {
                                 id: string;
-                                /** @default null */
+                                /**
+                                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                                 * @default null
+                                 */
                                 span?: {
                                     /** Format: uint32 */
                                     start: number;
@@ -31418,6 +31558,13 @@ export interface components {
                         } | null;
                         /** @default null */
                         reconciliation_reason?: string | null;
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                     };
                     input_hash?: string;
                     /**
@@ -31434,7 +31581,10 @@ export interface components {
                             recorded_at: number;
                             evidence: {
                                 id: string;
-                                /** @default null */
+                                /**
+                                 * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                                 * @default null
+                                 */
                                 span?: {
                                     /** Format: uint32 */
                                     start: number;
@@ -31505,7 +31655,10 @@ export interface components {
                 historical: boolean;
                 citations: {
                     id: string;
-                    /** @default null */
+                    /**
+                     * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                     * @default null
+                     */
                     span?: {
                         /** Format: uint32 */
                         start: number;
@@ -31538,7 +31691,10 @@ export interface components {
                     visibility?: "private" | "team";
                     evidence?: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31573,7 +31729,10 @@ export interface components {
                     };
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31716,6 +31875,13 @@ export interface components {
                              * @default null
                              */
                             expires_at?: number | null;
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                         };
                         owner: string;
                         /** Format: int64 */
@@ -31791,7 +31957,10 @@ export interface components {
                     valid_to?: number | null;
                     evidence: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -31803,7 +31972,10 @@ export interface components {
                     support_sets?: {
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31841,6 +32013,13 @@ export interface components {
                     } | null;
                     /** @default null */
                     reconciliation_reason?: string | null;
+                    /**
+                     * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                     * @default null
+                     */
+                    metadata?: {
+                        [key: string]: unknown;
+                    } | null;
                 };
                 input_hash?: string;
                 /**
@@ -31857,7 +32036,10 @@ export interface components {
                         recorded_at: number;
                         evidence: {
                             id: string;
-                            /** @default null */
+                            /**
+                             * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                             * @default null
+                             */
                             span?: {
                                 /** Format: uint32 */
                                 start: number;
@@ -31938,7 +32120,10 @@ export interface components {
                     visibility?: "private" | "team";
                     evidence?: {
                         id: string;
-                        /** @default null */
+                        /**
+                         * @description Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
+                         * @default null
+                         */
                         span?: {
                             /** Format: uint32 */
                             start: number;
@@ -32375,6 +32560,18 @@ export interface components {
                 owner: string;
                 /** Format: int64 */
                 created_at: number;
+                /** @default null */
+                recall_index?: {
+                    ready: boolean;
+                    backfill_complete: boolean;
+                    /** Format: uint64 */
+                    pending_items: number;
+                    /** Format: uint64 */
+                    blocked_items: number;
+                    counts_truncated: boolean;
+                    /** Format: int64 */
+                    last_progress_at: number | null;
+                } | null;
             };
             capabilities: {
                 native: boolean;

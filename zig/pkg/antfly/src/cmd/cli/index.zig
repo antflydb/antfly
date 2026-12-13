@@ -481,7 +481,7 @@ fn listIndexesMode(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     if (resp.data) |parsed| {
-        if (output == .json or cli.useJson()) return cli.writeJson(allocator, io, parsed.value);
+        if (output == .json or (cli.useJson() and !cli.output.policy.enveloped())) return cli.writeJson(allocator, io, parsed.value);
         const Summary = struct { name: []const u8, type: []const u8, state: []const u8, covered: ?u64, total: ?u64, searchable: ?u64, queryable: bool };
         const summaries = try allocator.alloc(Summary, parsed.value.len);
         defer allocator.free(summaries);

@@ -21,7 +21,8 @@ class MemorySupersessionVerdictEvidenceItem:
     """
     Attributes:
         id (str):
-        span (MemorySupersessionVerdictEvidenceItemSpanType0 | None | Unset):
+        span (MemorySupersessionVerdictEvidenceItemSpanType0 | None | Unset): Half-open UTF-8 byte offsets into
+            evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries.
     """
 
     id: str

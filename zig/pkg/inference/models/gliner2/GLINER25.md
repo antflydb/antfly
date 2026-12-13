@@ -9,6 +9,14 @@ and `antfly inference pull` withheld the `extract` task for every boundary
 checkpoint until a specific artifact was reviewed. This document records the
 first such review.
 
+For request examples and supported options by model, see the
+[GLiNER2.5 extraction table](../../../../../docs/guides/inference.mdx#gliner25-extraction-options-by-model).
+The base single-window profile (`fastino_gliner25_base_v1_features`) uses
+flat overlap. The separate FP32 `base_overlap_allow_features` profile
+requires plain entities, one window, automatic decoding, whitespace splitting
+and `unicode_codepoints` offsets. Confidence and spans are optional.
+Features from separate qualification rows cannot be combined.
+
 See [GLINER25_FAMILY.md](GLINER25_FAMILY.md) for the multilingual boundary
 artifacts and the ModernBERT Decide-1B architecture, tokenizer contracts,
 backend limits, and reproducible family checks.

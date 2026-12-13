@@ -111,10 +111,9 @@ int antfly_metal_decode_runtime_mtp_cluster_head(
             w->centroid_offset != offsets[1] || w->ordering_offset != ordering_offset;
         if (rebuild) {
             w = [[AntflyMetalMtpHeadWorkspace alloc] init];
-            MTLCompileOptions *options = [[MTLCompileOptions alloc] init]; options.mathMode = MTLMathModeSafe;
             NSError *error = nil;
-            id<MTLLibrary> library = [runtime->device newLibraryWithSource:[NSString stringWithUTF8String:antfly_mtp_head_source] options:options error:&error];
-            if (!library) { fprintf(stderr, "mtp_cluster_head_compile: %s\n", error.localizedDescription.UTF8String); return -6; }
+            id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_mtp_head, &error);
+            if (!library) { fprintf(stderr, "mtp_cluster_head_compile: %s\n", error.localizedDescription.UTF8String ?: "unavailable"); return -6; }
             NSString *names[4] = {@"mtp_centroids", @"mtp_clusters", @"mtp_candidates", @"mtp_select"};
             for (unsigned i = 0; i < 4; ++i) { w->pipelines[i] = antfly_mtp_head_pipeline(runtime->device, library, names[i]); if (!w->pipelines[i] || w->pipelines[i].maxTotalThreadsPerThreadgroup < (i < 3 ? 256 : 1)) return -6; }
             size_t candidates = topk * (vocab / clusters);

@@ -17823,6 +17823,7 @@ pub const ApiHttpServer = struct {
         defer catalog_arena.deinit();
         var local_catalog = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
         const resolver = catalog_resolver orelse &local_catalog;
+        resolver.readiness = .{};
 
         const ReadInput = struct { read_requirements: ?@import("antfly_local_sources").sql_read_requirements.Requirements = null };
         var read_input = std.json.parseFromSlice(ReadInput, alloc, body, .{ .ignore_unknown_fields = true }) catch return error.InvalidQueryRequest;
@@ -17861,7 +17862,7 @@ pub const ApiHttpServer = struct {
                 => {
                     const now_ns = retryMonotonicNs(retry_io);
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.Timeout;
-                    if (retry_timeout_ns == 0) return err;
+                    if (!resolver.readiness.canRetry(retry_timeout_ns)) return err;
                     const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return err;
                     if (sleep_ns == 0) return error.Timeout;
                     try sleepNsCancellable(retry_io, sleep_ns, cancellation);
@@ -18891,6 +18892,7 @@ pub const ApiHttpServer = struct {
                     const cover = try @import("native_retained_cut.zig").captureCover(resolver.arena, capture, table_name, table.table_id);
                     query_req.req.remote_snapshot = try @import("native_query_repository.zig").saveWithCover(alloc, &store, self.embedding_provider_runtime.io, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, @import("lake_retained_cut.zig").configuredTtl(self.cfg.node_config), cover, context.cancellation);
                     resolver.native_capture_token = query_req.req.remote_snapshot;
+                    resolver.readiness.captured = true;
                 }
             }
         }
@@ -18917,7 +18919,7 @@ pub const ApiHttpServer = struct {
         // Unsupported coordinator modes must be rejected with their precise
         // diagnostic, never fall back to physical execution of logical names.
         if (self.source.vtable.system_catalog != null and query_req.req.graph_queries.len > 0) {
-            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize };
+            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .response_names = &resolver.graph_response_names };
         } else if (authenticated_identity) |*identity| {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
@@ -18986,6 +18988,9 @@ pub const ApiHttpServer = struct {
             const resolved = try self.server.resolveQueryCatalog(self.resolver, self.context, &.{target}, false);
             const table = resolved.tables[0] orelse return .{ .allowed = false };
             if (logical != null and !std.mem.eql(u8, table.name, name)) return error.CatalogGenerationChanged;
+            // Non-default graph qualifiers use the catalog key. A dotted
+            // display name would select a literal table in default.public.
+            try self.resolver.graph_response_names.put(a, table.name, if (target.isDefault()) try a.dupe(u8, target.table) else key);
             const physical = try alloc.dupe(u8, table.name);
             errdefer alloc.free(physical);
             return .{
@@ -26439,12 +26444,14 @@ pub const ApiHttpServer = struct {
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
         native_capture_token: ?[]const u8 = null,
+        readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
         arena: std.mem.Allocator,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery = null,
         revision: ?u64 = null,
         tables: std.StringHashMapUnmanaged(?system_catalog.ResolvedTable) = .empty,
         logical_names: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+        graph_response_names: std.StringHashMapUnmanaged([]const u8) = .empty,
         definitions: std.StringHashMapUnmanaged(system_catalog.QueryDefinition) = .empty,
     };
 
@@ -26615,6 +26622,9 @@ pub const ApiHttpServer = struct {
                 try a.dupe([]const u8, &.{ key, participant.table })
             else
                 try a.dupe([]const u8, &.{key});
+            if (graph_document != null) if (shared_resolver) |resolver| {
+                try resolver.graph_response_names.put(resolver.arena, try resolver.arena.dupe(u8, resolved.?.name), try resolver.arena.dupe(u8, if (participant.isDefault()) participant.table else key));
+            };
             try graph_bindings.append(a, .{ .names = names, .physical = resolved.?.name });
             if (identity.*) |*value| try projectCatalogIdentity(self.alloc, value, key, resolved.?.name);
         }
@@ -69610,6 +69620,7 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     defer allowed.deinit(a);
     try std.testing.expect(allowed.allowed);
     try std.testing.expectEqualStrings("table:entities", allowed.physical_table_name.?);
+    try std.testing.expectEqualStrings(key, resolver.graph_response_names.get("table:entities").?);
     // A scoped table's basename never inherits its grant in default.public.
     var basename = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "entities");
     defer basename.deinit(a);

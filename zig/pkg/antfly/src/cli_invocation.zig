@@ -19,7 +19,8 @@ const std = @import("std");
 pub fn takesValue(flag: []const u8) ?bool {
     for ([_][]const u8{ "--agent", "--no-agent", "--progress" }) |name|
         if (std.mem.eql(u8, flag, name)) return false;
-    for ([_][]const u8{ "--fingerprint", "--output", "--display-rows", "--display-bytes", "--display-cell-bytes", "--deadline-ms", "--max-scan-rows", "--memory-bytes", "--spill-bytes" }) |name|
+    if (std.mem.startsWith(u8, flag, "--url=")) return false;
+    for ([_][]const u8{ "--url", "--fingerprint", "--output", "--display-rows", "--display-bytes", "--display-cell-bytes", "--deadline-ms", "--max-scan-rows", "--memory-bytes", "--spill-bytes" }) |name|
         if (std.mem.eql(u8, flag, name)) return true;
     return null;
 }
@@ -66,4 +67,10 @@ test "CLI invocation preserves local flag-looking values and malformed global pr
     defer bad.deinit(a);
     try std.testing.expect(bad.command == null);
     try std.testing.expectEqual(@as(usize, 2), bad.arguments.items.len);
+}
+
+test "URL options can precede agent flags and the command" {
+    for ([_][]const u8{ "--url", "--url=http://localhost:8080" }) |flag| {
+        try std.testing.expectEqual(flag.len == 5, takesValue(flag).?);
+    }
 }

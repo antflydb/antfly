@@ -19,7 +19,8 @@ class MemoryEntityEvidenceItem:
     """
     Attributes:
         id (str):
-        span (MemoryEntityEvidenceItemSpanType0 | None | Unset):
+        span (MemoryEntityEvidenceItemSpanType0 | None | Unset): Half-open UTF-8 byte offsets into evidence.text. The
+            start is inclusive and the end is exclusive. Both must fall on code point boundaries.
     """
 
     id: str

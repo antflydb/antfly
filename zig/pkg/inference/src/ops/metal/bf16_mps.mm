@@ -18,6 +18,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <dispatch/dispatch.h>
+#include "../../backends/metal_compile_options.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -320,7 +321,7 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
 )MSL";
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion3_1;
-        opts.mathMode = MTLMathModeSafe;
+        antfly_metal_set_precise_math(opts);
         opts.preprocessorMacros = @{@"PACKED_WEIGHT": @(PackedWeight ? 1 : 0)};
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:shader
@@ -977,7 +978,7 @@ extern "C" int antfly_reference_device_rms(void *input, void *weights,
       static id<MTLComputePipelineState> pipeline = [&] {
         MTLCompileOptions *options = [MTLCompileOptions new];
         options.languageVersion = MTLLanguageVersion3_1;
-        options.mathMode = MTLMathModeSafe;
+        antfly_metal_set_precise_math(options);
         NSError *error = nil;
         auto library = [device newLibraryWithSource:@R"MSL(
 #include <metal_stdlib>
