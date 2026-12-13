@@ -698,7 +698,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 88 adds per-operation protection for the split destination.
 /// Version 89 adds encrypted positional portable import into an unpublished generation.
 /// Version 94 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 94;
+/// Version 95 adds the stored write-version option to retained relational reads.
+pub const descriptor_version: u32 = 95;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

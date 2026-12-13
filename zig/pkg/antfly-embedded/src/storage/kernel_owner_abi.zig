@@ -89,7 +89,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
 // Version 150 combines the QuePaxa layouts with encrypted restore and per-generation wrapping keys.
-pub const abi_version: u32 = 150;
+// Version 151 carries stored write versions in managed range row callbacks.
+pub const abi_version: u32 = 151;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -584,6 +585,7 @@ pub const ManagedFileRangeBudget = extern struct {
 
 pub const ManagedFileRangeRow = extern struct {
     key: BorrowedBytes,
+    version: u64,
     public_json: BorrowedBytes,
     private_value: BorrowedBytes = .{},
     has_private_value: u8 = 0,

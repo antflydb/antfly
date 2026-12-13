@@ -1338,7 +1338,7 @@ pub const ManagedFileOwnerRef = struct {
                 errdefer for (rows[0..copied]) |*row| row.deinit(a);
                 for (input, rows) |source, *row| {
                     if (source.key.ptr == null or source.key.len == 0 or source.key.len > 1024 or
-                        source.public_json.ptr == null or source.public_json.len == 0 or source.has_private_value > 1 or
+                        source.version == 0 or source.public_json.ptr == null or source.public_json.len == 0 or source.has_private_value > 1 or
                         (source.private_value.len != 0 and (source.has_private_value == 0 or source.private_value.ptr == null)))
                         return error.InvalidArgument;
                     const key = try a.dupe(u8, source.key.slice());
@@ -1346,7 +1346,7 @@ pub const ManagedFileOwnerRef = struct {
                     var value: ManagedColumnTable.Row = .{ .public_json = try a.dupe(u8, source.public_json.slice()), .private_value = null };
                     errdefer value.deinit(a);
                     if (source.has_private_value == 1) value.private_value = .{ .bytes = try a.dupe(u8, source.private_value.slice()) };
-                    row.* = .{ .key = key, .row = value };
+                    row.* = .{ .key = key, .version = source.version, .row = value };
                     copied += 1;
                 }
                 return .{ .rows = rows, .more = more };

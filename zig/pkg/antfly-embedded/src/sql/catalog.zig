@@ -1198,6 +1198,8 @@ pub const Page = struct {
     /// Ordinary pages allocate no argument vector or row metadata.
     aggregate_inputs: ?[]const ?AggregateInput = null,
     owned_arena: ?std.heap.ArenaAllocator = null,
+    /// Owned private cell copies to erase before releasing page storage.
+    sensitive_bytes: []const []u8 = &.{},
     storage_page: ?@import("../storage/relational_read_view.zig").View.Page = null,
     /// Exclusive native continuation; null proves exhaustion. Implementations
     /// must not report a short filtered page as exhaustion without that proof.
@@ -1267,6 +1269,7 @@ pub const Page = struct {
         return owned;
     }
     pub fn deinit(self: Page) void {
+        for (self.sensitive_bytes) |bytes| std.crypto.secureZero(u8, bytes);
         if (self.storage_page) |owned| {
             var page = owned;
             page.deinit();

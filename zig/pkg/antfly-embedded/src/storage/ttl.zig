@@ -201,6 +201,17 @@ pub fn readTimestamp(store: *DocStore, alloc: Allocator, key: []const u8) !?u64 
     return writeVersion(val);
 }
 
+/// Read the write version through the transaction that supplied the row.
+pub fn readSnapshotWriteVersion(txn: *DocStore.Txn, alloc: Allocator, key: []const u8) !u64 {
+    const timestamp_key = try internal_keys.ttlKeyAlloc(alloc, key);
+    defer alloc.free(timestamp_key);
+    const bytes = txn.get(timestamp_key) catch |err| switch (err) {
+        error.NotFound => return 0,
+        else => return err,
+    };
+    return writeVersion(bytes) orelse error.InvalidTimestamp;
+}
+
 // ============================================================================
 // Expiration checks
 // ============================================================================

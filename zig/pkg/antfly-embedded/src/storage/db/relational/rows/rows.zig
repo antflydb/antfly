@@ -86,6 +86,7 @@ pub const Reader = struct {
     now_ns: u64,
     authenticated: bool,
     include_primary_digest: bool,
+    prefer_stored_relational_version: bool,
     include_cursor: bool,
     reverse: bool,
     cursor_identity: ?[row_cursor_codec.identity_len]u8,
@@ -452,6 +453,7 @@ pub const Reader = struct {
             .now_ns = now_ns,
             .authenticated = authenticated,
             .include_primary_digest = request.include_primary_digest,
+            .prefer_stored_relational_version = request.prefer_stored_relational_version,
             .include_cursor = request.include_cursor and selected_index != null,
             .reverse = request.reverse,
             .cursor_identity = cursor_identity,
@@ -896,8 +898,8 @@ pub const Reader = struct {
             .typed = if (projected) |value| value.value else null,
             .typed_cells = if (cells) |value| .{ .layout = output orelse try cachedSqlLayout(alloc, row, self.selected.?, shared), .values = value.values, .presence = value.presence } else null,
             .sql_nulls = if (projected) |value| value.sql_nulls else null,
-            .version = row.writeTimestampNs(),
             .schema_version = row.table_schema.version,
+            .version = if (self.prefer_stored_relational_version) try ttl.readSnapshotWriteVersion(&self.read, temporary, document) else row.writeTimestampNs(),
             .semantic_hash = row.semanticHash(),
             .expected_content_digest = digest,
         };
@@ -1112,6 +1114,11 @@ pub const Reader = struct {
                 key[end] = internal.relational_row_kind;
                 break :blk key;
             };
+            // Decode a timestamp companion before advancing the primary cursor.
+            const stored_version: ?struct { value: ?u64 } = if (self.prefer_stored_relational_version and self.index == null and internal.isTtlKey(kv.key))
+                .{ .value = ttl.writeVersion(kv.value) }
+            else
+                null;
             // A primary locator may advance the cursor and invalidate kv.key.
             // All record kinds in this family have the same owner successor.
             const continuation_key = if (self.index == null) primary orelse kv.key else kv.key;
@@ -1236,7 +1243,6 @@ pub const Reader = struct {
                             .typed_cells = if (cells) |projected| .{ .layout = native_layout.?, .values = projected.values, .presence = projected.presence } else null,
                             .sql_nulls = if (typed_projection) |projected| projected.sql_nulls else null,
                             .json_null_fields = json_null_fields,
-                            .version = row.writeTimestampNs(),
                             .schema_version = if (self.index_only) try Source.index_cover.Plan.sourceVersion(try records.forwardPayload(kv.key, raw)) else row.table_schema.version,
                             .semantic_hash = row.semanticHash(),
                             .cursor = if (row_cursor) |encoded| try page.dupe(u8, encoded) else null,
@@ -1245,6 +1251,12 @@ pub const Reader = struct {
                                 std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
                                 break :blk digest;
                             } else null,
+                            .version = if (!self.prefer_stored_relational_version)
+                                row.writeTimestampNs()
+                            else if (stored_version) |version|
+                                version.value orelse return error.InvalidTimestamp
+                            else
+                                try ttl.readSnapshotWriteVersion(&self.read, temporary, document),
                         });
                         result.output_bytes += size;
                         if (self.index_only) result.index_only_rows += 1;

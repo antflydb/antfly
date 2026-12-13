@@ -98078,6 +98078,7 @@ fn verifyManagedRangeStreamForTest(
     a: std.mem.Allocator,
     request: @import("../../api/managed_range_operations.zig").Request,
     expected_private: []const u8,
+    expected_version: u64,
 ) !void {
     const range = @import("../../api/managed_range_operations.zig");
     const Runtime = @import("../../data/runtime.zig");
@@ -98086,6 +98087,7 @@ fn verifyManagedRangeStreamForTest(
         ranges: *@import("../../data/runtime.zig").ManagedRaftRanges,
         source: @import("../../api/http_server.zig").StatusSource,
         expected_private: []const u8,
+        expected_version: u64,
         attempts: usize = 0,
         truncate: bool = false,
         rows: usize = 0,
@@ -98141,11 +98143,12 @@ fn verifyManagedRangeStreamForTest(
         fn observe(raw: *anyopaque, row: range.Row) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqualStrings("replicated-row", row.key);
+            try std.testing.expectEqual(self.expected_version, row.version);
             try std.testing.expectEqualStrings(self.expected_private, row.private_value.?);
             self.rows += 1;
         }
     };
-    var mock: Mock = .{ .ranges = ranges, .source = source, .expected_private = expected_private };
+    var mock: Mock = .{ .ranges = ranges, .source = source, .expected_private = expected_private, .expected_version = expected_version };
     const client: range.Client = .{
         .executor = .{ .ptr = &mock, .vtable = &.{ .execute = Mock.execute, .execute_stream = Mock.executeStream } },
         .secret = "internal-test-secret-with-32-bytes",
@@ -99458,7 +99461,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 if (abi_count != 1) return .invalid_argument;
                 const range_entry = abi_entries.?[0];
-                if (!std.mem.eql(u8, range_entry.key.slice(), self.expected) or
+                if (!std.mem.eql(u8, range_entry.key.slice(), self.expected) or range_entry.version != 100 or
                     !std.mem.eql(u8, range_entry.public_json.slice(), "{\"visits\":3}") or range_entry.has_private_value != 1 or
                     !std.mem.eql(u8, range_entry.private_value.slice(), "relational-bytes\x00\xff")) return .invalid_argument;
                 self.seen += 1;
@@ -100866,7 +100869,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             std.crypto.secureZero(u8, live_read);
             a.free(live_read);
         }
-        try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(live_read)).private_value.?);
+        const point_row = try point_ops.Row.decode(live_read);
+        try std.testing.expectEqualStrings(private_value, point_row.private_value.?);
         try verifyManagedRangeStreamForTest(&mounted_ranges[0], source, a, .{
             .lookup = serving_point,
             .expected = fresh_route.range,
@@ -100878,7 +100882,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .upper = .{ .key_hex = &route_key },
             .private_columns = def.policy.paths(),
             .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 4 } }},
-        }, private_value);
+        }, private_value, point_row.version.?);
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
     const rotation_ticket_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, requests[0]);

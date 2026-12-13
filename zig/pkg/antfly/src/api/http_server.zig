@@ -45076,6 +45076,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     const metadata_routes = @import("../metadata/http_routes.zig").Routes;
     const authority = usermgr.row_policy_authority;
     const tracked_storage = @import("antfly_local_sources").storage_managed_operation;
+    const sql = @import("antfly_local_sources").system_catalog_privileges;
     const Fixture = struct {
         const secret = "0123456789abcdef0123456789abcdef";
         const issuer = "hospital";
@@ -45092,11 +45093,82 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         streamed_ranges: usize = 0,
         confirmed_ranges: usize = 0,
         advance_second_range: bool = false,
+        range_statement: ?RangeStatement = null,
+        capture_mask: u2 = 0,
+        confirmation_mask: u2 = 0,
         expected_decrypt_role: ?[]const u8 = null,
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
         tracked_outcome: tracked_storage.Outcome = .applied,
         write_result: enum { applied, version_conflict, lost_reply } = .applied,
+
+        const RangeStatement = enum { public, protected };
+
+        fn beginRangeStatement(self: *@This(), statement: RangeStatement, advance_second_range: bool) void {
+            self.range_statement = statement;
+            self.advance_second_range = advance_second_range;
+            self.capture_mask = 0;
+            self.confirmation_mask = 0;
+        }
+
+        fn requireConfirmed(self: *const @This()) !void {
+            try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
+            try std.testing.expectEqual(@as(u2, 3), self.confirmation_mask);
+        }
+
+        fn checkRangeSql(self: *@This(), alloc: std.mem.Allocator, backend: @import("../pgwire/backend.zig").Backend, login: @import("../pgwire/backend.zig").Identity, base_request: @import("../pgwire/backend.zig").Request, reader: sql.Role, decryptor: sql.Role) !void {
+            const wire = @import("../pgwire/backend.zig");
+            var request = base_request;
+            const initial_roles = self.route.sql_authority.?.roles;
+            const authorizing_roles = [_]sql.Role{ reader, decryptor };
+            defer {
+                self.range_statement = null;
+                self.advance_second_range = false;
+                self.route.sql_authority.?.roles = initial_roles;
+            }
+            self.beginRangeStatement(.public, false);
+            request.statement = "SELECT _id, visits FROM research.records WHERE visits >= 3 AND visits <> 4 ORDER BY visits DESC LIMIT 1";
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 1), result.rowCount());
+                try std.testing.expectEqualStrings("trip", (try result.cell(alloc, 0, 0)).value.string);
+                try std.testing.expectEqual(@as(i64, 5), (try result.cell(alloc, 0, 1)).value.integer);
+            }
+
+            self.route.sql_authority.?.roles = &authorizing_roles;
+            self.beginRangeStatement(.protected, false);
+            request.statement = "SELECT notes AS payload, visits FROM research.records WHERE visits >= 4";
+            {
+                const portal = (try backend.vtable.open_stream.?(backend.context, alloc, login, request)) orelse return error.TestUnexpectedResult;
+                defer portal.close(portal.context);
+                var page = try portal.next(portal.context, alloc, request, 2);
+                defer page.result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 1), page.result.rowCount());
+                try std.testing.expectEqual(wire.Type.bytea, page.result.columns[0].type);
+                try std.testing.expectEqualStrings("payload", page.result.columns[0].name);
+                try std.testing.expectEqualStrings("trip\x00\xff", (try page.result.cell(alloc, 0, 0)).bytea.?);
+                try std.testing.expectEqual(@as(i64, 5), (try page.result.cell(alloc, 0, 1)).value.integer);
+            }
+
+            self.beginRangeStatement(.protected, true);
+            if (backend.vtable.open_stream.?(backend.context, alloc, login, request)) |maybe_stream| {
+                const portal = maybe_stream orelse return error.TestUnexpectedResult;
+                defer portal.close(portal.context);
+                if (portal.next(portal.context, alloc, request, 1)) |unexpected| {
+                    var page = unexpected;
+                    page.result.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| {
+                    try std.testing.expectEqual(error.SqlStatementSnapshotRequired, err);
+                }
+            } else |err| {
+                try std.testing.expectEqual(error.SqlStatementSnapshotRequired, err);
+            }
+            try self.requireConfirmed();
+        }
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -45136,7 +45208,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 const membership = self.route.sql_authority orelse return error.Forbidden;
                 try std.testing.expect(query.sql_principal.eql(membership.principal));
                 try std.testing.expectEqualStrings(target.table, query.target.table);
-                try std.testing.expectEqualStrings("726f77", query.lower.?.key_hex);
+                if (self.range_statement != null) {
+                    try std.testing.expect(query.lower == null and query.upper == null);
+                } else {
+                    try std.testing.expectEqualStrings("726f77", query.lower.?.key_hex);
+                }
                 self.planned_ranges += 1;
                 var adjacent = self.route.range;
                 adjacent.group_id = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(64);
@@ -45200,15 +45276,23 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             const second = read.expected.group_id != self.route.range.group_id;
             try std.testing.expectEqualStrings(if (second) "73" else "01", read.lookup.key_hex);
             if (read.snapshot_only) try std.testing.expectEqual(@as(?usize, range.Prefix.complete_wire_len), request.max_response_bytes);
-            try std.testing.expectEqualStrings("726f77", read.lower.?.key_hex);
-            try std.testing.expectEqualStrings("notes", read.private_columns[0]);
+            const decrypt = self.range_statement != .public;
+            if (self.range_statement != null) {
+                try std.testing.expect(read.lower == null and read.upper == null);
+            } else {
+                try std.testing.expectEqualStrings("726f77", read.lower.?.key_hex);
+            }
+            try std.testing.expectEqual(@as(usize, if (decrypt) 1 else 0), read.private_columns.len);
+            if (decrypt) try std.testing.expectEqualStrings("notes", read.private_columns[0]);
             try std.testing.expectEqual(self.route.publication.grant_revision, read.publication.grant_revision);
             var scope = self.route.scope;
             scope.access = .read;
             const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
             var verified = try authority.verify(alloc, secret, issuer, scope, now, read.grant);
             defer verified.deinit();
-            try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
+            try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
+            try std.testing.expectEqualStrings(self.route.grant_authority.?.read_role, verified.value.sql_roles[0]);
+            if (decrypt) try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
 
             var wire: std.Io.Writer.Allocating = .init(alloc);
             defer wire.deinit();
@@ -45221,6 +45305,38 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range) 9 else 7 },
             };
             try proof.write(&wire.writer);
+            if (self.range_statement != null) {
+                const bit: u2 = if (second) 2 else 1;
+                if (read.snapshot_only) {
+                    try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
+                    try std.testing.expect(self.confirmation_mask & bit == 0);
+                    self.confirmation_mask |= bit;
+                } else {
+                    try std.testing.expectEqual(@as(u2, 0), self.confirmation_mask);
+                    try std.testing.expect(self.capture_mask & bit == 0);
+                    self.capture_mask |= bit;
+                    const visits: i64 = if (second) 5 else 3;
+                    var matches = true;
+                    for (read.conditions) |condition| {
+                        try std.testing.expectEqualStrings("visits", condition.column);
+                        try std.testing.expectEqual(.integer, std.meta.activeTag(condition.value));
+                        matches = matches and switch (condition.op) {
+                            .gte => visits >= condition.value.integer,
+                            .ne => visits != condition.value.integer,
+                            else => return error.TestUnexpectedResult,
+                        };
+                    }
+                    if (matches) {
+                        const row: range.Row = .{
+                            .key = if (second) "trip" else "row",
+                            .version = observed_version,
+                            .json = if (second) "{\"visits\":5}" else "{\"visits\":3}",
+                            .private_value = if (decrypt) if (second) "trip\x00\xff" else "notes\x00\xff" else null,
+                        };
+                        try row.write(&wire.writer);
+                    }
+                }
+            }
             try range.finish(&wire.writer);
             try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });
             try writer.writeAll(wire.written());
@@ -45393,7 +45509,6 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, false, .{}));
     try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
 
-    const sql = @import("antfly_local_sources").system_catalog_privileges;
     identity.user_instance_id = user.instance_id;
     const reader: sql.Role = .{ .id = 3, .instance = @splat(17), .name = "reader", .creator = .bootstrap };
     const decryptor: sql.Role = .{ .id = 4, .instance = @splat(51), .name = "clinical", .creator = .bootstrap };
@@ -45501,8 +45616,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     }
     req.statement = "SELECT notes FROM research.records WHERE _id = 'row'";
     try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
-    req.statement = "SELECT visits FROM research.records";
-    try std.testing.expectError(error.SqlStatementSnapshotRequired, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+    try fixture.checkRangeSql(ra, pg_backend, login, req, reader, decryptor);
     try std.testing.expectEqual(@as(usize, 6), fixture.delivered);
 
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };

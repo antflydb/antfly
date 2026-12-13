@@ -26697,14 +26697,7 @@ pub const DB = struct {
     }
 
     fn lookupSnapshotTimestamp(alloc: Allocator, key: []const u8, probe: *docstore_mod.DocStore.Txn) !u64 {
-        const timestamp_key = try internal_keys.ttlKeyAlloc(alloc, key);
-        defer alloc.free(timestamp_key);
-        const timestamp = probe.get(timestamp_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const bytes = timestamp orelse return 0;
-        return ttl_mod.writeVersion(bytes) orelse error.InvalidTimestamp;
+        return ttl_mod.readSnapshotWriteVersion(probe, alloc, key);
     }
 
     fn lookupRelationalRetirement(self: *DB, alloc: Allocator, request_json: []const u8) !?types.LookupResult {

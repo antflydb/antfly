@@ -4912,6 +4912,7 @@ pub fn managedFileRangeNext(cursor: ?*anyopaque, request: *const kernel_owner_ab
     for (page.rows, rows) |entry, *out| {
         out.* = .{
             .key = .fromSlice(entry.key),
+            .version = entry.version,
             .public_json = .fromSlice(entry.row.public_json),
         };
         if (entry.row.private_value) |value| {

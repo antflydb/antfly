@@ -26,12 +26,12 @@ pub const path = @import("../internal/routes.zig").managed_range_read;
 pub const content_type = "application/vnd.antfly.managed-range-v1";
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const timeout_ms = 25 * 1000;
-const magic = "AFRNGE02";
+const magic = "AFRNGE03";
 const field_limit = @import("managed_point_operations.zig").max_response_bytes;
 const key_limit = birth.PointRouteRequest.max_key_bytes;
 const absent = std.math.maxInt(u32);
-const lengths_size = 2 + 4 + 4;
-const max_record_size = lengths_size + key_limit + 2 * field_limit;
+const row_header_bytes = 2 + 4 + 4 + 8;
+const max_record_size = row_header_bytes + key_limit + 2 * field_limit;
 
 pub const Request = struct {
     lookup: birth.PointRouteRequest,
@@ -188,35 +188,39 @@ pub const Prefix = struct {
 
 pub const Row = struct {
     key: []const u8,
+    version: u64,
     json: []const u8,
     private_value: ?[]const u8,
 
     pub fn write(self: Row, writer: *std.Io.Writer) !void {
-        if (self.key.len == 0 or self.key.len > key_limit or self.json.len == 0 or self.json.len > field_limit)
+        if (self.key.len == 0 or self.key.len > key_limit or self.version == 0 or self.json.len == 0 or self.json.len > field_limit)
             return error.InvalidManagedReadResult;
         const private = self.private_value orelse "";
         if (private.len > field_limit) return error.InvalidManagedReadResult;
-        try writer.writeInt(u32, @intCast(lengths_size + self.key.len + self.json.len + private.len), .little);
+        try writer.writeInt(u32, @intCast(row_header_bytes + self.key.len + self.json.len + private.len), .little);
         try writer.writeInt(u16, @intCast(self.key.len), .little);
         try writer.writeInt(u32, @intCast(self.json.len), .little);
         try writer.writeInt(u32, if (self.private_value != null) @intCast(private.len) else absent, .little);
+        try writer.writeInt(u64, self.version, .little);
         try writer.writeAll(self.key);
         try writer.writeAll(self.json);
         try writer.writeAll(private);
     }
 
     fn decode(bytes: []const u8) !Row {
-        if (bytes.len < lengths_size) return error.InvalidManagedReadResult;
+        if (bytes.len < row_header_bytes) return error.InvalidManagedReadResult;
         const key = std.mem.readInt(u16, bytes[0..2], .little);
         const json = std.mem.readInt(u32, bytes[2..6], .little);
         const private = std.mem.readInt(u32, bytes[6..10], .little);
-        if (key == 0 or key > key_limit or json == 0 or json > field_limit or (private != absent and private > field_limit))
+        const version = std.mem.readInt(u64, bytes[10..18], .little);
+        if (key == 0 or key > key_limit or version == 0 or json == 0 or json > field_limit or (private != absent and private > field_limit))
             return error.InvalidManagedReadResult;
-        const values = bytes[lengths_size..];
+        const values = bytes[row_header_bytes..];
         if (values.len != @as(usize, key) + json + (if (private == absent) @as(usize, 0) else private))
             return error.InvalidManagedReadResult;
         return .{
             .key = values[0..key],
+            .version = version,
             .json = values[key..][0..json],
             .private_value = if (private == absent) null else values[key..][json..],
         };
@@ -314,7 +318,7 @@ pub const Decoder = struct {
                 if (size == 0) {
                     self.complete = true;
                 } else {
-                    if (self.consumer == null or size < lengths_size or size > max_record_size) return error.InvalidManagedReadResult;
+                    if (self.consumer == null or size < row_header_bytes or size > max_record_size) return error.InvalidManagedReadResult;
                     self.record_size = size;
                 }
             }
@@ -490,6 +494,7 @@ test "managed relational range stream requires an ordered complete binary respon
         fn row(ptr: *anyopaque, value: Row) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings(if (self.count == 0) "k" else "y", value.key);
+            try std.testing.expectEqual(@as(u64, if (self.count == 0) 0x8000_0000_0000_000a else 0x8000_0000_0000_0008), value.version);
             try std.testing.expectEqualStrings("{}", value.json);
             try std.testing.expectEqualSlices(u8, if (self.count == 0) "\x00\xff" else "", value.private_value.?);
             self.count += 1;
@@ -509,8 +514,8 @@ test "managed relational range stream requires an ordered complete binary respon
     invalid.primary_position.?.index = 13;
     try std.testing.expectError(error.InvalidManagedReadResult, invalid.write(&output.writer));
     try proof.write(&output.writer);
-    try (Row{ .key = "k", .json = "{}", .private_value = "\x00\xff" }).write(&output.writer);
-    try (Row{ .key = "y", .json = "{}", .private_value = "" }).write(&output.writer);
+    try (Row{ .key = "k", .version = 0x8000_0000_0000_000a, .json = "{}", .private_value = "\x00\xff" }).write(&output.writer);
+    try (Row{ .key = "y", .version = 0x8000_0000_0000_0008, .json = "{}", .private_value = "" }).write(&output.writer);
     const before_terminal = output.written().len;
     try finish(&output.writer);
     var observed: Observe = .{};

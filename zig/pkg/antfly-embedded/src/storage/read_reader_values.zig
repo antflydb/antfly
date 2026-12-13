@@ -54,6 +54,9 @@ pub const Request = struct {
     cypher_projection_json: []const u8 = "",
     cypher_presence_fields: []const []const u8 = &.{},
     include_primary_digest: bool = false,
+    /// Report the stored mutation version, separately from the ordinal row's
+    /// write timestamp used to evaluate TTL.
+    prefer_stored_relational_version: bool = false,
     /// Stateful internal readers already retain a cursor; public stateless
     /// pages opt in to owned external continuation tokens.
     include_cursor: bool = false,

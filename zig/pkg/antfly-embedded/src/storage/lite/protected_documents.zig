@@ -2908,6 +2908,7 @@ pub const ColumnTable = opaque {
             .primary_lower = options.lower,
             .primary_upper = options.upper,
             .conditions = options.conditions,
+            .prefer_stored_relational_version = s.config.replica != null,
         });
         errdefer read.deinit();
         // The position belongs to this reader's authenticated transaction.
@@ -2940,6 +2941,7 @@ pub const ColumnTable = opaque {
 
         pub const Entry = struct {
             key: []u8,
+            version: u64,
             row: Row,
 
             pub fn deinit(self: *Entry, a: A) void {
@@ -2995,6 +2997,7 @@ pub const ColumnTable = opaque {
             errdefer for (rows[0..initialized]) |*entry| entry.deinit(a);
             for (native.rows, rows) |stored, *entry| {
                 try checkRow(stored.key);
+                if (s.config.replica != null and stored.version == 0) return error.CorruptInput;
                 var parsed = try parseDocument(a, stored.json, 2 * max_document, false);
                 defer parsed.deinit();
                 var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value) else null;
@@ -3003,7 +3006,7 @@ pub const ColumnTable = opaque {
                 const key = try a.dupe(u8, stored.key);
                 errdefer a.free(key);
                 const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else try a.dupe(u8, stored.json);
-                entry.* = .{ .key = key, .row = .{ .public_json = public, .private_value = private } };
+                entry.* = .{ .key = key, .version = stored.version, .row = .{ .public_json = public, .private_value = private } };
                 initialized += 1;
             }
             try grant.check(s);

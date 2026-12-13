@@ -13200,6 +13200,7 @@ pub const DataServer = struct {
                 try context.ensureActive();
                 const row: managed_range.Row = .{
                     .key = entry.key,
+                    .version = entry.version,
                     .json = entry.row.public_json,
                     .private_value = if (entry.row.private_value) |value| value.bytes else null,
                 };
