@@ -5494,6 +5494,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             min_applied = try ctx.index_manager.clampReplayForGraphReplacementBuilds(ctx.store, min_applied);
             min_applied = try clampReplayTruncationForRepairPins(ctx.alloc, ctx.index_repair_checkpoint, min_applied);
             if (min_applied == 0 or min_applied == std.math.maxInt(u64)) return;
+            // Check after sampling every watermark. A concurrent text
+            // publisher may have renamed its sidecar during the scan.
+            if (ctx.index_manager.text_checkpoint_sync_pending.load(.acquire)) return;
             try truncateReplayLogs(ctx, min_applied);
         }
 

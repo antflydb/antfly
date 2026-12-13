@@ -1521,6 +1521,10 @@ pub const IndexManager = struct {
     // publication admission; explicit stable lifecycle fences do not consult
     // it. The backend outlives IndexManager in DBCore.
     primary_lsm_backend: ?*lsm_backend_mod.Backend = null,
+    // A renamed text checkpoint can be observed before parent fsync.
+    // The serialized checkpoint publisher clears this retention fence
+    // only after a successful durable replacement, including on retry.
+    text_checkpoint_sync_pending: std.atomic.Value(bool) = .init(false),
     applied_sequence_checkpoint_path: ?[]const u8,
     vector_block_generation_mu: std.atomic.Mutex = .unlocked,
     // Captures retain manifest-named files before checkpoint publication can

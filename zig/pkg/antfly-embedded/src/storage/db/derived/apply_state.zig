@@ -1119,12 +1119,20 @@ pub const PreparedCheckpoint = struct {
     // Call only after revalidating the catalog and sealing physical effects.
     // A racing publisher requires a fresh merge, even for an unrelated index.
     pub fn publish(self: *@This(), store: anytype) !bool {
+        return self.publishWithSyncHandoff(store, {});
+    }
+
+    /// Publication stays serialized until the parent sync completes. The
+    /// handoff may release outer admission after rename, but must never
+    /// reacquire it while this file mutex is held.
+    pub fn publishWithSyncHandoff(self: *@This(), store: anytype, handoff: anytype) !bool {
         lockAtomicMutex(&self.lock.mutex);
         defer self.lock.mutex.unlock();
         if (self.revision != self.lock.revision) return false;
         self.lock.revision +%= 1;
         if (self.revoke) try revokeCompletion(self.scratch.alloc, store);
-        try self.scratch.publish(self.lock.path);
+        if (@TypeOf(handoff) != void) handoff.beforeRename();
+        try self.scratch.publish(self.lock.path, handoff);
         return true;
     }
 };
@@ -1403,7 +1411,7 @@ fn writeCheckpointAtomically(alloc: Allocator, io: std.Io, path: []const u8, che
 fn writeCheckpointAtomicallyWithStorage(storage: ?Storage, alloc: Allocator, io: std.Io, path: []const u8, checkpoint: *const CheckpointMap) !void {
     var scratch = try ScratchCheckpoint.write(storage, alloc, io, path, checkpoint, false);
     defer scratch.deinit();
-    try scratch.publish(path);
+    try scratch.publish(path, {});
 }
 
 const ScratchCheckpoint = struct {
@@ -1442,16 +1450,17 @@ const ScratchCheckpoint = struct {
         return result;
     }
 
-    fn publish(self: *@This(), path: []const u8) !void {
-        if (self.storage) |files| {
-            try files.renameAbsolute(self.name, path);
-            self.renamed = true;
-            try files.syncParentAbsolute(path);
-        } else {
+    fn publish(self: *@This(), path: []const u8, handoff: anytype) !void {
+        if (self.storage) |files|
+            try files.renameAbsolute(self.name, path)
+        else
             try std.Io.Dir.rename(std.Io.Dir.cwd(), self.name, std.Io.Dir.cwd(), path, self.io);
-            self.renamed = true;
+        self.renamed = true;
+        if (@TypeOf(handoff) != void) try handoff.beforeSync();
+        if (self.storage) |files|
+            try files.syncParentAbsolute(path)
+        else
             try fs_paths.syncDirPortable(self.io, std.fs.path.dirname(path) orelse ".");
-        }
     }
 
     fn deinit(self: *@This()) void {

@@ -63670,6 +63670,7 @@ fn truncateReplaySequenceAsync(ctx_ptr: *anyopaque, sequence: u64) !void {
     }
     effective = try ctx.index_manager.clampReplayForGraphReplacementBuilds(ctx.store, effective);
     effective = try clampReplayTruncationForRepairPins(ctx.alloc, ctx.index_repair_checkpoint, effective);
+    if (ctx.index_manager.text_checkpoint_sync_pending.load(.acquire)) return;
     try ctx.store.truncateReplayUpTo(ctx.alloc, effective);
 }
 
@@ -67859,6 +67860,51 @@ fn prepareCheckpointOutsideApply(
     return text_only;
 }
 
+// Only opportunistic, already sealed full-text updates may hand off.
+// Dense counts, forced flushes and the merge-on-conflict path keep their
+// original admission. Never reenter apply under the checkpoint file lock.
+fn publishPreparedTextCheckpoint(
+    ctx: *AsyncContext,
+    candidate: *apply_state.PreparedCheckpoint,
+    admitted_at: *?u64,
+    outside_ns: *u64,
+    probe: anytype,
+) !bool {
+    const manager = ctx.index_manager;
+    const generation = manager.writePlanGeneration();
+    const root = manager.artifact_projection_root;
+    const Handoff = struct {
+        context: *AsyncContext,
+        admitted: *?u64,
+        start: u64 = 0,
+        hook: @TypeOf(probe),
+
+        pub fn beforeRename(self: *@This()) void {
+            self.context.index_manager.text_checkpoint_sync_pending.store(true, .release);
+        }
+
+        pub fn beforeSync(self: *@This()) !void {
+            self.start = monotonicTimeNs();
+            self.context.apply_mutex.unlockSharedTraced(self.admitted.*.?, @src());
+            self.admitted.* = null;
+            if (@TypeOf(probe) != void) try self.hook.run(self.context);
+        }
+    };
+    var handoff = Handoff{ .context = ctx, .admitted = admitted_at, .hook = probe };
+    {
+        if (!manager.tryAcquireCatalogRead()) return candidate.publish(ctx.store);
+        defer manager.releaseCatalogRead();
+        if (!try candidate.publishWithSyncHandoff(ctx.store, &handoff)) return false;
+        manager.text_checkpoint_sync_pending.store(false, .release);
+    }
+    try lockApplySharedForPortableRuntimeAsync(ctx);
+    admitted_at.* = ctx.apply_mutex.sharedTraceStart();
+    outside_ns.* = elapsedSince(handoff.start);
+    if (ctx.index_manager != manager or generation != manager.writePlanGeneration() or
+        root != manager.artifact_projection_root) return error.WouldBlock;
+    return true;
+}
+
 test "db apply fences wait through their borrowed runtime after pinned text preparation" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("text-stage");
@@ -67906,6 +67952,52 @@ test "db apply fences wait through their borrowed runtime after pinned text prep
     try std.testing.expect(admitted != null);
     try std.testing.expect(!ctx.apply_mutex.tryLockExclusive());
     try std.testing.expect(staged != null);
+    const DuringSync = struct {
+        writer: ?*DB,
+        fn replayCount(c: *AsyncContext) !usize {
+            const entries = try replay_stream_mod.iterateFrom(std.testing.allocator, c.store, 1);
+            defer std.testing.allocator.free(entries);
+            for (entries) |*entry| entry.deinit(std.testing.allocator);
+            return entries.len;
+        }
+        pub fn run(self: @This(), c: *AsyncContext) !void {
+            try std.testing.expect(c.index_manager.published_dense_admission.load(.acquire) != 0);
+            try std.testing.expect(c.apply_mutex.tryLockExclusive());
+            c.apply_mutex.unlockExclusive();
+            try std.testing.expect(c.index_manager.text_checkpoint_sync_pending.load(.acquire));
+            const database = self.writer orelse return error.InjectedDirectorySyncFailure;
+            try database.batch(.{ .writes = &.{.{ .key = "during-directory-sync", .value = "{}" }}, .sync_level = .write });
+        }
+    };
+    var outside_ns: u64 = 0;
+    const replay_count = try DuringSync.replayCount(ctx);
+    try std.testing.expect(replay_count > 0);
+    const tail = ctx.store.nextReplaySequence(1) - 1;
+    try std.testing.expectError(error.InjectedDirectorySyncFailure, publishPreparedTextCheckpoint(ctx, &staged.?, &admitted, &outside_ns, DuringSync{ .writer = null }));
+    try std.testing.expect(admitted == null);
+    try std.testing.expectEqual(0, ctx.index_manager.published_dense_admission.load(.acquire));
+    staged.?.deinit();
+    staged = null;
+    try truncateReplaySequenceAsync(ctx, tail);
+    try std.testing.expectEqual(replay_count, try DuringSync.replayCount(ctx));
+    try lockApplySharedForPortableRuntimeAsync(ctx);
+    admitted = ctx.apply_mutex.sharedTraceStart();
+    try std.testing.expect(try prepareCheckpointOutsideApply(ctx, &updates, &admitted, &staged, &stage_file_ns, {}));
+    try std.testing.expect(try publishPreparedTextCheckpoint(ctx, &staged.?, &admitted, &outside_ns, DuringSync{ .writer = &db }));
+    try std.testing.expect(!ctx.index_manager.text_checkpoint_sync_pending.load(.acquire));
+    try truncateReplaySequenceAsync(ctx, tail);
+    // The successful retry retires only the old prefix. The foreground
+    // write acknowledged during sync must still be replayable.
+    const retained = try replay_stream_mod.iterateFrom(alloc, ctx.store, 1);
+    defer {
+        for (retained) |*entry| entry.deinit(alloc);
+        alloc.free(retained);
+    }
+    try std.testing.expectEqual(1, retained.len);
+    try std.testing.expectEqual(tail + 1, retained[0].sequence);
+    try std.testing.expect(admitted != null);
+    try std.testing.expect(!ctx.apply_mutex.tryLockExclusive());
+    try std.testing.expectEqual(0, ctx.index_manager.published_dense_admission.load(.acquire));
     staged.?.deinit();
     staged = null;
     try std.testing.expect(!ctx.index_manager.densePostingWalAuthoritativeByName("vector"));
@@ -68022,6 +68114,7 @@ fn flushPendingAppliedSequencesLocked(
     var stage_file_ns: u64 = 0;
     var installed = false;
     var publish_ns: u64 = 0;
+    var sync_and_reentry_ns: u64 = 0;
     var admitted_at: ?u64 = null;
     defer if (admitted_at) |started| ctx.apply_mutex.unlockSharedTraced(started, @src());
     const flush_start_ns = monotonicTimeNs();
@@ -68104,7 +68197,12 @@ fn flushPendingAppliedSequencesLocked(
             try savePhysicalProjectionMetadataForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
             projection_metadata_ns +|= elapsedSince(metadata_started);
             const checkpoint_started = monotonicTimeNs();
-            installed = if (staged) |*candidate| try candidate.publish(ctx.store) else false;
+            if (staged) |*candidate| {
+                installed = if (text_prepared)
+                    try publishPreparedTextCheckpoint(ctx, candidate, &admitted_at, &sync_and_reentry_ns, {})
+                else
+                    try candidate.publish(ctx.store);
+            }
             if (!installed) try apply_state.saveAppliedSequencesWithCheckpointWithStorage(
                 ctx.index_manager.generation_storage,
                 ctx.alloc,
@@ -68113,6 +68211,10 @@ fn flushPendingAppliedSequencesLocked(
                 ctx.applied_sequence_checkpoint_path,
                 generic_updates.items,
             );
+            // A forced or merged retry can also complete a failed directory
+            // sync. This path and the handoff share applied_sequence_mutex.
+            if (ctx.applied_sequence_checkpoint_path != null)
+                ctx.index_manager.text_checkpoint_sync_pending.store(false, .release);
             checkpoint_file_ns +|= elapsedSince(checkpoint_started);
         }
         var authoritative_lifecycle_completed = false;
@@ -68133,7 +68235,7 @@ fn flushPendingAppliedSequencesLocked(
             status_snapshot_ns +|= elapsedSince(status_started);
         }
         const finished = monotonicTimeNs();
-        publish_ns = finished -| hold_start;
+        publish_ns = (finished -| hold_start) -| sync_and_reentry_ns;
         ctx.applied_sequence_coalescer.published(finished, publish_ns, ctx.apply_mutex.exclusive_waiters.load(.acquire) != 0);
         break :blk finished -| save_start_ns;
     };
@@ -68143,8 +68245,8 @@ fn flushPendingAppliedSequencesLocked(
     admitted_at = null;
     const flush_ns = elapsedSince(flush_start_ns);
     if (types.write_stall_trace.enabled()) {
-        std.log.info("antfly_stall_checkpoint force={} count={} text_stage_and_reentry_ns={} publish_ns={} effects_ns={} seal_ns={} file_ns={} status_ns={} total_ns={} stage_file_ns={} installed={}", .{
-            force, updates.items.len, text_stage_ns, publish_ns, posting_publish_ns, projection_metadata_ns, checkpoint_file_ns, status_snapshot_ns, flush_ns, stage_file_ns, installed,
+        std.log.info("antfly_stall_checkpoint force={} count={} text_stage_and_reentry_ns={} publish_ns={} effects_ns={} seal_ns={} file_ns={} status_ns={} total_ns={} stage_file_ns={} installed={} sync_and_reentry_ns={}", .{
+            force, updates.items.len, text_stage_ns, publish_ns, posting_publish_ns, projection_metadata_ns, checkpoint_file_ns, status_snapshot_ns, flush_ns, stage_file_ns, installed, sync_and_reentry_ns,
         });
     }
     _ = ctx.stats.applied_sequence.flush_calls.fetchAdd(1, .monotonic);

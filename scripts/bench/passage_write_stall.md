@@ -4137,3 +4137,26 @@ restart below 2 s. Require no read failures, skipped arrivals or tenant
 violations. Verify same-process catch-up to the final acknowledged
 sequence and rank one before testing restart. The longer-term 5 s and
 7 s targets belong to the follow-up.
+
+### v0.3.x prepared text checkpoint handoff
+
+For an opportunistic text-only checkpoint, revision validation, completion
+revocation when required, and atomic rename still take place under shared
+apply admission. The file publisher retains the checkpoint mutex and a
+catalog lifetime pin across the parent directory sync. It releases shared
+apply admission after rename, so a foreground write can commit during the
+sync. It releases both the pin and the file mutex before reentering apply
+and checking the manager, catalog generation and projection root again.
+The trace reports directory sync and reentry in `sync_and_reentry_ns`.
+That interval remains part of `file_ns` and is excluded from the shared
+lease estimate `publish_ns`.
+
+Replay truncation must retain the log while a renamed checkpoint is
+awaiting durability, including after a failed directory sync. Run
+`zig build antfly-cold-split-test` and check the pinned text preparation
+case. It injects a post-rename error, checks the actual replay entries,
+then acknowledges a write during the retry. Retiring the old prefix must
+preserve the new write. In the negative control, bypassing the async
+truncation guard lost the previously acknowledged entry. Forced, dense and
+mixed checkpoints retain their original admission. Main uses a different
+progress commit protocol and has no equivalent sidecar handoff.
