@@ -17,12 +17,14 @@
 //! carries only immutable evidence identity; followers recapture their local
 //! read sets and never accept donor positions or copied receipt bytes.
 const std = @import("std");
-const Digest = @import("artifact_publication.zig").Digest;
+const publication = @import("artifact_publication.zig");
+const Digest = publication.Digest;
 const Attempt = @import("relational/integrity/handoff_contract.zig").MergeCopyAttempt;
 const pages = @import("merge_page_contract.zig");
 const merge = @import("merge_state.zig");
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
 const ByteRange = @import("../byte_range.zig").ByteRange;
+const receipt_prefix = "\x00\x00__metadata__:merge_source_proof_adoption:";
 
 pub const Command = struct {
     transition_id: u64,
@@ -36,6 +38,61 @@ pub const Command = struct {
             std.mem.allEqual(u8, &self.source_pin, 0) or
             std.mem.allEqual(u8, &self.proof_digest, 0) or
             std.mem.allEqual(u8, &self.record_digest, 0)) return error.InvalidBatchRequest;
+    }
+};
+
+/// An ordered watermark also advances for stale commands. Only successful
+/// native adoption writes this receipt alongside the receiver proof.
+pub const Receipt = struct {
+    proof_digest: Digest,
+    term: u64,
+    index: u64,
+
+    const encoded_len = 80;
+
+    fn key(command: Command, authority: publication.Authority) [receipt_prefix.len + 112]u8 {
+        var identity: [24]u8 = undefined;
+        std.mem.writeInt(u64, identity[0..8], command.transition_id, .big);
+        std.mem.writeInt(u64, identity[8..16], command.attempt.donor_term, .big);
+        std.mem.writeInt(u64, identity[16..24], command.attempt.sequence, .big);
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, authority.epoch, .big);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(&epoch);
+        hash.update(&command.proof_digest);
+        hash.update(&command.record_digest);
+        hash.update(&authority.catalog_digest);
+        var digest: Digest = undefined;
+        hash.final(&digest);
+        return receipt_prefix.* ++ authority.namespace ++ identity ++ command.source_pin ++ digest;
+    }
+
+    pub fn read(txn: anytype, command: Command, authority: publication.Authority) !?Receipt {
+        const raw = txn.get(&key(command, authority)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (raw.len != encoded_len) return error.ArtifactCatalogCorrupt;
+        var checksum: Digest = undefined;
+        std.crypto.hash.Blake3.hash(raw[0..48], &checksum, .{});
+        if (!std.mem.eql(u8, raw[48..80], &checksum)) return error.ArtifactCatalogCorrupt;
+        const receipt: Receipt = .{
+            .proof_digest = raw[0..32].*,
+            .term = std.mem.readInt(u64, raw[32..40], .big),
+            .index = std.mem.readInt(u64, raw[40..48], .big),
+        };
+        if (receipt.term == 0 or receipt.index == 0 or
+            std.mem.allEqual(u8, &receipt.proof_digest, 0)) return error.ArtifactCatalogCorrupt;
+        return receipt;
+    }
+
+    pub fn stage(self: Receipt, txn: anytype, command: Command, authority: publication.Authority) !void {
+        var raw: [encoded_len]u8 = @splat(0);
+        raw[0..32].* = self.proof_digest;
+        std.mem.writeInt(u64, raw[32..40], self.term, .big);
+        std.mem.writeInt(u64, raw[40..48], self.index, .big);
+        std.crypto.hash.Blake3.hash(raw[0..48], raw[48..80], .{});
+        try txn.put(&key(command, authority), &raw);
     }
 };
 

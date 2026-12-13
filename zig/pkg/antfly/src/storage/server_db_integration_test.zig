@@ -977,8 +977,10 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     defer cleanupTempDir(path);
     const receiver_namespace: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
     const donor_namespace: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
-    var db = try DB.open(alloc, std.mem.span(path), .{ .identity_namespace = receiver_namespace, .start_index_workers = false, .start_optional_runtimes = false });
-    defer db.close();
+    const options: OpenOptions = .{ .identity_namespace = receiver_namespace, .start_index_workers = false, .start_optional_runtimes = false };
+    var db = try DB.open(alloc, std.mem.span(path), options);
+    var db_open = true;
+    defer if (db_open) db.close();
     const keys = @import("antfly_local_sources").storage_internal_keys;
     const row_key = try keys.documentKeyAlloc(alloc, "doc");
     defer alloc.free(row_key);
@@ -1052,8 +1054,18 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         try txn.put(&witness_key, &record_digest);
         try txn.commit();
     }
-    const command: @import("antfly_local_sources").storage_db_merge_proof_adoption.Command = .{ .transition_id = progress.transition_id, .attempt = progress.attempt, .source_pin = progress.source.pin_digest, .proof_digest = donor_proof.publication_digest, .record_digest = record_digest };
+    const adoption = @import("antfly_local_sources").storage_db_merge_proof_adoption;
+    const command: adoption.Command = .{ .transition_id = progress.transition_id, .attempt = progress.attempt, .source_pin = progress.source.pin_digest, .proof_digest = donor_proof.publication_digest, .record_digest = record_digest };
+    const authority: publication.Authority = .{ .namespace = receiver_bytes, .epoch = receiver_binding.epoch, .catalog_digest = receiver_binding.digest };
     try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = command }, .{ .term = 4, .index = 7 });
+    const receipt = receipt: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const receipt = (try adoption.Receipt.read(&read, command, authority)).?;
+        try std.testing.expectEqual(@as(u64, 4), receipt.term);
+        try std.testing.expectEqual(@as(u64, 7), receipt.index);
+        break :receipt receipt;
+    };
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
@@ -1063,10 +1075,22 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     var wrong = command;
     wrong.record_digest = @splat(8);
     try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = wrong }, .{ .term = 4, .index = 8 });
+    db.close();
+    db_open = false;
+    db = try DB.open(alloc, std.mem.span(path), options);
+    db_open = true;
+    // Resend after losing the first reply and reopening the replica. The
+    // ordered watermark advances, while the original adoption stays stable.
+    try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = command }, .{ .term = 5, .index = 9 });
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
+    try std.testing.expectEqualDeep(receipt, (try adoption.Receipt.read(&read, command, authority)).?);
+    try std.testing.expect((try adoption.Receipt.read(&read, wrong, authority)) == null);
+    var later_authority = authority;
+    later_authority.epoch += 1;
+    try std.testing.expect((try adoption.Receipt.read(&read, command, later_authority)) == null);
     try std.testing.expectEqualDeep(publication.Position{ .raft = .{ .term = 4, .index = 7 } }, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
-    try std.testing.expectEqual(@as(u64, 8), (try db.orderedApplyReceipt()).?.index);
+    try std.testing.expectEqual(@as(u64, 9), (try db.orderedApplyReceipt()).?.index);
 }
 
 test "storage.hot_standby stale merge proof adoption advances only its ordered watermark" {

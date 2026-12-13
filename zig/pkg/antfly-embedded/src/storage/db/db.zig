@@ -37417,6 +37417,7 @@ pub const DB = struct {
         const adoption = @import("merge_proof_adoption.zig");
         const proof_batch = @import("source_proof_batch.zig");
         const provenance = @import("artifact_producer_provenance.zig");
+        const publication = @import("artifact_publication.zig");
         try adoption.validateRequest(req);
         const command = req.merge_proof_adoption orelse return error.InvalidBatchRequest;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
@@ -37448,7 +37449,7 @@ pub const DB = struct {
         defer if (fence) |*value| value.deinit(preparation_alloc);
         var prepared: ?proof_batch.PreparedAdoption = null;
         defer if (prepared) |*value| value.deinit(preparation_alloc);
-        {
+        prepare: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
             fence = adoption.loadFence(preparation_alloc, &read, self.core.identity_namespace, command) catch |err| {
@@ -37456,6 +37457,9 @@ pub const DB = struct {
                 return err;
             };
             if (fence) |*current| {
+                if (try publication.authority(&read)) |active| {
+                    if (try adoption.Receipt.read(&read, command, active) != null) break :prepare;
+                }
                 var plan = proof_batch.ReceiverProducerPlan.initForMerge(preparation_alloc, &read, current.progress.value) catch |err| switch (err) {
                     error.ArtifactCatalogDrift => null,
                     error.OutOfMemory => {
@@ -37499,7 +37503,19 @@ pub const DB = struct {
                 // The ordered Raft index is this metadata-only receipt's
                 // monotonic publication sequence; copied values were already
                 // installed and journaled by merge pages.
-                try provenance.stageAdoptedIndexed(&txn, candidate.adopted.proof, candidate.adopted.encoded, candidate.positions, .{ .raft = .{ .term = entry.term, .index = entry.index } }, &candidate.references, entry.index);
+                const active: publication.Authority = .{
+                    .namespace = candidate.candidate.receiver.namespace,
+                    .epoch = candidate.candidate.receiver.binding.epoch,
+                    .catalog_digest = candidate.candidate.receiver.binding.digest,
+                };
+                if (try adoption.Receipt.read(&txn, command, active) == null) {
+                    try provenance.stageAdoptedIndexed(&txn, candidate.adopted.proof, candidate.adopted.encoded, candidate.positions, .{ .raft = .{ .term = entry.term, .index = entry.index } }, &candidate.references, entry.index);
+                    try (adoption.Receipt{
+                        .proof_digest = candidate.adopted.proof.publication_digest,
+                        .term = entry.term,
+                        .index = entry.index,
+                    }).stage(&txn, command, active);
+                }
             }
         };
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
