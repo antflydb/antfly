@@ -214,15 +214,24 @@ normalization. Against the host front end the largest difference is 5e-5.
   masks. Attention writes them with `cacheWrite` and reads them with
   `cacheAttention`, which takes grouped key heads (`kv_heads`; native
   kernel). On the one-layer Llama fixture, cached steps match full
-  recomputation eagerly and through a plan, with 6 of 9 steps guided. Paged
-  KV through a `KvManager` is unchanged and still not plannable.
+  recomputation eagerly and through a plan, with 6 of 9 steps guided. The
+  generation pipeline uses it with `ANTFLY_GPT_PLAIN_KV=1` (eager) or `plan`
+  (keyed steps, dynamic position). SmolLM2-135M on native CPU generates the
+  same 32 greedy tokens as the paged default, at 53.0 tok/s paged, 49.2
+  eager plain and 54.2 planned plain. Paged KV through a `KvManager` is
+  unchanged and still not plannable.
 - **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
   so `tdtGreedyWindowed` evaluates the joint network of a window of frames
   (default 8) in one call with one readback. It then walks the window with
   the step loop's rules until a token is emitted. The tokens equal the step
   loop's exactly; dictionary biasing keeps the step loop. On half a minute
   of speech (48 tokens, 94 steps), decode goes from 31.3 ms to 29.4–31.0 ms
-  on CUDA and from 97.9 ms to 66–82 ms on the GB10 CPU.
+  on CUDA and from 97.9 ms to 66–82 ms on the GB10 CPU. Where the backend
+  prefers resident inputs, `tdtGreedyDevice` also keeps the LSTM prediction
+  network and the joint input on the device. Each window's joint input is
+  `e + p` as the bias of an identity linear, exact per element, and a window
+  costs one readback. Its tokens equal the step loop's on native and CUDA;
+  CUDA decode drops to 28.8 ms.
 - **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
   backend's `argmaxOp` (native, Metal) inside the plan and reads back T
   indices instead of T x V logits. Collapsing repeats and blanks stays a
@@ -264,6 +273,17 @@ hold the plan.
   unsupported, so it reruns eagerly with its fast path. An unconverted
   architecture therefore never silently loses a region fast path under a
   plan.
+
+Decisions by region:
+
+| Region | Decision |
+|---|---|
+| `sequence_encoder.poolNormalize` | Now the top-level `maskedMeanNormalize`; a plan defers it. |
+| `vision.unmasked*` | Now the top-level `unmaskedAttention*` entries; a plan defers them. |
+| `decoder` slot family (`ensure/applyLinear`, layer norms) | Stays a fallback region. With plan segment frames, planned BERT on Metal without slots is already even with the eager frame-and-slots path, so a rewrite gains nothing measured. |
+| `decoder` runtime, `replay`, `speculative`, `audio_execution`, `relative_boundary` | Stay fallback regions: stateful runtimes, host callbacks, or host scalars that drive a loop. |
+| `commands`, `plan_segment` | Frame control; the plan executor owns it. |
+| `token_selection.encodeLogitsStats`, `sequence_projection.prepareCrossKv`, `window_attention`, `action_scoring`, `audio_attention` | Plan-representable signatures; candidates for the same promotion as their models move onto plans. |
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
   run through `plan.runDetached`. The encoder output is detached back to the
   request's own backend (`PlanCompute.detach`), so the resident handoff to
@@ -408,8 +428,10 @@ On host backends the gain is memory:
 - **Graph replay without capture.** Each framed segment is captured again
   and then updates its cached executable. Replaying an executable directly,
   with only the step's inputs changed, would skip the capture.
-- **TDT.** Parakeet's TDT loop makes a host decision per step: token and
-  duration argmax, the LSTM gates and dictionary biasing.
+- **TDT.** With `tdtGreedyDevice` the prediction network and joint input
+  stay on the device, and a window of frames costs one readback. What
+  remains per emitted token is the prediction network's ~25 small kernels,
+  which a captured step graph would collapse.
 - **Plan-safe architectures.** None yet on the shared path; each needs its
   region fast paths moved into rewrite rules and its speed checked.
 - **Regions.** Entries inside `VTable.regions` are not deferred.
