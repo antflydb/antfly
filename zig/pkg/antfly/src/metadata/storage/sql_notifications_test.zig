@@ -16,7 +16,7 @@
 //! Native queue WAL, retained readers and metadata snapshot installation.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const Store = @import("raft_apply_store.zig").RaftApplyStore;
+const Store = @import("apply_store.zig").ApplyStore;
 const locks = @import("../../system_catalog/lock_authority.zig");
 const notifications = @import("../../system_catalog/sql_notifications.zig");
 const protocol = @import("../topology_protocol.zig");

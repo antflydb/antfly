@@ -426,12 +426,16 @@ pub const Source = struct {
     /// Authorization must precede capture. Returned locators borrow the owned
     /// generation, so they remain valid even after the publisher retires it.
     pub fn capture(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .unique);
+        return captureRoutes(self.catalog, a, definition, context, .unique);
     }
 
     /// Physical topology discovery also includes ranges sharing a document namespace.
     pub fn capturePhysical(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .physical);
+        return captureRoutes(self.catalog, a, definition, context, .physical);
+    }
+
+    pub fn capturePhysicalRoutes(catalog_source: catalog_api.CatalogSource, a: A, definition: control.Definition, context: Context) !Captured {
+        return captureRoutes(catalog_source, a, definition, context, .physical);
     }
 
     pub fn captureRetiringRoot(self: Source, a: A, definition: control.Definition, namespace: control.Namespace, context: Context) !Captured {
@@ -447,16 +451,16 @@ pub const Source = struct {
 
     /// Give a fresh feed one durable logical cursor per physical range.
     pub fn captureAdmission(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .admission);
+        return captureRoutes(self.catalog, a, definition, context, .admission);
     }
 
-    fn captureRoutes(self: Source, a: A, definition: control.Definition, context: Context, mode: enum { unique, physical, admission }) !Captured {
+    fn captureRoutes(catalog_source: catalog_api.CatalogSource, a: A, definition: control.Definition, context: Context, mode: enum { unique, physical, admission }) !Captured {
         try context.ensureActive();
         try definition.validate();
-        var budget = self.catalog.budget(null);
+        var budget = catalog_source.budget(null);
         budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
         budget.cancellation = context.cancellation;
-        var session = try catalog_api.RoutingSession.initWithBudget(a, self.catalog, budget);
+        var session = try catalog_api.RoutingSession.initWithBudget(a, catalog_source, budget);
         errdefer session.deinit();
         var root_count: usize = 0;
         for (definition.tables) |expected| {

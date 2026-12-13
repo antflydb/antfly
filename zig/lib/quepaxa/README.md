@@ -2,6 +2,8 @@
 
 The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The library implements agreement within an epoch, durable payload custody, recovery of an ordered command log, and transfer between voting configurations. The production servers can opt in to QuePaxa for both metadata and data. Raft remains the default.
 
+QuePaxa will debut in the next Antfly release. See [replacement qualification](#replacement-qualification) for the first-release criteria.
+
 Antfly's QuePaxa host adapters live in [src/quepaxa](../../pkg/antfly/src/quepaxa). The shared application, snapshot and cross-engine handoff contracts live in [src/replication](../../pkg/antfly/src/replication). [src/raft](../../pkg/antfly/src/raft) owns opening and staging Raft WALs, including staging a verified return from QuePaxa.
 
 ## Single-slot contract
@@ -16,11 +18,16 @@ The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two 
 
 The repeated-recovery test interrupts the first recovery proposer at each step from 6 through 10. One recorder saves its request before it stops. Another request arrives after a fresh proposer starts with a different client value. Across three choices of the original quorum intersection and all six ordered surviving pairs per step, each of the 90 schedules decides the original value. The test copies recorder state from the recovered history at each interruption. [Single-slot recovery tests](src/contracts.zig)
 
-A separate single-slot test runs 96 fixed-seed schedules with three competing
-proposers. It drops and reorders requests and replies, reopens each replica's
-WAL during the schedule, and requires every observed decision to agree with
-the decision recovered by a surviving majority. The schedules persist
-recorder updates through at least step 12. [Single-slot recovery tests](src/contracts.zig)
+The packet-order tests run 96 fixed-seed schedules with three proposers and
+256 with five. They drop and reorder requests and replies and reopen each
+voter's WAL during the schedule. The runs observe decisions up to step 14.
+For each resulting history, every surviving majority gets an independent
+copy of its voters' WAL records and must recover a submitted value. If any
+proposer already decided, every recovery must return that value. This
+exercises all ten five-voter majorities, for 2,560 cold recovery branches.
+Disabling the previous-value carry after phase three produced conflicting
+decisions in the five-voter schedule at seed 8.
+[Single-slot recovery tests](src/contracts.zig)
 
 The [slow-decision recovery model](../../specs/tla/QuePaxaSlowRecovery.tla)
 starts with a durable step-six decision that has yet to be announced. It
@@ -95,7 +102,8 @@ grant, and an `X-Antfly-Timeout-Ms` request deadline. Staging a retained voter d
 application route, keeps its history route available, and preserves the
 applied cursor and application results. A new voter imports and applies
 the sealed history. The stage response is the physical root's signed
-readiness receipt. Full process-level replacement qualification remains open.
+readiness receipt. The production process suite exercises staging, cold quorum recovery,
+and automatic voter replacement through the public data API.
 
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and
@@ -108,7 +116,116 @@ application replay through the inherited cut before mounting the peer and
 table routes together. The data-server root retains an epoch-specific
 admission marker so a later lost WAL cannot trigger another predecessor import.
 
-This protocol pauses new writes between the terminal decision and activation of a successor majority. Each new voter currently copies the full history. Keep predecessor WALs available until a successor majority has durably installed that history. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. Production routing, learner pre-copy, snapshot compaction and measured cutover downtime remain qualification work. Operators must provision a unique genesis per group and preserve the latest history when restoring it.
+This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and caps the complete handoff package at 256 MiB.
+
+When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. Learner pre-copy and compaction for continuously active voters remain release work.
+
+`ReplicaLog.writeCompactedVoter` prepares a private WAL for the same ordered
+voter and epoch. It keeps request receipts, the replay suffix, any available
+command at the snapshot cut, unresolved recorder transitions, and payloads
+already retained for other voters. An authenticated completion record covers
+every staged frame. Recovery checks the committed cut and requires a durable
+application checkpoint before accepting new votes. Old slots retain their
+decisions and reject delayed proposals. Shard work ownership verifies the
+projection's claim against its original decision digest, request, and epoch.
+That check survives compaction of the claim's payload.
+
+The data host can stage and verify a WAL and native snapshot for an offline
+single voter under its replica-root lock. It syncs both before replacing the
+generation pointer. Restart verifies the selected generation and its application
+checkpoint before publishing the peer and table routes. Startup fails closed
+when the selected generation is incomplete or missing. Live and cold retirement
+use that same selection to archive the sealed history and native snapshot.
+For a compacted archive, publication, cold recovery, and WAL reclamation
+authenticate the package and check its retained receipts against the WAL
+using bounded reads.
+The archive verifies the sealed cut before reclaiming the selected journal.
+The generation pointer continues to fence the root after reclamation.
+Normal startup settles the selected pointer and verifies the WAL, snapshot,
+and application cursor before reclaiming superseded WAL directories. An
+incomplete selected generation leaves the prior generation on disk.
+
+`ReplicaLog.writeCaughtUpVoter` stages the committed prefix covered by a newer
+snapshot from an authenticated voter in the same ordered configuration. It
+checks the recipient's overlapping history, preserves payloads it holds outside
+the imported history, and writes the staged WAL at its identity. The snapshot
+covers every slot the recipient could have voted on. Donor recorder state is
+outside the stream. Voters advertise the verified native image selected by
+their compacted WAL. The HTTP client uses the current configuration key and
+binds the history and snapshot chunks to the offered cut. The receiving voter
+verifies the image and durable outcomes against the staged WAL before voting.
+The data host can select a verified snapshot and replacement WAL while the
+recipient is offline. It leaves the existing projection untouched before
+publication. Startup resumes installation from the selected generation even
+if the donor has stopped, publishes the application cursor and outcomes
+after native installation, and admits voting only after both agree with the
+WAL. When a scheduled follower requests a pruned entry, the donor can send an
+authenticated snapshot hint. Other followers can still advance the local
+prefix. Placement reconciliation checks current admission and probes the donor
+again before taking the lagging voter offline. Each data host stages at most
+one repair in the background while reconciliation continues. A later
+reconciliation round rechecks the placement version and catalog incarnation
+before selecting the replacement WAL. The host reopens the voter through
+normal startup, which installs the selected native image and resolves any
+ambiguous selection. Staging authenticates the downloaded file and verifies
+the embedded receipts against the WAL in bounded reads. A cold reopen after a
+completed installation authenticates the same durable package claim and
+verifies its receipts from disk. First and interrupted native installations
+borrow the package from a read-only file mapping for the storage installer.
+A subsequent offline compaction copies the restored voter's durable cursor and
+result journal into the new generation. Startup uses the existing projection
+and verifies the copied cursor before dropping the previous generation. A
+restart with the original WAL still selected also
+clears stages left by crashes before publication. During compaction, recorder
+scans begin after the last durable decision or inherited-prefix activation.
+The compactor still verifies the rewritten history and preserves unresolved
+votes and their payloads. It can use an authenticated native image exported
+while a voter is serving. Offline publication verifies the image against the
+local applied prefix and keeps commands and receipts committed after capture
+in the replacement WAL.
+
+The library can pin a voter WAL prefix and stage its rewrite while the source
+continues appending. The host must retain the source WAL and use a backend that
+supports concurrent reads. With source mutations paused, the final catch-up
+copies the later decisions, payloads, and unresolved votes into the private WAL.
+It restores pruned payloads when a later vote or decision needs them and keeps
+the replacement fenced until the application checkpoint is confirmed. An
+incomplete stage can be discarded because the source remains authoritative.
+The data host can stage a replacement while the voter serves and consume
+the stage under fresh placement admission. Cutover drains the source routes,
+copies the tail and current checkpoint, and durably selects the replacement
+generation. Normal startup verifies the generation before reopening the
+voter.
+
+A QuePaxa data server schedules WAL compaction after 4,096 durably applied
+slots beyond the latest snapshot cut. A fresh voter starts at zero or its
+installed base. Reopening a compacted voter derives the next threshold from
+the selected snapshot, including any applied suffix the compaction retained.
+Set `--quepaxa-compact-after-slots N` to change the interval or set it to zero
+to disable automatic scheduling. `--quepaxa-compact-group ID` requests one
+compaction independently of the threshold.
+
+The server stages one rewrite at a time. Automatic candidates first probe
+the other voters before capturing a snapshot. Cutover checks current placement
+admission, marks the candidate, and obtains a fresh quorum from other voters
+with no drain pending. The candidate keeps serving while it probes. If the
+probe falls short, it clears its mark. An automatic compaction releases the
+staging slot and retries after a per-shard backoff. An explicit request can
+retain its staged WAL. Live compaction writes the pinned native image
+directly to the staging file. Stage verification and local reopen
+authenticate the complete file in 64 KiB chunks and check its cut against
+the WAL. A native snapshot owns a read handle to the validated receipt
+prefix. It streams only the bytes through the pinned cut and checks their
+digest before signing the package, even if later writes have advanced the
+journal. The application snapshot package is capped at 256 MiB. The server
+logs the time from drain to reopen as `cutover_ms`.
+
+The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
+delayed probes, deferral, unmount, and reopen on fixed three- and five-voter
+groups. A majority stays outside admitted drains even when probes overlap.
+Allowing a probe to count an admitted drain violates the invariant with
+three voters. Run the five-voter model with
+`make tla-check-quepaxa-maintenance` from `zig/`.
 
 ## Peer transport and application
 
@@ -157,7 +274,7 @@ A caller binds a `GroupWriter` to a mounted group and requests a minimum guarant
 
 The Raft table mount runs ordinary batches through the data server's admission and apply waiter. Its commit wait verifies the original group instance and term, and requires a completed Ready or a quorum-committed entry at the matching durable WAL position. The QuePaxa group writer verifies result receipts against the command digest and history hash. Callers of that interface can recover a result by retrying the same request ID and bytes. [Raft data path](../../pkg/antfly/src/data/runtime.zig) and [QuePaxa group](../../pkg/antfly/src/quepaxa/peer.zig)
 
-A QuePaxa table mount accepts routed inserts, deletes and transforms from the provisioned table write source. Each voter binds its manifest to the table name, table ID, metadata group, metadata incarnation and supported row protocol. The first chosen command records that binding in full and activates protocol 43. The receiver checks every key against the authoritative range map, performs storage admission, and passes the timestamp and revision scheme to the shared row encoder. A competing command at the authorized slot forces a fresh read and validation of the original route. The compiled owner descriptor must match the catalog authority and revision used to admit the keys. Ordinary writes pause while a split or merge is active in the shard projection. The hosted shard-operation adapter prepares, starts and rolls back QuePaxa split attempts with a committed work token and a matching linearizable catalog record. It activates protocol 79 before prepare so a surviving quorum can still roll back after voter loss. Rollback records a terminal attempt even if prepare never reached the source, so a delayed prepare cannot reopen it. During destination bootstrap, the mounted source can page rows from the reconciled native projection. Each page verifies the work token, split attempt, range and applied source index. A continuation with an obsolete index fails so the transfer can restart at a fresh cut. The catalog can reserve three destination voters against the active split attempt. Data servers mount those voters for peer traffic and bind each durable history to that attempt. The destination stays unavailable to public reads and writes during bootstrap. Rollback revokes the reservation and retires its placement intents, and the retained genesis prevents the destination group ID from being reused. A private destination can durably apply the shared split begin and completion checkpoints, bounded row batches, and ordered deltas with a fenced work token. An all-voter barrier activates decoder 80 before the first import. The mounted test covers owner loss during bootstrap, replay after cold reopen, and stale work and sequence rejection. The hosted bootstrap worker streams the bounded baseline through authenticated, catalog-scoped requests to the reserved destination. It acknowledges the source only after the destination applies the completion checkpoint. The mounted integration case uses separate voter groups and a data HTTP listener. Hosted catch-up replays bounded pages of committed source deltas through the same transport and advances the source acknowledgement after destination apply. The mounted test verifies recovery when the destination commits a delta but its success reply is lost. The hosted source can finalize once the catalog authorizes finalization and the committed destination acknowledgement covers the source sequence. The finalized source rejects reads requiring a fresh proof and ordinary writes against the older range. The mounted test verifies this fence, owner handoff, and an idempotent finalization retry. The catalog cutover command requires signed receipts from a quorum of each shard for the same split attempt and sequence. It shortens the source range, publishes the destination, and marks the transition finalized in one transaction. Decoder enrollment lets a surviving metadata quorum publish after a voter fails. Data voters can issue root-signed receipts through the authenticated split control endpoint. The source checks its durable terminal record and retained acknowledgement. The destination checks the native import marker, range and replay sequence together. Both use a quorum-confirmed applied prefix. The catalog retains the certified cut after retiring the transition. A destination reuses the same application identity and WAL on reopen, and starts public service after its local checkpoint and native import state match the catalog cut. For an admitted split, the catalog work owner follows the shared transition controller for preparation, bootstrap, replay, and rollback. It commits each required phase before dispatching its data-side action. To publish the cutover, it finalizes the source, collects matching receipts from both shards, and uses its current ownership token. A new work owner can resume from the retained source acknowledgement. Automatic admission still needs integration with the shared topology scheduler. [Routed table mount](../../pkg/antfly/src/data/quepaxa_table.zig)
+A QuePaxa table mount accepts routed inserts, deletes and transforms from the provisioned table write source. Each voter binds its manifest to the table name, table ID, metadata group, metadata incarnation and supported row protocol. The first chosen command records that binding in full and activates protocol 43. The receiver checks every key against the authoritative range map, performs storage admission, and passes the timestamp and revision scheme to the shared row encoder. A competing command at the authorized slot forces a fresh read and validation of the original route. The compiled owner descriptor must match the catalog authority and revision used to admit the keys. Ordinary writes pause while a split or merge is active in the shard projection. The hosted shard-operation adapter prepares, starts and rolls back QuePaxa split attempts with a committed work token and a matching linearizable catalog record. It activates protocol 79 before prepare so a surviving quorum can still roll back after voter loss. Rollback records a terminal attempt even if prepare never reached the source, so a delayed prepare cannot reopen it. During destination bootstrap, the mounted source can page rows from the reconciled native projection. Each page verifies the work token, split attempt, range and applied source index. A continuation with an obsolete index fails so the transfer can restart at a fresh cut. The catalog can reserve three destination voters against the active split attempt. Data servers mount those voters for peer traffic and bind each durable history to that attempt. The destination stays unavailable to public reads and writes during bootstrap. Rollback revokes the reservation and retires its placement intents, and the retained genesis prevents the destination group ID from being reused. A private destination can durably apply the shared split begin and completion checkpoints, bounded row batches, and ordered deltas with a fenced work token. An all-voter barrier activates decoder 80 before the first import. The mounted test covers owner loss during bootstrap, replay after cold reopen, and stale work and sequence rejection. The hosted bootstrap worker streams the bounded baseline through authenticated, catalog-scoped requests to the reserved destination. It acknowledges the source only after the destination applies the completion checkpoint. The mounted integration case uses separate voter groups and a data HTTP listener. Hosted catch-up replays bounded pages of committed source deltas through the same transport and advances the source acknowledgement after destination apply. The mounted test verifies recovery when the destination commits a delta but its success reply is lost. The hosted source can finalize once the catalog authorizes finalization and the committed destination acknowledgement covers the source sequence. The finalized source rejects reads requiring a fresh proof and ordinary writes against the older range. The mounted test verifies this fence, owner handoff, and an idempotent finalization retry. The catalog cutover command requires signed receipts from a quorum of each shard for the same split attempt and sequence. It shortens the source range, publishes the destination, and marks the transition finalized in one transaction. Decoder enrollment lets a surviving metadata quorum publish after a voter fails. Data voters can issue root-signed receipts through the authenticated split control endpoint. The source checks its durable terminal record and retained acknowledgement. The destination checks the native import marker, range and replay sequence together. Both use a quorum-confirmed applied prefix. The catalog retains the certified cut after retiring the transition. A destination reuses the same application identity and WAL on reopen, and starts public service after its local checkpoint and native import state match the catalog cut. For an admitted split, the catalog work owner follows the shared transition controller for preparation, bootstrap, replay, and rollback. It commits each required phase before dispatching its data-side action. To publish the cutover, it finalizes the source, collects matching receipts from both shards, and uses its current ownership token. A new work owner can resume from the retained source acknowledgement. [Routed table mount](../../pkg/antfly/src/data/quepaxa_table.zig)
 
 The mounted native writer accepts an explicit request ID for a document batch with the `write` guarantee. It records a digest of the batch before admission alongside the exact committed command, including its admission timestamp. An identified retry repairs a quorum prefix, verifies the digest, and returns the durable result without applying the mutation again. Reusing an ID with a different batch fails. Identified writes keep their own consensus command so coalescing cannot replace their identity. The public `POST /db/v1/tables/{table}/batch` route accepts `Idempotency-Key: <shard-group>:<client-key>` for document batches submitted with `"sync_level":"write"`. The key is scoped to the authenticated credential and named shard. All mutations must route to that shard, and the route must have a mounted QuePaxa writer. A changed batch or a different selected shard returns HTTP 409. Unsupported batches are rejected before mutation.
 
@@ -301,7 +418,7 @@ The storage-client compatibility check linked the provider and client from oppos
 | Reads and work ownership | Linearizability histories cover reads during partitions and restarts. Committed per-group ownership epochs fence publication at the shard and any external effect destination. Metadata reconciliation, enrichment and transaction recovery pass handoff tests. |
 | Membership, snapshots and bounds | A configuration transition preserves quorum intersection or seals the old configuration before activating the successor. Snapshot restore, compaction, learner catch-up, rolling restarts and disk exhaustion preserve all acknowledged writes. Memory, queues and retained WAL have tested bounds. |
 | Host integration | Both metadata and data exercise real transport, storage, application and operational diagnostics. Run the existing split, merge, transaction, backup, restore and disaster-recovery suites against both engines. |
-| Compatibility and release | Verify mixed-version operation within each engine and fail closed on unsupported formats or features. Compare p99, longest commit gap, throughput, bytes, fsync cost and resource use under the same workload. Change defaults only after this evidence and operational review. |
+| Compatibility and release | Preserve Raft upgrade coverage, recover QuePaxa state written by the release build, and fail closed on unsupported formats or features. Compare p99, longest commit gap, throughput, bytes, fsync cost and resource use under the same workload. Change defaults only after this evidence and operational review. |
 
 Replacement covers the full Antfly data and metadata API surface. Use the existing distributed suites through the normal server entry points with each engine. The workloads below identify which consensus-dependent guarantees those suites need to exercise.
 
@@ -310,9 +427,13 @@ Replacement covers the full Antfly data and metadata API surface. Use the existi
 | Data mutations and queries | Document and SQL writes, conditional writes, deletes, bulk requests, lookups, scans, query and index visibility. Verify request deadlines, cancellation, results after retry, and consistency across writer loss. The [row benchmark](../../bench/consensus/README.md#server-side-batch-limit-sweep) covers the first throughput workload. |
 | Metadata catalog and topology | Table, schema and index lifecycle, system catalog transitions, node and store registration, replica placement, split, merge and retirement. Verify read barriers, exact transition receipts, concurrent changes and reconciliation after an ownership handoff. The [hosted catalog adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig) and [Raft metadata service](../../pkg/antfly/src/metadata/service.zig) are the two server paths under qualification. |
 | Distributed coordination | Cross-shard transactions, recovery and cleanup, enrichment and index work, agent jobs and changefeeds. Pause workers between obtaining authority and publishing, move ownership, then verify that destinations reject stale publications. The [agent voter host](../../pkg/antfly/src/metadata/agent_voter_host.zig) and [transaction recovery adapter](../../pkg/antfly/src/data/quepaxa_recovery.zig) give starting points for the shared host tests. |
-| Operations and recovery | Replica addition and removal, rolling upgrades, catch-up, backup and disaster recovery. Verify the application image, retained request outcomes and ownership fences at the same cut using the [data server's QuePaxa table mount](../../pkg/antfly/src/data/quepaxa_table.zig). |
+| Operations and recovery | Replica addition and removal, rolling restarts, catch-up, backup and disaster recovery. Verify the application image, retained request outcomes and ownership fences at the same cut using the [data server's QuePaxa table mount](../../pkg/antfly/src/data/quepaxa_table.zig). |
 
-Replication-mode migration is outside this release qualification.
+This is the first release of QuePaxa. Qualify fresh clusters, rolling restarts,
+and recovery from WALs, snapshots and backups written by the release build.
+That build establishes the QuePaxa compatibility baseline for future rolling
+upgrades. Prerelease QuePaxa formats and migration between replication modes
+are outside this release qualification.
 
 Compare both engines on matched acknowledged outcomes and consistency settings. Measure independent and contended data writes, mixed reads and writes, catalog changes under data load, and the duration of interruptions during topology and ownership changes.
 
@@ -387,7 +508,7 @@ Logical table renames use the shared catalog mutation in Raft and QuePaxa. The d
 
 Schema updates and stamped definition replacements share Raft's catalog validation and outcome checks. QuePaxa conditions the replacement on the applied prefix used for validation. Its configuration epoch fills the existing receipt field named `term`, which identifies the replay position together with the index and catalog incarnation. The process fixture races two schema mutations at the same expected version and checks stale definition replacement in both engines. If another QuePaxa decision supersedes a stamped replacement, the metadata response proves non-application. The data server can retry the exact expected and replacement records within its request budget. A lost or inconclusive response still requires observation before replay.
 
-The metadata executable can start this catalog with `--quepaxa-catalog PROFILE.json`. Give three metadata processes the same `--cluster` peer map, QuePaxa peer key and fresh catalog incarnation. Set the profile's `group` to `9223372036854775809`, the main metadata group, and choose a distinct local replica root on each node. Use `"mode":"provision"` for empty roots and `"mode":"recover"` to reopen each root with its WAL and projection. The dedicated peer key uses the same secret setting as hosted agent voters. The admin listener requires signed internal service requests for routing reads, administrative catalog snapshots and table lifecycle operations. Administrative snapshots capture persisted catalog records at a quorum-confirmed applied index. The listener reports ready after catalog activation. Agent dispatch, placement reconciliation, and distributed data service have separate qualification work.
+The metadata executable can start this catalog with `--quepaxa-catalog PROFILE.json`. Give either three or five metadata processes the same fixed `--cluster` peer map, QuePaxa peer key and fresh catalog incarnation. Set the profile's `group` to `9223372036854775809`, the main metadata group, and choose a distinct local replica root on each node. Use `"mode":"provision"` for empty roots and `"mode":"recover"` to reopen each root with its WAL and projection. The dedicated peer key uses the same secret setting as hosted agent voters. The admin listener requires signed internal service requests for routing reads, administrative catalog snapshots and table lifecycle operations. Administrative snapshots capture persisted catalog records at a quorum-confirmed applied index. The listener reports ready after catalog activation. Agent dispatch, placement reconciliation, and distributed data service have separate qualification work.
 
 Metadata discovery and node and store registration use the existing signed metadata routes. Store decoder readiness publishes an activation tied to the catalog incarnation and voter membership. Registration checks the same store admission rules as Raft, conditions each command on the observed prefix, and verifies the applied store identity before acknowledging the request. For a combined registration, the store command follows the committed node receipt. If the store phase loses authority, the client receives an uncertain outcome and can inspect the catalog before retrying.
 
@@ -402,7 +523,11 @@ against the same catalog revision it used for planning, and cutover requires
 signed receipts from both the source and destination quorums. The shared
 process test runs Raft and QuePaxa on separate three-by-three clusters and
 checks every seeded row after an automatic split and a cold data-majority
-restart. [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
+restart. It then commits an update and delete in each resulting range with one
+cross-shard batch and verifies the effects through both surviving voters.
+The matched case first activates the transaction protocol with all voters
+available. The QuePaxa-only case also exercises the first cross-shard write
+after the split with one voter already offline. [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
 
 The hosted outage-replacement case stops a voter, allows metadata to reserve and
 activate a replacement, and reopens a cold successor quorum. The quorum recovers
@@ -415,7 +540,61 @@ For a fixed three-voter QuePaxa data shard, enable `"initial_placement_backend":
 
 From `zig/`, build the metadata executable with `zig build runtime-artifact -Druntime-artifact-role=metadata` and run `python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata`. The process test provisions three voters, creates a table through one voter, restarts the other two voters on their original disks, and verifies decoder readiness, registered identities, a recovered report cursor, the administrative snapshot and table removal on the recovered quorum. It also checks service authentication, quorum enforcement and refusal to mount the enrolled root with Raft.
 
+To exercise a five-voter metadata catalog, build with
+`zig build runtime-artifact -Druntime-artifact-role=metadata -Dstrip=true`
+and run `python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata --five-voter-catalog`.
+The scenario checks the quorum threshold, exact table recovery, a new
+committed worker generation, and refusal to reopen an enrolled root with
+a different voter map.
+
 Build the normal data executable with `zig build runtime-artifact -Druntime-artifact-role=data` and add `--data-binary zig-out/bin/antfly-data` to test a replicated insert, follower point read, scan and query on a Raft shard placed by QuePaxa metadata. Both data modes patch the schema through the public API, observe it in table details and listings, and verify that the old publication contract is rejected. Also pass `--quepaxa-data` to reopen a QuePaxa shard with the two voters that did not originate the insert, verify an update and a post-publication delete, and check that point reads, scans and queries fail after the shard loses quorum. The test starts an additional data node outside the shard's placement and submits an identified mutation through its public API. The ingress routes to a placed voter over the authenticated batch endpoint. Retries through either node preserve the original outcome, and a changed payload returns HTTP 409.
+
+For fixed five-voter data shards, set `"five_voter_shards":true` in each
+QuePaxa metadata profile that runs initial QuePaxa placement. Enable it after
+upgrading the data servers. Create a table in a tablespace with
+`desired_replica_count` set to five. The catalog places the full roster
+before opening the shard and data-store reports use the mounted roster.
+The public overwrite-restore test verifies that the replacement table keeps
+five voters for each shard and serves the backed-up rows on every voter.
+New hidden five-voter restore placement requires all configured metadata
+peers to advertise decoder support. Automatic five-voter splits place the
+destination on the source roster and require three matching signed receipts
+from each shard before publishing the new range. The catalog enrolls decoder
+support across its voters before admission so an in-flight split can complete
+on a metadata quorum. The process test cold-starts three of five data voters,
+reads the recovered rows, and submits the first cross-shard update and delete.
+Five-voter online merges use the same fenced donor and receiver workflow.
+Upgraded owners check the five-voter merge capability across their group
+before admission. The merge process test cold-starts three of five data voters
+after cutover, drops the first successful donor-release reply, and verifies
+that the donor is retired and the merged rows remain readable.
+With upgraded metadata, worker discovery asks for the five-voter merge
+capability. The rolling data test verifies that a pending merge remains in
+prepare while one previous data executable is still serving. After all voters
+upgrade, the merge copies the write acknowledged during the upgrade.
+Set `ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN` to a stripped five-voter data binary
+from before merge support and select
+`test_five_voter_merge_waits_for_rolling_data_upgrade` in
+[the online merge recovery suite](../../e2e/antfly/test_online_merge_recovery.py).
+Five-voter live replacement requires three signed readiness receipts from the
+successor roster. The process test verifies that the drained voter loses work
+authority, checks the sealed predecessor archive, and recovers the activated
+roster on a cold metadata majority. A cold data majority that includes the
+spare recovers the original write receipt and commits a new write.
+The outage variant kills one voter and exercises automatic failure detection
+before the same cold recovery checks.
+The mixed-version case keeps the predecessor writable until every catalog
+voter supports reservation and a majority of retained data voters supports
+replacement. After upgrade, cold majorities recover the writes accepted while
+both checks were pending, along with the original receipt.
+The hosted fixed-roster scenario uses stripped metadata and data binaries
+with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
+It writes with only three voters online, recovers the original receipt on a
+cold quorum that shares one voter with the writer's quorum, and requires
+strong reads and writes to fail after another voter stops. A second cold
+quorum shares one voter with the first. Retrying the minority increment
+through two of its voters applies it once, as verified by strong reads
+on all three.
 
 The native WAL device model discards all unsynced state immediately after a vote reply and again after an injected sync error on the next vote. It checks the durable preferred binding, the acknowledged recorder state, refusal to serve after the error and recovery of the next vote on retry. It exercises synchronous commits and an asynchronous WAL that requires an explicit barrier. The replica starts in a newly created nested directory. Recovery checks that the entire path to its WAL survives the crash.
 
@@ -425,9 +604,20 @@ The three- and five-voter WAL tests retain eight decided slots, discard all proc
 
 The HTTP qualification uses three real loopback listeners and a separate Antfly WAL for each replica. It stops the preferred proposer after acknowledgment and before announcement. The two survivors recover that command and commit the next one. The test delivers decisions out of order, checks exact retries and conflicts, and requires a lone survivor to refuse a new commit. It reopens the third replica's WAL and shard projection between applications and checks the stored rows and cursor. The read test recovers two unannounced writes with the preferred proposer offline and verifies the actual shard row. A separate register history records invocation and completion order for one writer and two readers on the surviving replicas. Run these tests where local TCP listeners are available.
 
-The rolling WAL compatibility test takes a previous and candidate `quepaxa-test-replica` executable. From `zig/`, run `python3 bench/consensus/rolling_wal_recovery.py PREVIOUS CANDIDATE`. It upgrades each voter on its original WAL, rolls back all three, and cold-reopens a mixed-version majority excluding the last writer. At every restart, the survivors must write and the returning voter must recover the original receipts and reject conflicting request IDs. Four trials rolling between the extra-sync implementation at `3af20b85ee` and the native synced-append implementation recovered all 13 receipts per trial. This covers builds that share the tested peer, log and application formats.
+For upgrades after the first release, the rolling WAL compatibility test takes a baseline and candidate `quepaxa-test-replica` executable. From `zig/`, run `python3 bench/consensus/rolling_wal_recovery.py PREVIOUS CANDIDATE`. It upgrades each voter on its original WAL, rolls back all three, and cold-reopens a mixed-version majority excluding the last writer. At every restart, the survivors must write and the returning voter must recover the original receipts and reject conflicting request IDs. During development, four trials between the extra-sync implementation at `3af20b85ee` and the native synced-append implementation recovered all 13 receipts per trial.
 
 The POSIX process test starts three voting processes on loopback with separate WALs and shard projections. The controller sends SIGKILL after an acknowledged write. It also kills replicas after a recorder syncs its vote, after a proposer syncs its decision and after the shard applies the command. The last three cuts occur before the corresponding reply. The controller restarts different majorities from the original directories, checks exact request receipts and verifies rows and cursors. A solo replica must reject a fresh quorum read. A full-cluster restart checks the same six-entry prefix on every member. The isolated preferred proposer then votes alone at slot seven. After a different majority decides that slot, the returning proposer must apply the majority’s command and move its own request to slot eight. Two proposers then receive the same request ID with different bytes. Only one command can succeed, and all three replicas must recover the same receipt and value after another full restart. This exercises process and socket loss on one host. Machine power loss and independent storage devices require separate tests.
+
+The five-voter process test starts separate WAL-backed voters over loopback.
+It acknowledges two 4 KiB payloads on one majority, then SIGKILLs its
+members. Two voters reject a fresh quorum read and write. A third voter
+forms a cold majority that overlaps the first at one voter and recovers
+the original payloads. The controller then kills the next proposer after
+it syncs a decision and before it announces the result. A different cold
+majority recovers that decision and its exact request receipt. All five
+voters converge and retain the same projection after a full cold restart.
+Run `zig build quepaxa-five-voter-process-test -Dstrip=true` to exercise
+this scenario. It also runs under `quepaxa-process-test`.
 
 A stalled-voter regression stops the preferred process with SIGSTOP while its TCP listener remains open. A cold voter must recover two missing entries from the other survivor, return the original write receipt and observe a subsequent write. The controller requires a reply within 30 seconds and gives individual peer RPCs a 120-second timeout. After SIGCONT, the preferred voter must catch up to the same rows.
 
@@ -453,9 +643,46 @@ scenario establishes the behavior described in that row.
 | --- | --- |
 | Public data and routing | The matched full-stack benchmark exercised indexed document updates and strong reads with Raft and QuePaxa. Cold data majorities recovered all acknowledged counters. [Workload and measurements](../../bench/consensus/README.md#mixed-reads-and-writes-through-the-public-api) |
 | Catalog and index lifecycle | Both backends passed the shared SQL scope-retirement scenario. The QuePaxa data and metadata servers passed the distributed table index lifecycle. [SQL scope tests](../../e2e/antfly/test_system_catalog.py) · [Index lifecycle tests](../../e2e/antfly/test_index_lifecycle.py) |
-| Cross-shard transactions and restore | Both backends passed the cross-table OCC commit cases for default, explicit write, and remote write execution. Both recovered an in-progress restore after the coordinator process crashed. [Transaction tests](../../e2e/antfly/test_transactions.py) · [Restore tests](../../e2e/antfly/test_backup_restore.py) |
+| Index alias cutover | Both backends switched an alias between two vector indexes during ingestion. The query oracle checks the resolved index and expected hits from all three shards on every query. Every gateway served the current target after the metadata worker was killed. Cold metadata and data majorities returned the exact receipt for an earlier swap, preserved the active target, and committed a new cutover. [Index alias qualification](../../e2e/antfly/test_index_alias_qualification.py) |
+| SQL type catalog | Both backends created an enum, domain, SQL function, and user-defined cast through the public SQL endpoint. A cold metadata majority returned the original create receipts and named-type identities. It also added an enum label and dropped the cast. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| SQL native index lifecycle | Both backends created full-text and GIN indexes over existing relational rows. Fenced local repair completed the schema-derived GIN backfill. Cold majorities of metadata and data voters recovered the create receipts and index definitions. The named full-text query found an updated row, and both indexes could be dropped afterward. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| SQL roles and grants | Both backends granted table access through a SQL role to an authenticated user. A cold metadata majority retained the grants and the original receipts. Revoking membership denied the same query before and after a second cold restart. The reader could not retrieve the administrator's receipt. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| SQL extension packages | Both backends loaded configured packages and applied the on-disk default promotion through metadata. The installed version stayed pinned until SQL updated it. Two cold metadata restarts recovered the original create and update receipts and replayed the promotion. Dropping and reinstalling the extension used the promoted version and produced a fresh identity. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| SQL table schema and comments | The shared catalog journal handles nullable column addition and drop, and table and column comments. The QuePaxa metadata worker retires the old read layout after every host acknowledges the target version at one catalog revision. The process test runs with matched backends and with QuePaxa metadata over Raft data. It checks committed receipts, stable identities for retained columns, and rows written on either side of the schema change. It restarts cold metadata and data majorities and clears the column comment while preserving the schema version. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| Changefeed worker handoff | The shared scenario suspends the metadata expiry worker, renews one feed while the replacement owns maintenance, and lets a second feed expire. The former worker resumes and observes both decisions. A cold majority that includes it recovers the renewed lease and cursor, and the feed delivers a new row written afterwards. [Distributed changefeed tests](../../e2e/antfly/test_changefeed_cluster.py) |
+| Cross-shard changefeed recovery | Both backends replay the same event page and cursor after a cold data restart. A separate fault drops the durable COMMIT reply before participant resolution. The QuePaxa case first makes one voter explicitly reject the decision before proposal. The ingress resends the same command to another serving voter, then reports an unknown outcome when that voter’s accepted reply is lost. The recovered feed publishes the transaction with the original transaction ID, one event per row, and no remaining events after acknowledgment. [Distributed changefeed tests](../../e2e/antfly/test_changefeed_cluster.py) |
+| Changefeed snapshot and retention pressure | Both backends replay a partitioned snapshot after the data voters restart. A stalled feed crosses the soft history quota, requires resynchronization, and releases enough retained history for writes to continue past the hard quota. [Distributed changefeed tests](../../e2e/antfly/test_changefeed_cluster.py) |
+| Direct enrichment writes | Both backends publish prepared extraction results with inserts, transforms, deletes, and cross-table commits. A producer failure aborts both participants and preserves their existing documents. After all data voters stop, a cold majority recovers the original extraction manifest, the committed rows, and the original rows from the aborted transaction. If the local producer catalog lags the committed authority, QuePaxa gives a bounded catalog refresh priority over replaying that entry. Catalog publication requested during owner open acquires its work token in the background job, so the owner can finish opening before quorum replay needs it. On the cold majority, retrying an identified prepared increment returns its original outcome, and reusing its key for a different increment returns HTTP 409. [Prepared enrichment tests](../../e2e/antfly/test_commit_requirements.py) |
+| Cross-shard transactions and restore | Both backends passed the cross-table OCC commit cases for default, explicit write, and remote write execution. If a QuePaxa owner qualification read fails on one voter, the remote ingress can ask another serving voter for a fresh quorum proof within the original deadline. The process test loses the first qualification reply and verifies that the same request commits after qualifying through another voter. Cold metadata and data majorities reject a stale read version captured before the winning transaction, preserve both of the winner’s rows, and allow a fresh transaction to write both participants. Both recovered an in-progress restore after the coordinator process crashed. [Transaction tests](../../e2e/antfly/test_transactions.py) · [Restore tests](../../e2e/antfly/test_backup_restore.py) |
+| Foreign-key recovery under pgwire pool pressure | Both backends finish a cross-shard cascade after a lost participant resolution reply with every data voter's pgwire transaction slot occupied. The test verifies row deletion on all voters, reuse of the released unique claim, enforcement of the foreign key, and continued pool saturation until the original SQL clients roll back. [Distributed integrity tests](../../e2e/antfly/test_relational_integrity_recovery.py) |
 | Topology and voter recovery | Both backends automatically split an oversized shard and recovered both ranges on a cold data majority. QuePaxa automatically replaced an unavailable voter, recovered an original write receipt, split the successor shard, and recovered both ranges after cold restarts of the metadata and data majorities. [Split test](../../e2e/antfly/test_backup_restore.py) · [Voter replacement scenarios](../../bench/consensus/README.md) |
-| Online merge metadata | The shared driver's QuePaxa catalog adapter admits merges and advances phases using committed work tokens. The HTTP suite checks decoder enrollment, stale catalog cuts, stale tokens at apply, and progress with a surviving metadata quorum. Both Raft online-merge process scenarios passed through the shared driver. QuePaxa discovers the current worker on each shard through authenticated data-server probes scoped to the catalog incarnation, table and placement revision. The voter-replacement process test verifies this discovery on a cold data quorum and rejects anonymous and mismatched requests. The shared driver now submits merge effects with that assignment. The mounted data test rejects the former worker, a stale metadata revision and mismatched receiver bounds, then verifies durable receiver accept and rollback by the current owner. The signed owner read uses a fresh QuePaxa quorum and rejects missing or forged assignments on the normal data server. The mounted suite also checks receiver status after a worker handoff and refusal to read without quorum. The receiver can accept ordinary writes in its original range while it imports the donor range. The mounted test checks inserts, deletes, an identified update and cold replica catch-up across acceptance and rollback. Donor release after cutover and production scheduler wiring still need qualification. [Metadata HTTP tests](../../bench/consensus/metadata_replication_test.zig) · [Merge process tests](../../e2e/antfly/test_backup_restore.py) · [Replacement process test](../../bench/consensus/hosted_catalog_recovery.py) · [Mounted data tests](../../pkg/antfly/src/data_runtime_test_root.zig) |
+| Planned data node removal | The shared scaling test drains the data node with the most placements in a five-node deployment with five shards and three replicas per shard. Both engines mark the node safe to stop before the test stops and removes it. All metadata voters agree on the remaining three serving replicas per shard. Strong reads recover the documents seeded into each shard, and new writes succeed on every shard after removal. [Scaling test](../../e2e/antfly/test_scaling.py) |
+| Data node scale-out | The shared scaling test adds a fourth data node to a cluster with eight shards and three replicas per shard. Both metadata engines accept the reallocation request and place replicas on the new node. QuePaxa uses the existing sealed successor handoff when moving a replica reduces placement imbalance without worsening failure-domain diversity. The test checks six serving replicas on each QuePaxa node, verifies a second request leaves those placements in place, and reads and updates a document in every shard through both engines. A cold QuePaxa metadata majority recovers the exact accepted request, completes the first handoff and serves reads and updates while the original worker remains offline. [Scaling test](../../e2e/antfly/test_scaling.py) |
+| Online merge metadata | The shared driver's QuePaxa catalog adapter admits merges and advances phases using committed work tokens. The HTTP suite checks decoder enrollment, stale catalog cuts, stale tokens at apply, and progress with a surviving metadata quorum. Both engines passed the shared process scenarios for online admission and donor release after cutover. QuePaxa discovers the current worker on each shard through authenticated data-server probes scoped to the catalog incarnation, table and placement revision. The voter-replacement process test verifies this discovery on a cold data quorum and rejects anonymous and mismatched requests. The shared driver now submits merge effects with that assignment. The mounted data test rejects the former worker, a stale metadata revision and mismatched receiver bounds, then verifies durable receiver accept and rollback by the current owner. The signed owner read uses a fresh QuePaxa quorum and rejects missing or forged assignments on the normal data server. The mounted suite also checks receiver status after a worker handoff and refusal to read without quorum. The receiver can accept ordinary writes in its original range while it imports the donor range. The mounted test checks inserts, deletes, an identified update and cold replica catch-up across acceptance and rollback. The cold donor scenario restarts the data voters after the public donor route is removed, drops the successful release reply, and checks that the production scheduler completes retirement without losing the merged rows. [Cold donor recovery test](../../e2e/antfly/test_online_merge_recovery.py) · [Metadata HTTP tests](../../bench/consensus/metadata_replication_test.zig) · [Merge process tests](../../e2e/antfly/test_backup_restore.py) · [Replacement process test](../../bench/consensus/hosted_catalog_recovery.py) · [Mounted data tests](../../pkg/antfly/src/data_runtime_test_root.zig) |
+
+Successor snapshots use the shard bounds pinned with the native checkpoint
+when the projection has no range record. Snapshot creation rejects conflicting
+recorded bounds, and installation still verifies the snapshot against the
+current catalog and the physical checkpoint. A receiver restarted on the new
+binary can resume a package staged by the previous binary with both projection
+bounds empty. It uses the catalog bounds only for storage installation, after
+authenticating the original package and checking its committed prefix. An
+eight-shard process run upgraded the affected receiver with the package already
+staged, recovered the same authenticated claim, and strongly read the original
+document in every shard.
+
+The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
+LSM WAL against a modeled device in synchronous and explicitly synced
+asynchronous modes. A full device or a torn write during a grouped predecessor
+decision, payload, and vote suppresses the reply and fences the local replica.
+Cold recovery preserves the acknowledged prefix. After the fault clears, the
+same request succeeds and a second crash preserves the new decision, vote,
+and payload. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
+also exercises real disk exhaustion on an isolated macOS filesystem,
+including public error handling and a cold majority with the formerly
+full voter. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
+checks real WAL exhaustion, mutation outcome headers, and exact receipt
+and catalog recovery through the cold majority.
 
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also
@@ -463,21 +690,154 @@ checks that a replacement shard's source can finalize only after the catalog,
 source, and destination report decoder readiness. Run it from `zig/` with
 `make tla-check-quepaxa-split-placement`.
 
-The release gates include shard merges and relocation coverage, production
+The shared foreign-key merge suite recovers parent and published child
+shards after donor restart and recovers a lost release reply. Both backends
+preserve claims, references, and retained cascades during copy. They also
+complete a new cascade after cutover. QuePaxa orders a receiver publication
+receipt before retiring the catalog transition. Its five-voter cold recovery
+test completes with three voters and a lost release reply.
+[Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
+
+The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
-reconfiguration histories, snapshot compaction and rolling-upgrade
-qualification, model checking across later agreement rounds, disk
-exhaustion, power loss, and deployment-scale performance under failover.
-Changing an existing deployment between replication modes is outside
-this release qualification.
+reconfiguration histories, snapshot compaction, rolling restarts of the
+release build, model checking across later agreement rounds, disk
+exhaustion across deployment targets, power loss, and deployment-scale
+performance under failover.
+
+The data server runs graph endpoint cleanup on both engines. A QuePaxa
+worker uses a local read to discover pending work, obtains the shard work
+token, then plans and publishes a bounded cleanup page against the current
+quorum and catalog route. The linked test rejects a former owner's page and
+an ordinary document deletion carried as cleanup. The shared process fixture
+deletes an endpoint with 520 incoming edges, then recreates it and checks
+that retired edges stay gone on a cold data quorum.
+[Graph tests](../../e2e/antfly/test_graph.py)
+
+The QuePaxa apply path accepts owned DAG activation commands using the
+existing source-fence, scan, and catalog formats. The proposer checks the
+target namespace and decoder floor before dispatch. The linked test transfers
+ownership after a voter reopens and verifies that it can resume the pinned
+scan while rejecting a former owner's release and a competing activation.
+It also checks that an identified row write applies after the protocol
+barrier enables timestamped history entries.
+For single-shard activation, the hosted scheduler carries its work token
+through the job checkpoint, scan, catalog publication, and source release.
+The shared graph test
+checks that an existing cycle produces a durable rejection on both engines
+and that both survivors report it after a cold data restart. An active
+field-backed DAG also rebuilds its local graph index from committed rows on
+each voter. The shared acyclic case finds the existing edge before restart
+and on both cold survivors. The replica-local rebuild rejects source
+artifacts that need an ordered generation binding. Single-shard public
+DAG batches share the existing transaction coordinator. QuePaxa activates
+the graph registry after its metadata voters report decoder support, and
+data proposals enforce the shared DAG command floor. Both engines commit
+an acyclic field update and reject cycles submitted through field and
+explicit-edge writes. After cold metadata and data restarts, another
+reversal is rejected and both surviving data voters return the original
+target row. Generated graph publication uses the committed shard assignment
+while planning and staging an upload. The asset producer retains its token
+across execution. The recovery worker validates the exact upload incarnation.
+When the source and graph authority are on separate shards, the shared
+transaction coordinator seals the staged source and orders the authority vote.
+Discarding an aborted upload requires the source's current work assignment.
+Ordered apply verifies the abort and upload incarnation before deleting bytes.
+The shared hosted test exercises cycle rejection, repaired publication, and
+traversal on both cold data survivors on one- and two-shard tables. The
+two-shard QuePaxa case assigns the source and authority to different work
+owners. [Hosted graph tests](../../e2e/antfly/test_graph.py)
+
+Cross-shard activation sends each source fence change through authenticated
+group batch delivery. The source owner verifies its namespace, the
+authority's committed activation phase and pinned plan, then orders the
+change with its own shard work token. It reconstructs release bindings
+from that plan, and the applied release prevents a delayed acquire from
+reopening the same attempt. The shared three-shard test preassigns three
+different QuePaxa work owners. It exercises a cycle across all three shards
+and accepts an atomic batch that removes the conflicting edge, after a
+cold QuePaxa data restart or Raft authority leader loss.
+
+DAG source seals and exact resolutions use catalog-routed participant
+delivery when the QuePaxa process does not mount the source. The receiver
+requires service authentication for the seal and verifies the source's
+ordered transaction evidence. A data host recovers each graph transaction
+under the first source shard's current scheduling authority. The metadata
+revision serializes decision progress, and the participants accept only the
+exact recorded decision and source evidence. The shared hosted suite
+commits one mutation across three- and five-voter graph shards through
+an ingress that mounts neither group. It separately loses an applied
+resolution reply and blocks source delivery until both quorums reopen.
+It verifies both rows after recovery and checks that a subsequent cycle
+aborts the whole two-table transaction.
+[Hosted graph tests](../../e2e/antfly/test_graph.py)
+
+The data server exposes routed writes and participant delivery through
+`ReplicatedBatcher`. A `write` waits for the applied command outcome.
+Legacy `propose` callers receive the selected engine's earlier acknowledgement.
+Strong reads use `ReadSafetyBarrier`. Both engines select the internal
+`replicated` route kind. Catalog route encoding retains the historical
+`raft` tag where an explicit tag is needed.
+An interrupted DAG evidence lookup returns the retryable graph-read
+response. The hosted lost-reply case checks that a fresh attempt can
+reject a cycle after the data quorum reopens.
+
+The native graph suite verifies that ordered abort discards a sealed upload.
+An unsealed upload survives reopen until its exact abort owner discards it.
+The retry stages the same bytes under a new upload identity and a delayed
+discard for the old upload leaves the new one available for publication.
+
+Incremental initial placement counts replicas assigned in earlier passes.
+The six-node hosted test observes two disjoint three-voter shards after
+creating a two-shard table. [Hosted placement test](../../e2e/antfly/test_backup_restore.py)
+
+The generated graph suite also runs on two disjoint three-voter QuePaxa
+shards. With the index declared at table creation, it rejects a generated
+cycle, accepts repaired output, and recovers traversal through both cold
+quorums with their surviving voters published in metadata. Local structural
+reconciliation uses the node's catalog placements.
+Mixed local and remote graph reads keep the local shard on its mounted
+quorum voter across query phases. [Hosted graph tests](../../e2e/antfly/test_graph.py)
+
+Identified DAG writes, stale-authority retry across disjoint voter sets,
+and recovery through concurrent placement changes remain release gates.
+Routed reads after a cold restart can still time out while metadata
+advertises a stopped remote voter.
+Adding the graph index after placement also needs qualification. In the
+six-node run, the index stayed unqueryable through the readiness window
+while targeted runtime-status publication retried.
+
+The shared schema lifecycle suite recovers the original rewrite job, replacement
+shard, updated row, and catalog receipt after cold metadata and data restarts.
+It passes with Raft throughout, QuePaxa throughout, and QuePaxa metadata with
+Raft data. Mixed-backend hidden placement checks the exact restore plan and
+requires all metadata voters to support its decoder before first use. If the
+replacement shard already has a newer schema on restart, QuePaxa verifies the
+exact published restore on the existing root without reconciling its schema and
+index definitions to the original plan.
+
+The shared six-shard test recovers from coordinator loss and a dropped
+publication reply.
+It checks that an acknowledged concurrent update is retained and that the
+replacement shards rebuild generated values and enforce uniqueness, foreign
+keys, and cascading deletes. QuePaxa orders donor mutations through the signed shard
+work route. The data shard checks the committed assignment, and the metadata
+quorum checks the requested action against the exact rewrite scope, current
+restore worker, donor placement, and durable phase. The donor refuses reads
+without a quorum and a replacement worker recovers the same proof after a cold
+restart.
+[Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py) ·
+[Dependency cohort recovery tests](../../e2e/antfly/test_relational_integrity_recovery.py)
 
 ## Verification
 
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-raft-handoff
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe -Dstrip=true
+make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership
 ```
+
+The separate migration experiments use `zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true` and `make tla-check-quepaxa-raft-handoff`.
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

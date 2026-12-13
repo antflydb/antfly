@@ -15,9 +15,11 @@ from pathlib import Path
 
 
 class MetadataCluster:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, voters=3, log_dir=None):
         self.binary = binary
         self.root = root
+        self.voters = voters
+        self.log_dir = log_dir
         self.processes = {}
         self.logs = {}
         self.cluster = {}
@@ -30,11 +32,11 @@ class MetadataCluster:
 
     def __enter__(self):
         try:
-            for _ in range(6):
+            for _ in range(2 * self.voters):
                 sock = socket.socket()
                 self.sockets.append(sock)
                 sock.bind(("127.0.0.1", 0))
-            for idx in range(3):
+            for idx in range(self.voters):
                 peer, admin = self.sockets[2 * idx : 2 * idx + 2]
                 self.cluster[str(idx + 1)] = {
                     "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",
@@ -65,6 +67,7 @@ class MetadataCluster:
         catalog=False,
         initial_placement=False,
         placement_backend="raft",
+        five_voter_shards=False,
         reconcile_successors=False,
         repair_placements=False,
         repair_failed_stores=False,
@@ -111,6 +114,8 @@ class MetadataCluster:
             if initial_placement:
                 profile["initial_placement"] = True
                 profile["initial_placement_backend"] = placement_backend
+            if five_voter_shards:
+                profile["five_voter_shards"] = True
             if reconcile_successors:
                 profile["reconcile_successors"] = True
             if repair_placements:
@@ -125,8 +130,12 @@ class MetadataCluster:
             command.extend([flag, str(path)])
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
-        self.logs[node] = home / "process.log"
-        with self.logs[node].open("wb") as log:
+        self.logs[node] = (
+            self.log_dir / f"metadata-{node}-process.log"
+            if self.log_dir is not None
+            else home / "process.log"
+        )
+        with self.logs[node].open("ab" if self.log_dir is not None else "wb") as log:
             self.processes[node] = subprocess.Popen(
                 command,
                 stdout=log,

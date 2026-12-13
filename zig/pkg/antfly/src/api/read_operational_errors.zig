@@ -14,6 +14,7 @@
 // limitations under the License.
 
 //! Shared read availability classification without importing execution owners.
+const std = @import("std");
 /// Normalize known read-transport failures before they cross a compiled
 /// boundary. Reads have no ambiguous mutation outcome; unavailable peers must
 /// not become an unknown runtime defect or a successful empty/partial result.
@@ -31,6 +32,7 @@ pub fn normalizeDistributedReadTransportError(err: anyerror) anyerror {
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionClosed,
+        error.UpstreamResponseTruncated,
         error.ConnectionAborted,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
@@ -65,4 +67,10 @@ pub fn normalizeDistributedQueryOperationalError(err: anyerror) anyerror {
         => error.DistributedQueryUnavailable,
         else => err,
     };
+}
+
+test "truncated upstream reads are unavailable while invalid responses remain errors" {
+    try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, normalizeDistributedReadTransportError(error.UpstreamResponseTruncated));
+    try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.UpstreamResponseTruncated));
+    try std.testing.expectEqual(error.InvalidResponse, normalizeDistributedReadTransportError(error.InvalidResponse));
 }

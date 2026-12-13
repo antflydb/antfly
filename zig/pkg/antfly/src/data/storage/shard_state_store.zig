@@ -272,10 +272,14 @@ fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !Appli
 }
 
 fn currentRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !AppliedDataRange {
+    return (try declaredRangeTxn(txn, alloc, group_id)) orelse .{ .start = "", .end = "" };
+}
+
+fn declaredRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedDataRange {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = txn.get(key) catch |err| switch (err) {
-        error.NotFound => return .{ .start = "", .end = "" },
+        error.NotFound => return null,
         else => return err,
     };
     return try range_state.decodeRangeAlloc(alloc, raw);
@@ -739,11 +743,17 @@ pub fn writeNativeSnapshotPrefixTxn(
     writer: *std.Io.Writer,
     native_size: u64,
     cancelled: ?*const std.atomic.Value(bool),
+    native_range: ?AppliedDataRange,
 ) !void {
     if (native_size == 0) return error.InvalidGroupStateSnapshot;
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-    const byte_range = try currentRangeTxn(txn, alloc, group_id);
-    defer range_state.freeRange(alloc, byte_range);
+    const projected = try declaredRangeTxn(txn, alloc, group_id);
+    defer if (projected) |range| range_state.freeRange(alloc, range);
+    if (projected) |range| if (native_range) |expected| {
+        if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
+            return error.SnapshotRangeMismatch;
+    };
+    const byte_range: AppliedDataRange = projected orelse native_range orelse .{ .start = "", .end = "" };
     try writer.writeAll(group_snapshot_magic);
     try writer.writeByte(group_native_snapshot_version);
     try writeSnapshotBytes(writer, byte_range.start);
@@ -928,6 +938,21 @@ pub const GroupStateSnapshotStream = struct {
             };
         }
         return 0;
+    }
+
+    pub fn withMissingNativeBounds(self: GroupStateSnapshotStream, alloc: std.mem.Allocator, bounds: AppliedDataRange) ![]u8 {
+        if (self.native_primary == null or self.byte_range.start.len != 0 or self.byte_range.end.len != 0)
+            return error.SnapshotRangeMismatch;
+        const capacity = try std.math.add(usize, self.encoded.len, try std.math.add(usize, bounds.start.len, bounds.end.len));
+        const encoded = try alloc.alloc(u8, capacity);
+        errdefer alloc.free(encoded);
+        const header = group_snapshot_magic.len + 1;
+        var writer = std.Io.Writer.fixed(encoded);
+        try writer.writeAll(self.encoded[0..header]);
+        try writeSnapshotBytes(&writer, bounds.start);
+        try writeSnapshotBytes(&writer, bounds.end);
+        try writer.writeAll(self.encoded[self.entries_pos..]);
+        return encoded;
     }
 
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
@@ -4674,13 +4699,33 @@ test "shard state snapshot v4 requires native authority and projects only verifi
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
     const native_bytes = "native checkpoint is owned and validated by the install boundary";
-    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null);
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, null);
+    try output.writer.writeAll(native_bytes);
+    const legacy = try GroupStateSnapshotStream.init(output.written());
+    const repaired = try legacy.withMissingNativeBounds(alloc, .{ .start = "a", .end = "z" });
+    defer alloc.free(repaired);
+    const repaired_state = try GroupStateSnapshotStream.init(repaired);
+    try std.testing.expectEqualStrings("a", repaired_state.byte_range.start);
+    try std.testing.expectEqualStrings("z", repaired_state.byte_range.end);
+    try std.testing.expectEqualStrings(native_bytes, repaired_state.native_primary.?);
+    try std.testing.expectError(error.SnapshotRangeMismatch, repaired_state.withMissingNativeBounds(alloc, .{ .start = "b", .end = "z" }));
+    output.clearRetainingCapacity();
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
+    try output.writer.writeAll(native_bytes);
+    const uninitialized_projection = try GroupStateSnapshotStream.init(output.written());
+    try std.testing.expectEqualStrings("a", uninitialized_projection.byte_range.start);
+    try std.testing.expectEqualStrings("z", uninitialized_projection.byte_range.end);
+    output.clearRetainingCapacity();
+    try std.testing.expectError(error.SnapshotRangeMismatch, writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "b", .end = "z" }));
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
     const prefix_length = output.written().len;
     try output.writer.writeAll(native_bytes);
     const encoded = output.written();
     const decoded = try GroupStateSnapshotStream.init(encoded);
     try validateGroupStateSnapshotStream(alloc, 91, decoded);
     try std.testing.expectEqualStrings(native_bytes, decoded.native_primary.?);
+    try std.testing.expectEqualStrings("a", decoded.byte_range.start);
+    try std.testing.expectEqualStrings("z", decoded.byte_range.end);
     var entries = decoded.entries();
     try std.testing.expect((try entries.next()) == null);
     try std.testing.expectError(error.NativeSnapshotRequired, installSnapshotStreamIntoEmptyStore(&target, alloc, 91, decoded, &.{}));

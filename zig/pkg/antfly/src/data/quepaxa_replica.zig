@@ -32,6 +32,8 @@ const table = @import("quepaxa_table.zig");
 const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
 const Checkpoint = quepaxa.CheckpointedApply;
 const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
+const voter_wal = @import("../quepaxa/voter_wal.zig");
+const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const linked_storage = @import("storage_source_options").control_only;
 
 pub const Router = quepaxa.Router(qp.wire);
@@ -74,9 +76,12 @@ pub fn Replica(comptime voters: usize) type {
     return struct {
         const Self = @This();
         const Follower = quepaxa.Follower(Peer, Checkpoint);
+        const staged_snapshot_name = "quepaxa-snapshot-download.v1";
+        const staged_snapshot_limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
         pub const FollowerScheduler = Follower.Scheduler;
         pub const HandoffClient = Peer.HandoffClient;
         pub const LogConfig = Log.Config;
+        pub const voter_count = voters;
 
         pub const Options = struct {
             root: []const u8,
@@ -101,14 +106,25 @@ pub fn Replica(comptime voters: usize) type {
             cut: qp.membership.Anchor,
             predecessor: ?Peer.HandoffClient = null,
             max_replay_entries: usize,
+            /// Explicitly negotiate compacted history for a fresh provision.
+            /// Cold recovery discovers the durable WAL format independently.
+            compacted_history: bool = false,
             context: operation.RequestContext = .{},
             /// A quiesced predecessor on the same physical application root.
             retained: ?*const Self = null,
             /// An offline predecessor on the same physical application root.
             retained_root: ?[]const u8 = null,
+            /// Optional combined application image from a voter of the same
+            /// incarnation. Consensus history is still installed independently.
+            application_snapshot: ?struct {
+                bytes: []const u8,
+                max_bytes: usize,
+            } = null,
         };
 
         alloc: std.mem.Allocator,
+        root_path: []const u8,
+        compaction_active: std.atomic.Value(bool),
         genesis: Genesis,
         journal: wal.WAL,
         log: Log,
@@ -215,6 +231,286 @@ pub fn Replica(comptime voters: usize) type {
             return self;
         }
 
+        /// Rewrite an offline voter while holding the root lock. Reopen the
+        /// voter through normal startup even if publication returns an error.
+        pub fn compactOffline(host: *table.TableHost, options: Options) !void {
+            return compactOfflineWithImage(host, options, null);
+        }
+
+        /// Use an image exported from a serving voter. The final WAL can
+        /// include decisions made after capture, along with outstanding votes.
+        pub fn compactOfflineFromSnapshot(host: *table.TableHost, options: Options, image: []const u8) !void {
+            return compactOfflineWithImage(host, options, image);
+        }
+
+        fn compactOfflineWithImage(host: *table.TableHost, options: Options, image: ?[]const u8) !void {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            if (options.mode != .recover or options.projection.no_sync)
+                return error.DurableCompactionRequired;
+            const self = try openReplica(host, options, recoverySuccessor(options));
+            defer self.deinit();
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            const cut: qp.membership.Anchor = .{ .index = self.log.committed, .hash = self.log.prefix_hash };
+            const applied = try self.checkpoint.appliedIndex(self.log.config.group);
+            if (applied == 0) return error.ApplicationSnapshotUnavailable;
+            const key = self.peer.config.key;
+            const pin = if (image == null)
+                try self.checkpoint.pinNativeSnapshot(a, &self.log, applied, staged_snapshot_limit)
+            else
+                null;
+            defer if (pin) |snapshot| snapshot.deinit();
+            const snapshot_cut = if (pin) |snapshot|
+                snapshot.cut
+            else
+                (try Checkpoint.checkedNativeSnapshot(&self.log, image.?, key, staged_snapshot_limit, applied)).cut;
+            const anchor: qp.membership.Anchor = .{ .index = snapshot_cut.index, .hash = snapshot_cut.prefix };
+            const generation = if (self.checkpoint.dir.handle == root.handle)
+                try voter_wal.Generation.stage(io, root, cut, anchor)
+            else
+                try voter_wal.Generation.stageCheckpointCopy(io, root, cut, anchor);
+            var publishing = false;
+            errdefer if (!publishing) root.deleteTree(io, &generation.name()) catch {};
+            const dir = try generation.openDir(io, root);
+            defer dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                defer file.close(io);
+                if (image) |encoded|
+                    try file.writeStreamingAll(io, encoded)
+                else
+                    try pin.?.writeFile(io, file, key, staged_snapshot_limit);
+                try file.sync(io);
+            }
+            const path = try generation.walPath(a, options.root);
+            defer a.free(path);
+            const compaction = Peer.archiveCompaction(anchor, key);
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                defer journal.close();
+                const written = try self.log.writeCompactedVoter(a, &journal, compaction);
+                if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
+                try journal.sync(true);
+            }
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                defer journal.close();
+                var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
+                defer log.deinit();
+                try verifyVoterSnapshot(io, dir, &log, generation, key);
+                try self.verifyCompactedCheckpoint(dir, &log, generation);
+            }
+            publishing = true;
+            try generation.publish(io, root);
+        }
+
+        fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
+            if (generation.checkpoint == .copied) {
+                try self.checkpoint.copyForCompaction(dir, log);
+                var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
+                defer checkpoint.deinit();
+                try checkpoint.confirmCompactedVoting(log);
+            } else try self.checkpoint.confirmCompactedVoting(log);
+        }
+
+        pub const MountedCompaction = struct {
+            source: *Self,
+            generation: voter_wal.Generation,
+            journal: wal.WAL,
+            rewrite: Log.PreparedVoterRewrite,
+            publishing: bool = false,
+
+            pub fn deinit(self: *MountedCompaction) void {
+                const source = self.source;
+                self.rewrite.deinit();
+                self.journal.close();
+                if (!self.publishing) source.discardGeneration(self.generation);
+                source.alloc.destroy(self);
+                source.compaction_active.store(false, .release);
+            }
+
+            /// Reopen through normal startup after publication, including
+            /// an error that may have occurred after selector replacement.
+            pub fn publish(self: *MountedCompaction) !void {
+                const source = self.source;
+                if (source.registration != null) return error.ReplicaStillServing;
+                const io = source.genesis.io;
+                const root = source.genesis.dir;
+                try self.rewrite.finish(&source.log);
+                const dir = try self.generation.openDir(io, root);
+                defer dir.close(io);
+                try source.verifyCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
+                try self.journal.sync(true);
+                self.publishing = true;
+                try self.generation.publish(io, root);
+            }
+        };
+
+        pub fn needsWalCompaction(self: *Self, slots: u64) bool {
+            if (comptime !linked_storage) return false;
+            if (slots == 0) return false;
+            const projection = self.mount.apply.topology_apply_store orelse return false;
+            if (projection.no_sync or !projection.native_source_delegate) return false;
+            const io = self.peer.io;
+            if (!self.peer.mutex.tryLock()) return false;
+            defer self.peer.mutex.unlock(io);
+
+            if (self.log.sealed != null or self.log.raftReturnCut() != null) return false;
+            _ = self.log.readUpperBound() catch return false;
+            const applied = self.checkpoint.appliedIndex(self.log.config.group) catch return false;
+            const base = if (self.log.config.snapshot_base) |anchor| anchor.index else 0;
+            const compacted = if (self.log.compacted_snapshot) |anchor| anchor.index else 0;
+            return applied -| @max(base, compacted) >= slots;
+        }
+
+        const CompactionImage = union(enum) {
+            pinned: *const Checkpoint.NativeSnapshotPin,
+            encoded: []const u8,
+        };
+
+        pub fn captureMountedCompaction(self: *Self) !*MountedCompaction {
+            try self.beginMountedCompaction();
+            errdefer self.compaction_active.store(false, .release);
+            try self.follower.check();
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
+            defer pin.deinit();
+            return self.stageMountedCompaction(pin.cut, .{ .pinned = &pin });
+        }
+
+        pub fn prepareMountedCompaction(self: *Self, image: []const u8) !*MountedCompaction {
+            try self.beginMountedCompaction();
+            errdefer self.compaction_active.store(false, .release);
+            const snapshot = try Snapshot.open(image, self.peer.config.key, self.log.config.incarnation, staged_snapshot_limit);
+            if (snapshot.images.native_manifest == null) return error.InvalidApplicationSnapshot;
+            return self.stageMountedCompaction(snapshot.cut, .{ .encoded = image });
+        }
+
+        fn beginMountedCompaction(self: *Self) !void {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            if (self.registration == null or self.application_quiesced or !self.mount.publicServing())
+                return error.ReplicaNotServing;
+            const projection = self.mount.apply.topology_apply_store orelse return error.DurableCompactionRequired;
+            if (projection.no_sync or !projection.native_source_delegate)
+                return error.DurableCompactionRequired;
+            if (self.compaction_active.swap(true, .acq_rel)) return error.CompactionInProgress;
+        }
+
+        /// Keep the source mount and its root lock alive until the stage is
+        /// discarded or published. Normal traffic can append during staging.
+        fn stageMountedCompaction(self: *Self, cut: Snapshot.Cut, image: CompactionImage) !*MountedCompaction {
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            const key = self.peer.config.key;
+            const anchor: qp.membership.Anchor = .{ .index = cut.index, .hash = cut.prefix };
+            const pinned = pinned: {
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                const applied = try self.checkpoint.appliedIndex(self.log.config.group);
+                try Checkpoint.verifySnapshotCut(&self.log, cut, applied);
+                const prior = if (self.log.compacted_snapshot) |previous| Peer.archiveCompaction(previous, key) else null;
+                break :pinned try self.log.pinVoterRewrite(prior);
+            };
+
+            const generation = if (self.checkpoint.dir.handle == root.handle)
+                try voter_wal.Generation.stage(io, root, pinned.cut, anchor)
+            else
+                try voter_wal.Generation.stageCheckpointCopy(io, root, pinned.cut, anchor);
+            errdefer self.discardGeneration(generation);
+            const dir = try generation.openDir(io, root);
+            defer dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                defer file.close(io);
+                switch (image) {
+                    .pinned => |pin| try pin.writeFile(io, file, key, staged_snapshot_limit),
+                    .encoded => |bytes| try file.writeStreamingAll(io, bytes),
+                }
+                try file.sync(io);
+            }
+            const path = try generation.walPath(a, self.root_path);
+            defer a.free(path);
+            const stage = try a.create(MountedCompaction);
+            errdefer a.destroy(stage);
+            stage.* = .{
+                .source = self,
+                .generation = generation,
+                .journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm }),
+                .rewrite = undefined,
+            };
+            errdefer stage.journal.close();
+            stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
+            errdefer stage.rewrite.deinit();
+            try verifyVoterSnapshot(io, dir, &stage.rewrite.log, generation, key);
+            return stage;
+        }
+
+        fn discardGeneration(self: *Self, generation: voter_wal.Generation) void {
+            const io = self.genesis.io;
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            self.genesis.dir.deleteTree(io, &generation.name()) catch {};
+        }
+
+        /// Stage a verified replacement under the detached replica's root
+        /// lock. Reconciliation decides whether it can still be selected.
+        pub fn prepareSnapshotCatchUp(self: *Self, root_path: []const u8, donor_node: u64, context: operation.RequestContext) !?voter_wal.Generation {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            std.debug.assert(self.registration == null);
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            try context.ensureActive();
+            const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            if (donor.snapshot.index <= self.log.committed) return null;
+            const generation = try voter_wal.Generation.stageSnapshotInstall(io, root, donor.snapshot);
+            errdefer self.discardGeneration(generation);
+            const dir = try generation.openDir(io, root);
+            defer dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                defer file.close(io);
+                if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
+                try file.sync(io);
+            }
+            const path = try generation.walPath(a, root_path);
+            defer a.free(path);
+            const key = self.peer.config.key;
+            const compaction = Peer.archiveCompaction(donor.snapshot, key);
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                defer journal.close();
+                try self.log.writeCaughtUpVoter(a, &journal, &donor.history, compaction);
+                try journal.sync(true);
+            }
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                defer journal.close();
+                var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, donor.snapshot, compaction);
+                defer log.deinit();
+                const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try checkedVoterSnapshot(io, file, &log, generation, key);
+                const Results = @import("../quepaxa/results.zig").Results;
+                try Results.verifySnapshotFile(&log, image.cut.index, io, file, image.results_offset, image.results_len, TableApply.QuePaxaResults.rejection);
+                // The application checkpoint and outcomes start in the private
+                // generation. The existing physical projection is untouched
+                // until the selector has become durable.
+                var checkpoint = try Checkpoint.openWithResults(io, dir, &log, self.machine.stateMachine(), .create, self.results.observer());
+                checkpoint.deinit();
+            }
+            try context.ensureActive();
+            return generation;
+        }
+
+        fn recoverySuccessor(options: Options) ?Successor {
+            const active = options.authority.assignment.successor orelse return null;
+            return .{ .plan = active.plan, .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash }, .max_replay_entries = 0 };
+        }
+
         /// Use a separate epoch directory and storage projection. Its local
         /// assignment must already be authorized by the placement controller.
         pub fn openSuccessor(host: *table.TableHost, router: *Router, options: Options, successor: Successor) !*Self {
@@ -230,6 +526,10 @@ pub fn Replica(comptime voters: usize) type {
         pub fn stageSuccessor(host: *table.TableHost, options: Options, successor: Successor) !*Self {
             if (options.admission_root == null) return error.MissingReplicaAdmissionRoot;
             if (options.projection.no_sync) return error.DurableSuccessorRequired;
+            if (successor.application_snapshot != null) {
+                if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+                if (successor.retained != null or successor.retained_root != null) return error.ConflictingApplicationSnapshot;
+            }
             return openReplica(host, options, successor);
         }
 
@@ -241,7 +541,7 @@ pub fn Replica(comptime voters: usize) type {
 
         /// Called with the host's reconciliation lock held. Repeated calls
         /// recover the same terminal slot after lost replies.
-        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, context: operation.RequestContext) !successor_plan.ReadyCut {
+        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, known_seal: ?successor_plan.ReadyCut, context: operation.RequestContext) !successor_plan.ReadyCut {
             const cfg = self.log.config;
             if (plan.group != cfg.group or plan.predecessor_epoch != cfg.epoch or plan.application != cfg.application or
                 !std.meta.eql(cfg.incarnation, @as(?[32]u8, plan.metadata_incarnation)) or plan.predecessor.len != voters or plan.successor.len != voters)
@@ -254,10 +554,33 @@ pub fn Replica(comptime voters: usize) type {
             const digest = try plan.digest();
             try context.ensureActive();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            if (voters == 5 and known_seal == null) {
+                const sealed = sealed: {
+                    try self.peer.mutex.lock(self.peer.io);
+                    defer self.peer.mutex.unlock(self.peer.io);
+                    break :sealed self.log.sealed != null;
+                };
+                // A durable seal keeps its original authorization on retry.
+                if (!sealed) {
+                    var retained: [voters]u64 = undefined;
+                    var count: usize = 0;
+                    for (plan.predecessor) |prior| {
+                        for (plan.successor) |next| {
+                            if (!std.meta.eql(prior, next)) continue;
+                            retained[count] = prior.node_id;
+                            count += 1;
+                            break;
+                        }
+                    }
+                    try self.peer.requireDecoderQuorumAmong(table.five_voter_successor_decoder_version, retained[0..count]);
+                }
+            }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
-            return successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
+            const ready = try successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
+            if (known_seal) |expected| if (!std.meta.eql(expected, ready)) return error.WrongPredecessorHistory;
+            return ready;
         }
 
         /// Stop local application against the old projection before staging a
@@ -363,6 +686,9 @@ pub fn Replica(comptime voters: usize) type {
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.alloc = a;
+            self.compaction_active = .init(false);
+            self.root_path = try a.dupe(u8, options.root);
+            errdefer a.free(self.root_path);
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
             var peer_config = options.peer;
@@ -403,25 +729,66 @@ pub fn Replica(comptime voters: usize) type {
             errdefer self.genesis.deinit();
             if (successor != null and admitted and self.genesis.pending) return error.InvalidReplicaEnrollment;
             if (successor) |input| {
-                if (mode == .recover and self.genesis.pending and input.max_replay_entries == 0)
+                if (mode == .recover and self.genesis.pending and input.max_replay_entries == 0 and
+                    input.application_snapshot == null and !try self.hasStagedSnapshot())
                     return error.IncompleteHandoff;
             }
-            const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
+            const generation = try voter_wal.Generation.read(io, self.genesis.dir);
+            if (generation) |selected| {
+                if (self.genesis.pending) return error.InvalidReplicaEnrollment;
+                if (selected.checkpoint != .root) {
+                    if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+                    if (options.projection.no_sync or !options.projection.native_source_delegate)
+                        return error.DurableCompactionRequired;
+                }
+            }
+            const generation_dir = if (generation) |selected| try selected.openDir(io, self.genesis.dir) else null;
+            errdefer if (generation_dir) |dir| dir.close(io);
+            if (generation_dir) |dir| {
+                const existing_wal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+                existing_wal.close(io);
+            }
+            const wal_path = if (generation) |selected|
+                try selected.walPath(a, options.root)
+            else
+                try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
             self.journal = try replica_wal.open(wal_path.ptr, config, self.genesis.pending);
             errdefer self.journal.close();
-            self.log = self.genesis.openLog(a, &self.journal) catch |err| recover: {
-                const input = successor orelse return err;
-                // An admitted voter may have cast new votes. Its WAL cannot be
-                // repaired by reinstalling the predecessor's sealed prefix.
-                if (admitted or !self.genesis.pending) return err;
-                if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
-                const donor = input.predecessor orelse return err;
-                break :recover try self.genesis.installPlannedSuccessorLog(a, &self.journal, &donor, ready_cut.?.plan_digest);
-            };
+            const compacted = if (generation != null) null else if (successor) |input|
+                try self.selectCompactedSuccessor(input, config, peer_config, admitted)
+            else
+                null;
+            if (generation) |selected| {
+                self.log = try Log.recoverCompactedVoter(a, &self.journal, config, selected.cut, Peer.archiveCompaction(selected.snapshot, peer_config.key));
+            } else if (compacted) |compaction| {
+                const input = successor.?;
+                const plan = ready_cut.?.plan_digest;
+                self.log = Log.recoverCompactedSuccessor(a, &self.journal, config, plan, compaction) catch |err| recover: {
+                    if (admitted or !self.genesis.pending) return err;
+                    if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
+                    if (!try self.hasStagedSnapshot()) return error.ApplicationSnapshotRecoveryRequired;
+                    const donor = input.predecessor orelse return err;
+                    break :recover try Log.installCompactedSuccessor(a, &self.journal, &donor, config, plan, compaction);
+                };
+            } else {
+                self.log = self.genesis.openLog(a, &self.journal) catch |err| recover: {
+                    const input = successor orelse return err;
+                    // An admitted voter may have cast new votes. Its WAL cannot be
+                    // repaired by reinstalling the predecessor's sealed prefix.
+                    if (admitted or !self.genesis.pending) return err;
+                    if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
+                    const donor = input.predecessor orelse return err;
+                    break :recover try self.genesis.installPlannedSuccessorLog(a, &self.journal, &donor, ready_cut.?.plan_digest);
+                };
+            }
             errdefer self.log.deinit();
+            if (generation) |selected| {
+                if (selected.checkpoint != .install_snapshot)
+                    try verifyVoterSnapshot(io, generation_dir.?, &self.log, selected, peer_config.key);
+            }
             if (ready_cut) |ready| try self.log.requirePredecessorPlan(a, ready.plan_digest);
-            if (successor) |input| if (input.retained) |prior| {
+            if (generation == null) if (successor) |input| if (input.retained) |prior| {
                 if (!prior.application_quiesced or prior.mount.apply != options.apply)
                     return error.WrongTableProjection;
                 try prior.checkpoint.seedSuccessor(self.genesis.dir, &self.log, input.context);
@@ -439,7 +806,7 @@ pub fn Replica(comptime voters: usize) type {
                 .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
                 .delegate = options.apply.stateMachine(),
             };
-            if (successor) |input| if (input.retained_root) |path| {
+            if (generation == null) if (successor) |input| if (input.retained_root) |path| {
                 if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {
                     if (input.retained != null or std.mem.eql(u8, path, options.root) or
                         !std.mem.eql(u8, std.fs.path.dirname(path) orelse ".", std.fs.path.dirname(options.root) orelse "."))
@@ -454,7 +821,13 @@ pub fn Replica(comptime voters: usize) type {
                     defer old.close(io);
                     const root_lock = try @import("../replication/replica_root.zig").lockReplica(io, old);
                     defer root_lock.close(io);
-                    var cursor = Checkpoint.openWithResults(io, old, &self.log, self.machine.stateMachine(), .recover, self.results.observer()) catch |err| switch (err) {
+                    const old_generation = try voter_wal.Generation.read(io, old);
+                    const old_checkpoint = if (old_generation != null and old_generation.?.checkpoint != .root)
+                        try old_generation.?.openDir(io, old)
+                    else
+                        null;
+                    defer if (old_checkpoint) |dir| dir.close(io);
+                    var cursor = Checkpoint.openWithResults(io, old_checkpoint orelse old, &self.log, self.machine.stateMachine(), .recover, self.results.observer()) catch |err| switch (err) {
                         error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
                         else => return err,
                     };
@@ -462,7 +835,24 @@ pub fn Replica(comptime voters: usize) type {
                     try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
                 }
             };
-            self.checkpoint = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
+            if (compacted != null and self.genesis.pending and !try Checkpoint.exists(io, self.genesis.dir)) {
+                if (!try self.hasStagedSnapshot()) return error.ApplicationSnapshotRecoveryRequired;
+                var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
+                empty.deinit();
+            }
+            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config) else false;
+            self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
+                const dir = generation_dir.?;
+                const machine = self.machine.stateMachine();
+                const observer = self.results.observer();
+                if (generation.?.checkpoint == .install_snapshot) {
+                    const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+                    defer file.close(io);
+                    const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
+                    break :checkpoint try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
+                }
+                break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
+            } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
             try self.validateProjection(options.projection);
             if (restore_owner) |value|
@@ -482,6 +872,7 @@ pub fn Replica(comptime voters: usize) type {
                 if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
                 try self.validateProjection(options.projection);
             }
+            if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
                 const file = try dir.createFile(io, marker, .{ .truncate = false });
@@ -489,7 +880,30 @@ pub fn Replica(comptime voters: usize) type {
                 try file.sync(io);
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
-            self.peer = .{ .alloc = a, .io = io, .log = &self.log, .transport = options.executor, .config = peer_config };
+            if (downloaded_snapshot) {
+                const dir = self.genesis.dir;
+                if (compacted != null) {
+                    // Preserve the verified base as an independently durable
+                    // recovery package when this voter later retires.
+                    try std.Io.Dir.renamePreserve(dir, staged_snapshot_name, dir, Peer.compaction_snapshot_name, io);
+                } else {
+                    try dir.deleteFile(io, staged_snapshot_name);
+                }
+                try fs.syncDirectoryHandlePortable(io, dir);
+            }
+            voter_wal.Generation.reclaimSuperseded(generation, io, self.genesis.dir) catch |err| {
+                if (err == error.Canceled) return err;
+                std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
+            };
+            self.peer = .{
+                .alloc = a,
+                .io = io,
+                .log = &self.log,
+                .transport = options.executor,
+                .config = peer_config,
+                .handoff_application = if (linked_storage) &self.checkpoint else null,
+                .voter_snapshot_dir = generation_dir,
+            };
             self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
             self.host = host;
@@ -498,6 +912,169 @@ pub fn Replica(comptime voters: usize) type {
             self.application_quiesced = false;
             self.successor_checkpoint = if (ready_cut) |cut| .{ .cut = cut, .member = authority.local_root } else null;
             return self;
+        }
+
+        fn verifyVoterSnapshot(io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            _ = try checkedVoterSnapshot(io, file, log, generation, key);
+        }
+
+        fn checkedVoterSnapshot(io: std.Io, file: std.Io.File, log: *Log, generation: voter_wal.Generation, key: [32]u8) !Snapshot.NativeFile {
+            const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, staged_snapshot_limit);
+            try Checkpoint.verifySnapshotCut(log, image.cut, generation.cut.index);
+            const anchor: qp.membership.Anchor = .{ .index = image.cut.index, .hash = image.cut.prefix };
+            if (!std.meta.eql(anchor, generation.snapshot)) return error.WrongApplicationHistory;
+            return image;
+        }
+
+        fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
+            if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
+                if (input.retained != null or input.retained_root != null) return error.WrongReplicaPlacement;
+                return Peer.archiveCompaction(anchor, peer.key);
+            }
+            const donor = input.predecessor orelse {
+                if (input.compacted_history) return error.HandoffUnavailable;
+                return null;
+            };
+            if (!input.compacted_history and donor.history_epoch == null) return null;
+            if (comptime !linked_storage) {
+                if (input.compacted_history) return error.UnsupportedOperation;
+                return null;
+            }
+            if (admitted or !self.genesis.pending or self.journal.lastLsn() != 0) {
+                if (input.compacted_history) return error.ExistingReplicaLog;
+                return null;
+            }
+            if (input.retained != null or input.retained_root != null) {
+                if (input.compacted_history) return error.WrongReplicaPlacement;
+                return null;
+            }
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const dir = self.genesis.dir;
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            if (input.compacted_history) {
+                const capability = try donor.compactedHistoryEntry(a, input.cut.index);
+                capability.deinit(a);
+            }
+            if (try self.hasStagedSnapshot()) {
+                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
+                return Peer.archiveCompaction(try snapshotAnchor(image.cut, config, input.cut), peer.key);
+            }
+            const partial = staged_snapshot_name ++ ".partial";
+            const file = try dir.createFile(io, partial, .{ .read = true });
+            defer file.close(io);
+            defer dir.deleteFile(io, partial) catch {};
+            if (input.application_snapshot) |provided| {
+                if (provided.bytes.len > provided.max_bytes or provided.bytes.len > staged_snapshot_limit)
+                    return error.SnapshotTooLarge;
+                try file.writeStreamingAll(io, provided.bytes);
+            } else if (!try donor.downloadApplicationSnapshot(a, io, file, input.cut.index)) {
+                if (input.compacted_history) return error.ApplicationSnapshotRecoveryRequired;
+                return null;
+            }
+            const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
+            const anchor = try snapshotAnchor(image.cut, config, input.cut);
+            try input.context.ensureActive();
+            try file.sync(io);
+            try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
+            try fs.syncDirectoryHandlePortable(io, dir);
+            return Peer.archiveCompaction(anchor, peer.key);
+        }
+
+        fn snapshotAnchor(cut: Snapshot.Cut, config: Log.Config, seal: qp.membership.Anchor) !qp.membership.Anchor {
+            if (cut.index > seal.index or cut.group != config.group or cut.application != config.application)
+                return error.InvalidApplicationSnapshot;
+            return .{ .index = cut.index, .hash = cut.prefix };
+        }
+
+        fn requireExactSnapshot(io: std.Io, file: std.Io.File, length: usize, expected: []const u8) !void {
+            if (length != expected.len) return error.ConflictingApplicationSnapshot;
+            var buffer: [64 * 1024]u8 = undefined;
+            var offset: usize = 0;
+            while (offset < length) {
+                const chunk = buffer[0..@min(buffer.len, length - offset)];
+                if (try file.readPositionalAll(io, chunk, offset) != chunk.len or
+                    !std.mem.eql(u8, chunk, expected[offset..][0..chunk.len]))
+                    return error.ConflictingApplicationSnapshot;
+                offset += chunk.len;
+            }
+        }
+
+        fn hasStagedSnapshot(self: *const Self) !bool {
+            self.genesis.dir.access(self.genesis.io, staged_snapshot_name, .{}) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            return true;
+        }
+
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config) !bool {
+            if (comptime !linked_storage) return false;
+            if (input.retained != null or input.retained_root != null) return false;
+
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const dir = self.genesis.dir;
+            const machine = self.machine.stateMachine();
+            const observer = self.results.observer();
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            if (try self.hasStagedSnapshot()) {
+                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
+                try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
+                if (input.application_snapshot) |explicit|
+                    try requireExactSnapshot(io, file, image.length, explicit.bytes);
+                // Settle an interrupted publication before resuming the
+                // checkpoint claim, which names these exact authenticated bytes.
+                try fs.syncDirectoryHandlePortable(io, dir);
+                try input.context.ensureActive();
+                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+                checkpoint.deinit();
+                return true;
+            }
+
+            if (input.application_snapshot) |snapshot| {
+                try input.context.ensureActive();
+                if (!try Checkpoint.exists(io, dir)) {
+                    var empty = try self.genesis.openApplication(&self.log, machine, observer);
+                    empty.deinit();
+                }
+                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index);
+                return false;
+            }
+
+            const donor = input.predecessor orelse return false;
+            if (donor.history_epoch != null) return false;
+            {
+                var checkpoint = try self.genesis.openApplication(&self.log, machine, observer);
+                defer checkpoint.deinit();
+                if (!try checkpoint.canRestoreSnapshot()) return false;
+            }
+            const partial = staged_snapshot_name ++ ".partial";
+            const file = try dir.createFile(io, partial, .{ .read = true });
+            defer file.close(io);
+            defer dir.deleteFile(io, partial) catch {};
+            const downloaded = donor.downloadApplicationSnapshot(a, io, file, input.cut.index) catch |err| switch (err) {
+                error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => return false,
+                else => return err,
+            };
+            if (!downloaded) return false;
+            const image = try Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
+            try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
+            try input.context.ensureActive();
+            // Persist the verified package before storage installation. The
+            // donor can disappear while the installer is recovering.
+            try file.sync(io);
+            try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
+            try fs.syncDirectoryHandlePortable(io, dir);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+            checkpoint.deinit();
+            return true;
         }
 
         fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner) !void {
@@ -560,11 +1137,19 @@ pub fn Replica(comptime voters: usize) type {
             if (index < complete or index - complete > 1 or index > self.log.committed)
                 return error.ProjectionCheckpointMismatch;
             if (index == 0) return;
+            const latest = batch.?;
+            if (latest.entry_count == 0) {
+                // Snapshot installation publishes an empty projection batch
+                // at the cut. The durable checkpoint certifies that exact
+                // image after matching its WAL prefix and syncing results.
+                if (index == complete and self.checkpoint.restoredSnapshotIndex() == index and
+                    latest.last_entry_index == index and latest.last_entry_term == 0) return;
+                return error.ProjectionCheckpointMismatch;
+            }
 
             const decided = (try self.log.next(self.alloc, index - 1)) orelse return error.ProjectionCheckpointMismatch;
             defer decided.content.deinit(self.alloc);
             const entry = committedEntry(decided);
-            const latest = batch.?;
             if (latest.last_entry_index != index or latest.last_entry_term != entry.term)
                 return error.ProjectionCheckpointMismatch;
             const max_bytes = @max(entry.data.len, 1);
@@ -590,6 +1175,32 @@ pub fn Replica(comptime voters: usize) type {
             try self.follower.startScheduled(scheduler);
         }
 
+        pub fn hasSnapshotHint(self: *const Self) bool {
+            return self.follower.hasSnapshotHint();
+        }
+
+        /// Called by the placement owner. Another follower can fill the gap
+        /// while this probe is in flight, so recheck the prefix after the RPC.
+        pub fn snapshotRepairDonor(self: *Self, context: operation.RequestContext) !?u64 {
+            const voter = self.follower.takeSnapshotHint() orelse return null;
+            const node = self.log.config.members[voter];
+            const offer = (try self.peer.voterSnapshotDonor(self.alloc, node, context)) orelse return null;
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (self.log.sealed != null or self.log.committed >= offer.snapshot.index) return null;
+            return node;
+        }
+
+        /// Capture a quorum-confirmed snapshot for an offline receiver with
+        /// the matching durable history and replica key.
+        pub fn captureApplicationSnapshot(self: *Self, a: std.mem.Allocator, limit: usize) ![]u8 {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            if (self.registration == null or self.application_quiesced) return error.ReplicaNotServing;
+            try self.follower.check();
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            return self.checkpoint.captureNativeSnapshot(a, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, limit);
+        }
+
         pub fn appliedIndex(self: *Self) !u64 {
             try self.follower.check();
             try self.peer.mutex.lock(self.peer.io);
@@ -597,21 +1208,29 @@ pub fn Replica(comptime voters: usize) type {
             return self.checkpoint.appliedIndex(self.log.config.group);
         }
 
-        pub fn deinit(self: *Self) void {
+        pub fn drainRoutes(self: *Self) void {
             self.follower.stop();
             if (self.registration) |registration| {
                 if (self.application_quiesced)
                     registration.peer.unmount() catch unreachable
                 else
                     registration.unmount() catch unreachable;
+                self.registration = null;
             }
+        }
+
+        pub fn deinit(self: *Self) void {
+            std.debug.assert(!self.compaction_active.load(.acquire));
+            self.drainRoutes();
             self.checkpoint.deinit();
+            if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
             self.results.deinit();
             self.log.deinit();
             self.journal.close();
             self.genesis.deinit();
             for (self.peer.config.endpoints) |endpoint| self.alloc.free(endpoint);
             self.alloc.free(self.mount.binding.table);
+            self.alloc.free(self.root_path);
             self.alloc.destroy(self);
         }
     };

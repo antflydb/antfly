@@ -38732,7 +38732,7 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
     try std.testing.expectEqual(@as(usize, 0), fixture.barrier_calls);
     // Ordinary Raft admission must still honor failed read-index; native
     // authority is not an opt-out request flag available to Raft routes.
-    fixture.fence.route.execution = .raft;
+    fixture.fence.route.execution = .replicated;
     point.route_fence = fixture.fence;
     try std.testing.expectError(error.NotLeader, point.lookupGroupLocal(a, 11, "rows", "", point_opts, .read_index));
     try std.testing.expectEqual(@as(usize, 1), fixture.barrier_calls);

@@ -1337,6 +1337,8 @@ pub const ExternalDagPreparation = struct {
 
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
+    /// Schedule a recovery pass on the current owner of the selected shard.
+    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
@@ -1672,7 +1674,7 @@ pub const ExternalPreparation = struct {
     pub fn bindHistory(self: *ExternalPreparation, a: std.mem.Allocator, coordinator: completion_admission.Coordinator, transaction_id: [16]u8, begin_timestamp: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         if (self.manifest.len == 0) return;
         if (self.history != null or self.publication_bindings != null) return error.InvalidTxnRequest;
-        for (self.manifest) |part| if (part.route.route.execution != .raft) return;
+        for (self.manifest) |part| if (part.route.route.execution != .replicated) return;
         const inputs = try a.alloc(completion_admission.Input, self.manifest.len);
         defer a.free(inputs);
         for (self.participants.items, inputs) |*part, *input| {
@@ -1702,7 +1704,7 @@ pub const ExternalPreparation = struct {
         for (bindings, self.manifest, self.participants.items, 0..) |candidate, *part, physical, index| {
             const binding = candidate orelse continue;
             try binding.roster.validate();
-            if (part.route.route.execution != .raft or binding.roster.relation.physical_table_id != part.route.table_id or
+            if (part.route.route.execution != .replicated or binding.roster.relation.physical_table_id != part.route.table_id or
                 part.schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
             const ns = part.route.route.identity_namespace;
             const digests = try hashing.digests(a, .{
@@ -2495,7 +2497,7 @@ pub fn executeMultiTableCommitWithOptions(
 const ParticipantRouting = struct {
     admin: ?table_catalog.TransactionRoutingSnapshot = null,
     compact: ?table_catalog.AuthoritativeTableRoutingSnapshot = null,
-    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .raft,
+    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .replicated,
     native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
     ranges: []const *const @import("../metadata/table_manager.zig").RangeRecord,
     topology_epoch: u64,
@@ -2572,7 +2574,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         defer routing.deinit(alloc);
         const topology_epoch = routing.topology_epoch;
         const captured_persistence = switch (routing.execution) {
-            .raft => null,
+            .replicated => null,
             .native_local => |value| @as(?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, value),
         };
         if (!std.meta.eql(table.sql_persistence, captured_persistence)) {
@@ -3021,7 +3023,7 @@ fn executeMultiTableCommitOnce(
             if (err == error.TopologyChanged and rejected_table.len != 0 and (!options.retain_terminal or options.fresh_retained_id))
                 return .{ .conflict = .{ .table_name = rejected_table, .key = "", .message = "topology changed", .phase = .begin, .retryable = true } };
             if ((!options.retain_terminal or options.fresh_retained_id) and err == error.CatalogGenerationChanged) return error.PreDispatchCatalogGenerationChanged;
-            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout) {
+            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout or err == error.StorageReadTemporarilyUnavailable) {
                 if (!options.retain_terminal or options.fresh_retained_id) return error.PreDispatchDecisionAdmissionUnavailable;
                 return error.StorageReadTemporarilyUnavailable;
             }
@@ -3062,7 +3064,17 @@ fn executeMultiTableCommitOnce(
             .topology_epoch = participant.topology_epoch,
             .intent = participant.intentRequest(),
         };
-        if (try completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context)) |completed| {
+        const completion = completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context) catch |err| switch (err) {
+            // The completion coordinator reports uncertain mutation dispatch
+            // as CommitDecisionUnknown. These errors come from qualifying
+            // participants or reading the decision before it dispatches.
+            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout => if (!options.retain_terminal or options.fresh_retained_id)
+                return error.PreDispatchDecisionAdmissionUnavailable
+            else
+                return err,
+            else => return err,
+        };
+        if (completion) |completed| {
             if (options.report_post_commit_failure) {
                 if (completed.propagation_pending) return error.CommitPropagationIncomplete;
                 if (completed.visibility_retry_pending) return error.CommitVisibilityNotSatisfied;
@@ -3109,6 +3121,7 @@ fn executeMultiTableCommitOnce(
     if (participants.items.len > 0) coordinator_begin: {
         const participant = participants.items[0];
         worker.beginGroup(alloc, participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -3124,11 +3137,16 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return reason;
             }
+            if (!options.retain_terminal and beginDefinitelyCreatedNoState(err)) {
+                abort_on_error = false;
+                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
+            }
             if (participant.source_producer != .unlabelled and err != error.DecisionConflict) {
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
                 abort_on_error = false;
+                std.log.debug("producer transaction begin outcome unknown group={} err={s}", .{ participant.group_id, @errorName(err) });
                 return error.CommitDecisionUnknown;
             }
             if (options.retain_terminal or err == error.DecisionConflict) {
@@ -3170,10 +3188,6 @@ fn executeMultiTableCommitOnce(
                 // permanent 409 on the next commit attempt.
                 abort_on_error = false;
                 return error.CommitDecisionUnknown;
-            }
-            if (!options.retain_terminal and (err == error.UnknownGroup or err == error.PreDecisionNotProposed)) {
-                abort_on_error = false;
-                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
             }
             // The failed call may have applied before its response failed,
             // so include it in abort delivery. A retained ID may also have
@@ -3725,6 +3739,7 @@ const BeginFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         worker.beginGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -5077,7 +5092,7 @@ fn requirePublicationPrepare(a: std.mem.Allocator, req: TxnPrepareRequest) !void
     const owner = req.req.external_decision_owner orelse return error.InvalidTxnRequest;
     try route.validate();
     try demand.validate(a);
-    if (!owner.eql(demand.owner) or route.route.execution != .raft or route.native_participant != null or
+    if (!owner.eql(demand.owner) or route.route.execution != .replicated or route.native_participant != null or
         route.metadata_group_id != demand.reference.realm.group_id or
         !std.mem.eql(u8, &(route.metadata_incarnation orelse return error.InvalidTxnRequest), &demand.reference.realm.incarnation) or
         route.route.group_id != demand.owner_group_id or route.table_id != demand.roster.relation.physical_table_id or
@@ -8311,7 +8326,7 @@ fn consumerTests() type {
 
             const Recorder = struct {
                 reject_origin: bool = false,
-                ambiguous_labelled_begin: bool = false,
+                labelled_begin_failure: ?anyerror = null,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8339,7 +8354,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin,
+                        .supports_transaction_producers = self.labelled_begin_failure != null,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8354,7 +8369,7 @@ fn consumerTests() type {
                 fn begin(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnBeginRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
-                    if (self.ambiguous_labelled_begin) return error.UnexpectedHttpStatus;
+                    if (self.labelled_begin_failure) |err| return err;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8424,7 +8439,7 @@ fn consumerTests() type {
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
-                    return if (self.reject_origin or self.ambiguous_labelled_begin) .committed else .pending;
+                    return if (self.reject_origin or self.labelled_begin_failure != null) .committed else .pending;
                 }
 
                 fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnAcknowledgeRequest) !void {
@@ -8461,12 +8476,22 @@ fn consumerTests() type {
                     try std.testing.expectEqual(producer == .legacy_cdc, intent.completion_legacy_producer);
                 }
                 {
-                    var ambiguous: Recorder = .{ .ambiguous_labelled_begin = true };
+                    var ambiguous: Recorder = .{ .labelled_begin_failure = error.UnexpectedHttpStatus };
                     defer ambiguous.deinit(a);
                     try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), ambiguous.worker(), @splat(28), 10, 11, &labelled, .write, null, .{ .retain_terminal = true }));
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.status_calls);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.prepares.items.len);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.resolves.items.len);
+                }
+                {
+                    var unproposed: Recorder = .{ .labelled_begin_failure = error.PreDecisionNotProposed };
+                    defer unproposed.deinit(a);
+                    const conflict = try executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), unproposed.worker(), @splat(28), 10, 11, &labelled, .write, null, .{});
+                    try std.testing.expectEqual(.conflict, std.meta.activeTag(conflict));
+                    try std.testing.expectEqual(.begin, conflict.conflict.phase.?);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.status_calls);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.prepares.items.len);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.resolves.items.len);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
@@ -8767,13 +8792,15 @@ fn consumerTests() type {
                     try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, recorder.resolves.items[recorder.resolves.items.len - 1].status);
                 }
             }
-            // Expiring the initial routing budget cannot dispatch BEGIN.
+            // Initial route admission failures cannot dispatch BEGIN.
             const before_timeout = recorder.begins.items.len;
             for ([_]bool{ true, false }) |fresh| {
-                compact.checks = 0;
-                compact.initial_failure = error.CatalogRoutingSnapshotTimeout;
-                const timed_out = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
-                try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, timed_out);
+                for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+                    compact.checks = 0;
+                    compact.initial_failure = failure;
+                    const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                    try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                }
             }
             try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
             compact.initial_failure = null;
@@ -10787,7 +10814,7 @@ fn qualifyNativeParticipantCapture(atomic: bool) !void {
     tables[0].sql_persistence = null;
     var logged = try ExternalPreparation.init(a, catalog.source(), &tables);
     defer logged.deinit(a);
-    try std.testing.expect(logged.manifest[0].route.route.execution == .raft);
+    try std.testing.expect(logged.manifest[0].route.route.execution == .replicated);
 }
 
 test "SQL relation lifetime lock refresh preserves exact row trigger authority and fresh owner signer with independent command digests" {

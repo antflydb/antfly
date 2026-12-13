@@ -1641,7 +1641,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         // single-purpose validators correctly reject. Ordinary unmarked row
         // replay retains its historical legacy interpretation.
         const isolated_control = graph_endpoint_cleanup or out.req.activate_range_tracking or out.relational_topology != null or out.relational_generation_gc != null or
-            out.row_policy_publication != null or out.artifact_catalog != null or out.group_source != null or out.context_dependency != null or
+            out.row_policy_publication != null or out.artifact_catalog != null or out.dag_source_fence != null or out.group_source != null or out.context_dependency != null or
             out.resolver_review != null or out.artifact_publication != null or out.artifact_publication_transport != null or
             out.leann_record_index != null or out.merge_proof_adoption != null;
         const value = root.get("_document_version_scheme") orelse break :scheme if (!allow_internal or local_owner or isolated_control) .admit_current else .legacy;

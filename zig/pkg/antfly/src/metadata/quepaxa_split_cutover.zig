@@ -43,7 +43,8 @@ pub const Scope = struct {
         return if (role == .source) self.source_epoch orelse 1 else 1;
     }
 
-    pub fn decoderVersion(self: Scope) u16 {
+    pub fn decoderVersion(self: Scope, voters: usize) u16 {
+        if (voters == 5) return protocol.quepaxa_five_voter_split_version;
         return if (self.source_epoch == null)
             protocol.quepaxa_split_cutover_version
         else
@@ -142,14 +143,21 @@ pub const Receipt = struct {
 
 pub const Quorum = struct {
     cut: Cut,
-    // Hosted split placements currently use three voters.
-    receipts: [2]Receipt,
+    receipts: []const Receipt,
+
+    pub fn matchesVoterCount(self: Quorum, count: usize) bool {
+        return placement.supportsHostedVoterCount(count) and self.receipts.len == count / 2 + 1;
+    }
 
     fn validate(self: Quorum) !void {
         try self.cut.validate();
-        if (self.receipts[0].node_id == 0 or self.receipts[1].node_id == 0 or
-            self.receipts[0].node_id == self.receipts[1].node_id)
-            return error.InvalidQuePaxaSplitCutover;
+        if (self.receipts.len != 2 and self.receipts.len != 3) return error.InvalidQuePaxaSplitCutover;
+        for (self.receipts, 0..) |receipt, i| {
+            if (receipt.node_id == 0) return error.InvalidQuePaxaSplitCutover;
+            for (self.receipts[0..i]) |previous| {
+                if (receipt.node_id == previous.node_id) return error.InvalidQuePaxaSplitCutover;
+            }
+        }
     }
 };
 
@@ -158,6 +166,10 @@ pub const Command = struct {
     source: Quorum,
     destination: Quorum,
 
+    pub fn voterCount(self: Command) usize {
+        return self.source.receipts.len * 2 - 1;
+    }
+
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
         if (bytes.len > max_bytes) return error.InvalidQuePaxaSplitCutover;
         const parsed = try std.json.parseFromSlice(Command, alloc, bytes, .{});
@@ -165,6 +177,7 @@ pub const Command = struct {
         try parsed.value.scope.validate();
         try parsed.value.source.validate();
         try parsed.value.destination.validate();
+        if (parsed.value.source.receipts.len != parsed.value.destination.receipts.len) return error.InvalidQuePaxaSplitCutover;
         return parsed;
     }
 };
@@ -172,10 +185,10 @@ pub const Command = struct {
 pub fn requiredDecoder(a: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!u16 {
     const decoded = Command.decode(a, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return protocol.quepaxa_split_successor_cutover_version,
+        else => return protocol.quepaxa_five_voter_split_version,
     };
     defer decoded.deinit();
-    return decoded.value.scope.decoderVersion();
+    return decoded.value.scope.decoderVersion(decoded.value.voterCount());
 }
 
 fn message(scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member) ![32]u8 {

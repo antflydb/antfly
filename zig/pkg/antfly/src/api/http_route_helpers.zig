@@ -19,6 +19,21 @@ const metadata_server_openapi = @import("antfly_metadata_server_openapi");
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const http_common = @import("../raft/transport/http_common.zig");
 
+/// Ordinary document proofs and existing integrity observations share the
+/// authenticated lookup transport. Owner storage verifies the signed purpose
+/// and serving policy generation before returning data.
+pub fn supportsRoutedRowPolicyProof(options: anytype, seed_view: bool) bool {
+    if (@import("antfly_local_sources").storage_db_types.supportsIntegrityReadProof(
+        options.include_primary_digest,
+        options.relational_integrity_jobs_json,
+    )) return true;
+    return !seed_view and !options.privacy_original and !options.include_json_null_fields and
+        options.restore_staging_scope == null and options.restore_staging_plan_id == null and
+        !options.relational_integrity_catalog and !options.relational_integrity_action and
+        options.relational_activation_json.len == 0 and options.relational_index_status_json.len == 0 and
+        options.relational_topology_json.len == 0 and options.group_source_query_json.len == 0 and
+        options.sql_lock_query_json.len == 0 and options.seed_plan_json.len == 0;
+}
 pub fn jsonResponse(alloc: std.mem.Allocator, value: anytype) !http_common.HttpResponse {
     return .{
         .status = 200,

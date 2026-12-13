@@ -32734,6 +32734,13 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
     // A prior dispatch owns the replay cut until its outcome is visible.
     // Avoid planning and encoding the same graph effects while it applies.
     if (try runtime.publication_flights.reconcile(runtime, owner)) return error.ArtifactPublicationPending;
+    var dispatcher = runtime.artifact_publication_dispatcher;
+    // Graph planning reads a fresh accepted asset image. A captured token
+    // follows that particular plan through queue admission and ordered apply.
+    const work = if (dispatcher) |*active| blk: {
+        active.work_token = try active.acquireWork();
+        break :blk active.work_token;
+    } else null;
     var budget = if (runtime.config.resource_manager orelse runtime.index_manager.resource_manager) |manager|
         runtime.media_window_capture.budget(manager, runtime.alloc)
     else
@@ -32752,9 +32759,10 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
             return publicationAdmissionOutcome(runtime, owner);
         return err;
     };
+    if (!ordered and work != null) return error.ArtifactPublicationPending;
     if (!ordered or encoded.items.len == 0) return ordered;
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
-    for (encoded.items) |item| runtime.publication_flights.submit(runtime, dispatcher, item.flight, item.bytes, null) catch |err|
+    const publisher = dispatcher orelse return error.ArtifactCatalogDrift;
+    for (encoded.items) |item| runtime.publication_flights.submit(runtime, publisher, item.flight, item.bytes, null) catch |err|
         return FailureScope.assetPublicationFailure(failure_scope, err);
     return error.ArtifactPublicationPending;
 }
@@ -37256,6 +37264,9 @@ fn materializeProducerInput(ctx: *anyopaque, alloc: Allocator, key: []const u8, 
 }
 
 fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: ?[]const u8) !?@import("../artifact_producer_context.zig").Token {
+    // The assignment follows the result through provider work and retries.
+    // Capture it before taking a storage or apply lease.
+    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
     if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
     defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
     var read = try runtime.store.beginProbe();
@@ -37265,10 +37276,15 @@ fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_
     const source_owner = try @import("../artifact_publication_owner.zig").documentAlloc(runtime.alloc, source_key);
     defer runtime.alloc.free(source_owner);
     try intent_guard.check(&read, source_owner);
-    if (try ordered_publication.authority(&read) == null) return null;
+    if (try ordered_publication.authority(&read) == null) {
+        if (work != null) return error.ArtifactPublicationPending;
+        return null;
+    }
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
-    return @import("../artifact_asset_publication.zig").capture(runtime.alloc, &read, request, plan.plan(), source_key, logical_input, .{ .ptr = runtime.index_manager, .materialize = materializeProducerInput });
+    var captured = try @import("../artifact_asset_publication.zig").capture(runtime.alloc, &read, request, plan.plan(), source_key, logical_input, .{ .ptr = runtime.index_manager, .materialize = materializeProducerInput });
+    if (captured) |*token| token.work_token = work;
+    return captured;
 }
 
 fn finishAcceptedAssetGraph(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, failure_scope: ?*FailureScope) !void {
@@ -37309,7 +37325,8 @@ const ProducerPublication = union(enum) {
 
 fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, publication: ProducerPublication, failure_scope: ?*FailureScope, options: ProducerPublicationOptions) !void {
     if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ArtifactCatalogDrift;
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    dispatcher.work_token = token.work_token;
     // Use the replay allocator that already accounts for the inputs and
     // payloads. The codec measures the full wire buffer before allocating.
     const backing = token.arena.child_allocator;
@@ -37339,6 +37356,10 @@ fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifa
         };
         runtime.publication_flights.submit(runtime, dispatcher, flight, bytes, resource_manager_mod.BudgetedAllocator.fromAllocator(transport)) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);
+    } else if (dispatcher.work_token != null) {
+        var receipt = dispatcher.submitTracked(token.namespace, bytes) catch |err|
+            return FailureScope.assetPublicationFailure(failure_scope, err);
+        receipt.release();
     } else {
         dispatcher.submit(token.namespace, bytes) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);

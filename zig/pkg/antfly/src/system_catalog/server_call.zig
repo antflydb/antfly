@@ -198,7 +198,7 @@ pub const Call = union(enum) {
     restore_worker_apply: RestoreWorkerMutation,
     backup_cohort_read: u64,
     backup_cohort_first: struct { after: ?[]const u8 = null },
-    backup_cohort_write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite,
+    backup_cohort_write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite,
     /// Private linearizable report publication cut.
     store_report_basis: u64,
     sql_relation_boot_read: @import("../metadata/sql/relation_lifecycle/boots.zig").Query,

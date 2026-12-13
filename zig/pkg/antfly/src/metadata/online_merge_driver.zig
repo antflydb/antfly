@@ -182,6 +182,7 @@ pub const Catalog = struct {
     vtable: *const VTable,
     internal_service_secret: ?[]const u8,
     internal_service_issuer: ?[]const u8,
+    require_receiver_cutover_receipt: bool = false,
 
     pub const VTable = struct {
         current: *const fn (*anyopaque, online.State) anyerror!online.Driver.Current,
@@ -189,7 +190,7 @@ pub const Catalog = struct {
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
-        compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
+        compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
     };
 };
@@ -402,7 +403,7 @@ const Adapter = struct {
         observation.owned_arena = null;
         observation.execution_context = null;
     }
-    fn begin(self: *Self, state: online.State) !Owned {
+    fn begin(self: *Self, state: online.State, completing_release: bool) !Owned {
         const arena = try self.alloc.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(self.alloc);
         errdefer {
@@ -413,7 +414,7 @@ const Adapter = struct {
         const context = try self.catalog.vtable.context(self.catalog.ptr, arena.allocator(), state, request);
         // Raft probes both decoder capabilities before admitting context
         // audiences, even when observation reads only the donor.
-        const needs_receiver_route = state.needsReceiver() or (state.phase == .admit and context.authority == .raft);
+        const needs_receiver_route = state.needsReceiver() or completing_release or (state.phase == .admit and context.authority == .raft);
         const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (needs_receiver_route) state.scope.fence.peer_group_id else null, request);
         return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
     }
@@ -526,7 +527,7 @@ const Adapter = struct {
     }
     fn observe(ptr: *anyopaque, state: online.State) !online.Observation {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var owned = try self.begin(state);
+        var owned = try self.begin(state, false);
         errdefer {
             owned.arena.deinit();
             self.alloc.destroy(owned.arena);
@@ -666,7 +667,7 @@ const Adapter = struct {
     fn cas(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool) !bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
         if (previous.phase == .cutover and next.phase == .release) {
-            const owned = try self.begin(previous);
+            const owned = try self.begin(previous, false);
             defer {
                 owned.arena.deinit();
                 self.alloc.destroy(owned.arena);
@@ -677,7 +678,38 @@ const Adapter = struct {
             if (!std.meta.eql(receiver.scope, previous.scope) or finished.phase != .finalized or !finished.bootstrap_complete or
                 finished.bootstrap_applied_index != previous.final_applied_index or receipt.phase != .complete or receipt.final_applied_index != previous.final_applied_index or
                 !receipt.source.eql(try previous.sourceIdentity()) or !std.mem.eql(u8, &receipt.final_cut_digest, &previous.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
-            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
+            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
+        }
+        if (self.catalog.require_receiver_cutover_receipt and previous.phase == .release and next.phase == .complete) {
+            const owned = try self.begin(previous, true);
+            defer {
+                owned.arena.deinit();
+                self.alloc.destroy(owned.arena);
+            }
+            const receiver = try self.fetch(io_contract.ReceiverStatus, owned, previous, .{ .status = .receiver });
+            const finished = receiver.state orelse return error.OnlineMergeReceiptMismatch;
+            const merged = finished.merged_range orelse return error.OnlineMergeReceiptMismatch;
+            if (finished.phase != .finalized or !finished.bootstrap_complete or finished.bootstrap_applied_index != previous.final_applied_index or
+                finished.transition_id != previous.scope.fence.transition_id or finished.donor_group_id != previous.scope.fence.owner_group_id or
+                finished.receiver_group_id != previous.scope.fence.peer_group_id or !std.meta.eql(receiver.scope, previous.scope) or
+                !std.meta.eql(finished.copy_attempt, previous.scope.copy_attempt)) return error.OnlineMergeReceiptMismatch;
+            if (!finished.cutover_qualified) {
+                // Pin publication on the receiver, while the catalog still
+                // authenticates the exact transition and its work assignment.
+                try self.prepared(owned, previous, .{ .checkpoint = .{
+                    .kind = .qualify_cutover,
+                    .transition_id = finished.transition_id,
+                    .donor_group_id = finished.donor_group_id,
+                    .receiver_group_id = finished.receiver_group_id,
+                    .receiver_base_start = finished.receiver_base_range.start,
+                    .receiver_base_end = finished.receiver_base_range.end,
+                    .merged_start = merged.start,
+                    .merged_end = merged.end,
+                    .copy_attempt = finished.copy_attempt,
+                } });
+                // The next turn observes the durable receiver receipt.
+                return error.OnlineMergePublicationPending;
+            }
         }
         return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, null);
     }
@@ -736,7 +768,7 @@ test "metadata transition driver online constructs every native checkpoint witho
         .receiver = .{ .group_id = 3, .table_id = 1, .start_key = "m", .end_key = null },
         .authority = .{ .raft = .{ .owner_node_id = 1, .expires_at_ms = 100 } },
     };
-    inline for (.{ .accept, .begin_copy, .bootstrap_complete, .finalize, .rollback }) |kind| {
+    inline for (.{ .accept, .begin_copy, .bootstrap_complete, .finalize, .rollback, .qualify_cutover }) |kind| {
         const command = try Adapter.checkpoint(state, context, kind);
         try (io_contract.Request{ .scope = state.scope, .operation = .{ .checkpoint = command } }).validate();
         try std.testing.expect(command.receiver_identity_reassignment_namespace == null);

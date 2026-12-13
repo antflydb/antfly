@@ -143,7 +143,7 @@ const Node = struct {
 
     fn routedWrite(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) anyerror!void {
         const self: *Node = @ptrCast(@alignCast(ptr));
-        if (fence.route.execution != .raft or fence.route.group_id != group) return error.TopologyChanged;
+        if (fence.route.execution != .replicated or fence.route.group_id != group) return error.TopologyChanged;
         try self.writeRows(alloc, table, req, .{ .fence = fence, .cancellation = cancellation });
     }
 
@@ -185,7 +185,7 @@ const Node = struct {
         const documents = self.documents orelse return error.MissingTableMount;
         const source = &documents.delegate.write_source;
         self.routed_ingress = .initWithBackendRuntime(source.replica_root_dir, source.catalog, source.backend_runtime);
-        _ = self.routed_ingress.?.withRaftBatcher(.{ .ptr = self, .vtable = &.{
+        _ = self.routed_ingress.?.withReplicatedBatcher(.{ .ptr = self, .vtable = &.{
             .batch_group = missingRoute,
             .batch_group_local = missingRoute,
             .batch_group_routed_with_cancellation = routedWrite,

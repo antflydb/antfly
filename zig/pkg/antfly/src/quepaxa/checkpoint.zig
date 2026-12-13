@@ -54,6 +54,7 @@ pub const CheckpointedApply = struct {
     machine: raft.runtime.storage_iface.StateMachine,
     group: u64,
     application: u64,
+    incarnation: ?[32]u8,
     index: u64 = 0,
     base_index: u64 = 0,
     hash: [32]u8 = @splat(0),
@@ -95,7 +96,7 @@ pub const CheckpointedApply = struct {
             else => return err,
         };
         errdefer lock.close(io);
-        var self = CheckpointedApply{ .io = io, .dir = dir, .lock = lock, .machine = machine, .group = log.config.group, .application = log.config.application, .base_index = base_index };
+        var self = CheckpointedApply{ .io = io, .dir = dir, .lock = lock, .machine = machine, .group = log.config.group, .application = log.config.application, .incarnation = log.config.incarnation, .base_index = base_index };
         errdefer if (self.results) |results| results.file.close(io);
         if (mode == .create) {
             if (observer) |obs| {
@@ -128,8 +129,7 @@ pub const CheckpointedApply = struct {
             self.index = std.mem.readInt(u64, bytes[20..28], .little);
             self.hash = bytes[28..60].*;
             if (bytes.len == snapshot_size) {
-                const obs = observer orelse return error.InvalidApplicationCheckpoint;
-                if (obs.native_first_application != @as(?u64, self.application)) return error.WrongApplicationCheckpoint;
+                if (observer == null) return error.InvalidApplicationCheckpoint;
                 const claim = try SnapshotClaim.decode(bytes[60..][0..SnapshotClaim.encoded_size]);
                 if (restoring) |incoming| if (!std.meta.eql(claim, incoming)) return error.ConflictingApplicationSnapshot;
                 if (std.mem.eql(u8, bytes[0..4], "QPR1")) {
@@ -162,15 +162,114 @@ pub const CheckpointedApply = struct {
         const index = try self.appliedIndex(log.config.group);
         if (index == 0 or index != images.index or self.nativeFirstApplication() != @as(?u64, log.config.application))
             return error.InvalidApplicationSnapshot;
-        if (!std.mem.eql(u8, &self.hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
-        const results = self.results orelse return error.ApplicationResultsUnavailable;
-        const count = try results.prefixBytes(index);
-        if (try Snapshot.encodedSize(images.projection.len, images.native.len, count) > limit) return error.SnapshotTooLarge;
-        const bytes = try alloc.alloc(u8, count);
+        const cut = try self.snapshotCut(log, index);
+        const image_bytes = try std.math.add(usize, images.projection.len, images.native.len);
+        const bytes = try self.readSnapshotResults(alloc, log, cut, image_bytes, limit);
         defer alloc.free(bytes);
+        return Snapshot.seal(alloc, cut, images, bytes, key, self.incarnation);
+    }
+
+    fn snapshotCut(self: *const CheckpointedApply, log: anytype, index: u64) !Snapshot.Cut {
+        if (index == 0) return error.InvalidApplicationSnapshot;
+        if (self.group != log.config.group or self.application != log.config.application or
+            !std.meta.eql(self.incarnation, log.config.incarnation) or
+            !std.mem.eql(u8, &self.hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
+        return .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash };
+    }
+
+    fn readSnapshotResults(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, cut: Snapshot.Cut, image_bytes: usize, limit: usize) ![]u8 {
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        const count = try results.prefixBytes(cut.index);
+        if (count == 0) return error.InvalidApplicationSnapshot;
+        if (try Snapshot.encodedSize(image_bytes, 0, count) > limit) return error.SnapshotTooLarge;
+        const bytes = try alloc.alloc(u8, count);
+        errdefer alloc.free(bytes);
         if (try results.file.readPositionalAll(self.io, bytes, 0) != count) return error.InvalidApplicationResultsLength;
-        try results.validatePrefix(log, index, bytes);
-        return Snapshot.seal(alloc, .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash }, images, bytes, key);
+        try results.validatePrefix(log, cut.index, bytes);
+        return bytes;
+    }
+
+    pub const NativeSnapshotPin = struct {
+        alloc: std.mem.Allocator,
+        cut: Snapshot.Cut,
+        incarnation: ?[32]u8,
+        results: results_mod.Results.SnapshotPrefix,
+        source: raft.runtime.storage_iface.SnapshotSource,
+
+        pub fn deinit(self: NativeSnapshotPin) void {
+            self.source.deinit();
+            self.results.deinit();
+        }
+
+        pub fn writeFile(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize) !void {
+            var image = try self.source.materialize(self.alloc);
+            defer image.deinit(self.alloc);
+            switch (image) {
+                .bytes => return error.ApplicationSnapshotUnavailable,
+                .artifact => |artifact| try Snapshot.writeNativeFile(io, file, self.cut, artifact, self.results, key, self.incarnation, limit),
+            }
+        }
+
+        pub fn materialize(self: NativeSnapshotPin, key: [32]u8, limit: usize) ![]u8 {
+            var image = try self.source.materialize(self.alloc);
+            defer image.deinit(self.alloc);
+            return switch (image) {
+                .bytes => error.ApplicationSnapshotUnavailable,
+                .artifact => |artifact| Snapshot.sealNative(self.alloc, self.cut, artifact, self.results, key, self.incarnation, limit),
+            };
+        }
+    };
+
+    /// The peer serializes this pin with application and WAL mutation.
+    pub fn pinNativeSnapshot(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, index: u64, limit: usize) !NativeSnapshotPin {
+        if (index != try self.appliedIndex(log.config.group)) return error.InvalidApplicationSnapshot;
+        const cut = try self.snapshotCut(log, index);
+        const journal = self.results orelse return error.ApplicationResultsUnavailable;
+        const count = try journal.prefixBytes(index);
+        if (count == 0) return error.InvalidApplicationSnapshot;
+        if (try Snapshot.encodedSize(0, 0, count) > limit) return error.SnapshotTooLarge;
+        const receipts = try journal.pinSnapshotPrefix(self.dir, log, index);
+        errdefer receipts.deinit();
+        const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
+        return .{ .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
+    }
+
+    pub fn restoredSnapshotIndex(self: *const CheckpointedApply) ?u64 {
+        return switch (self.snapshot_state) {
+            .restored => |claim| claim.index,
+            .pending, .none => null,
+        };
+    }
+
+    pub fn canRestoreSnapshot(self: *const CheckpointedApply) !bool {
+        const results = self.results orelse return false;
+        return self.snapshot_state == .none and self.index == self.base_index and try results.file.length(self.io) == 0;
+    }
+
+    pub fn captureNativeSnapshot(self: *CheckpointedApply, alloc: std.mem.Allocator, peer: anytype, random: std.Random, max_entries: usize, max_rounds: usize, limit: usize) ![]u8 {
+        const pinned = try self.captureNativeSnapshotPin(alloc, peer, random, max_entries, max_rounds, limit);
+        defer pinned.deinit();
+        return pinned.materialize(peer.config.key, limit);
+    }
+
+    /// Pin the physical image and outcomes under the same fresh quorum read.
+    /// The caller owns the pin and materializes it outside the peer mutex.
+    pub fn captureNativeSnapshotPin(self: *CheckpointedApply, alloc: std.mem.Allocator, peer: anytype, random: std.Random, max_entries: usize, max_rounds: usize, limit: usize) !NativeSnapshotPin {
+        const Capture = struct {
+            checkpoint: *const CheckpointedApply,
+            log: @TypeOf(peer.log),
+            alloc: std.mem.Allocator,
+            limit: usize,
+            pinned: ?NativeSnapshotPin = null,
+
+            pub fn open(capture: *@This(), index: u64) !void {
+                capture.pinned = try capture.checkpoint.pinNativeSnapshot(capture.alloc, capture.log, index, capture.limit);
+            }
+        };
+        var capture: Capture = .{ .checkpoint = self, .log = peer.log, .alloc = alloc, .limit = limit };
+        errdefer if (capture.pinned) |pinned| pinned.deinit();
+        _ = try peer.readSnapshot(self, random, max_entries, max_rounds, &capture);
+        return capture.pinned orelse error.ApplicationSnapshotUnavailable;
     }
 
     /// Offline installation into a provisioned index-zero checkpoint. The
@@ -178,14 +277,106 @@ pub const CheckpointedApply = struct {
     /// A durable claim fences ordinary startup until both images and results
     /// are durable. Only this same authenticated package can resume a cut.
     pub fn restoreSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, installer: SnapshotInstaller) !void {
-        const snapshot = try Snapshot.open(encoded, key, limit);
-        if (snapshot.cut.group != log.config.group or snapshot.cut.application != log.config.application or
-            observer.native_first_application != @as(?u64, log.config.application)) return error.WrongApplicationCheckpoint;
-        const index = snapshot.cut.index;
-        if (!std.mem.eql(u8, &snapshot.cut.prefix, &try log.prefixHash(index))) return error.WrongApplicationHistory;
-        const claim: SnapshotClaim = .{ .index = index, .tag = snapshot.tag };
-        var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
+        const snapshot = try Snapshot.open(encoded, key, log.config.incarnation, limit);
+        if (snapshot.images.native_manifest != null) return error.InvalidApplicationSnapshot;
+        if (observer.native_first_application != @as(?u64, log.config.application)) return error.WrongApplicationCheckpoint;
+        try validateRestoreCut(log, snapshot.cut);
+        return restorePackage(io, dir, log, machine, observer, snapshot, installer);
+    }
+
+    /// Offline restore of a combined image, using the state machine's physical
+    /// installer. The caller exclusively owns the destination replica root.
+    /// The retained log supplies both the history proof and replay term.
+    pub fn restoreNativeSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !void {
+        const snapshot = try checkedNativeSnapshot(log, encoded, key, limit, max_index);
+        var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
         defer self.deinit();
+        return self.restoreOpenedNativeSnapshot(log, snapshot);
+    }
+
+    /// Reopen using an authenticated file from the exclusively owned replica
+    /// root. A completed claim needs only the streamed package and WAL proof.
+    /// An incomplete installation borrows a read-only mapping for the native ABI.
+    pub fn openNativeSnapshotFile(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize) !CheckpointedApply {
+        try validateRestoreCut(log, verified.cut);
+        const claim = snapshotClaim(verified.cut, verified.tag);
+        var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
+        errdefer self.deinit();
+        if (self.snapshot_state == .restored) {
+            try results_mod.Results.verifySnapshotFile(log, claim.index, io, file, verified.results_offset, verified.results_len, observer.rejection);
+            return self;
+        }
+        if (try file.length(io) != verified.length) return error.InvalidApplicationSnapshot;
+        var mapping = try file.createMemoryMap(io, .{
+            .len = verified.length,
+            .protection = .{ .read = true },
+            .populate = false,
+        });
+        defer mapping.destroy(io);
+        const snapshot = try checkedNativeSnapshot(log, mapping.memory, key, limit, claim.index);
+        if (!std.meta.eql(claim, snapshotClaim(snapshot.cut, snapshot.tag))) return error.ConflictingApplicationSnapshot;
+        try self.restoreOpenedNativeSnapshot(log, snapshot);
+        return self;
+    }
+
+    fn restoreOpenedNativeSnapshot(checkpoint: *CheckpointedApply, log: anytype, snapshot: Snapshot) !void {
+        const position = try log.committedPosition(snapshot.cut.index);
+
+        const Installer = struct {
+            machine: raft.runtime.storage_iface.StateMachine,
+            group: u64,
+            term: u64,
+
+            fn install(raw: *anyopaque, images: SnapshotImages) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                // applyReady borrows the authenticated bytes for the duration
+                // of the synchronous storage installation.
+                try self.machine.applyReady(self.group, .{
+                    .metadata = .{ .index = images.index, .term = self.term },
+                    .data = @constCast(images.native),
+                }, &.{}, &.{});
+            }
+        };
+        var installer: Installer = .{ .machine = checkpoint.machine, .group = snapshot.cut.group, .term = position.epoch };
+        return checkpoint.restoreOpenedPackage(log, snapshot, .{ .ptr = &installer, .install = Installer.install });
+    }
+
+    pub fn checkedNativeSnapshot(log: anytype, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64) !Snapshot {
+        const snapshot = try Snapshot.open(encoded, key, log.config.incarnation, limit);
+        try verifyNativeSnapshotCut(log, snapshot, max_index);
+        return snapshot;
+    }
+
+    pub fn verifyNativeSnapshotCut(log: anytype, snapshot: Snapshot, max_index: u64) !void {
+        if (snapshot.images.native_manifest == null) return error.InvalidApplicationSnapshot;
+        try verifySnapshotCut(log, snapshot.cut, max_index);
+    }
+
+    pub fn verifySnapshotCut(log: anytype, cut: Snapshot.Cut, max_index: u64) !void {
+        if (cut.index > max_index) return error.InvalidApplicationSnapshot;
+        try validateRestoreCut(log, cut);
+    }
+
+    fn validateRestoreCut(log: anytype, cut: Snapshot.Cut) !void {
+        if (cut.group != log.config.group or cut.application != log.config.application)
+            return error.WrongApplicationCheckpoint;
+        if (!std.mem.eql(u8, &cut.prefix, &try log.prefixHash(cut.index))) return error.WrongApplicationHistory;
+    }
+
+    fn snapshotClaim(cut: Snapshot.Cut, tag: [32]u8) SnapshotClaim {
+        return .{ .index = cut.index, .tag = tag };
+    }
+
+    fn restorePackage(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, snapshot: Snapshot, installer: SnapshotInstaller) !void {
+        var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
+        defer self.deinit();
+        return self.restoreOpenedPackage(log, snapshot, installer);
+    }
+
+    fn restoreOpenedPackage(self: *CheckpointedApply, log: anytype, snapshot: Snapshot, installer: SnapshotInstaller) !void {
+        const index = snapshot.cut.index;
+        const claim = snapshotClaim(snapshot.cut, snapshot.tag);
+        const io = self.io;
         const results = self.results.?;
         try results.validatePrefix(log, index, snapshot.results);
         switch (self.snapshot_state) {
@@ -207,6 +398,8 @@ pub const CheckpointedApply = struct {
         try results.file.sync(io);
         self.snapshot_state = .{ .restored = claim };
         try self.publish(index, snapshot.cut.prefix, true);
+        self.index = index;
+        self.hash = snapshot.cut.prefix;
     }
 
     const SnapshotClaim = struct {
@@ -265,9 +458,28 @@ pub const CheckpointedApply = struct {
         if (self.application != log.config.application or self.base_index != 0 or index > cut.index or
             !std.meta.eql(self.hash, try log.prefixHash(index))) return error.WrongApplicationHistory;
         if (try exists(self.io, target)) return;
-        const results = self.results orelse return error.ApplicationResultsUnavailable;
         if (self.resume_result and index == cut.index) return error.WrongApplicationHistory;
-        const length = try results.prefixBytes(index + @intFromBool(self.resume_result));
+        try self.copyCursor(target, index, context);
+    }
+
+    /// Copy the durable apply cursor and outcomes to a private WAL generation
+    /// that will use the same physical projection. Startup revalidates the
+    /// copy against that WAL before it admits votes.
+    pub fn copyForCompaction(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !void {
+        const index = try self.appliedIndex(log.config.group);
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation) or
+            self.base_index != base or self.snapshot_state == .pending or index > log.committed or
+            (self.resume_result and index == log.committed) or
+            !std.meta.eql(self.hash, try log.prefixHash(index)))
+            return error.WrongApplicationHistory;
+        if (try exists(self.io, target)) return error.PathAlreadyExists;
+        try self.copyCursor(target, index, .{});
+    }
+
+    fn copyCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
         var file = try target.createFileAtomic(self.io, results_mod.Results.filename, .{ .replace = true });
         defer file.deinit(self.io);
         var buffer: [16 * 1024]u8 = undefined;
@@ -339,6 +551,14 @@ pub const CheckpointedApply = struct {
 
     pub fn checkResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !void {
         _ = try (try self.commandResult(group, index, value, hash)).requireSuccess();
+    }
+
+    /// Call under the replica root lock after reopening the checkpoint and
+    /// replaying through the sealed predecessor cut.
+    pub fn confirmCompactedVoting(self: *const CheckpointedApply, log: anytype) !void {
+        if (self.application != log.config.application) return error.WrongApplicationCheckpoint;
+        if (self.results == null) return error.ApplicationResultsUnavailable;
+        try log.confirmCompactedApplication(.{ .index = try self.appliedIndex(log.config.group), .hash = self.hash });
     }
 
     pub fn raftReturnAppliedCut(self: *const CheckpointedApply, group: u64, application: u64) !handoff.AppliedCut {

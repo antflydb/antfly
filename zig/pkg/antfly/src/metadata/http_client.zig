@@ -1914,6 +1914,12 @@ pub const MetadataHttpClient = struct {
         };
         defer response.deinit(self.alloc);
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
+            // httpx sends this response when it rejects a request before
+            // dispatching the handler. Preserve that proof across forwarding.
+            if (response.status == 503 and std.mem.eql(u8, response.body, "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}")) {
+                possible_submission = false;
+                return error.RaftMutationRequestNotSent;
+            }
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;
         };
@@ -2429,6 +2435,10 @@ pub const MetadataHttpClient = struct {
         index_name: []const u8,
         index_json: []const u8,
     ) !void {
+        return self.createIndexWithBudget(base_uri, table_name, index_name, index_json, null);
+    }
+
+    pub fn createIndexWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, index_json: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2436,7 +2446,7 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound);
+        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound, budget);
     }
 
     pub fn dropIndex(
@@ -2445,6 +2455,10 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         index_name: []const u8,
     ) !void {
+        return self.dropIndexWithBudget(base_uri, table_name, index_name, null);
+    }
+
+    pub fn dropIndexWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2452,23 +2466,29 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound);
+        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound, budget);
     }
 
-    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror) !void {
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror, budget: ?RequestBudget) !void {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
-        var response = self.executeWithRetryPolicy(.{
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        const request = try applyRequestBudget(.{
             .method = method,
             .uri = uri,
             .body = body orelse "",
             .content_type = if (body != null) "application/json" else null,
             .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
+            .delivery_tracker = &delivery,
+        }, budget);
+        var response = internal_service_auth.executeRequest(self.alloc, self.executor, request, self.internal_service) catch |err| {
+            const state = delivery.load();
+            if (state == .not_sent or (state == .unknown and err == error.ConnectionRefused))
+                return error.RaftMutationRequestNotSent;
+            return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
+        if (isMetadataMutationNotAdmittedResponse(response)) return error.NotLeader;
         if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
         mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
@@ -4469,14 +4489,18 @@ fn consumerTests() type {
         test "metadata http client preserves transport ambiguity for forwarded table mutations" {
             const DroppingExecutor = struct {
                 attempts: usize = 0,
+                not_sent: bool = false,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
                 }
 
-                fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.attempts += 1;
+                    if (request.delivery_tracker) |delivery| {
+                        if (self.not_sent) delivery.markNotSent() else delivery.markMayHaveBeenSent();
+                    }
                     return error.ConnectionResetByPeer;
                 }
             };
@@ -4488,6 +4512,17 @@ fn consumerTests() type {
                 client.createTableForwarded("http://127.0.0.1:9000", "docs", "{}"),
             );
             try std.testing.expectEqual(@as(usize, 1), dropping.attempts);
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                client.dropIndex("http://127.0.0.1:9000", "docs", "dense"),
+            );
+            try std.testing.expectEqual(@as(usize, 2), dropping.attempts);
+            dropping.not_sent = true;
+            try std.testing.expectError(
+                error.RaftMutationRequestNotSent,
+                client.createIndex("http://127.0.0.1:9000", "docs", "dense", "{}"),
+            );
+            try std.testing.expectEqual(@as(usize, 3), dropping.attempts);
         }
 
         test "metadata http client classifies a provably unsent table mutation" {
@@ -6623,6 +6658,40 @@ test "SQL command fence remains bound to the authenticated internal HTTP body" {
     defer a.free(response);
     try std.testing.expectEqualStrings("{}", response);
     try std.testing.expectEqual(@as(usize, 1), executor.calls);
+}
+
+test "system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 503,
+        body: []const u8 = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}",
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("sequence-test-secret", "sequence-test");
+    const input: @import("../system_catalog/server_call.zig").Call = .{ .sql_sequence_mutate = .{
+        .admission = .{ .nonce = @splat(1), .head = 0 },
+        .incarnation = @splat(2),
+        .target = .{ .table = "counter" },
+        .namespace_id = 2,
+        .operation = .{ .create = .{ .options = .{} } },
+    } };
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
+    var submitted = false;
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(!submitted);
+    executor.status = 500;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    executor = .{ .body = "service unavailable" };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
 }
 
 test "SQL policy publication HTTP preserves definite native refusal only with nonadmission evidence" {

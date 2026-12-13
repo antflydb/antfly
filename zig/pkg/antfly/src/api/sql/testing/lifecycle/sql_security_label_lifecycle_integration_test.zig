@@ -75,7 +75,7 @@ fn verifySelinuxChallengeWire() !void {
 }
 
 fn verifySelinuxAuthorityReplay() !void {
-    const raft = @import("../../../../metadata/storage/raft_apply_store.zig");
+    const raft = @import("../../../../metadata/storage/apply_store.zig");
     const protocol = @import("../../../../metadata/topology_protocol.zig");
     const storage = @import("../../../../system_catalog/storage.zig");
     const a = std.testing.allocator;

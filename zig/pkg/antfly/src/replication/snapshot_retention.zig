@@ -13,13 +13,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded control-lane bridge to the existing replica checkpoint owner.
-//! Retention is local durability, not a metadata grant or quorum proof.
+//! Local ownership of an immutable application checkpoint. The caller
+//! validates the protocol's checkpoint proof and authorizes retirement.
 const std = @import("std");
 const operation = @import("antfly_local_sources").api_operation;
-pub const RetainedSnapshot = @import("snapshot_payload_store.zig").RetainedSnapshot;
-pub const RetainedReader = @import("snapshot_payload_store.zig").RetainedReader;
-pub const CapturedPayload = @import("snapshot_payload_store.zig").CapturedPayload;
+
+pub const RetainedReader = @import("../raft/storage/snapshot_payload_store.zig").RetainedReader;
+
+pub const Position = struct { index: u64 = 0, term: u64 = 0 };
+
+pub const CapturedPayload = struct { payload_len: u64, digest: [32]u8 };
+
+/// A local retention reference and its immutable image description.
+pub const RetainedSnapshot = struct {
+    reference: [32]u8,
+    identity: Position,
+    payload_len: u64,
+    digest: [32]u8,
+    application_manifest: []u8,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.application_manifest);
+        self.* = undefined;
+    }
+};
 
 /// Synchronous durable capture barrier, before source quorum certification or
 /// signing. Implementations must release their file guard before returning.
@@ -31,7 +48,7 @@ pub const CaptureObserver = struct {
     record_managed: ?*const fn (*anyopaque, RetainedSnapshot, Witness) anyerror!void = null,
 };
 
-pub const Enrollment = @import("../../metadata/store_root_enrollment.zig").Identity;
+pub const Enrollment = @import("../metadata/store_root_enrollment.zig").Identity;
 const policy = @import("antfly_local_sources").common_config.primary_key_policy;
 
 /// Signed with the source intent. A policy identifier cannot supply a path,
@@ -81,7 +98,7 @@ pub const ManagedBinding = struct {
         });
     }
 
-    pub fn requireLive(resolved: *const policy.Resolved, live: ?@import("snapshot_payload_store.zig").Keyring) !void {
+    pub fn requireLive(resolved: *const policy.Resolved, live: ?@import("../raft/storage/snapshot_payload_store.zig").Keyring) !void {
         const keys = live orelse return error.InvalidPrimaryKeyPolicyBinding;
         if (!std.mem.eql(u8, keys.owner, &resolved.owner) or !std.mem.eql(u8, keys.keyring_path, resolved.keyring_path)) return error.InvalidPrimaryKeyPolicyBinding;
     }

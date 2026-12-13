@@ -664,8 +664,8 @@ pub const Operations = struct {
             if (parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol and
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
-            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
-            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .raft or
+            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .replicated) return error.InvalidArgument;
+            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .replicated or
                 parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
@@ -989,6 +989,7 @@ pub const Operations = struct {
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
             else => {
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                std.log.debug("transaction resolution rejected group_id={} err={s}", .{ group_id, @errorName(err) });
                 return error.Internal;
             },
         }) orelse return error.NotFound;

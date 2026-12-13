@@ -51,6 +51,9 @@ pub const HostedGroupRouter = struct {
             policy: RoutePolicy,
             budget: RouteBudget,
         ) anyerror!?[]GroupRoute = null,
+        /// Whether this mounted voter can obtain the requested quorum proof
+        /// locally, without electing or forwarding to a leader.
+        local_quorum_read: ?*const fn (ptr: *anyopaque, group_id: u64) bool = null,
     };
 
     pub fn withBudget(self: HostedGroupRouter, budget: RouteBudget) HostedGroupRouter {
@@ -187,7 +190,7 @@ pub fn resolveCapturedGroupRoute(alloc: std.mem.Allocator, catalog: table_catalo
 pub fn resolveTableGroupRoutes(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: HostedGroupRouter, table: []const u8, groups: []const u64, policy: RoutePolicy) !?[]GroupRoute {
     var captured = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, router.budget.clock.deadline_ns)) orelse return null;
     defer captured.deinit(alloc);
-    if (captured.execution == .raft) return resolveGroupRoutes(alloc, catalog, router, groups, policy);
+    if (captured.execution == .replicated) return resolveGroupRoutes(alloc, catalog, router, groups, policy);
     const routes = try alloc.alloc(GroupRoute, groups.len);
     var initialized: usize = 0;
     errdefer {
@@ -233,6 +236,12 @@ pub fn resolveGroupRoute(
     }
     const local_node_id = router.localNodeId();
     const local_status = router.localStatus(group_id);
+    if (local_status == .active) {
+        if (policy != .prefer_leader) return .local;
+        if (router.vtable.local_quorum_read) |local_quorum_read| {
+            if (local_quorum_read(router.ptr, group_id)) return .local;
+        }
+    }
     if (policy == .prefer_leader) {
         if (router.groupLeaderNodeId(group_id)) |leader_node_id| {
             if (leader_node_id == local_node_id and local_status == .active) return .local;
@@ -249,8 +258,6 @@ pub fn resolveGroupRoute(
             }
         }
     }
-
-    if (policy != .prefer_leader and local_status == .active) return .local;
 
     const maybe_router_node_ids = try router.groupNodeIds(alloc, group_id);
     const placement_node_ids = maybe_router_node_ids orelse blk: {

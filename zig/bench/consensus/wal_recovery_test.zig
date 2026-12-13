@@ -106,6 +106,177 @@ test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
     }
 }
 
+test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var device = @import("wal").storage_sim.ModeledDevice.init(a);
+    defer device.deinit();
+    const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = true };
+    const original = "/quepaxa/live-compaction/source";
+    const candidate = "/quepaxa/live-compaction/candidate";
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const decided = Log.digest(1, command);
+    const unsettled = Log.digest(2, "recorded before rewriting");
+    const vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .value = unsettled, .priority = 1, .author = 0 } };
+    const next = Log.digest(3, "unresolved after staging");
+    const later_vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 3 }, .step = 4, .proposal = .{ .value = next, .priority = 1, .author = 0 } };
+    var compaction: Log.Compaction = undefined;
+    var cut: qp.membership.Anchor = undefined;
+    {
+        var source_wal = try WAL.open(original, options);
+        defer source_wal.abandonAfterCrash();
+        var source = try Log.create(a, &source_wal, config);
+        defer source.deinit();
+        try source.retain(decided, 1, command);
+        const before = source_wal.lastLsn();
+        // One durable append writes the predecessor and then the payload
+        // and recorder for the still unresolved next slot.
+        _ = try source.recordWithPredecessor(2, vote, .{
+            .value = unsettled,
+            .request = 2,
+            .bytes = "recorded before rewriting",
+        }, decided);
+        try std.testing.expectEqual(before + 3, source_wal.lastLsn());
+        const pinned = try source.pinVoterRewrite(null);
+        cut = pinned.cut;
+        compaction = .{ .snapshot = cut, .key = @splat(3) };
+        try source.learnFrom(2, vote.slot, unsettled);
+        var output = try WAL.open(candidate, options);
+        defer output.abandonAfterCrash();
+        var prepared = try pinned.prepare(a, &output, compaction);
+        defer prepared.deinit();
+        try std.testing.expectEqual(@as(u64, 1), prepared.log.committed);
+        try source.retain(next, 3, "unresolved after staging");
+        _ = try source.record(later_vote);
+        const before_tail = output.statsSnapshot();
+        try prepared.finish(&source);
+        const after_tail = output.statsSnapshot();
+        try std.testing.expectEqual(before_tail.append_batch_calls + 1, after_tail.append_batch_calls);
+        try std.testing.expectEqual(before_tail.logical_entries + 3, after_tail.logical_entries);
+        try device.device().crash();
+    }
+
+    var wal = try WAL.open(candidate, options);
+    defer wal.close();
+    var voter = try Log.recoverCompactedVoter(a, &wal, config, cut, compaction);
+    defer voter.deinit();
+    try std.testing.expectError(error.SnapshotRequired, voter.record(vote));
+    try voter.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectEqual(@as(u64, 3), try voter.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try voter.receipt(1, decided));
+    try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, unsettled));
+    const reply = try voter.record(later_vote);
+    try std.testing.expectEqualDeep(later_vote.proposal, reply.first);
+    try voter.learnFrom(2, later_vote.slot, next);
+    try std.testing.expectEqual(@as(?u64, 3), try voter.receipt(3, next));
+}
+
+test "QuePaxa voter WAL publication selects a complete generation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Generation = @import("quepaxa_voter_wal").Generation;
+    const voter_wal = @import("quepaxa_voter_wal");
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const original = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
+    defer a.free(original);
+    const value = Log.digest(1, "before publication");
+    const next = Log.digest(2, "after publication");
+    var selected: Generation = undefined;
+    const key: [32]u8 = @splat(3);
+    {
+        var source_wal = try WAL.open(original, .{ .backend = .lsm });
+        defer source_wal.close();
+        var source = try Log.create(a, &source_wal, config);
+        defer source.deinit();
+        try source.catchUp(2, try source.slot(1), value, 1, "before publication");
+        const cut: qp.membership.Anchor = .{ .index = 1, .hash = try source.prefixHash(1) };
+        const abandoned = try Generation.stage(io, tmp.dir, cut, cut);
+        try Generation.reclaimSuperseded(null, io, tmp.dir);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, &abandoned.name(), .{}));
+        try tmp.dir.access(io, voter_wal.wal_name, .{});
+        try std.testing.expectEqual(@as(?u64, 1), try source.receipt(1, value));
+        selected = try Generation.stage(io, tmp.dir, cut, cut);
+        const path = try selected.walPath(a, root);
+        defer a.free(path);
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        try std.testing.expectEqual(cut, try source.writeCompactedVoter(a, &candidate, .{ .snapshot = cut, .key = key }));
+        try std.testing.expectError(error.FileNotFound, selected.publish(io, tmp.dir));
+        try std.testing.expectEqual(@as(?Generation, null), try Generation.read(io, tmp.dir));
+    }
+    {
+        const generation_dir = try selected.openDir(io, tmp.dir);
+        defer generation_dir.close(io);
+        // The data host separately authenticates the native snapshot package.
+        const snapshot = try generation_dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+        defer snapshot.close(io);
+        try snapshot.writeStreamingAll(io, "test snapshot");
+        try snapshot.sync(io);
+        try selected.publish(io, tmp.dir);
+    }
+    const reopened = (try Generation.read(io, tmp.dir)).?;
+    try std.testing.expectEqualDeep(selected, reopened);
+    const path = try reopened.walPath(a, root);
+    defer a.free(path);
+    {
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        var voter = try Log.recoverCompactedVoter(a, &candidate, config, reopened.cut, .{ .snapshot = reopened.snapshot, .key = key });
+        defer voter.deinit();
+        try voter.confirmCompactedApplication(reopened.snapshot);
+        try voter.catchUp(2, try voter.slot(2), next, 2, "after publication");
+    }
+    const successor = published: {
+        const replacement = try Generation.stage(io, tmp.dir, reopened.cut, reopened.snapshot);
+        try std.testing.expectError(error.FileNotFound, replacement.publish(io, tmp.dir));
+        try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        var voter = try Log.recoverCompactedVoter(a, &candidate, config, reopened.cut, .{ .snapshot = reopened.snapshot, .key = key });
+        defer voter.deinit();
+        try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, next));
+        try voter.confirmCompactedApplication(reopened.snapshot);
+        const later_cut: qp.membership.Anchor = .{ .index = 2, .hash = try voter.prefixHash(2) };
+        const later = try Generation.stage(io, tmp.dir, later_cut, later_cut);
+        const later_path = try later.walPath(a, root);
+        defer a.free(later_path);
+        {
+            var output = try WAL.open(later_path, .{ .backend = .lsm });
+            defer output.close();
+            try std.testing.expectEqual(later_cut, try voter.writeCompactedVoter(a, &output, .{ .snapshot = later_cut, .key = key }));
+        }
+        const dir = try later.openDir(io, tmp.dir);
+        defer dir.close(io);
+        const snapshot = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+        defer snapshot.close(io);
+        try snapshot.writeStreamingAll(io, "later test snapshot");
+        try snapshot.sync(io);
+        try later.publish(io, tmp.dir);
+        break :published later;
+    };
+
+    try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.reclaimSuperseded(reopened, io, tmp.dir));
+    try tmp.dir.access(io, &reopened.name(), .{});
+    try tmp.dir.createDir(io, "quepaxa-wal-operator-file", .default_dir);
+    try Generation.reclaimSuperseded(successor, io, tmp.dir);
+    try Generation.reclaimSuperseded(successor, io, tmp.dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, &reopened.name(), .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, voter_wal.wal_name, .{}));
+    try tmp.dir.access(io, "quepaxa-wal-operator-file", .{});
+    try tmp.dir.deleteTree(io, &successor.name());
+    const unavailable = (try Generation.read(io, tmp.dir)).?;
+    try std.testing.expectError(error.FileNotFound, unavailable.openDir(io, tmp.dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = voter_wal.selected_name, .data = "incomplete pointer" });
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
+}
+
 test "QuePaxa persists payload and initial consensus transition together" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);
@@ -218,6 +389,101 @@ test "QuePaxa commits the predecessor decision and next vote in one transaction"
         _ = try log.recordWithPredecessor(1, cmd.request(3, third.value), third, second.value);
         try std.testing.expectEqual(@as(u64, 2), log.committed);
         try std.testing.expectEqual(third.value, (try log.recordedValue(try log.slot(3))).?);
+    }
+}
+
+test "QuePaxa full or torn WAL rejects a grouped vote and preserves the acknowledged prefix" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const path = "/quepaxa/replicas/node-2/full-wal";
+    const Command = struct {
+        fn vote(index: u64, content: Log.PeerProtocol.Content) Log.Request {
+            return .{
+                .slot = .{ .group = config.group, .configuration = config.epoch, .index = index },
+                .step = 4,
+                .proposal = .{ .priority = 1, .author = 0, .value = content.value },
+            };
+        }
+
+        fn payload(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
+            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
+        }
+    };
+    const first = Command.payload(1, "insert");
+    const second = Command.payload(2, "update");
+    const third = Command.payload(3, "delete");
+    const second_vote = Command.vote(2, second);
+    const third_vote = Command.vote(3, third);
+
+    const Fault = enum { device_full, torn_write };
+    for ([_]Fault{ .device_full, .torn_write }) |fault| {
+        for ([_]bool{ false, true }) |no_sync| {
+            var device = @import("wal").storage_sim.ModeledDevice.init(a);
+            defer device.deinit();
+            const options: @import("wal").WalOptions = .{
+                .backend = .lsm,
+                .storage = device.storage(),
+                .no_sync = no_sync,
+                .lsm_options = .{ .wal_segment_bytes = 32 },
+            };
+            const acknowledged_lsn = faulted: {
+                var wal = try WAL.open(path, options);
+                defer wal.abandonAfterCrash();
+                var log = try Log.create(a, &wal, config);
+                defer log.deinit();
+
+                _ = try log.recordWithContent(Command.vote(1, first), first);
+                _ = try log.recordWithPredecessor(1, second_vote, second, first.value);
+                const last_lsn = wal.lastLsn();
+                const expected = switch (fault) {
+                    .device_full => full: {
+                        device.setCapacityBytes(device.usedBytes());
+                        break :full error.InjectedDeviceFull;
+                    },
+                    .torn_write => torn: {
+                        device.injectPartialWrite(11);
+                        break :torn error.InjectedPartialWriteFault;
+                    },
+                };
+                try std.testing.expectError(expected, log.recordWithPredecessor(1, third_vote, third, second.value));
+                const consumed = switch (fault) {
+                    .device_full => device.deviceFullFaultsConsumed(),
+                    .torn_write => device.partialWriteFaultsConsumed(),
+                };
+                try std.testing.expectEqual(@as(u64, 1), consumed);
+                try std.testing.expectEqual(@as(u64, 1), log.committed);
+                try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
+                try std.testing.expectError(error.RecoveryRequired, log.record(second_vote));
+                try device.device().crash();
+                break :faulted last_lsn;
+            };
+            device.setCapacityBytes(null);
+            {
+                var wal = try WAL.open(path, options);
+                defer wal.abandonAfterCrash();
+                try std.testing.expectEqual(acknowledged_lsn, wal.lastLsn());
+                var log = try Log.recover(a, &wal, config);
+                defer log.deinit();
+                try std.testing.expectEqual(@as(u64, 1), log.committed);
+                try std.testing.expectEqual(first.value, (try log.decision(try log.slot(1))).?);
+                try std.testing.expectEqual(second.value, (try log.recordedValue(second_vote.slot)).?);
+                try std.testing.expectEqual(@as(?u256, null), try log.recordedValue(third_vote.slot));
+                const reply = try log.recordWithPredecessor(1, third_vote, third, second.value);
+                try std.testing.expectEqualDeep(third_vote.proposal, reply.first);
+                try device.device().crash();
+            }
+            var wal = try WAL.open(path, options);
+            defer wal.close();
+            try std.testing.expectEqual(acknowledged_lsn + 3, wal.lastLsn());
+            var log = try Log.recover(a, &wal, config);
+            defer log.deinit();
+            try std.testing.expectEqual(second.value, (try log.decision(second_vote.slot)).?);
+            try std.testing.expectEqual(third.value, (try log.recordedValue(third_vote.slot)).?);
+            const recovered = try log.fetch(a, third.value);
+            defer recovered.deinit(a);
+            try std.testing.expectEqualStrings(third.bytes, recovered.bytes());
+        }
     }
 }
 

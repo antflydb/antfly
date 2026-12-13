@@ -2202,6 +2202,27 @@ pub fn readOnService(svc: anytype, a: A, id: Id, request: anytype) ![]u8 {
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.getChangefeedControl(a, svc.metadata_group_id, id);
 }
+pub fn expireOnService(svc: anytype, store: anytype, a: A, id: Id, now: u64, request: anytype) !void {
+    try request.ensureActive();
+    const bytes = try store.getChangefeedControl(a, svc.metadata_group_id, id);
+    defer a.free(bytes);
+    var parsed = try parse(a, bytes);
+    defer parsed.deinit();
+    const state = parsed.value;
+    if (!state.expiryDue(now)) return;
+    if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
+    const definition = state.definition.?;
+    try mutateOnService(svc, a, .{
+        .id = id,
+        .authority = state.authority,
+        .owner = definition.owner,
+        .authorization = definition.authorization,
+        .expected_revision = state.revision,
+        .expected_epoch = state.epoch,
+        .mutation = .{ .expire = now },
+    }, request);
+}
+
 pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void {
     if (write.mutation == .finish_bootstrap) return error.InvalidChangefeed;
     if (comptime @hasDecl(@typeInfo(@TypeOf(svc)).pointer.child, "mutateChangefeedState")) return svc.mutateChangefeedState(a, write, request);

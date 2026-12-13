@@ -35,7 +35,10 @@ fn temporaryId(io: std.Io) !u64 {
     return std.mem.readInt(u64, &bytes, .little);
 }
 
-pub const SnapshotIdentity = struct { index: u64 = 0, term: u64 = 0 };
+const retention = @import("../../replication/snapshot_retention.zig");
+pub const SnapshotIdentity = retention.Position;
+pub const CapturedPayload = retention.CapturedPayload;
+pub const RetainedSnapshot = retention.RetainedSnapshot;
 
 /// Produced only by successful streamed publication or full cold validation.
 /// Keeping this small value with the durable replica cursor avoids hashing a
@@ -59,27 +62,6 @@ pub const PayloadReceipt = struct {
         hash.update(manifest);
         hash.update(data);
         return std.mem.eql(u8, &hash.finalResult(), &self.digest);
-    }
-};
-
-/// Expected immutable body from an authenticated durable capture record.
-/// This is not a caller-supplied claim that a body has passed verification.
-pub const CapturedPayload = struct { payload_len: u64, digest: [32]u8 };
-
-/// A local retention reference, not a quorum certificate or restore grant.
-/// The caller owns the lifecycle commitment and must retire it only after the
-/// corresponding metadata obligation is durably discharged. No path is supplied
-/// by the caller. References cannot be rebound to different immutable bytes.
-pub const RetainedSnapshot = struct {
-    reference: [32]u8,
-    identity: SnapshotIdentity,
-    payload_len: u64,
-    digest: [32]u8,
-    application_manifest: []u8,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.application_manifest);
-        self.* = undefined;
     }
 };
 

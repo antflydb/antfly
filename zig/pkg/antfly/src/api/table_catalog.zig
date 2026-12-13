@@ -1540,7 +1540,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
     table_id: u64,
     has_dag: bool = false,
-    execution: RouteExecution = .raft,
+    execution: RouteExecution = .replicated,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
 
@@ -4291,7 +4291,7 @@ fn consumerTests() type {
             var owner = writes.ProvisionedTableWriteSource.init("unused", source);
             defer owner.deinit();
             var probe: Probe = .{ .source = &owner, .catalog = &snapshot };
-            _ = owner.withRaftBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
+            _ = owner.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
             try std.testing.expect((try owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none)) != null);
             probe.replace = true;
             try std.testing.expectError(error.DecisionNotProposed, owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none));

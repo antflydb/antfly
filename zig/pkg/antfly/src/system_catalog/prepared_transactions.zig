@@ -381,7 +381,7 @@ pub const Identity = struct {
                 if (fence.route.group_id != routed.group_id) continue;
                 const ns = fence.route.identity_namespace;
                 const namespace = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id });
-                if (fence.route.execution != .raft or routed.metadata_group_id != fence.metadata_group_id or
+                if (fence.route.execution != .replicated or routed.metadata_group_id != fence.metadata_group_id or
                     routed.topology_epoch != fence.topology_epoch or !std.mem.eql(u8, &routed.namespace, &namespace) or
                     !std.mem.eql(u8, locator.table_name, participant.table_name)) return error.InvalidCatalogMutation;
                 const bit = @as(u64, 1) << @as(u6, @intCast(index));
@@ -896,7 +896,7 @@ pub const Record = struct {
         const reference = participant.publication_capture orelse return error.ExternalTransactionDecisionChanged;
         const namespace = route.route.identity_namespace;
         if (!value.reference.eql(reference) or reference.realm.database_id != self.identity.database_id or
-            route.route.execution != .raft or value.owner_group_id != route.route.group_id or value.topology_epoch != route.topology_epoch or
+            route.route.execution != .replicated or value.owner_group_id != route.route.group_id or value.topology_epoch != route.topology_epoch or
             value.namespace.table_id != namespace.table_id or value.namespace.range_id != namespace.range_id or value.namespace.shard_id != namespace.shard_id)
             return error.ExternalTransactionDecisionChanged;
     }
@@ -978,7 +978,7 @@ pub const Record = struct {
             var domains: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
             defer domains.deinit(a);
             for (self.participants) |part| {
-                if (part.route.route.execution != .raft or part.publication_capture != null) return error.InvalidCatalogRecord;
+                if (part.route.route.execution != .replicated or part.publication_capture != null) return error.InvalidCatalogRecord;
                 const dag = part.dag orelse continue;
                 if (dag.domains.len > 64) return error.InvalidCatalogRecord;
                 const table = try tables.getOrPut(a, part.route.table_id);
@@ -1594,7 +1594,7 @@ pub fn predecessorParticipant(record: Record, old: @import("../metadata/restore_
         if (!std.mem.eql(u8, part.table_name, old.table.name) or part.route.table_id != old.table.table_id or
             namespace.table_id != old.fence.namespace.table_id or namespace.shard_id != old.fence.namespace.shard_id or
             namespace.range_id != old.fence.namespace.range_id or part.sql_locks == null or part.publication_capture != null or
-            part.route.route.execution != .raft) return error.ExternalTransactionDecisionChanged;
+            part.route.route.execution != .replicated) return error.ExternalTransactionDecisionChanged;
         return index;
     }
     return null;
@@ -2770,7 +2770,7 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     permanent.route.group_id = 10;
     permanent.route.range_id = 11;
     permanent.route.identity_namespace = .{ .table_id = 4, .shard_id = 10, .range_id = 11 };
-    permanent.route.execution = .raft;
+    permanent.route.execution = .replicated;
     permanent.native_participant = null;
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
@@ -3022,7 +3022,7 @@ test "subscription native transaction admission rejoins exact participant permit
             .catalog_revision = 2,
             .table_id = 3,
             .topology_epoch = 5,
-            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }, .execution = .raft },
+            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }, .execution = .replicated },
         },
     };
     const event: ReplicationEvent = .{ .kind = .initial_copy, .source_point = 11, .end_point = 11, .changes_digest = @splat(7) };
@@ -3323,7 +3323,7 @@ test "SQL prepared transaction catalog participant fences publication resolution
         .catalog_revision = 2,
         .table_id = 3,
         .topology_epoch = 1,
-        .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 }, .execution = .raft },
+        .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 }, .execution = .replicated },
     } };
     for ([_][]const Participant{ &.{}, &.{row} }) |participants| {
         var identity: Identity = .{
@@ -3495,7 +3495,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-cohort-terminal", .{tmp.sub_path});
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     var job_buf: [128]u8 = undefined;
     const job_key = try staging.jobKey(&job_buf, group, cohort.id);
     var progress_buf: [128]u8 = undefined;
@@ -3511,7 +3511,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
         try std.testing.expectError(error.CatalogPublicationProofPending, controller.observeCatalogReservation(&store, a, group, participant));
         const reserve: staging.Command = .{ .id = cohort.id, .action = .reserve, .plan = cohort };
         const body = try std.json.Stringify.valueAlloc(a, reserve, .{});
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const wire = try metadata.encodeTransitionCommand(a, .{ .reserve_sql_catalog_restore = body });
         const decoded = (try metadata.decodeTransitionCommand(a, wire)).?;
         try std.testing.expectEqualStrings(body, decoded.reserve_sql_catalog_restore);

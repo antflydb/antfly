@@ -3239,78 +3239,82 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
             table_url = f"{server.api_url}/tables/{table}"
             created_table = client.post(table_url, json={"num_shards": 3}, timeout=30)
             assert created_table.status_code in (200, 201), created_table.text
-            seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
-
-            def write(rows):
-                reply = client.post(
-                    f"{table_url}/batch", json={"inserts": rows}, timeout=15
-                )
-                reply.raise_for_status()
-
-            write(seeds)
-            table_state = client.get(table_url, timeout=10)
-            table_state.raise_for_status()
-            assert len(table_state.json()["shards"]) == 3
-            feeds = f"{server.api_url}/changefeeds"
-            definition = {
-                "tables": [table],
-                "start": "snapshot_then_changes",
-                "include": "rows",
-            }
-            headers = {"Idempotency-Key": table}
-
-            def call(method, url, **options):
-                return _changefeed_call(client, method, url, **options)
-
-            enrollment = call("POST", feeds, headers=headers, json=definition).json()
-            assert (
-                call("POST", feeds, headers=headers, json=definition).json()
-                == enrollment
+            _exercise_partitioned_changefeed(
+                client, server.api_url, table, server.debug_logs
             )
-            feed = f"{feeds}/{enrollment['id']}"
-            cursor = enrollment["cursor"]
-            write({"post-cut": {"phase": "stream"}})
-            delivered = set()
-            for page_number in range(8):
-                reply = call(
-                    "GET", f"{feed}/events", params={"after": cursor, "limit": 1}
-                )
-                page = reply.json()
-                next_cursor = reply.headers["Antfly-Changefeed-Cursor"]
-                if page_number == 0:
-                    replay = call(
-                        "GET", f"{feed}/events", params={"after": cursor, "limit": 1}
-                    )
-                    assert replay.content == reply.content
-                    assert replay.headers["Antfly-Changefeed-Cursor"] == next_cursor
-                for event in page["events"]:
-                    assert event["kind"] == "document_snapshot"
-                    assert event["after"]["phase"] == "snapshot"
-                    key = event["key"]["value"]
-                    assert key not in delivered
-                    delivered.add(key)
-                call("POST", f"{feed}/ack", json={"cursor": next_cursor})
-                cursor = next_cursor
-                if page["snapshot"]["complete"]:
-                    break
-            else:
-                pytest.fail(server.debug_logs())
-            assert delivered == set(seeds)
-            for _ in range(8):
-                reply = call("GET", f"{feed}/events", params={"after": cursor})
-                events = reply.json()["events"]
-                if events:
-                    assert [
-                        (event["key"]["value"], event["after"]) for event in events
-                    ] == [("post-cut", {"phase": "stream"})]
-                    break
-                cursor = reply.headers["Antfly-Changefeed-Cursor"]
-                call("POST", f"{feed}/ack", json={"cursor": cursor})
-            else:
-                pytest.fail(server.debug_logs())
-            call("DELETE", feed)
     finally:
         server.stop()
+
+
+def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=None):
+    seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
+    table_url = f"{base}/tables/{table}"
+
+    def write(rows):
+        reply = client.post(
+            f"{table_url}/batch",
+            json={"inserts": rows, "sync_level": "write"},
+            timeout=15,
+        )
+        reply.raise_for_status()
+
+    write(seeds)
+    table_state = client.get(table_url, timeout=10)
+    table_state.raise_for_status()
+    assert len(table_state.json()["shards"]) == 3
+    feeds = f"{base}/changefeeds"
+    definition = {
+        "tables": [table],
+        "start": "snapshot_then_changes",
+        "include": "rows",
+    }
+    headers = {"Idempotency-Key": table}
+
+    def call(method, url, **options):
+        return _changefeed_call(client, method, url, **options)
+
+    enrollment = call("POST", feeds, headers=headers, json=definition).json()
+    assert call("POST", feeds, headers=headers, json=definition).json() == enrollment
+    feed = f"{feeds}/{enrollment['id']}"
+    cursor = enrollment["cursor"]
+    write({"post-cut": {"phase": "stream"}})
+    delivered = set()
+    for page_number in range(8):
+        reply = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
+        page = reply.json()
+        next_cursor = reply.headers["Antfly-Changefeed-Cursor"]
+        if page_number == 0:
+            if restart is not None:
+                feed = f"{restart()}/changefeeds/{enrollment['id']}"
+            replay = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
+            assert replay.content == reply.content
+            assert replay.headers["Antfly-Changefeed-Cursor"] == next_cursor
+        for event in page["events"]:
+            assert event["kind"] == "document_snapshot"
+            assert event["after"]["phase"] == "snapshot"
+            key = event["key"]["value"]
+            assert key not in delivered
+            delivered.add(key)
+        call("POST", f"{feed}/ack", json={"cursor": next_cursor})
+        cursor = next_cursor
+        if page["snapshot"]["complete"]:
+            break
+    else:
+        pytest.fail(debug_logs())
+    assert delivered == set(seeds)
+    for _ in range(8):
+        reply = call("GET", f"{feed}/events", params={"after": cursor})
+        events = reply.json()["events"]
+        if events:
+            assert [(event["key"]["value"], event["after"]) for event in events] == [
+                ("post-cut", {"phase": "stream"})
+            ]
+            break
+        cursor = reply.headers["Antfly-Changefeed-Cursor"]
+        call("POST", f"{feed}/ack", json={"cursor": cursor})
+    else:
+        pytest.fail(debug_logs())
+    call("DELETE", feed)
 
 
 def test_public_changefeed_multiple_tables_use_independent_row_filters():
@@ -4238,63 +4242,97 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
             api = server.api_url
             name = "feed_history_pressure"
             table = f"{api}/tables/{name}"
-            feeds = f"{api}/changefeeds"
             _changefeed_call(
                 client, "POST", table, json={"num_shards": 1, "indexes": {}}
             )
-            stalled = _changefeed_call(
-                client,
-                "POST",
-                feeds,
-                headers={"Idempotency-Key": "stalled-pressure-probe"},
-                json={"tables": [name], "include": "keys_and_versions"},
-            ).json()
-            path = f"{feeds}/{stalled['id']}"
-            payload = "x" * (9 * 1024**2)
-
-            def write(index):
-                try:
-                    response = client.post(
-                        f"{table}/batch",
-                        json={"inserts": {f"row-{index}": {"payload": payload}}},
-                        timeout=60,
-                    )
-                except requests.RequestException as error:
-                    pytest.fail(f"Write {index} failed: {error}\n{server.debug_logs()}")
-                if response.status_code == 429:
-                    assert response.headers.get("Retry-After")
-                    return False
-                assert response.ok, (
-                    f"Write {index}: {response.text}\n{server.debug_logs()}"
-                )
-                return True
-
-            # Cross the soft 192 MiB watermark while staying below 256 MiB.
-            for index in range(22):
-                assert write(index)
-
-            def reset():
-                reply = client.get(path, timeout=15)
-                return (
-                    reply.status_code == 409
-                    and reply.json()["error"] == "changefeed_resynchronization_required"
-                )
-
-            assert wait_until(reset, timeout_s=60), "stalled feed remained active"
-            expired = client.get(
-                f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
-            )
-            assert expired.status_code == 409
-            assert expired.json()["error"] == "changefeed_resynchronization_required"
-            # The public reset can precede physical retirement. The hard limit
-            # may backpressure these writes but must leave the server able to
-            # retire the lease and accept the same write.
-            for index in range(22, 31):
-                assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
-                    f"Write {index} stayed backpressured\n{server.debug_logs()}"
-                )
+            _exercise_changefeed_pressure(client, api, name, server.debug_logs)
     finally:
         server.stop()
+
+
+def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None):
+    table = f"{api}/tables/{name}"
+    feeds = f"{api}/changefeeds"
+    stalled = _changefeed_call(
+        client,
+        "POST",
+        feeds,
+        headers={"Idempotency-Key": f"{name}-pressure-probe"},
+        json={"tables": [name], "include": "keys_and_versions"},
+    ).json()
+    path = f"{feeds}/{stalled['id']}"
+    payload = "x" * (9 * 1024**2)
+
+    def write(index):
+        try:
+            response = client.post(
+                f"{table}/batch",
+                json={
+                    "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
+                    "sync_level": "write",
+                },
+                timeout=60,
+            )
+        except requests.RequestException as error:
+            pytest.fail(f"Write {index} failed: {error}\n{debug_logs()}")
+        if response.status_code == 429:
+            assert response.headers.get("Retry-After")
+            return False
+        if response.status_code == 409 and response.text == "write outcome unknown":
+            # This unique key was submitted once. Check only the small marker
+            # field so recovery does not depend on forwarding a 9 MiB read.
+            def committed():
+                try:
+                    row = client.get(
+                        f"{table}/documents/row-{index}",
+                        params={"consistency": "read_index", "fields": "ordinal"},
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return False
+                if row.status_code in (404, 503, 504):
+                    return False
+                row.raise_for_status()
+                return row.json().get("ordinal") == index
+
+            assert wait_until(committed, timeout_s=30, interval_s=0.2), (
+                f"Write {index} remained uncertain\n{debug_logs()}"
+            )
+            return True
+        assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
+        return True
+
+    # Cross the soft 192 MiB watermark while staying below 256 MiB.
+    for index in range(22):
+        assert write(index)
+
+    def reset():
+        if read_state is not None:
+            state = read_state(stalled["id"])
+            return (
+                state.get("phase") == "reset_required"
+                and state.get("reset_reason") == "quota"
+            )
+        reply = client.get(path, timeout=15)
+        return (
+            reply.status_code == 409
+            and reply.json()["error"] == "changefeed_resynchronization_required"
+        )
+
+    assert wait_until(reset, timeout_s=60), (
+        f"stalled feed remained active\n{debug_logs()}"
+    )
+    expired = client.get(
+        f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
+    )
+    assert expired.status_code == 409
+    assert expired.json()["error"] == "changefeed_resynchronization_required"
+    # Drive the workload past the hard 256 MiB limit. The public reset can
+    # precede physical retirement, so the same write may first be throttled.
+    for index in range(22, 29):
+        assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
+            f"Write {index} stayed backpressured\n{debug_logs()}"
+        )
 
 
 def test_public_changefeed_oversized_update_requires_narrower_projection():

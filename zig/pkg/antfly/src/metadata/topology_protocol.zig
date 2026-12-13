@@ -523,7 +523,16 @@ pub const managed_file_received_rotation_version: u16 = 330;
 pub const managed_file_local_rotation_version: u16 = 331;
 /// A cancelled rotation can release its slot after authenticated recovery.
 pub const managed_file_rotation_cancel_recovery_version: u16 = 332;
-pub const current_version: u16 = managed_file_rotation_cancel_recovery_version;
+/// Decode initial restore placement and enrollment for a five-voter QuePaxa shard.
+pub const quepaxa_five_voter_restore_version: u16 = 333;
+/// Five-voter split placement and cutover certificates.
+pub const quepaxa_five_voter_split_version: u16 = 334;
+/// A catalog worker can drive five-voter replacement and recover its reservation.
+pub const quepaxa_five_voter_successor_version: u16 = 335;
+/// QuePaxa metadata can place a reserved restore shard on Raft voters.
+pub const quepaxa_raft_restore_placement_version: u16 = 336;
+pub const quepaxa_graph_registry_version: u16 = 337;
+pub const current_version: u16 = quepaxa_graph_registry_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

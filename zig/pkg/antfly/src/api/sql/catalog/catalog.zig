@@ -2315,7 +2315,7 @@ test "SQL sequence intent cannot fall back to physical resource creation before 
 
 const SequenceProducerFixture = struct {
     const seq = @import("../../../system_catalog/sequence_catalog.zig");
-    const Reply = enum { success, rejected, lost, malformed, invalid_identity, missing };
+    const Reply = enum { success, rejected, not_applied, lost, malformed, invalid_identity, missing };
     existing: enum { absent, sequence, other } = .absent,
     reply: Reply = .success,
     observed: Reply = .success,
@@ -2342,6 +2342,7 @@ const SequenceProducerFixture = struct {
     }
     fn result(a: std.mem.Allocator, request: seq.Mutation, reply: Reply) ![]u8 {
         return switch (reply) {
+            .not_applied => error.MetadataMutationNotApplied,
             .lost => error.OutOfMemory,
             .malformed => a.dupe(u8, "{\"success\":"),
             .missing => a.dupe(u8, "null"),
@@ -2539,6 +2540,13 @@ test "SQL sequence intent producer rejects unauthenticated denied expired and ca
     try std.testing.expectError(error.Canceled, source.run("CREATE SEQUENCE counter"));
     try std.testing.expectEqual(@as(usize, 0), source.reads);
     try std.testing.expectEqual(@as(usize, 0), source.writes);
+}
+
+test "SQL sequence intent producer propagates definite non-admission without observing" {
+    var source: SequenceProducerFixture = .{ .reply = .not_applied };
+    try std.testing.expectError(error.MetadataMutationNotApplied, source.run("CREATE SEQUENCE counter"));
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
 }
 
 test "SQL sequence intent producer observes ambiguous admissions once without replay" {
@@ -3270,7 +3278,7 @@ test "SQL catalog DDL authorizes before lookup and handles atomic conditional ou
 
 test "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute" {
     // sql-0004: exact original PREPARE/EXECUTE, then metadata and owner recovery.
-    const metadata_store = @import("../../../metadata/storage/raft_apply_store.zig");
+    const metadata_store = @import("../../../metadata/storage/apply_store.zig");
     const table_manager = @import("../../../metadata/table_manager.zig");
     const Source = struct {
         store: *metadata_store.RaftApplyStore,

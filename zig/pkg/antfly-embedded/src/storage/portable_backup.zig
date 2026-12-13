@@ -1206,6 +1206,11 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         if (!std.mem.startsWith(u8, kv.key, portable_metadata_prefix)) break;
         if (!isPortableMetadataKey(kv.key) or std.mem.eql(u8, kv.key, cohort_proof_key) or std.mem.eql(u8, kv.key, source_copy_proof_key) or
             std.mem.startsWith(u8, kv.key, source_generation_admission_prefix)) continue;
+        // A merge certificate must be reproducible from the same committed
+        // cut on every voter. The runtime execution overlay is replica-local.
+        // The merge owns the ordered producer catalog separately.
+        if (source_copy) |proof| if (proof.scope.fence.role == .merge_source and
+            std.mem.eql(u8, kv.key, @import("db/catalog/enrichment_execution.zig").key)) continue;
         if (std.mem.eql(u8, kv.key, relational_index_catalog.head_key) or
             std.mem.startsWith(u8, kv.key, relational_index_catalog.blob_prefix)) continue;
         if (std.mem.startsWith(u8, kv.key, schema_version_prefix)) {
@@ -5269,6 +5274,48 @@ test "relational index system portable empty catalog admits no retired claims or
     defer read.abort();
     try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, requireUncoordinatedIntegrityState(alloc, &read, empty.value));
     try std.testing.expect(!isPortableMetadataKey(catalog_mod.key));
+}
+
+test "online merge certificate is independent of the replica enrichment execution overlay" {
+    const a = std.testing.allocator;
+    const retained = @import("retained_effects.zig");
+    const pin = @import("source_pin_state.zig");
+    const namespace: doc_identity.Namespace = .{ .table_id = 7, .shard_id = 8, .range_id = 9 };
+    const scope: @import("db/online_source_contract.zig").Scope = .{
+        .fence = .{ .role = .merge_source, .transition_id = 12, .attempt = 1, .admission_epoch = 1, .owner_group_id = 8, .peer_group_id = 10, .namespace = namespace, .catalog_digest = @splat(7) },
+        .receiver_namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 11 },
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 2, .sequence = 1 },
+    };
+    try scope.validate();
+    const row_key = try internal_keys.documentKeyAlloc(a, "row");
+    defer a.free(row_key);
+    var certificate: ?source_snapshot.Certificate = null;
+    const options: ExportOptions = .{
+        .source_copy = .{ .scope = scope, .applied_index = 11, .retained_start = 0 },
+        .source_certificate = .{ .cut = .{ .namespace = namespace, .applied_index = 11, .retained_start = 0 }, .output = &certificate },
+    };
+    var expected: ?source_snapshot.Certificate = null;
+    for ([_]bool{ false, true }) |has_overlay| {
+        var directory = std.testing.tmpDir(.{});
+        defer directory.cleanup();
+        var store = try openTestStore(a, &directory);
+        defer store.close();
+        try store.put(row_key, "{}");
+        if (has_overlay) try store.put(@import("db/catalog/enrichment_execution.zig").key, "{\"version\":1,\"rows\":[]}");
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try doc_identity.writeNamespaceTxn(&txn, namespace);
+            _ = try retained.admit(&txn, scope.namespace(), scope.consumer_epoch, scope.pin(), retained.default_limit);
+            const prepared: pin.Prepared = .{ .namespace = scope.namespace(), .pin = scope.pin(), .applied_index = 11, .retained_start = 0, .scope_bytes = try scope.encode() };
+            try txn.put(pin.key, &prepared.encode());
+            try txn.commit();
+        }
+        var sink = std.Io.Writer.Discarding.init(&.{});
+        try exportPortableToWriterWithOptions(a, &store, &sink.writer, options);
+        if (expected) |first| try std.testing.expect(certificate.?.eql(first)) else expected = certificate.?;
+    }
 }
 
 test "relational index system source snapshot certificate survives transfer restart and rejects late failure" {

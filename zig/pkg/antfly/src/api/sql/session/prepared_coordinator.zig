@@ -1170,7 +1170,9 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
 /// Each advancement compares the durable revision and checks the native
 /// participant owner, including when QuePaxa data workers race on the same work.
 pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
-    if (!canRunMaintenance(server)) return;
+    const general_maintenance = canRunMaintenance(server);
+    const graph_resolver = if (server.mutationBackgroundExecutionPermitted()) server.cfg.dag_source_resolver else null;
+    if (!general_maintenance and graph_resolver == null) return;
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1186,6 +1188,19 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
     source.database_id = record.identity.database_id;
     const now_ns = time.realtimeNs();
     if ((record.phase == .preparing or record.phase == .prepared) and registry.recoveryDecision(record, now_ns) == null) return;
+    if (record.identity.kind == .graph_commit) {
+        const resolver = graph_resolver orelse return;
+        // Select the same source group on every contender. Its current owner
+        // wakes delivery, while the registry revision and exact decision fence
+        // every durable step across a work handoff.
+        const source_member = for (record.participants) |member| {
+            if (member.dag) |dag| if (dag.capturesSource()) break member;
+        } else return error.InvalidCatalogRecord;
+        if (resolver.may_schedule) |may_schedule| {
+            if (!try may_schedule(resolver.ptr, source_member.route.route.group_id)) return;
+        }
+        source.context.deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s;
+    } else if (!general_maintenance) return;
     if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {
         // An exact live command lease still owns its private completion.
         // Named prepared decisions can be resolved independently of that scope.
@@ -1256,7 +1271,10 @@ pub fn commitGraphMutation(
     const catalog = server.catalogSource();
     const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
     try context.ensureActive();
-    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline);
+    var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err| switch (err) {
+        error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => return error.PreDispatchDecisionAdmissionUnavailable,
+        else => return err,
+    };
     defer routes.deinit();
     var route_budget = catalog.budget(deadline);
     route_budget.cancellation = context.cancellation;
@@ -1315,7 +1333,8 @@ pub fn commitGraphMutation(
     const authority = source.authority();
     const normalized = try context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
-    _ = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+    const prepared = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+        std.log.debug("DAG transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
         const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
@@ -1329,9 +1348,23 @@ pub fn commitGraphMutation(
         };
         return if (err == error.IntentConflict) error.GraphConstraintBusy else err;
     };
-    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch {
-        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
-        if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
+        std.log.debug("DAG transaction delivery failed err={s}", .{@errorName(err)});
+        const observed = source.snapshot(scratch, .{ .operation = id }) catch return error.CommitDecisionUnknown;
+        Registry.checkRealm(observed, prepared.identity) catch return error.CommitDecisionUnknown;
+        if (observed.records.len == 0) {
+            // A prepared auto-commit record can only be removed by the
+            // committed handoff in this incarnation. Keep the response
+            // conservative about visibility because its repair state retired.
+            if (prepared.phase == .prepared and prepared.identity.autoCommit())
+                return error.CommitPropagationIncomplete;
+            return error.CommitDecisionUnknown;
+        }
+        if (observed.records.len != 1) return error.CommitDecisionUnknown;
+        const pending = observed.records[0];
+        const expected_owner = prepared.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        const observed_owner = pending.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        if (!expected_owner.eql(observed_owner) or pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
         return error.CommitPropagationIncomplete;
     };
     if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;

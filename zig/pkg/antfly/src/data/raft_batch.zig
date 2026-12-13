@@ -119,7 +119,8 @@ pub fn encodeProtocolBarrier(
 pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_mod.types.BatchRequest) ![]u8 {
     var request = incoming;
     request.seed_report = null;
-    return encode(alloc, table, request);
+    if (request.commit_requires == .direct_enrichments) request.prepared_enrichments_json = null;
+    return encodeEnvelope(alloc, table, request, null, .identity);
 }
 
 pub fn encode(alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.BatchRequest) ![]u8 {
@@ -137,7 +138,19 @@ pub fn encodeWithStorageOwnerDescriptor(
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
 ) ![]u8 {
-    return encodeWithStorageOwnerDescriptorOwned(alloc, table_name, req, descriptor) catch |err| switch (err) {
+    return encodeEnvelope(alloc, table_name, req, descriptor, .proposal);
+}
+
+const EnvelopePurpose = enum { proposal, identity };
+
+fn encodeEnvelope(
+    alloc: std.mem.Allocator,
+    table_name: []const u8,
+    req: db_mod.types.BatchRequest,
+    descriptor: ?descriptor_contract.Descriptor,
+    purpose: EnvelopePurpose,
+) ![]u8 {
+    return encodeWithStorageOwnerDescriptorOwned(alloc, table_name, req, descriptor, purpose) catch |err| switch (err) {
         // This writer has no external I/O: WriteFailed means its allocator
         // exhausted memory, not an ambiguous replicated mutation outcome.
         error.WriteFailed => error.OutOfMemory,
@@ -150,6 +163,7 @@ fn encodeWithStorageOwnerDescriptorOwned(
     table_name: []const u8,
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
+    purpose: EnvelopePurpose,
 ) ![]u8 {
     if (descriptor) |owner| if (owner.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
@@ -162,7 +176,8 @@ fn encodeWithStorageOwnerDescriptorOwned(
     if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
-    if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null) return error.InvalidBatchRequest;
+    if (purpose == .proposal and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null)
+        return error.InvalidBatchRequest;
     const batch_json = try batch_api.encodeBatchRequest(alloc, req);
     defer alloc.free(batch_json);
 
@@ -251,6 +266,10 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
     if (parsed.value.object.contains("history_commit_time_ns") or parsed.value.object.contains("row_batch_json")) {
         const clock = @import("history_clock_entry.zig");
         if (payload.len > clock.max_bytes) return error.InvalidReplicatedBatch;
+        // QuePaxa attaches its validated request fingerprint outside the
+        // timestamped row envelope. Keep the clock decoder strict.
+        if (try @import("../replication/request_identity.zig").fromAdmitted(payload) != null)
+            _ = parsed.value.object.orderedRemove("request_digest");
         var entry = try clock.decodeValue(alloc, parsed.value);
         defer entry.deinit();
         var batch = try entry.value.rowBatch(alloc);

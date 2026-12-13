@@ -946,7 +946,8 @@ fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.S
             const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
             if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-                return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+                const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
+                return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
             }
             try store.installSnapshot(group_id, commit_index, snapshot);
         }

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Private data-shard ingress for one ordered online merge effect.
+//! Private data-shard ingress for ordered online topology effects.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const online = @import("../metadata/online_merge.zig");
@@ -26,9 +26,90 @@ pub const budget = local.storage_db_online_merge_io_contract;
 
 pub const Request = struct {
     owner: routing.Assignment,
-    expected: online.State,
-    cancel: bool,
+    expected: ?online.State = null,
+    cancel: bool = false,
+    rewrite: ?Rewrite = null,
     batch_json: []const u8,
+
+    pub fn jsonStringify(self: Request, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rewrite) |rewrite| {
+            try stream.write(.{ .owner = self.owner, .expected = self.expected, .cancel = self.cancel, .rewrite = rewrite, .batch_json = self.batch_json });
+        } else {
+            try stream.write(.{ .owner = self.owner, .expected = self.expected, .cancel = self.cancel, .batch_json = self.batch_json });
+        }
+    }
+};
+
+const staging = @import("../metadata/restore_staging.zig");
+const topology = local.storage_db_relational_integrity_topology_contract;
+
+pub const Rewrite = struct {
+    scope: local.storage_db_online_source_contract.Scope,
+    worker: local.api_operation.GroupWorkToken,
+
+    pub fn authority(self: Rewrite, req: types.BatchRequest, placement: routing.Request, group: u64) !staging.AuthorityRequest {
+        const fence = self.scope.fence;
+        if (req.sync_level != .write or fence.owner_group_id != group or fence.namespace.table_id != placement.table_id or
+            placement.retained_merge != null or self.worker.group != placement.metadata_group or
+            !std.mem.eql(u8, &self.worker.incarnation, &placement.metadata_incarnation)) return error.InvalidOnlineMergeCommand;
+        const plan_id = try staging.idForAttempt(fence.transition_id, fence.attempt);
+        var donor: staging.RewriteDonorAuthority = .{
+            .scope = self.scope,
+            .worker = self.worker,
+            .placement_version = placement.placement_version,
+            .action = undefined,
+        };
+        if (req.online_source) |command| {
+            try validateFields(req, &.{"online_source"});
+            try local.storage_db_online_source_contract.validateRequest(req);
+            if (!std.meta.eql(command.scope(), self.scope)) return error.InvalidOnlineMergeCommand;
+            donor.action = switch (command) {
+                .admit => |admit| blk: {
+                    if (admit.artifact_catalog != null or admit.ttl_sources) return error.InvalidOnlineMergeCommand;
+                    break :blk .admit;
+                },
+                .publish_certificate => .publish_certificate,
+                .acknowledge => .acknowledge,
+                .reclaim => .reclaim,
+                .final_fence => .final_fence,
+                .release => .release,
+            };
+        } else if (req.relational_topology) |command| {
+            try validateFields(req, &.{"relational_topology"});
+            var expected: topology.Command = .{ .action = command.action, .fence = fence };
+            donor.action = switch (command.action) {
+                .begin => blk: {
+                    if (command.generation_handoff) |intent| {
+                        if (!std.mem.eql(u8, &intent.plan_id, &plan_id)) return error.InvalidOnlineMergeCommand;
+                        donor.handoff_plan_digest = intent.plan_digest;
+                        expected.generation_handoff = intent;
+                    }
+                    break :blk .begin_fence;
+                },
+                .cancel => .cancel_fence,
+                .seal_generation_handoff => blk: {
+                    const seal = command.generation_handoff_seal orelse return error.InvalidOnlineMergeCommand;
+                    expected.generation_handoff_seal = seal;
+                    donor.handoff_seal = seal;
+                    break :blk .seal_handoff;
+                },
+                else => return error.InvalidOnlineMergeCommand,
+            };
+            if (!std.meta.eql(command, expected)) return error.InvalidOnlineMergeCommand;
+        } else return error.InvalidOnlineMergeCommand;
+
+        const input: staging.AuthorityRequest = .{ .node_id = placement.node, .plan_id = plan_id, .owner_group = group, .rewrite_donor = donor };
+        try input.validate();
+        return input;
+    }
+};
+
+pub const OrderedAdmission = union(enum) {
+    merge: Admission,
+    rewrite: struct {
+        input: staging.AuthorityRequest,
+        source: @import("../api/http_server.zig").StatusSource,
+    },
 };
 
 pub const Admission = struct {
@@ -119,7 +200,8 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
         return error.InvalidOnlineMergeCommand;
     }
 
-    if (group != scope.fence.peer_group_id or !state.needsReceiver()) return error.InvalidOnlineMergeCommand;
+    const qualifies_release = state.phase == .release and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .qualify_cutover;
+    if (group != scope.fence.peer_group_id or (!state.needsReceiver() and !qualifies_release)) return error.InvalidOnlineMergeCommand;
     const transfer = req.merge_replication orelse return error.InvalidOnlineMergeCommand;
     if (transfer.transition_id != scope.fence.transition_id or transfer.donor_group_id != scope.fence.owner_group_id or
         transfer.receiver_group_id != group or !transfer.identity_namespace.eql(scope.receiver_namespace))
@@ -139,7 +221,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
             .begin_copy => if (state.phase == .cancel_receiver) return error.InvalidOnlineMergeCommand,
             .rollback => {},
             .bootstrap_complete, .finalize => if (state.phase != .cutover or checkpoint.bootstrap_applied_index != state.final_applied_index) return error.InvalidOnlineMergeCommand,
-            else => return error.InvalidOnlineMergeCommand,
+            .qualify_cutover => if (!qualifies_release) return error.InvalidOnlineMergeCommand,
         }
         if (checkpoint.page_source) |source| {
             if (!source.eql(try state.sourceIdentity())) return error.InvalidOnlineMergeCommand;
@@ -159,6 +241,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
 }
 
 pub fn validateFields(req: types.BatchRequest, comptime allowed: []const []const u8) !void {
+    @setEvalBranchQuota(4000);
     const empty: types.BatchRequest = .{};
     inline for (@typeInfo(types.BatchRequest).@"struct".field_names, @typeInfo(types.BatchRequest).@"struct".field_types) |name, field_type| {
         const permitted = comptime blk: {

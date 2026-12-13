@@ -1035,7 +1035,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn validatePreparedEnrichments(self: anytype, a: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
             if (packet.schema_version != S.ownerField(self, "core").*.index_manager.activeSchemaVersion()) return error.VersionConflict;
-            if (packet.version != 1 or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.ArtifactCatalogDrift).digest())) return error.VersionConflict;
+            try requirePreparedEnrichmentCatalog(self, a, packet, plan);
             var txn = try S.ownerField(self, "core").*.store.beginProbeTxn();
             defer txn.abort();
             const publication = @import("artifact_publication.zig");
@@ -1060,7 +1060,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn restorePreparedEnrichmentsForRows(self: anytype, a: Allocator, req: types.BatchRequest, extracted: []const mapper.ExtractedWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
             if (packet.mode == .seeds) return restoreSeedPreparation(a, req, plan, packet);
-            if (packet.version != 1 or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.VersionConflict).digest())) return error.VersionConflict;
+            try requirePreparedEnrichmentCatalog(self, a, packet, plan);
             if (!@import("commit_requirements.zig").catalogSupported(plan.*)) return error.InvalidBatchRequest;
             var budget = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             var supplied: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
@@ -1086,6 +1086,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try validatePreparedKeys(a, plan, packet);
             try @import("commit_requirements.zig").validateOutputBounds(packet.artifact_writes, packet.artifact_deletes);
             return restorePreparedEnrichments(a, packet);
+        }
+
+        fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+            if (packet.version != 1) return error.VersionConflict;
+            if (plan.artifact_catalogs) |catalogs| {
+                if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
+            }
+            if (packet.mode != .direct) return error.VersionConflict;
+            const authority = packet.authority orelse return error.VersionConflict;
+            const inventory = @import("artifact_inventory.zig");
+            var txn = try S.ownerField(self, "core").*.store.beginProbeTxn();
+            defer txn.abort();
+            if (!std.meta.eql(try @import("artifact_publication.zig").authority(&txn), packet.authority)) return error.VersionConflict;
+            var ordered = (try inventory.load(alloc, &txn)) orelse return error.VersionConflict;
+            defer ordered.deinit();
+            const command = ordered.value.command;
+            if (!std.mem.eql(u8, &command.namespace, &authority.namespace) or command.binding.epoch != authority.epoch or
+                !std.mem.eql(u8, &command.binding.digest, &authority.catalog_digest)) return error.VersionConflict;
+            // An ordered definition can precede this voter's local write plan.
+            // Leave the entry pending while the owner loads that catalog.
+            const local_digest = plan.publicationCatalogDigest(&txn) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => return error.StorageReadTemporarilyUnavailable,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, &local_digest, &authority.catalog_digest)) return error.StorageReadTemporarilyUnavailable;
+            return error.VersionConflict;
         }
 
         /// A leader's seed preparation ran no producer: its output is the

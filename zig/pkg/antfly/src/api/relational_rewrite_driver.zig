@@ -99,14 +99,14 @@ fn prepareOneSource(host: anytype, alloc: std.mem.Allocator, target: stages.Targ
     const status = try readSource(host, wire.SourceStatus, alloc, target.table.name, .{ .scope = scope, .operation = .{ .status = .donor } }, context);
     if (!std.meta.eql(status.scope, scope)) return error.RestoreStagingScopeChanged;
     if (status.progress == null) {
-        try host.submitRewriteSource(target.table.name, .{ .online_source = .{ .admit = .{ .scope = scope, .limit = @import("antfly_local_sources").storage_retained_effects.default_limit } } }, context);
+        try host.submitRewriteSource(target.table.name, scope, .{ .online_source = .{ .admit = .{ .scope = scope, .limit = @import("antfly_local_sources").storage_retained_effects.default_limit } } }, context);
         return null;
     }
     const progress = status.progress.?;
     if (progress.phase != .retaining) return error.RestoreStagingScopeChanged;
     if (progress.snapshot_phase != .published) {
         const certificate = try readSource(host, ?@import("antfly_local_sources").storage_source_snapshot.Certificate, alloc, target.table.name, .{ .scope = scope, .operation = .publication }, context);
-        if (certificate) |value| try host.submitRewriteSource(target.table.name, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = value } } }, context);
+        if (certificate) |value| try host.submitRewriteSource(target.table.name, scope, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = value } } }, context);
         return null;
     }
     const descriptor = try readSource(host, artifact.Descriptor, alloc, target.table.name, .{ .scope = scope, .operation = .{ .artifact = .{ .describe = scope } } }, context);
@@ -157,10 +157,10 @@ fn transferTail(host: anytype, alloc: std.mem.Allocator, target: stages.Target, 
 }
 
 fn acknowledgeAndReclaim(host: anytype, table: []const u8, scope: source.Scope, previous: u64, next: u64, context: operation.RequestContext) !void {
-    if (next > previous) try host.submitRewriteSource(table, .{ .online_source = .{ .acknowledge = .{ .scope = scope, .previous = previous, .next = next } } }, context);
+    if (next > previous) try host.submitRewriteSource(table, scope, .{ .online_source = .{ .acknowledge = .{ .scope = scope, .previous = previous, .next = next } } }, context);
     // ACK advances the safe floor, not physical byte accounting. GC is an
     // explicit bounded replicated step; retries also drain a lost GC reply.
-    try host.submitRewriteSource(table, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 128, .byte_limit = 16 * 1024 * 1024 } } }, context);
+    try host.submitRewriteSource(table, scope, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 128, .byte_limit = 16 * 1024 * 1024 } } }, context);
 }
 
 /// Snapshot and catchup remain writable. Only after an entire catchup pass
@@ -276,7 +276,7 @@ fn advanceOwner(host: anytype, alloc: std.mem.Allocator, plan: stages.Plan, plan
         },
         .fencing => {
             if (source_status.fence == null) {
-                try host.submitRewriteSource(target.table.name, .{ .relational_topology = .{ .fence = source_scope.fence, .action = .begin, .generation_handoff = if (target.generation_handoffs.len != 0) .{ .plan_id = plan.id, .plan_digest = plan_digest } else null } }, context);
+                try host.submitRewriteSource(target.table.name, source_scope, .{ .relational_topology = .{ .fence = source_scope.fence, .action = .begin, .generation_handoff = if (target.generation_handoffs.len != 0) .{ .plan_id = plan.id, .plan_digest = plan_digest } else null } }, context);
                 pending = true;
             } else {
                 if (!source_status.fence.?.eql(source_scope.fence)) return error.RestoreStagingScopeChanged;
@@ -287,7 +287,7 @@ fn advanceOwner(host: anytype, alloc: std.mem.Allocator, plan: stages.Plan, plan
             const source_progress = source_status.progress orelse return error.RestoreSourceProofMissing;
             if (source_status.fence == null or !source_status.fence.?.eql(source_scope.fence) or !source_status.drained) return error.RestoreStagingScopeChanged;
             if (source_progress.phase != .fenced) {
-                try host.submitRewriteSource(target.table.name, .{ .online_source = .{ .final_fence = .{ .scope = source_scope, .expected_sequence = source_status.retained_head } } }, context);
+                try host.submitRewriteSource(target.table.name, source_scope, .{ .online_source = .{ .final_fence = .{ .scope = source_scope, .expected_sequence = source_status.retained_head } } }, context);
                 pending = true;
             } else {
                 const status = try host.executeRestoreOwner(alloc, target.table.name, range.group_id, .{ .scope = scope, .action = .status }, context);
@@ -378,7 +378,7 @@ fn testOwnerWaves(concurrent: bool) !void {
                 else => error.TestUnexpectedResult,
             };
         }
-        pub fn submitRewriteSource(self: *@This(), _: []const u8, request: @import("antfly_local_sources").storage_db_types.BatchRequest, _: operation.RequestContext) !void {
+        pub fn submitRewriteSource(self: *@This(), _: []const u8, _: source.Scope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, _: operation.RequestContext) !void {
             if (request.relational_topology) |topology| {
                 try std.testing.expectEqual(.begin, topology.action);
                 for (self.targets) |target| {

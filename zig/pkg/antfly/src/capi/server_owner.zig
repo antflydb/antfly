@@ -2463,7 +2463,7 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .standalone_command => blk: {
-            const physical = antfly.capi_dependencies.metadata_storage_raft_apply_store;
+            const physical = antfly.capi_dependencies.metadata_storage_apply_store;
             if (request.key.len > 32 * 1024 * 1024) break :blk .invalid_argument;
             var command = (physical.decodeTransitionCommand(alloc, request.key.slice()) catch |err| break :blk storageOwnerStatusFromError(err)) orelse break :blk .invalid_argument;
             defer command.deinit(alloc);
@@ -9893,6 +9893,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         .group_id = capture.capture.identity.group_id,
         .applied_index = capture.capture.identity.through_index,
         .size = byte_size,
+        .byte_range = capture.capture.byte_range,
         .write = Adapter.write,
         .application_manifest = Adapter.applicationManifest,
         .deinit = Adapter.destroy,

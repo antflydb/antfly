@@ -159,7 +159,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         defer alloc.free(source_path);
         const metadata_store_root = try std.fs.path.join(alloc, &.{ metadata_root, "local-state" });
         defer alloc.free(metadata_store_root);
-        var metadata_store = try @import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
+        var metadata_store = try @import("../../metadata/storage/apply_store.zig").ApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
         defer metadata_store.deinit();
         try metadata_store.importHotStandbyCheckpoint(io, source_path, artifact.size_bytes);
         try verifyStandaloneMetadataTopology(alloc, &metadata_store, parsed.value);
@@ -517,7 +517,7 @@ fn policyInstallSnapshotsEqual(
     return std.mem.eql(u8, actual_json, expected_json);
 }
 
-fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore, topology: Topology) !void {
+fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/apply_store.zig").ApplyStore, topology: Topology) !void {
     const manager = @import("../../metadata/table_manager.zig");
     const group_id = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     if (try store.standaloneRevision() != topology.catalog.epoch) return error.SeedMetadataTopologyMismatch;

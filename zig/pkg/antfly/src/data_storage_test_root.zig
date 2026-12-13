@@ -18,7 +18,7 @@ const std = @import("std");
 pub const storage = @import("data/storage/mod.zig");
 pub const db_split_handoff = @import("data/storage/db_split_handoff.zig");
 
-const data_store = @import("data/storage/raft_apply_store.zig");
+const data_store = @import("data/storage/apply_store.zig");
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_transition = @import("data/storage/range_transition.zig");
 const raft_state_machine = @import("raft/state_machine/mod.zig");

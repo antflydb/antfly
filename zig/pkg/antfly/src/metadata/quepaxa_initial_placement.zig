@@ -59,7 +59,7 @@ const Capture = struct {
         var used: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (fences) |fence| try used.put(self.a, fence.group_id, {});
         for (self.placements) |row| try used.put(self.a, row.record.group_id, {});
-        if (self.backend == .quepaxa) try self.captureHiddenOwners(&used);
+        try self.captureHiddenOwners(&used);
         var eligible_count: usize = 0;
         for (self.ranges) |range| {
             if (used.contains(range.group_id)) continue;
@@ -82,6 +82,7 @@ const Capture = struct {
         // local to the planner and carry the exact hidden reservation.
         const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
         const initial_owners = owners: {
+            if (self.backend == .raft) break :owners private.initial_fk_owners[0..0];
             if (private.initial_fk_owners.len == 0) break :owners private.initial_fk_owners;
             const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
             defer self.a.free(work);
@@ -125,7 +126,7 @@ const Capture = struct {
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
             if (!job.state.allowsInitialRestorePlacement()) continue;
             for (job.plan.targets) |target| {
-                if (!initial.eligibleRestore(target.table)) continue;
+                if (!initial.eligibleRestore(target.table, self.backend)) continue;
                 const table = for (private.tables) |table| {
                     if (table.table_id == target.table.table_id) break table;
                 } else return error.InvalidRestoreStaging;
@@ -144,7 +145,7 @@ const Capture = struct {
                 }
             }
         }
-        const splits = try self.store.listSplitTransitions(self.a, self.group);
+        const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
         for (splits) |record| {
             if (record.phase != .bootstrap_peer or record.rollback_reason != null or
                 record.table_contract.integrity_protocol != .none or used.contains(record.destination_group_id)) continue;
@@ -241,17 +242,21 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
         } else continue;
         // Freeze a full initial voter set. Membership repair handles later
         // changes and can use the persisted per-replica generation.
-        var split_voters: [3]PlacementIntent = undefined;
+        var split_voters: [initial.max_hosted_voters]PlacementIntent = undefined;
         const selected = if (split) |reservation| selected: {
             // Split admission verified the source placement. A general pool
             // candidate can still have a live registration after its voter
             // was replaced for failed transport probes.
-            if (!splitDestinationPlacement(capture.placements, reservation.source_group_id, shard, &split_voters)) continue;
-            break :selected &split_voters;
+            const count = table.desired_replica_count;
+            if (!initial.supportsHostedVoterCount(count)) continue;
+            const roster = split_voters[0..count];
+            if (!splitDestinationPlacement(capture.placements, reservation.source_group_id, shard, roster)) continue;
+            break :selected roster;
         } else owned;
         if (selected.len != table.desired_replica_count) continue;
         if (backend == .quepaxa) {
-            if (selected.len != 3) continue;
+            if (selected.len != 3 and
+                (selected.len != 5 or proof != null or !group.allow_five_voter_shards)) continue;
             for (selected) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
         const command: initial.Command = .{
@@ -263,6 +268,17 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
             .canceling_restore = if (restore) |entry| entry.canceling else false,
             .split_reservation = split,
         };
+        if (restore != null and backend == .raft) {
+            const enrolled = group.enrollRaftRestorePlacementAt(cut) catch |err| switch (err) {
+                error.ApplicationDecoderUnavailable => {
+                    blocked_hidden = true;
+                    continue;
+                },
+                else => return err,
+            };
+            // Enrollment changes the prefix. Rebuild the placement from a fresh cut.
+            if (enrolled) return null;
+        }
         const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
         publish(group, cut, .{ .apply_initial_placements = bytes }) catch |err| {
             if ((restore == null and split == null) or err != error.ApplicationDecoderUnavailable) return err;
@@ -274,8 +290,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     return if (blocked_hidden) null else cut.index;
 }
 
-fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, destination: u64, output: *[3]PlacementIntent) bool {
-    var occupied: [3]bool = @splat(false);
+fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, destination: u64, output: []PlacementIntent) bool {
+    var occupied: [initial.max_hosted_voters]bool = @splat(false);
     for (placements) |intent| {
         const record = intent.record;
         if (record.group_id != source) continue;
@@ -297,7 +313,7 @@ fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, d
             .peer_node_ids = intent.peer_node_ids,
         };
     }
-    if (std.mem.indexOfScalar(bool, &occupied, false) != null) return false;
+    if (std.mem.indexOfScalar(bool, occupied[0..output.len], false) != null) return false;
     for (output) |intent| {
         for (intent.peer_node_ids, output) |node, voter| {
             if (node != voter.record.local_node_id) return false;

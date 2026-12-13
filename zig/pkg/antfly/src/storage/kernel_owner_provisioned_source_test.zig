@@ -720,7 +720,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 barrier.fail = false;
                 defer barrier.fail = true;
                 const payloads = @import("../raft/storage/snapshot_payload_store.zig");
-                const retention = @import("../raft/storage/snapshot_retention_source.zig");
+                const retention = @import("../replication/snapshot_retention.zig");
                 const wire = local.storage_db_native_raft_snapshot_contract;
                 const storage = @import("../raft/storage/mod.zig");
                 const parent_root = try std.fs.path.join(alloc, &.{ schema_root, "retained-parent" });
@@ -758,10 +758,12 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     legacy: bool = false,
                     calls: usize = 0,
                     reopens: usize = 0,
-                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedReader {
+                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, expected: ?retention.CapturedPayload, context: local.api_operation.RequestContext) !retention.RetainedSnapshot {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
                         self.reopens += 1;
-                        return payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
+                        var reader = try payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
+                        defer reader.deinit();
+                        return if (expected) |capture| reader.readCaptured(a, capture, context) else reader.readWithContext(a, context);
                     }
                     fn retain(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedSnapshot {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
