@@ -22,7 +22,8 @@ const std = @import("std");
 const jobs = @import("job_state.zig");
 const storage = @import("storage/mod.zig");
 const catalog = @import("quepaxa_catalog.zig");
-const sm = @import("../raft/state_machine/mod.zig");
+const application = @import("../replication/application.zig");
+const apply = @import("../quepaxa/apply.zig");
 const A = std.mem.Allocator;
 
 /// Version one requires document/agent CAS, due indexes and conditional
@@ -92,7 +93,6 @@ pub fn Group(comptime Peer: type) type {
         peer: *Peer,
         store: *storage.ApplyStore,
         mutex: std.Io.Mutex = .init,
-        machine: sm.MetadataStateMachine,
         // Populated only from the first committed slot of a verified prefix.
         // Access is serialized with peer.mutex, including application and reopen.
         source_grant: ?SourceGrant = null,
@@ -111,7 +111,7 @@ pub fn Group(comptime Peer: type) type {
             const app = peer.log.config.application;
             if (app != application_id and app != fenced_application_id and !verifiedHistory(app)) return error.WrongJobApplication;
             if (app == bound_application_id and peer.log.config.incarnation == null) return error.InvalidConfiguration;
-            var self: Self = .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
+            var self: Self = .{ .peer = peer, .store = store };
             try peer.mutex.lock(peer.io);
             defer peer.mutex.unlock(peer.io);
             if (verifiedHistory(app) and enroll) try store.enrollQuePaxaGroup(peer.log.config.group);
@@ -131,35 +131,29 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn applyEntry(self: *Self, entry: anytype) !void {
-            var machine = self.machine;
-            if (verifiedHistory(self.peer.log.config.application)) {
-                machine.snapshot_builder = .{ .ptr = self, .vtable = &.{ .apply_batch = applyVerifiedBatch, .build_snapshot = buildSnapshot } };
+            const app = self.peer.log.config.application;
+            const a = self.peer.alloc;
+            const grant = if (app == bound_application_id and entry.slot.index == 1)
+                try self.decodeSourceEntry(entry)
+            else
+                null;
+            // Project the destination incarnation from the first grant. The
+            // checkpoint still binds the original grant via the log's prefix.
+            const initialize = if (grant) |value|
+                try storage.encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = value.agent_incarnation })
+            else
+                null;
+            defer if (initialize) |bytes| a.free(bytes);
+            const command = if (initialize) |bytes| bytes else apply.commandBytes(entry);
+            const encoded = try application.encodeSingleCommand(a, entry.slot.configuration, entry.slot.index, command);
+            defer a.free(encoded);
+            const batch: application.ApplyBatch = .{ .group_id = entry.slot.group, .commit_index = entry.slot.index, .entries_bytes = encoded };
+            if (verifiedHistory(app)) {
+                try catalog.applyVerifiedBatch(self.peer.log, self.store, batch);
+            } else {
+                try self.store.snapshotBuilder().applyBatch(batch);
             }
-            const adapter = @import("../quepaxa/apply.zig");
-            if (self.peer.log.config.application == bound_application_id and entry.slot.index == 1) {
-                const grant = try self.decodeSourceEntry(entry);
-                // The first decision establishes the destination incarnation
-                // in the existing metadata state machine. Its checkpoint
-                // hashes the full, source-bound command in the replica log.
-                const initialize = try storage.encodeTransitionCommand(self.peer.alloc, .{ .initialize_metadata_incarnation = grant.agent_incarnation });
-                defer self.peer.alloc.free(initialize);
-                var command = adapter.committedEntry(entry);
-                command.data = initialize;
-                try machine.stateMachine().applyReady(entry.slot.group, null, &.{command}, &.{});
-                self.source_grant = grant;
-                return;
-            }
-            try adapter.deliver(machine.stateMachine(), entry);
-        }
-
-        fn applyVerifiedBatch(raw: *anyopaque, batch: sm.ApplyBatch) !void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            try catalog.applyVerifiedBatch(self.peer.log, self.store, batch);
-        }
-
-        fn buildSnapshot(raw: *anyopaque, a: A, group: u64) ![]u8 {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            return self.store.snapshotBuilder().buildSnapshot(a, group);
+            if (grant) |value| self.source_grant = value;
         }
 
         /// Capture a durable, possibly lagging cut. The storage transaction

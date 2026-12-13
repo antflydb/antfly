@@ -18,7 +18,7 @@ const std = @import("std");
 const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
-const sm = @import("../raft/state_machine/mod.zig");
+const application = @import("../replication/application.zig");
 const adapter = @import("../quepaxa/apply.zig");
 const jobs = @import("job_state.zig");
 const Owner = @import("quepaxa_owner.zig").Owner;
@@ -142,7 +142,7 @@ pub fn verifiedAppliedIndex(log: anytype, store: *storage.ApplyStore, group: u64
     return checkpoint.commit_index;
 }
 
-pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: sm.ApplyBatch) !void {
+pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: application.ApplyBatch) !void {
     const prior = try log.prefixHash(batch.commit_index - 1);
     const next = try log.prefixHash(batch.commit_index);
     try store.applyQuePaxaEntry(batch.group_id, batch.commit_index, batch.entries_bytes, prior, next);
@@ -963,16 +963,16 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn applyEntry(self: *Self, entry: anytype) !void {
-            const command = adapter.committedEntry(entry);
-            if (command.index == 1) {
+            const command = adapter.commandBytes(entry);
+            if (entry.slot.index == 1) {
                 if (entry.content.request != activation_request) return error.InvalidCatalogActivation;
                 const activation = try storage.encodeTransitionCommand(self.peer.alloc, .{ .initialize_metadata_incarnation = self.peer.log.config.incarnation.? });
                 defer self.peer.alloc.free(activation);
-                if (!std.mem.eql(u8, command.data, activation)) return error.InvalidCatalogActivation;
+                if (!std.mem.eql(u8, command, activation)) return error.InvalidCatalogActivation;
             }
-            const bytes = try sm.encodeCommittedEntries(self.peer.alloc, &.{command});
+            const bytes = try application.encodeSingleCommand(self.peer.alloc, entry.slot.configuration, entry.slot.index, command);
             defer self.peer.alloc.free(bytes);
-            try applyVerifiedBatch(self.peer.log, self.store, .{ .group_id = entry.slot.group, .commit_index = command.index, .entries_bytes = bytes });
+            try applyVerifiedBatch(self.peer.log, self.store, .{ .group_id = entry.slot.group, .commit_index = entry.slot.index, .entries_bytes = bytes });
         }
     };
 }

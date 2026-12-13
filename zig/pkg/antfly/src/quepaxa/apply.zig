@@ -39,7 +39,10 @@ pub fn deliver(machine: raft.runtime.storage_iface.StateMachine, entry: anytype)
 pub fn committedEntry(entry: anytype) raft.core.Entry {
     // (configuration, index) is the replay position. Authority to serve
     // reads or run owner-only work is established separately.
-    // Duplicate/conflicting requests still consume their committed slot.
-    const bytes = if (entry.disposition == .execute) entry.content.bytes() else &.{};
-    return .{ .term = entry.slot.configuration, .index = entry.slot.index, .data = @constCast(bytes) };
+    return .{ .term = entry.slot.configuration, .index = entry.slot.index, .data = @constCast(commandBytes(entry)) };
+}
+
+pub fn commandBytes(entry: anytype) []const u8 {
+    // Duplicate and conflicting requests consume a slot without applying its payload.
+    return if (entry.disposition == .execute) entry.content.bytes() else &.{};
 }
