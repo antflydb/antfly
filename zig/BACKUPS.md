@@ -730,6 +730,13 @@ and resume test, a mixed-table QuePaxa restore through coordinator and
 data-voter crashes, and encrypted portable document recovery in both
 directions between Raft and QuePaxa.
 
+The 768-document QuePaxa rerun on `80149587b027` verified the complete
+source fixture and exported a 67,309,290-byte plaintext archive. All
+three voters were still running four minutes into restore. The CLI
+reached its five-minute wait limit during staged import. Owner logs
+reported `QuorumUnavailable` and `RaftBatchWriteOutcomeUnknown` while
+applying import pages. The larger paired benchmark remains unqualified.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
