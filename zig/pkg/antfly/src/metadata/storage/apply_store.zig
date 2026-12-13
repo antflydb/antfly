@@ -51050,6 +51050,8 @@ pub const ApplyStore = struct {
         if (admission_input) |admission| {
             phase = .connection;
             const identity = admission.identity;
+            if (identity.graph_request != null)
+                _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.graph_request_receipt_version);
             if (identity.session) |session| if (session.connection_id) |connection_id| {
                 const ns: SqlLocks.scopes.ledger.Namespace = .{ .home = .metadata, .group = group, .incarnation = request.incarnation };
                 if (try SqlLocks.scopes.connection(a, txn, ns, session.owner_node_id, connection_id)) |scope| {
@@ -51416,6 +51418,10 @@ pub const ApplyStore = struct {
         const found: ?PreparedTransactions.Record = switch (request) {
             .gid => |gid| try PreparedTransactions.readGid(a, &txn, group, gid),
             .operation => |id| try PreparedTransactions.readOperation(a, &txn, group, id),
+            .graph_request => |id| blk: {
+                const record = try PreparedTransactions.readOperation(a, &txn, group, id);
+                break :blk if (record != null and record.?.identity.graph_request != null) record else null;
+            },
             .work, .receipt, .receipt_work => null,
             .replication_phase, .replication_checkpoint => unreachable,
         };
@@ -51425,6 +51431,11 @@ pub const ApplyStore = struct {
         const outstanding = try PreparedTransactions.receiptCount(a, &txn, group);
         const receipt = if (request == .receipt or request == .operation) try PreparedTransactions.readReceipt(a, &txn, group, if (request == .receipt) request.receipt else request.operation) else null;
         const receipt_work: PreparedTransactions.ReceiptWork = if (request == .receipt_work) try PreparedTransactions.readReceiptWork(a, &txn, group, request.receipt_work.owner_node_id, request.receipt_work.after) else .{ .receipts = if (receipt) |value| try a.dupe(PreparedTransactions.Receipt, &.{value}) else &.{} };
+        const graph_receipt = if (request == .graph_request) try PreparedTransactions.readGraphReceipt(a, &txn, group, request.graph_request) else null;
+        if (graph_receipt) |value| {
+            if (found != null or !std.mem.eql(u8, &value.owner.metadata_incarnation, &std.fmt.bytesToHex(incarnation, .lower)))
+                return error.InvalidCatalogRecord;
+        }
         if (receipt_work.receipts.len > outstanding) return error.InvalidCatalogRecord;
         for (receipt_work.receipts) |value| try value.session.requireRealm(standalone);
         for (work.records) |value| if (value.identity.session) |session| try session.requireRealm(standalone);
@@ -51438,7 +51449,7 @@ pub const ApplyStore = struct {
         };
         if (context.sql_scope_supersession_ready) |ready| ready.* = activation_version >= topology_protocol.sql_idle_session_reenrollment_version;
         const publication_capture_ready = !standalone and activation_version >= topology_protocol.sql_publication_capture_version;
-        return std.json.Stringify.valueAlloc(alloc, PreparedTransactions.Snapshot{ .standalone = standalone, .publication_capture_ready = publication_capture_ready, .catalog_revision = revision, .incarnation = incarnation, .head = try journal.head(a), .active = active, .records = work.records, .receipts = receipt_work.receipts, .outstanding_receipts = outstanding, .next_after = if (request == .receipt_work) receipt_work.next_after else work.next_after }, .{});
+        return std.json.Stringify.valueAlloc(alloc, PreparedTransactions.Snapshot{ .standalone = standalone, .publication_capture_ready = publication_capture_ready, .catalog_revision = revision, .incarnation = incarnation, .head = try journal.head(a), .active = active, .records = work.records, .receipts = receipt_work.receipts, .graph_receipt = graph_receipt, .outstanding_receipts = outstanding, .next_after = if (request == .receipt_work) receipt_work.next_after else work.next_after }, .{});
     }
 
     pub fn sqlAuthorizationRead(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../../system_catalog/authorization.zig").Read, context: @import("antfly_local_sources").api_operation.RequestContext) ![]u8 {
@@ -64801,6 +64812,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     defer alloc.free(capture_prefix);
     const prepared_operation_prefix = try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:sql_prepared:{d}:operation:", .{group_id});
     defer alloc.free(prepared_operation_prefix);
+    var graph_receipt_buffer: [128]u8 = undefined;
+    const graph_receipt_prefix = try ApplyStore.PreparedTransactions.graphReceiptPrefix(&graph_receipt_buffer, group_id);
     var replication_buf: [128]u8 = undefined;
     const replication_prefix = try std.fmt.bufPrint(&replication_buf, "\x00\x00__metadata__:sql_prepared:{d}:replication_", .{group_id});
     var publisher_journal_buffer: [96]u8 = undefined;
@@ -64813,6 +64826,10 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
+        if (std.mem.startsWith(u8, row.key, graph_receipt_prefix) or
+            (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
+                @import("../schema_reader_wire.zig").requiresGraphRequestReceipt(row.value)))
+            required_version = @max(required_version, topology_protocol.graph_request_receipt_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
             required_version = @max(required_version, topology_protocol.sql_catalog_completion_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedPublicationTerminal(row.value))
@@ -89502,6 +89519,32 @@ test "SQL logical replication native catalog snapshot preserves the subscription
     };
     for (&rows) |*row| {
         try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, 21, @as(*const [1]docstore.OwnedKVPair, @ptrCast(row)), &lookup, null));
+    }
+}
+
+test "SQL prepared graph request snapshot requires the receipt decoder after handoff" {
+    const a = std.testing.allocator;
+    const group: u64 = 21;
+    const incarnation: [32]u8 = @splat('1');
+    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer values.deinit(a);
+    var incarnation_buffer: [160]u8 = undefined;
+    var activation_buffer: [160]u8 = undefined;
+    const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
+        .version = topology_protocol.graph_external_commit_version,
+        .incarnation = incarnation,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    defer a.free(activation);
+    try values.put(a, try metadataIncarnationKeyForGroup(&incarnation_buffer, group), &incarnation);
+    try values.put(a, try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group), activation);
+    const rows = [_]docstore.OwnedKVPair{
+        .{ .key = @constCast("\x00\x00__metadata__:sql_prepared:21:operation:1234"), .value = @constCast("{\"identity\":{\"graph_request\":{}}}") },
+        .{ .key = @constCast("\x00\x00__metadata__:sql_prepared:21:graph_receipt:1234"), .value = @constCast("{}") },
+    };
+    for (&rows) |*row| {
+        try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, @as(*const [1]docstore.OwnedKVPair, @ptrCast(row)), &values, null));
     }
 }
 

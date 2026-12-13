@@ -438,6 +438,8 @@ pub const quepaxa_five_voter_successor_version: u16 = 284;
 pub const quepaxa_raft_restore_placement_version: u16 = 285;
 pub const quepaxa_graph_registry_version: u16 = 286;
 pub const quepaxa_unpublished_fk_cancel_version: u16 = 287;
+/// Binds public graph request identities and retains outcomes after handoff.
+pub const graph_request_receipt_version: u16 = 288;
 pub const current_version: u16 = quepaxa_successor_plan_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
