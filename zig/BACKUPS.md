@@ -825,6 +825,16 @@ strong reads and index queries across the three shards. Two QuePaxa graph
 cases also recovered generated artifacts across disjoint voter groups,
 with the index supplied at table creation and after shard placement.
 
+The stripped macOS arm64 Debug package `119c4580b848` passed seven
+packaged cases with unreachable-peer routing enabled. The shared
+workload verified full-text, sparse, and dense index recovery after cold
+Raft and QuePaxa quorum restarts and fenced standby promotion. Both
+disjoint QuePaxa graph cases passed with cold peers unreachable. The
+encrypted five-voter restore and the encrypted cold restore after index
+creation also passed. Two native unit tests checked read transport error
+classification, including that cancellation and local admission failures
+do not put an endpoint in backoff.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
