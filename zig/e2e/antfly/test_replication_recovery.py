@@ -23,6 +23,8 @@ from replication_recovery_workload import (
     INITIAL_ROWS,
     UPDATED_ROWS,
     assert_recovery_index,
+    assert_strong_document_reads_unavailable,
+    assert_strong_scan,
     assert_workload_state,
     create_recovery_index,
     withhold_batch_reply,
@@ -124,6 +126,16 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         assert response.status_code == 201, (response.text, cluster.debug_logs())
         assert response.json()["status"] == "committed", response.text
 
+        # Keep the metadata quorum running while removing the data quorum.
+        # A reachable data voter must reject strong reads on the retained rows.
+        for process in cluster.data_procs[:2]:
+            process.kill()
+        for process in cluster.data_procs[:2]:
+            process.wait(timeout=10)
+        assert_strong_document_reads_unavailable(
+            session, cluster.data_api_urls[2], table, "doc:first"
+        )
+
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)
         for voter in survivors:
@@ -138,6 +150,9 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
                 table_id,
                 rows=UPDATED_ROWS,
                 deleted_keys=DELETED_KEYS,
+            )
+            assert_strong_scan(
+                session, cluster.data_api_urls[voter], table, UPDATED_ROWS
             )
             assert_recovery_index(
                 session,

@@ -15,6 +15,8 @@
 
 """Public document mutations and recovery assertions shared by the replication fixtures."""
 
+import json
+
 import pytest
 import requests
 from conftest import lookup_key_path
@@ -126,6 +128,69 @@ def assert_recovery_index(
             return False
 
     assert wait_until(searchable, timeout_s=60), (index_url, last)
+
+
+def assert_strong_document_reads_unavailable(
+    session: requests.Session, api_url: str, table: str, key: str
+) -> None:
+    headers = {"X-Antfly-Timeout-Ms": "5000"}
+    lookup = session.get(
+        f"{api_url}{lookup_key_path(table, key)}",
+        params={"consistency": "read_index"},
+        headers=headers,
+        timeout=10,
+    )
+    assert lookup.status_code in (503, 504), (lookup.url, lookup.text)
+    scan = session.post(
+        f"{api_url}/tables/{table}/documents",
+        json={"limit": 10, "fields": ["title"]},
+        headers=headers,
+        timeout=10,
+    )
+    assert scan.status_code in (503, 504), (scan.url, scan.text)
+    search = session.post(
+        f"{api_url}/tables/{table}/query",
+        json={
+            "full_text_index": RECOVERY_INDEX,
+            "full_text_search": {"field": "title", "match": "updated"},
+            "limit": 10,
+            "execution": {"timeout_ms": 5000},
+        },
+        headers=headers,
+        timeout=10,
+    )
+    if search.status_code == 200:
+        (result,) = search.json()["responses"]
+        assert result["status"] in (503, 504), (search.url, search.text)
+        assert not (result.get("hits") or {}).get("hits"), search.text
+    else:
+        assert search.status_code in (503, 504), (search.url, search.text)
+
+
+def assert_strong_scan(
+    session: requests.Session, api_url: str, table: str, rows: dict
+) -> None:
+    url = f"{api_url}/tables/{table}/documents"
+    last = None
+
+    def visible():
+        nonlocal last
+        try:
+            scan = session.post(url, json={"limit": 10, "fields": ["title"]}, timeout=5)
+        except (requests.ConnectionError, requests.Timeout) as err:
+            last = str(err)
+            return False
+        last = (scan.status_code, scan.text)
+        if scan.status_code in (503, 504):
+            return False
+        assert scan.status_code == 200, last
+        documents = [json.loads(line) for line in scan.text.splitlines() if line]
+        assert sorted(doc["title"] for doc in documents) == sorted(
+            doc["title"] for doc in rows.values()
+        ), last
+        return True
+
+    assert wait_until(visible, timeout_s=30), (url, last)
 
 
 def assert_workload_state(

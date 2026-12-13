@@ -3272,7 +3272,6 @@ pub const BoundTableReadSource = struct {
             self.db,
             req,
             consistency,
-            false,
         );
     }
 
@@ -4836,8 +4835,10 @@ pub const ProvisionedTableReadSource = struct {
         // so removing that cycle does not serialize distributed reads.
         if (consistency == .stale or group_ids.len == 0) return;
         const strict_relational = request == .scan and request.scan.opts.isRelational();
-        const allow_stale_fallback = !strict_relational and !(consistency == .read_index and request == .lookup and
-            (self.source().strict_read_index_absence or request.lookup.opts.relational_topology_json.len != 0));
+        const allow_stale_fallback = !strict_relational and (consistency != .read_index or
+            // Older point-read providers may return a non-authoritative lookup.
+            // Scan and search responses do not carry that distinction.
+            (request == .lookup and !self.source().strict_read_index_absence and request.lookup.opts.relational_topology_json.len == 0));
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
@@ -9247,7 +9248,7 @@ pub const HostedProvisionedTableReadSource = struct {
         try validateGraphHydrateResolvedDocFilterForDb(req, &db);
 
         const reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
-        return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency, false);
+        return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency);
     }
 
     fn graphEdgesGroupLocal(
@@ -11034,26 +11035,10 @@ fn graphHydrateOnOpenDb(
     db: *db_mod.DB,
     req: distributed_graph.GraphHydrateRequest,
     consistency: raft_mod.ReadConsistency,
-    fallback_to_stale_on_not_leader: bool,
 ) !distributed_graph.GraphHydrateResponse {
     const search_req = graphHydrateSearchRequest(req);
-    try prepareGraphSearchConsistency(reads, search_req, consistency, fallback_to_stale_on_not_leader);
+    try reads.reads.prepareSearchWithConsistency(reads.group_id, search_req, consistency);
     return try graphHydrateOnPreparedDb(alloc, db, req, search_req);
-}
-
-fn prepareGraphSearchConsistency(
-    reads: raft_mod.FeatureDBReads,
-    req: db_mod.types.SearchRequest,
-    consistency: raft_mod.ReadConsistency,
-    fallback_to_stale_on_not_leader: bool,
-) !void {
-    reads.reads.prepareSearchWithConsistency(reads.group_id, req, consistency) catch |err| switch (err) {
-        error.NotLeader => {
-            if (!fallback_to_stale_on_not_leader or consistency == .stale) return err;
-            try reads.reads.prepareSearchWithConsistency(reads.group_id, req, .stale);
-        },
-        else => return err,
-    };
 }
 
 fn graphHydrateOnPreparedDb(
@@ -19896,7 +19881,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 6), fixture.snapshot_closes);
         }
 
-        test "relational row query coordinator never weakens failed read index to stale" {
+        test "provisioned searches and scans never weaken failed read index to stale" {
             const Barrier = struct {
                 fn wait(_: *anyopaque, _: u64, _: []const u8) !void {
                     return error.NotLeader;
@@ -19904,7 +19889,15 @@ fn consumerTests() type {
             };
             var catalog: MutableReadTopologyCatalog = .{};
             var routed = ProvisionedTableReadSource.init("unused", catalog.iface(), .{ .ptr = undefined, .vtable = &.{ .wait_read_safe = Barrier.wait } });
-            try std.testing.expectError(error.NotLeader, routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{ .relational_query = .{ .fields = &.{} } } } }, .read_index));
+            const requests = [_]ProvisionedConsistencyRequest{
+                .{ .search = .{} },
+                .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{} } },
+                .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{ .relational_query = .{ .fields = &.{} } } } },
+            };
+            for (requests) |request| {
+                try std.testing.expectError(error.NotLeader, routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, request, .read_index));
+                try routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, request, .stale);
+            }
         }
 
         test "relational row query retained owner holds admission and releases failed opens" {

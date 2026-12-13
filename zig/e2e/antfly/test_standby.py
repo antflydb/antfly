@@ -48,6 +48,8 @@ from replication_recovery_workload import (
     INITIAL_ROWS,
     UPDATED_ROWS,
     assert_recovery_index,
+    assert_strong_document_reads_unavailable,
+    assert_strong_scan,
     assert_workload_state,
     create_recovery_index,
     withhold_batch_reply,
@@ -1925,6 +1927,15 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
     ha_cluster.standby.restart()
     replay = _wait_for_standby_applied(ha_cluster, applied_lsn)
     assert replay["received_lsn"] == replay["applied_lsn"] == applied_lsn
+    assert (
+        _wait_for_standby_lookup(ha_cluster, table_name, "doc:first")
+        == UPDATED_ROWS["doc:first"]
+    )
+    with requests.Session() as session:
+        assert_strong_document_reads_unavailable(
+            session, f"{ha_cluster.standby.url}{DB_API_ROOT}", table_name, "doc:first"
+        )
+
     fence_request = {
         **_promotion_fence_request(ha_cluster, tail_lsn),
         "observed_lsn": applied_lsn,
@@ -1946,6 +1957,9 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
             table_id,
             rows=UPDATED_ROWS,
             deleted_keys=(*DELETED_KEYS, tail_key),
+        )
+        assert_strong_scan(
+            session, f"{ha_cluster.standby.url}{DB_API_ROOT}", table_name, UPDATED_ROWS
         )
         assert_recovery_index(
             session,
