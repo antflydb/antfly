@@ -6221,6 +6221,13 @@ encrypted APFS. Mixed-table portable, native, and legacy-tree restores
 reported both tables complete after coordinator and voter crashes.
 [CLI timeout test](e2e/antfly/test_cli.py) · [Cluster restore tests](e2e/antfly/test_backup_restore.py)
 
+On encrypted APFS, the stripped ReleaseFast package `3feee1435239`
+verified historical AFE restore under an AES-256-GCM write policy and
+explicit rekey to AES-256-GCM for both AFE and Lite. The retention audit
+identified the wrapping key required by a historical directory envelope
+and rejected a substituted owner, a mismatched digest and a corrupted
+envelope. [Historical recovery and retention tests](e2e/antfly/test_encrypted_volume_recovery.py)
+
 Retain the captured directory owner for every protected shard alongside
 the immutable archive identity in the trusted recovery catalog. The
 operator supplies those bindings when verifying the retained native
