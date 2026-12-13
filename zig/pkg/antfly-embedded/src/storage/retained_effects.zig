@@ -847,7 +847,7 @@ pub const Capture = struct {
             }
         }
         const vector = @import("db/online_vector_artifacts.zig").isKey(key);
-        const graph = @import("db/online_graph_artifacts.zig").isKey(key) or @import("db/group_source_transfer.zig").isKey(key);
+        const graph = @import("artifact_footprint.zig").classify(key) == .graph or @import("db/group_source_transfer.zig").isKey(key);
         if (!primary and !internal_keys.isTtlKey(key) and !integrity.isKey(key) and !vector and !graph) return;
         if (graph) {
             // Preserve the old zero-retention graph path. Merely recognizing a
@@ -956,6 +956,11 @@ pub const Capture = struct {
         @memset(ttl_sources, null);
         var size: usize = 48;
         var deletion_version_floor: ?u64 = null;
+        const graph = @import("db/online_graph_artifacts.zig");
+        const inventory = @import("db/artifact_inventory.zig");
+        var graph_plan: ?graph.Plan = null;
+        defer if (graph_plan) |*plan| plan.deinit();
+        var graph_binding_checked = false;
         for (keys, values, timestamps, ttl_sources) |key, *value, *timestamp, *ttl_source| {
             value.* = txn.get(key) catch |err| switch (err) {
                 error.NotFound => null,
@@ -990,9 +995,21 @@ pub const Capture = struct {
                 var group_arena = std.heap.ArenaAllocator.init(alloc);
                 defer group_arena.deinit();
                 try @import("db/group_source_transfer.zig").validate(group_arena.allocator(), key, value.*);
-            } else if (@import("db/online_graph_artifacts.zig").isKey(key)) {
+            } else if (@import("artifact_footprint.zig").classify(key) == .graph) {
                 if (!state.graph_artifacts) return error.RetainedEffectsFenceMismatch;
-                @import("db/online_graph_artifacts.zig").validate(key, value.*) catch return error.InvalidBatchRequest;
+                if (!graph_binding_checked) {
+                    if (try @import("db/online_source.zig").retainedArtifactBinding(txn, state)) |binding| {
+                        if (binding.effect_protocol < 15) return error.ArtifactCatalogDrift;
+                        try inventory.requireReady(alloc, txn, state.namespace, binding);
+                        const catalog = try inventory.catalogs(txn);
+                        graph_plan = try graph.Plan.init(alloc, catalog, binding, catalog, binding);
+                    }
+                    graph_binding_checked = true;
+                }
+                if (graph_plan) |*plan| plan.validateSource(alloc, key, value.*) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidBatchRequest,
+                } else graph.validate(key, value.*) catch return error.InvalidBatchRequest;
             } else if (value.* != null) {
                 // TTL metadata and the row share this transaction's final
                 // view. A later overwrite must never change a retained row's

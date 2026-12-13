@@ -288,6 +288,25 @@ pub fn status(txn: anytype, scope: Scope) !Progress {
     return error.OnlineSourceCorrupt;
 }
 
+/// Native online sources bind their retained graph language to an ordered
+/// catalog. The lower-level retention API can also exist without a source pin.
+pub fn retainedArtifactBinding(txn: anytype, journal: retained.State) !?@import("artifact_inventory.zig").Binding {
+    var binding: ?@import("artifact_inventory.zig").Binding = null;
+    for (0..retained.max_consumers) |slot| {
+        const progress = (try load(txn, slot)) orelse continue;
+        if (progress.phase == .released) continue;
+        if (!std.mem.eql(u8, &progress.namespace, &journal.namespace)) return error.OnlineSourceCorrupt;
+        const matched = for (journal.consumers) |consumer| {
+            if (consumer.epoch == progress.consumer_epoch and std.mem.eql(u8, &consumer.pin, &progress.pin)) break true;
+        } else false;
+        if (!matched) return error.OnlineSourceCorrupt;
+        const expected = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+        if (binding) |prior| if (!std.meta.eql(prior, expected)) return error.ArtifactCatalogDrift;
+        binding = expected;
+    }
+    return binding;
+}
+
 /// Called only by the native immutable snapshot publication path, never from
 /// a user digest or a recaptured live owner. The full validated certificate
 /// must describe this admission's exact source cut; retries are exact CAS.

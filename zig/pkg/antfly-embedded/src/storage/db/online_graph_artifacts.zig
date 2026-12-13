@@ -105,9 +105,13 @@ pub const Plan = struct {
     }
 
     /// Validate the pinned source without allocating a second copy of a value.
-    pub fn validateSource(self: *const Plan, alloc: Allocator, key: []const u8, raw: []const u8) !void {
+    pub fn validateSource(self: *const Plan, alloc: Allocator, key: []const u8, value: ?[]const u8) !void {
         const binding = try self.bindingFor(key);
-        _ = try valueGenerationOffsets(alloc, key, raw, binding.name, binding.source);
+        if (value) |raw| {
+            _ = try valueGenerationOffsets(alloc, key, raw, binding.name, binding.source);
+        } else if (keys.isGraphGlobalEdgeContenderKey(key)) {
+            _ = try keys.requireGraphGlobalEdgeContenderGeneration(key, binding.source);
+        }
     }
 
     /// Compare a receiver postimage to a digest from the immutable donor

@@ -278,13 +278,15 @@ pub const Session = struct {
             if (previous.len != 0 and std.mem.order(u8, previous, key) != .lt) return error.RetainedEffectsCorrupt;
             const is_integrity = @import("relational/integrity/contract.zig").isKey(key);
             const is_vector = @import("online_vector_artifacts.zig").isKey(key);
-            const is_graph = @import("online_graph_artifacts.zig").isKey(key) or @import("group_source_transfer.zig").isKey(key);
-            const is_artifact = is_vector or is_graph;
+            const group_source = @import("group_source_transfer.zig");
+            const is_group = group_source.isKey(key);
+            const is_graph = @import("online_graph_artifacts.zig").isKey(key);
+            const is_artifact = is_vector or is_graph or is_group;
             if (!is_integrity and !is_artifact and !internal.isStoredSourceRowKey(key)) return error.RetainedEffectsCorrupt;
             if (effect.ttl_source != null and (!internal.isPrimaryDocumentKey(key) or effect.value_len == null)) return error.RetainedEffectsCorrupt;
             if (effect.value_len == null and effect.timestamp != 0 and (!view.ttl_sources or !internal.isPrimaryDocumentKey(key))) return error.RetainedEffectsCorrupt;
             if (is_integrity or is_artifact) {
-                if (effect.timestamp != 0 or (is_artifact and !view.direct_vectors) or (is_graph and !view.graph_artifacts)) return error.RetainedEffectsCorrupt;
+                if (effect.timestamp != 0 or (is_artifact and !view.direct_vectors) or ((is_graph or is_group) and !view.graph_artifacts)) return error.RetainedEffectsCorrupt;
             }
             const logical = if (is_integrity or is_artifact) key else (try internal.decodeStoredDocumentRowKeyAlloc(owned, key)) orelse return error.RetainedEffectsCorrupt;
             const raw_len: usize = effect.value_len orelse 0;
@@ -332,8 +334,12 @@ pub const Session = struct {
                 if (value) |raw| _ = @import("relational/integrity/contract.zig").validateTransferRecord(key, raw) catch return error.RetainedEffectsCorrupt;
                 try integrity.append(owned, .{ .key = key, .value = value });
             } else if (is_artifact) {
-                if (@import("online_vector_artifacts.zig").isKey(key)) {
+                if (is_vector) {
                     try @import("online_vector_artifacts.zig").validate(key, value);
+                } else if (is_group) {
+                    var scratch = std.heap.ArenaAllocator.init(alloc);
+                    defer scratch.deinit();
+                    try group_source.validate(scratch.allocator(), key, value);
                 } else try @import("online_graph_artifacts.zig").validate(key, value);
                 try artifact_effects.append(owned, .{ .key = key, .value = value });
             } else if (value) |raw| {
