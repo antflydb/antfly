@@ -11103,7 +11103,9 @@ pub const ApiHttpServer = struct {
         }
 
         pub fn readPage(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, sequence: u64, rows: u32, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !bool {
-            const a = self.alloc;
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            const a = scratch.allocator();
             var request = try self.shardRequest(a, shard_index, context);
             defer a.free(request.lookup.key_hex);
             request.minimum_index = captured.proof.applied_index;

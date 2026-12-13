@@ -3464,6 +3464,23 @@ cursor lease duration under slow-client workloads, and derived search
 authorization remain open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
 
+Set `ANTFLY_MANAGED_RANGE_LOAD_ROWS=2304` when running
+`test_clustered_managed_relational_range_reads` to qualify a 135 MiB
+binary projection across two shards. The fixture seeds each shard with
+conditional inserts and measures time to the first Pgwire row and time
+to consume and check the entire result with a 16 MiB Pgwire retained-memory
+limit. It also delays a retained page by five seconds and checks that an
+abandoned cursor can no longer be used after its lease expires.
+
+On the same fixture with 256 rows, stripped macOS arm64 package
+`390675cb9b0f` reached the retained-memory limit before the first Pgwire
+row. Managed SQL now stops collecting rows at a shard page boundary once
+the Pgwire page reaches its byte target, and releases HTTP exchange
+scratch between shard pages. Stripped Debug package `15afcf2bb314` delivered
+the first row in 0.71 seconds and all 15 MiB in 4.31 seconds (3.48 MiB/s)
+on AES-encrypted APFS. The run also passed the delayed-page, lease expiry,
+leader replacement, and decryption revocation checks.
+
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
 exercised independently authorized document fields and relational column

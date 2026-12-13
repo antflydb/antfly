@@ -274,7 +274,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         previous_metadata_package=None,
         previous_data_package=None,
         native_backup=False,
+        pgwire_retained_bytes=None,
     ):
+        self.pgwire_retained_bytes = pgwire_retained_bytes
         self.previous_metadata_package = previous_metadata_package
         self.previous_data_package = previous_data_package
         self.native_backup = native_backup
@@ -320,16 +322,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.metadata_configs = []
         for node_id, port in enumerate(self.pgwire_ports, start=1):
             path = self.root / f"pgwire-metadata-{node_id}.json"
+            pgwire = {"enabled": True, "bind_host": self.host, "bind_port": port}
+            if self.pgwire_retained_bytes is not None:
+                pgwire["max_retained_bytes"] = self.pgwire_retained_bytes
             path.write_text(
                 json.dumps(
                     {
                         **config,
                         "storage": {"engine": "local", "local": grant_file},
-                        "pgwire": {
-                            "enabled": True,
-                            "bind_host": self.host,
-                            "bind_port": port,
-                        },
+                        "pgwire": pgwire,
                     }
                 )
             )
@@ -1465,6 +1466,12 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             previous_data_package=previous_package if mixed_relational else None,
             native_backup=getattr(request.node, "originalname", request.node.name)
             == "test_native_encrypted_document_lifecycle",
+            pgwire_retained_bytes=(
+                16 * 1024 * 1024
+                if request.node.name == "test_clustered_managed_relational_range_reads"
+                and os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0") != "0"
+                else None
+            ),
         )
         try:
             yield cluster
@@ -4892,6 +4899,7 @@ def test_clustered_relational_column_replacement(
 
 def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
+    load_rows = int(os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0"))
     cluster = managed_enrollment_cluster
     origin = cluster.current_metadata_leader()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -5023,7 +5031,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
     public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
     private = "SELECT _id, visits, notes FROM range_records WHERE visits >= %s"
-    with connect(writer) as writes, connect(reader) as reads, connect(admin) as control:
+    with (
+        connect(writer) as writes,
+        connect(reader) as reads,
+        connect(admin) as control,
+        ExitStack() as refreshed,
+    ):
         for row in rows:
             assert (
                 writes.execute(
@@ -5128,17 +5141,22 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert len(wire) == 101 + 4 + size + 4 and wire[-4:] == bytes(4)
             return sequence, bool(wire[100])
 
-        opened = retained({"open": {}})
-        opened.raise_for_status()
-        assert opened.content[:8] == b"AFRNGE04"
-        assert opened.content[100:] == bytes(5)
-        token = {
-            "incarnation": int.from_bytes(opened.content[72:88], "little"),
-            "sequence": int.from_bytes(opened.content[88:96], "little"),
-            "slot": int.from_bytes(opened.content[96:100], "little"),
-        }
+        def open_lease():
+            opened = retained({"open": {}})
+            opened.raise_for_status()
+            assert opened.content[:8] == b"AFRNGE04"
+            assert opened.content[100:] == bytes(5)
+            return {
+                "incarnation": int.from_bytes(opened.content[72:88], "little"),
+                "sequence": int.from_bytes(opened.content[88:96], "little"),
+                "slot": int.from_bytes(opened.content[96:100], "little"),
+            }
+
+        token = open_lease()
         sequence, more = page(0, token, split_key, 4)
         assert more
+        if load_rows:
+            time.sleep(5)
         replay = retained(
             {"page": {"token": token, "sequence": sequence - 1, "rows": 1}}
         )
@@ -5161,6 +5179,124 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             writes.execute(update, (5, "z-upper"), prepare=True).statusmessage
             == "UPDATE 1"
         )
+
+        if load_rows:
+            assert load_rows >= 256 and load_rows % 2 == 0
+            range_request["grant"] = cluster.managed_relational_grant(
+                upper_route, "read"
+            )
+            abandoned = open_lease()
+            abandoned_at = time.monotonic()
+            # The protected column frame, including its headers, is capped at 64 KiB.
+            payload = secrets.token_bytes(60 * 1024)
+            encoded = base64.b64encode(payload).decode()
+            midpoint = load_rows // 2
+
+            def load_key(index):
+                prefix = "1-load" if index < midpoint else "y-load"
+                return f"{prefix}-{index:06d}"
+
+            def seed_shard(route, indices):
+                urls = [url for url in route["data_urls"] if url is not None]
+                with requests.Session() as client:
+                    for index in indices:
+                        lookup = {
+                            "target": target,
+                            "key_hex": load_key(index).encode().hex(),
+                            "require_serving": True,
+                        }
+
+                        def insert():
+                            body = {
+                                "lookup": lookup,
+                                "expected": route["range"],
+                                "grant": cluster.managed_relational_grant(
+                                    route, "write"
+                                ),
+                                "condition": {"absent": {}},
+                                "row": {
+                                    "json": json.dumps({"visits": -index - 1}),
+                                    "private_base64": encoded,
+                                },
+                            }
+                            # Each seed owns its key in a fresh table. Retrying
+                            # these same bytes under the absence predicate cannot
+                            # overwrite a commit whose response was lost.
+                            for position, url in enumerate(urls):
+                                try:
+                                    response = client.post(
+                                        url + "/internal/v1/managed/point-write-v1",
+                                        headers=internal_service_headers(),
+                                        json=body,
+                                        timeout=15,
+                                    )
+                                except (requests.ConnectionError, requests.Timeout):
+                                    continue
+                                if response.status_code in (503, 504):
+                                    continue
+                                outcome = response.headers.get(
+                                    "X-Antfly-Raft-Mutation-Outcome"
+                                )
+                                if not (
+                                    response.status_code == 409
+                                    and response.text == "UniqueConstraintViolation"
+                                    and outcome == "committed-v1"
+                                ):
+                                    response.raise_for_status()
+                                    assert outcome == "committed-v1"
+                                urls.insert(0, urls.pop(position))
+                                return True
+                            return None
+
+                        assert wait_until(insert, timeout_s=45, interval_s=0.1), index
+                        if (index - indices.start + 1) % 256 == 0:
+                            print(
+                                f"Seeded {index - indices.start + 1}/{len(indices)} rows in group {route['range']['group_id']}"
+                            )
+
+            started = time.monotonic()
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                left = workers.submit(seed_shard, routes[0], range(midpoint))
+                right = workers.submit(
+                    seed_shard, routes[1], range(midpoint, load_rows)
+                )
+                left.result()
+                right.result()
+            print(
+                f"Seeded {load_rows} protected rows in {time.monotonic() - started:.3f}s"
+            )
+
+            # Setup can outlast the Pgwire idle timeout.
+            reads = refreshed.enter_context(connect(reader))
+            control = refreshed.enter_context(connect(admin))
+            with reads.cursor(binary=True) as cursor:
+                seen = set()
+                started = time.monotonic()
+                first_row = None
+                for key, visits, notes in cursor.stream(
+                    "SELECT _id, visits, notes FROM range_records WHERE visits < 0",
+                    binary=True,
+                ):
+                    if first_row is None:
+                        first_row = time.monotonic() - started
+                        print(f"First protected Pgwire row in {first_row:.3f}s")
+                    index = -visits - 1
+                    assert 0 <= index < load_rows and key == load_key(index)
+                    assert index not in seen and notes == payload
+                    seen.add(index)
+                elapsed = time.monotonic() - started
+                assert len(seen) == load_rows and first_row is not None
+                mib = load_rows * len(payload) / (1024 * 1024)
+                print(
+                    f"Protected Pgwire range: {len(seen)} rows, {mib:.2f} MiB, "
+                    f"first row {first_row:.3f}s, total {elapsed:.3f}s, "
+                    f"{mib / elapsed:.2f} MiB/s"
+                )
+            load_marker = payload[:33]
+            time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
+            expired = retained({"close": abandoned})
+            assert expired.status_code == 409, expired.text
+            assert private_rows() == rows
 
         leader = wait_until(
             lambda: cluster.managed_row_leader(routes[0], lookups[0]),
@@ -5187,6 +5323,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_rows() == [("z-upper", 5)]
 
     markers = tuple(notes for _, _, notes in rows)
+    if load_rows:
+        markers += (load_marker,)
     for node in range(4, 7):
         assert_no_cleartext(
             cluster.root / f"data-{node}-replicas",

@@ -99,12 +99,19 @@ const Fixture = struct {
     cancel: bool = false,
     ordered: bool = false,
     layout: ?[]const catalog.Column = null,
+    managed: bool = false,
     fn backend(self: *Fixture) catalog.Backend {
         return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = scan, .open_scan = openScan, .mutate = mutate, .checkpoint = checkpoint } };
     }
     fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        return .{ .id = 1, .physical_name = "docs", .schema_version = 1, .columns = self.layout orelse &.{.{ .name = "n", .path = "n", .type = .integer }} };
+        return .{
+            .id = 1,
+            .physical_name = "docs",
+            .schema_version = 1,
+            .managed_relational = if (self.managed) .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 } else null,
+            .columns = self.layout orelse &.{.{ .name = "n", .path = "n", .type = .integer }},
+        };
     }
     fn scan(_: *anyopaque, _: std.mem.Allocator, _: catalog.Table, _: catalog.Scan) !catalog.Page {
         return error.UnexpectedStatelessScan;
@@ -474,6 +481,28 @@ test "SQL pull stream keeps one pinned policy setting across pages" {
     var second = try stream.next(1);
     defer second.deinit();
     try std.testing.expectEqualStrings("tenant-a", second.output.rows[0][0].string);
+}
+
+test "managed SQL pull stops at a delivered byte boundary without losing shard rows" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{ .count = 6, .managed = true };
+    var compiled = try compiler.compile(a, "SELECT n FROM docs", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 2, .page_bytes = 1 })).?;
+    defer stream.close();
+    try std.testing.expect(stream.context.binding.table.?.managed_relational != null);
+    var expected: i64 = 0;
+    for ([_]usize{ 2, 2, 2 }, 1..) |count, pull_index| {
+        var page = try stream.next(10);
+        defer page.deinit();
+        try std.testing.expectEqual(count, page.output.rows.len);
+        try std.testing.expectEqual(pull_index, fixture.calls);
+        try std.testing.expectEqual(pull_index == 3, page.exhausted);
+        for (page.output.rows) |row| {
+            try std.testing.expectEqual(expected, row[0].integer);
+            expected += 1;
+        }
+    }
 }
 
 test "SQL pull stream keeps offset and residual state across pulls and closes on cancellation" {
@@ -1736,6 +1765,8 @@ pub const Stream = struct {
         const out = arena.allocator();
         var rows: std.ArrayList([]const Json) = .empty;
         var flags: std.ArrayList([]const bool) = .empty;
+        const managed = if (self.context.binding.table) |table| table.managed_relational != null else false;
+        var page_bytes: usize = 0;
         var eval = std.heap.ArenaAllocator.init(self.budget.allocator());
         defer eval.deinit();
         while (!self.exhausted and rows.items.len < max_rows) {
@@ -1831,6 +1862,7 @@ pub const Stream = struct {
                     for (projected, cells, nulls, self.context.binding.columns) |value, *cell, *is_null, column| {
                         cell.* = try output_context.outputDatum(value, column.type, column.element_type);
                         is_null.* = value.sql_null;
+                        if (managed) page_bytes +|= try @import("operators.zig").datumBytes(value);
                     }
                     try rows.append(out, cells);
                     try flags.append(out, nulls);
@@ -1848,6 +1880,10 @@ pub const Stream = struct {
                 self.after = owned;
             }
             self.exhausted = self.remaining == 0 or page.after == null;
+            // A managed owner already bounds each native page. Deliver the
+            // whole page before pulling another once it reaches the byte
+            // target, preserving all rows under the retained snapshot.
+            if (managed and page_bytes >= self.context.limits.page_bytes) break;
         }
         if (self.exhausted) {
             if (self.cursor) |cursor| cursor.close(cursor.ptr);
