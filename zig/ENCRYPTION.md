@@ -4716,6 +4716,14 @@ index. The drill authenticated all five of the new voter's storage envelopes
 and checked that a voter that lost its admitted successor WAL stayed unable
 to vote.
 
+The stripped macOS arm64 CLI `3b350daffca3` passed two consecutive compacted
+handoffs on encrypted APFS for both table types, starting with all voters
+enrolled. The second handoff used the first replacement as its donor. That
+voter held compacted history from its own admission. The drill authenticated
+the retired voter's archive WAL under an independent directory key, verified
+that a corrupted snapshot was rejected on restart, and then recovered the
+original receipt and committed a fresh write on the newest cold quorum.
+
 Before stopping any predecessor voter in a reserved manual replacement, send
 the authorized `prepare_protected_compaction` action. It probes every
 predecessor voter for protected-snapshot decoder support and returns the
@@ -4723,10 +4731,20 @@ applied index after committing the snapshot protocol barrier. An unavailable
 decoder returns HTTP 426. The snapshot package carries an encrypted
 application image and its encrypted witness. The consensus proof binds the
 package to the sealed history, and the recipient's transfer key verifies
-the image and witness independently of that proof. A protected donor's
-native primary must be transferable under the shared authority. The
-recipient must publish the table and change journal under its own directory
-keys before admitting the new voter.
+the image and witness independently of that proof. Protocol 119 enables a
+protected donor to stream the pinned primary and frozen history under fresh
+data keys wrapped by the shared transfer authority. Each envelope is scoped
+to its group, applied index, and checkpoint role. The donor reads its
+immutable runs in bounded batches and writes directly to the encrypted
+snapshot stream. The recipient verifies the stream and publishes both cuts
+and the change journal under its own directory keys before admitting the
+new voter.
+
+With `ANTFLY_QUEPAXA_WAL_KEYRING` configured, compacted voter WAL generations
+and retired history archives are encrypted when written. Archive WALs use
+the `quepaxa-history-archive/<incarnation>/<application>/<group>/<epoch>/<node>`
+wrapping scope. Archive publication verifies the archived cut and the
+original WAL before reclaiming the retired generation.
 
 When enrolling a verified plaintext native checkpoint, the storage receiver
 stages the primary and frozen history in separate private directories on the
@@ -4752,6 +4770,8 @@ roster. Use it with `--compacted-voter-replacement` to qualify the first
 protected voter through compacted handoff. That drill pauses a predecessor
 to check that the prepare action refuses to activate until all decoders
 respond.
+Use `--repeated-compacted-voter-replacement` with encrypted verification
+to qualify two compacted replacements and retirement of an encrypted donor.
 Use `--resume-voter-replacement` for coordinator takeover after sealing.
 The replacement options also exercise manual, repeated, and split scenarios.
 
@@ -6268,11 +6288,12 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
 
 The stripped CLI qualified migration of the complete data voter roster
-in a plaintext QuePaxa group with full retained history, and separately the
-first replacement using a compacted handoff from the same starting state.
-Remaining migration work includes predecessors that already pruned history,
-subsequent compacted handoffs from protected donors, metadata replicas, and
-earlier directory enrollments. Antfly also owns general SQL
+in a plaintext QuePaxa group with full retained history. The compacted
+drills cover the first replacement from that starting state and a second
+handoff from a predecessor admitted under an encrypted compacted checkpoint.
+Remaining migration work includes the full roster under compacted handoff,
+predecessors that pruned their own WAL before rollout, metadata replicas,
+and earlier directory enrollments. Antfly also owns general SQL
 over protected values and inherited authorization across graph, search,
 snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and

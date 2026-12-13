@@ -169,7 +169,7 @@ pub fn Replica(comptime voters: usize) type {
             var machine: state_machine.DataStateMachine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
-                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(projection, .retain),
+                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(projection, .quepaxa),
                 .delegate = apply.stateMachine(),
             };
             var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
@@ -287,14 +287,14 @@ pub fn Replica(comptime voters: usize) type {
             defer a.free(path);
             const compaction = Peer.archiveCompaction(anchor, key);
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                var journal = try replica_wal.open(path.ptr, self.log.config, true);
                 defer journal.close();
                 const written = try self.log.writeCompactedVoter(a, &journal, compaction);
                 if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
                 try journal.sync(true);
             }
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, "quepaxa-wal");
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
@@ -437,7 +437,7 @@ pub fn Replica(comptime voters: usize) type {
             stage.* = .{
                 .source = self,
                 .generation = generation,
-                .journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm }),
+                .journal = try replica_wal.open(path.ptr, self.log.config, true),
                 .rewrite = undefined,
             };
             errdefer stage.journal.close();
@@ -481,13 +481,13 @@ pub fn Replica(comptime voters: usize) type {
             const key = self.peer.config.key;
             const compaction = Peer.archiveCompaction(donor.snapshot, key);
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                var journal = try replica_wal.open(path.ptr, self.log.config, true);
                 defer journal.close();
                 try self.log.writeCaughtUpVoter(a, &journal, &donor.history, compaction);
                 try journal.sync(true);
             }
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, "quepaxa-wal");
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, donor.snapshot, compaction);
                 defer log.deinit();
@@ -547,7 +547,7 @@ pub fn Replica(comptime voters: usize) type {
             if (!projection.snapshot_transfer_configured) return error.ApplicationDecoderUnavailable;
             try context.ensureActive();
             try self.peer.requireDecoderVersion(table.protected_snapshot_decoder_version);
-            const protocol = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+            const protocol = table.protected_snapshot_decoder_version;
             const group = self.log.config.group;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
@@ -833,7 +833,7 @@ pub fn Replica(comptime voters: usize) type {
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
-                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
+                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .quepaxa),
                 .delegate = options.apply.stateMachine(),
             };
             if (generation == null) if (successor) |input| if (input.retained_root) |path| {

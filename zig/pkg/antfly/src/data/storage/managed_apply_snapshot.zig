@@ -434,6 +434,20 @@ pub const Authority = struct {
         return std.fmt.bufPrint(buffer, "{x}/group-{d}/index-{d}", .{ &self.scope, group, index });
     }
 
+    pub const PortableNativeScope = struct {
+        primary: [128]u8,
+        frozen: [128]u8,
+    };
+
+    pub fn portableNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope) !native_snapshot.ManagedCutKeys {
+        var cut_buffer: [96]u8 = undefined;
+        const cut = try self.name(&cut_buffer, group, index);
+        return .{
+            .primary = .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.primary, "quepaxa/native/{s}/primary", .{cut}) },
+            .frozen = if (has_frozen) .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.frozen, "quepaxa/native/{s}/frozen", .{cut}) } else null,
+        };
+    }
+
     pub fn start(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, out: *std.Io.Writer) !SealedWriter {
         var buffer: [96]u8 = undefined;
         const owner = try self.name(&buffer, group, index);
@@ -664,11 +678,13 @@ pub const Opened = struct {
         return self.verifyNativeWitness(a, encoded, committed_term, .managed);
     }
 
-    /// The caller has the committed QuePaxa cut. Both the plaintext native
-    /// stream and its witness arrived in authenticated encrypted records.
-    pub fn verifyPlainNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !void {
-        const verified = try self.verifyNativeWitness(a, encoded, committed_term, .plaintext);
+    /// Both native variants require an encrypted witness tied to this cut.
+    pub fn verifyQuePaxaNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !bool {
+        const state = try shard_state.GroupStateSnapshotStream.init(self.bytes);
+        const managed = std.mem.startsWith(u8, state.native_primary orelse return error.InvalidSnapshot, native_snapshot.managed_magic);
+        const verified = try self.verifyNativeWitness(a, encoded, committed_term, if (managed) .managed else .plaintext);
         defer verified.deinit();
+        return managed;
     }
 
     fn verifyNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64, format: enum { managed, plaintext }) !std.json.Parsed(native_snapshot.MaterializationWitness) {

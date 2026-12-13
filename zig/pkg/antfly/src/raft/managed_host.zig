@@ -883,11 +883,11 @@ pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBu
     return dataApplySnapshotBuilderWithHistory(store, .prune);
 }
 
-pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: DataApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
+pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
     return if (comptime linked_storage)
         (DataApplySnapshotBuilder(history){ .store = store }).builder()
     else
-        store.snapshotBuilderWithHistory(history);
+        store.snapshotBuilderWithHistory(if (history == .prune) .prune else .retain);
 }
 
 fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) type {
@@ -946,7 +946,7 @@ fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.S
             const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
             if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-                const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
+                const install = if (history != .prune) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
             }
             try store.installSnapshot(group_id, commit_index, snapshot);

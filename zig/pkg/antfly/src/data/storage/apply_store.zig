@@ -1126,6 +1126,7 @@ pub const ApplyStore = struct {
 
         pub const QuePaxaEnrollment = struct {
             input: *const SnapshotInput,
+            managed_native: bool,
 
             pub fn install(self: QuePaxaEnrollment, alloc: std.mem.Allocator, native_source: *docstore.DocStore) !void {
                 const input = self.input;
@@ -1140,8 +1141,10 @@ pub const ApplyStore = struct {
             const state = try shard_state_store.GroupStateSnapshotStream.init(self.bytes);
             if (try state.batchProtocolVersion(self.group_id) < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version)
                 return error.UnsupportedSnapshotFormat;
-            try verified.verifyPlainNativeWitness(alloc, witness, committed_term);
-            return .{ .input = self };
+            const managed = try verified.verifyQuePaxaNativeWitness(alloc, witness, committed_term);
+            if (managed and try state.batchProtocolVersion(self.group_id) < @import("../../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version)
+                return error.UnsupportedSnapshotFormat;
+            return .{ .input = self, .managed_native = managed };
         }
 
         pub fn installNativeImport(self: *const @This(), alloc: std.mem.Allocator, native_source: *docstore.DocStore, origin: [32]u8) !void {
@@ -2186,6 +2189,7 @@ pub const ApplyStore = struct {
         applied_index: u64,
         size: u64,
         byte_range: AppliedDataRange,
+        measure_protected: ?*const fn (*anyopaque) anyerror!u64 = null,
         write: *const fn (*anyopaque, *std.Io.Writer, *const std.atomic.Value(bool)) anyerror!void,
         /// Allocator-owned bounded provenance for the stream just written;
         /// arguments are its actual offset and total file size. The callback
@@ -2249,10 +2253,11 @@ pub const ApplyStore = struct {
             defer sealed.stream.deinit(alloc);
             var native_offset: u64 = 0;
             if (self.native) |native| {
-                try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, native.size, &self.cancelled, native.byte_range);
+                const size = if (native.measure_protected) |measure| try measure(native.ptr) else native.size;
+                try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, size, &self.cancelled, native.byte_range);
                 native_offset = sealed.stream.plaintextSize();
                 try native.write(native.ptr, &sealed.stream.interface, &self.cancelled);
-                if (sealed.stream.plaintextSize() - native_offset != native.size) return error.InvalidGroupStateSnapshot;
+                if (sealed.stream.plaintextSize() - native_offset != size) return error.InvalidGroupStateSnapshot;
             } else {
                 try shard_state_store.writeSnapshotTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, &self.cancelled);
             }

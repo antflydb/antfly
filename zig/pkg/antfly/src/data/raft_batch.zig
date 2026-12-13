@@ -107,7 +107,7 @@ pub fn encodeProtocolBarrier(
     table_name: []const u8,
     version: u16,
 ) ![]u8 {
-    if (version == 0 or version > protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+    if (version == 0 or version > maximum_decodable_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
     return try std.fmt.allocPrint(
         alloc,
         "{{\"table\":{f},\"protocol_barrier\":{d},\"batch\":null}}",

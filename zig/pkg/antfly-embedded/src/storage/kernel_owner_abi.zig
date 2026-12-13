@@ -949,6 +949,7 @@ pub const DataApplySnapshotRequest = extern struct {
 
 pub const DataApplyPrepareSnapshotRequest = extern struct {
     pub const retain_source_history: u32 = 1;
+    pub const quepaxa_portable_native: u32 = 2;
 
     version: u32 = abi_version,
     flags: u32 = 0,

@@ -107,8 +107,12 @@ pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version
 const public_write_decoder_version = protocol.batch_merge_context_audience_tail_protocol_version;
 const restore_write_decoder_version = protocol.batch_restore_missing_audience_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 117;
-pub const protected_snapshot_decoder_version: u16 = 118;
+pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_snapshot_protocol_version;
 pub const decoder_version = five_voter_successor_decoder_version;
+
+fn validActivatedWriteProtocol(version: u16) bool {
+    return version <= restore_write_decoder_version or version == protected_snapshot_decoder_version;
+}
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -1121,7 +1125,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!@import("../metadata/online_merge.zig").retainedDonor(&snapshot, record) or !state.eql(record.online.?) or
                     !std.mem.eql(u8, record.table_contract.table_name, table_name)) return error.OnlineMergeRevisionChanged;
                 const active = try projection.raftBatchProtocolVersionForRequest(group);
-                if (active < required or active > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+                if (active < required or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
                 var owner = try source.loadOnlineMergeMaintenanceDescriptor(a, group, table_name, state.scope);
                 defer owner.deinit(a);
                 const encoded = try self.encodeRows(a, req, required, owner.view());
@@ -1574,7 +1578,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var predecessor = change.predecessor;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = if (predecessor == 0) restore_protocol else try projection.raftBatchProtocolVersionForRequest(self.peer.log.config.group);
-            if (active > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            if (!validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
             if (predecessor == 0) {
                 // Each peer route opens only after the local journal and owner
                 // are durable. Published restores require recovery from those
@@ -2165,7 +2169,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else
                         null;
                     const active = if (batch_admission) |state| state.protocol_version else try projection.raftBatchProtocolVersionForRequest(group);
-                    if (active < row_protocol or active > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+                    if (active < row_protocol or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = if (work.history_control) |control|
                         @max(row_protocol, history_entry.requiredProtocol(control.command))
                     else if (work.control) |control| required_version: {

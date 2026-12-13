@@ -4145,18 +4145,18 @@ def assert_initial_placement(
             assert status == 200, (status, body)
             return json.loads(body)
 
-        def assert_compacted_checkpoint(voter):
+        def assert_compacted_checkpoint(voter, epoch=2):
             (checkpoint,) = (
                 path
                 for path in (cluster.root / f"data-{voter}").rglob("quepaxa-applied.v1")
                 if f"group-{group}" in path.parts
-                and path.parent.name.endswith("-quepaxa-epoch-2")
+                and path.parent.name.endswith(f"-quepaxa-epoch-{epoch}")
             )
             assert checkpoint.read_bytes()[:4] == b"QPC3", checkpoint
             resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
             assert resident.is_file(), resident
             wal_root = checkpoint.parent / "wal"
-            if plaintext_predecessors and protected_voter(voter):
+            if verify_encrypted_replacement and protected_voter(voter):
                 assert (wal_root / "wal.protection").is_file(), wal_root
                 with resident.open("rb") as image:
                     assert image.read(8) == b"AFQASNP3", resident
@@ -4474,7 +4474,7 @@ def assert_initial_placement(
 
         if not automatic_replacement:
             control(donor, {"seal": {}}, grant=False, expected_status=403)
-        if plaintext_predecessors and compacted:
+        if verify_encrypted_replacement and compacted:
             prepare_snapshot = {"prepare_protected_compaction": {}}
             control(donor, prepare_snapshot, grant=False, expected_status=403)
             retiring_process = processes[retired]
@@ -5413,6 +5413,8 @@ def assert_initial_placement(
                     second_replacement, second_stage, epoch=2, approval=second_approval
                 )
             )
+            if compacted:
+                assert_compacted_checkpoint(second_replacement, epoch=3)
             activate_replacement(second_ready, second_receipts)
 
             if compacted:
@@ -5434,7 +5436,12 @@ def assert_initial_placement(
                         )
                         package = path.parent / "quepaxa-handoff-archive.v1"
                         with package.open("rb") as image:
-                            assert image.read(8) == b"AFQASNP2", package
+                            expected_magic = (
+                                b"AFQASNP3"
+                                if verify_encrypted_replacement
+                                else b"AFQASNP2"
+                            )
+                            assert image.read(8) == expected_magic, package
                         (checkpoint,) = (
                             cursor
                             for cursor in retired_root.rglob("quepaxa-applied.v1")
@@ -5450,6 +5457,25 @@ def assert_initial_placement(
                     raise AssertionError(
                         "The retired compacted voter did not publish and reclaim its WAL"
                     )
+                if verify_encrypted_replacement:
+                    archive_wal = package.parent / "wal"
+                    assert (archive_wal / "wal.protection").is_file(), archive_wal
+                    owner = f"quepaxa-history-archive/{incarnation.encode().hex()}/{application}/{group}/2/{retiring}"
+                    verified = subprocess.run(
+                        [
+                            str(verify_encrypted_replacement),
+                            "storage",
+                            "verify-directory-key",
+                            str(archive_wal / "directory.key"),
+                            owner,
+                            str(voter_keyrings(retiring)["WAL"]),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=True,
+                    )
+                    assert json.loads(verified.stdout)["store_id"] not in store_ids
                 print(
                     "Retired a compacted voter after persisting its snapshot and sealed archive",
                     flush=True,

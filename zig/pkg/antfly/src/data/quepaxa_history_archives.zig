@@ -19,7 +19,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const qp = @import("quepaxa");
 const replicas = @import("quepaxa_replica.zig");
 const replica_root = @import("../replication/replica_root.zig");
-const WalOptions = @import("../storage/wal_runtime.zig").WalOptions;
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const Results = @import("../quepaxa/results.zig").Results;
@@ -157,7 +157,7 @@ pub fn Archive(comptime Replica: type) type {
                 const journal_path = try source.path(a, path);
                 defer a.free(journal_path);
                 {
-                    var original = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+                    var original = try replica_wal.readRetained(io, journal_path.ptr, config, "quepaxa-wal");
                     defer original.close();
                     var log = try recoverSource(a, &original, config, cut, self.peer.config.key, source.generation);
                     defer log.deinit();
@@ -208,7 +208,7 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(journal_path);
             const archive = try a.create(Self);
             errdefer a.destroy(archive);
-            archive.journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+            archive.journal = try replica_wal.readRetained(io, journal_path.ptr, manifest.config, "quepaxa-history-archive");
             errdefer archive.journal.close();
             archive.log = if (manifest.snapshot) |snapshot|
                 try Log.recoverCompactedArchive(a, &archive.journal, manifest.config, manifest.cut, Peer.archiveCompaction(snapshot, peer.key))
@@ -249,7 +249,7 @@ pub fn Archive(comptime Replica: type) type {
             if (!try directoryExists(io, journal_source.dir, wal_name)) return null;
             const path = try journal_source.path(a, source);
             defer a.free(path);
-            var journal = try Wal.open(path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+            var journal = try replica_wal.readRetained(io, path.ptr, config, "quepaxa-wal");
             defer journal.close();
             var original = recoverSource(a, &journal, config, cut, peer_config.key, journal_source.generation) catch |err| switch (err) {
                 error.ParentNotSealed => return null,
@@ -332,7 +332,7 @@ pub fn Archive(comptime Replica: type) type {
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
                 defer a.free(journal_path);
-                var journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm });
+                var journal = try replica_wal.createArchive(journal_path.ptr, manifest.config);
                 defer journal.close();
                 if (manifest.snapshot) |snapshot| {
                     try peer.log.writeCompactedArchive(a, &journal, Peer.archiveCompaction(snapshot, peer.config.key));

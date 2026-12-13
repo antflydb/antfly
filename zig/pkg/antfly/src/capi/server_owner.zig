@@ -433,6 +433,7 @@ pub const DataApplyGroupTransitionHandle = struct {
 pub const DataApplyPreparedSnapshotHandle = struct {
     prepared: *data_raft_apply.RaftApplyStore.PreparedSnapshot,
     materialized: bool = false,
+    quepaxa_portable_native: bool = false,
 };
 
 pub const StorageOwnerTransactionRecovery = struct {
@@ -1166,6 +1167,7 @@ const TableDirectoryKeys = struct {
     const Scope = struct {
         primary: [64]u8,
         journal: [64]u8,
+        frozen: [64]u8,
     };
 
     fn enrolled(io: std.Io, path: []const u8) !bool {
@@ -1211,6 +1213,13 @@ const TableDirectoryKeys = struct {
         var journal = self.mount.root();
         journal.owner = &scope.journal;
         options.change_journal_directory_key = journal;
+        hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/quepaxa/frozen-primary/v1\x00");
+        hash.update(&scope.primary);
+        scope.frozen = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        var history = self.mount.root();
+        history.owner = &scope.frozen;
+        options.frozen_directory_key = history;
     }
 };
 
@@ -4996,7 +5005,9 @@ fn dataApplyStorePrepareSnapshotImpl(
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const retain = kernel_owner_abi.DataApplyPrepareSnapshotRequest.retain_source_history;
-    if (request.flags & ~retain != 0) return .invalid_argument;
+    const portable = kernel_owner_abi.DataApplyPrepareSnapshotRequest.quepaxa_portable_native;
+    if (request.flags & ~(retain | portable) != 0 or
+        (request.flags & portable != 0 and request.flags & retain == 0)) return .invalid_argument;
     const prepared = handle.store.prepareSnapshotHandleWithHistory(request.group_id, request.applied_index, if (preserve_identities or request.flags & retain != 0) .retain else .prune) catch |err|
         return storageOwnerStatusFromError(err);
     const value = prepared orelse return .ok;
@@ -5004,7 +5015,7 @@ fn dataApplyStorePrepareSnapshotImpl(
         value.destroy();
         return .out_of_memory;
     };
-    owned.* = .{ .prepared = value };
+    owned.* = .{ .prepared = value, .quepaxa_portable_native = request.flags & portable != 0 };
     out_prepared.* = owned;
     return .ok;
 }
@@ -9635,9 +9646,8 @@ pub fn prepareRetainedManagedStorageSnapshot(request: *const kernel_owner_abi.Sn
     return prepareStorageSnapshotWithContext(request, managed, evidence, null);
 }
 
-/// Prepare enrollment from a plaintext native image inside an encrypted
-/// QuePaxa transfer. The host has already verified the committed history cut
-/// and supplies the local directory policy and current catalog bounds.
+/// Prepare a native image inside an encrypted QuePaxa transfer. The host
+/// supplies the verified cut, local directory policy and catalog bounds.
 pub fn prepareQuePaxaEnrollmentSnapshot(
     request: *const kernel_owner_abi.SnapshotPrepareRequest,
     destination: @import("../raft/storage/native_snapshot.zig").ManagedCutKeys,
@@ -9655,9 +9665,15 @@ pub fn prepareQuePaxaEnrollmentSnapshot(
     const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
     try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
     if (!std.mem.eql(u8, state.byte_range.start, bounds.start) or !std.mem.eql(u8, state.byte_range.end, bounds.end)) return error.SnapshotRangeMismatch;
+    const native = @import("../raft/storage/native_snapshot.zig");
+    const identity = try native.identity(state.native_primary orelse return error.InvalidSnapshot);
+    const authority = input.protected.?.authority;
+    var scope: @TypeOf(authority).PortableNativeScope = undefined;
+    var target = destination;
+    if (identity.frozen_base == null) target.frozen = null;
     return prepareNativeStorageSnapshotWithContext(request, state, .{ .quepaxa_enrollment = admitted }, .{
-        .source = null,
-        .destination = destination,
+        .source = if (admitted.managed_native) try authority.portableNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, identity.frozen_base != null, &scope) else null,
+        .destination = target,
         .activated_protocol = try state.batchProtocolVersion(request.group_id),
     }, null);
 }
@@ -9865,6 +9881,8 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
 
 pub const NativeSnapshotCapture = struct {
     capture: antfly.capi_dependencies.storage_db_native_raft_snapshot.Capture,
+    managed_source: ?antfly.capi_dependencies.storage_db_native_raft_snapshot.ManagedCutKeys = null,
+    portable_authority: ?@import("../data/storage/managed_apply_snapshot.zig").Authority = null,
     lease_ctx: ?*anyopaque = null,
     release_lease: ?*const fn (?*anyopaque) callconv(.c) void = null,
     stream_receipt: ?antfly.capi_dependencies.storage_db_native_raft_snapshot.StreamReceipt = null,
@@ -9881,6 +9899,12 @@ pub fn storageOwnerSnapshotCapture(owner: ?*anyopaque, group_id: u64, through_in
         return storageOwnerStatusFromError(err);
     };
     capture.* = .{ .capture = pinned };
+    if (handle.db.core.primary_store_owner.lsmBackend()) |backend| {
+        if (backend.directoryKeyForRead()) |key| capture.managed_source = .{
+            .primary = key,
+            .frozen = if (pinned.archive != null) handle.db.frozen_directory_key else null,
+        };
+    }
     out_capture.* = capture;
     return .ok;
 }
@@ -9896,7 +9920,22 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
     const prepared = asDataApplyPreparedSnapshot(prepared_ptr) orelse return .invalid_argument;
     if (prepared.materialized) return .invalid_argument;
     const capture: *NativeSnapshotCapture = @ptrCast(@alignCast(capture_ptr orelse return .invalid_argument));
+    if (prepared.quepaxa_portable_native and capture.managed_source != null and
+        (capture.release_lease == null or prepared.prepared.owner.snapshot_authority == null or
+            prepared.prepared.group_protocol_version < @import("../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version))
+        return storageOwnerStatusFromError(error.UnsupportedSnapshotFormat);
     const Adapter = struct {
+        pub fn measurePortable(ptr: *anyopaque) anyerror!u64 {
+            const value: *NativeSnapshotCapture = @ptrCast(@alignCast(ptr));
+            if (value.capture.portable == null) {
+                const authority = value.portable_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+                var scope: @TypeOf(authority).PortableNativeScope = undefined;
+                const identity = value.capture.identity;
+                const target = try authority.portableNativeKeys(value.capture.io, identity.group_id, identity.through_index, value.capture.archive != null, &scope);
+                try value.capture.makePortable(value.managed_source orelse return error.LsmDirectoryKeyRequired, target);
+            }
+            return value.capture.encodedSize();
+        }
         pub fn write(ptr: *anyopaque, writer: *std.Io.Writer, cancelled: *const std.atomic.Value(bool)) anyerror!void {
             const value: *NativeSnapshotCapture = @ptrCast(@alignCast(ptr));
             const Cancel = struct {
@@ -9934,6 +9973,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         capture.capture.identity.origin = null;
         capture.capture.identity.schema_header = null;
     }
+    capture.portable_authority = if (prepared.quepaxa_portable_native) prepared.prepared.owner.snapshot_authority else null;
     const byte_size = capture.capture.encodedSize() catch |err| {
         capture.capture.activated_protocol = original_protocol;
         capture.capture.identity.origin = original_origin;
@@ -9946,6 +9986,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         .applied_index = capture.capture.identity.through_index,
         .size = byte_size,
         .byte_range = capture.capture.byte_range,
+        .measure_protected = if (capture.portable_authority != null and capture.managed_source != null) Adapter.measurePortable else null,
         .write = Adapter.write,
         .application_manifest = Adapter.applicationManifest,
         .deinit = Adapter.destroy,
@@ -10014,6 +10055,7 @@ pub fn storageSnapshotPrepareQuePaxaEnrollment(
     keys.configure(snapshot.path.slice(), snapshot.group_id, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
     const prepared = prepareQuePaxaEnrollmentSnapshot(snapshot, .{
         .primary = options.primary_backend.lsm.directory_key.?,
+        .frozen = options.frozen_directory_key,
         .change_journal = options.change_journal_directory_key,
     }, .{ .start = request.range_start.slice(), .end = request.range_end.slice() }, request.witness.slice(), request.committed_term) catch |err|
         return storageOwnerStatusFromError(err);

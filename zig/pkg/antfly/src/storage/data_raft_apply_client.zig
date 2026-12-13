@@ -184,7 +184,7 @@ pub const RaftApplyStore = struct {
         return self.prepareSnapshotWithHistory(group_id, applied_index, .retain);
     }
 
-    pub const SnapshotSourceHistory = enum { prune, retain };
+    pub const SnapshotSourceHistory = enum { prune, retain, quepaxa };
 
     pub fn prepareSnapshot(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?PreparedSnapshot {
         return self.prepareSnapshotWithHistory(group_id, applied_index, .prune);
@@ -193,7 +193,11 @@ pub const RaftApplyStore = struct {
     pub fn prepareSnapshotWithHistory(self: *RaftApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?PreparedSnapshot {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_data_apply_store_prepare_snapshot(self.handle, &.{
-            .flags = if (history == .retain) abi.DataApplyPrepareSnapshotRequest.retain_source_history else 0,
+            .flags = switch (history) {
+                .prune => 0,
+                .retain => abi.DataApplyPrepareSnapshotRequest.retain_source_history,
+                .quepaxa => abi.DataApplyPrepareSnapshotRequest.retain_source_history | abi.DataApplyPrepareSnapshotRequest.quepaxa_portable_native,
+            },
             .group_id = group_id,
             .applied_index = applied_index,
         }, &handle));
