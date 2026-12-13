@@ -488,6 +488,7 @@ Controls:
 | Variable | Effect |
 |---|---|
 | `ANTFLY_INFERENCE_METAL_PRECOMPILED=0` | Compile every library from source |
+| `ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION=1` | Use the original Q4_0 matrix routes without packing weights for Metal 4 TensorOps |
 | `ANTFLY_INFERENCE_METAL_PRECOMPILED_TRACE=1` | Log each artifact hit, miss and load failure |
 
 #### Measuring cold starts

@@ -1423,10 +1423,14 @@ pub fn build(b: *std.Build) void {
     const q4_mm_aligned_tail_route_check = b.addRunArtifact(metal_bench_exe);
     q4_mm_aligned_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "31", "--in", "2560", "--out", "512", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "eb66cbc058bfed68" });
     q4_mm_aligned_tail_route_check.step.dependOn(&q4_mm_aligned_route_check.step);
+    // Pin the aligned-tail oracle even on devices with Metal 4 TensorOps.
+    // The packed projection check exercises the default tiled route.
     const q4_mm_ragged_tail_route_check = b.addRunArtifact(metal_bench_exe);
+    q4_mm_ragged_tail_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
     q4_mm_ragged_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "96347637560a304a" });
     q4_mm_ragged_tail_route_check.step.dependOn(&q4_mm_aligned_tail_route_check.step);
     const q4_mm_ragged_tail_down_route_check = b.addRunArtifact(metal_bench_exe);
+    q4_mm_ragged_tail_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
     q4_mm_ragged_tail_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "56067182fae278a" });
     q4_mm_ragged_tail_down_route_check.step.dependOn(&q4_mm_ragged_tail_route_check.step);
     const q4_mm_unrolled_route_check = b.addRunArtifact(metal_bench_exe);
@@ -1559,7 +1563,7 @@ pub fn build(b: *std.Build) void {
     }
     const q4_pair_route_check_step = b.step(
         "test-metal-q4-0-pair-activation-routes",
-        "Run exact-output Metal assertions for the M4-qualified Q4_0 pair activation portfolios",
+        "Run exact-output Metal assertions for the Apple SIMD-group Q4_0 pair activation portfolios",
     );
     q4_pair_route_check_step.dependOn(q4_pair_route_tail);
     if (target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
@@ -1602,7 +1606,7 @@ pub fn build(b: *std.Build) void {
     }
     const e2b_prefill_route_check_step = b.step(
         "bench-metal-gemma4-e2b-prefill-routes",
-        "Run E2B Q4_0 aligned linear and fused FFN prefill route qualification on Apple M4",
+        "Run E2B Q4_0 aligned linear and fused FFN prefill route qualification on Apple SIMD-group devices",
     );
     e2b_prefill_route_check_step.dependOn(e2b_prefill_route_tail.?);
 
