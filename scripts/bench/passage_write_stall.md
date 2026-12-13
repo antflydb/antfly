@@ -4233,17 +4233,21 @@ a stale signal and times out after 120 s. This wait precedes the serving
 I/O counters, reader setup and release clock. Leave the variable unset
 for ordinary runs.
 
-Keep the recovery server dormant during generation preparation. Mount
-its cgroup's io.stat read-only into the fixture and set
-`ANTFLY_BENCH_RECOVERY_IO_STAT` to that mount. Start recovery when the
-fixture signals readiness. Confirm an acknowledged document is readable
-and a positive applied sequence trails the target. Use a common 300 read
-IOPS parent for both cgroups. Pause only the control peer, signal the
-fixture and preserve the frozen offsets for both arms. Require zero peer
-reads in the paused cold wave and positive peer reads in the active cold
-wave. Record the peer's progress through equality separately. The fixture
-runs a warm wave before exit, so external time to resume or poll the peer
-includes that interval. Use the internal cold wave duration for serving.
+Start the retained recovery server first, without the shared throttle.
+Require a correct acknowledged document and a positive applied sequence
+below target. Pause the peer before preparing the fresh serving generation
+in a separate process. A cold peer may need longer than the fixture's
+120 s release window just to open. Mount the peer cgroup's io.stat
+read-only and point `ANTFLY_BENCH_RECOVERY_IO_STAT` at that file.
+
+After preparation, apply a common 300 read IOPS parent to both cgroups.
+Resume the active peer immediately before dispatch. Leave the control
+peer paused until both cold and warm waves finish. Require zero peer
+reads during the paused cold wave and positive reads in the active one.
+Keep the original arrival offsets. Report internal cold wave latency
+separately from preparation, dispatch overhead and the warm wave.
+Poll for replacement equality under the same cap for up to 180 s after
+both waves. Record time from dispatch and from the end of the warm wave.
 
 ### Bounded progress and write timing on 8f382f5460
 
@@ -4301,3 +4305,109 @@ before source-vector installation. Run `zig build antfly-storage-owner-source-te
 "-Dstorage-owner-source-test-filter=query joins cold owner recovery"` for
 the initiating standalone lookup and subsequent scoped public reads while
 the opening task is paused. The fixture checks both consistency modes.
+
+### Limits of the presence experiment
+
+A projection alone does not establish current membership. The frozen
+fixture can certify ordinary hits only because it checks every source
+row before sealing the image and matches owner, generation, primary
+sequence, key and projected bytes on lookup. It requires stored data,
+so the page-and-presence result does not measure an IDs-only query.
+
+In production, `filterPresentSearchHitsMany` probes sorted physical
+keys and applies member-generation overrides. A named embedding or
+artifact may have a different authoritative key than the public hit.
+Forward ordinal hints cannot substitute for that check. Keep the primary
+probe until a pinned read view proves membership for the exact member
+through acknowledged deletes, replacement and restore. TTL and tenant
+checks must still run. Qualify any independent shortcut with IDs-only
+and projected queries, including a deletion before dense replay catches
+up, reuse of the same key and an old reader spanning publication.
+
+### Fresh native serving and a separate recovery peer on 1cf274e5e8
+
+Linux arm64 ReleaseFast, four vCPUs, 8 GiB, shared 300 read IOPS.
+Server SHA-256 `1dc152ba368cbe185006390559d5afc4e81c40c221349ca81ce71ac1b5c71820`.
+Fixture SHA-256 `7e6f690bd41c53cad6507685d357b6a3fcb0cf64a98b10a4f8780320350f6079`.
+Each arm rebuilt a native 4-bit index over 290,936 members before
+dispatch. No image, sharing retrofit or experimental projection cache
+was enabled. This measures storage contention across processes.
+The DB fixture excludes HTTP, generation preparation and initial open.
+
+| Peer | Cold wave s | Slowest service s | Serving reads | Serving bytes | Peer reads | Warm max ms | Equality from dispatch s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paused 1 | 11.412 | 11.411 | 3,253 | 172,703,744 | 0 | 56.38 | unobserved |
+| Active 2 | 17.249 | 17.249 | 3,265 | 172,150,784 | 1,718 | 20.78 | 186.13 |
+| Active 3 | 14.377 | 14.250 | 3,174 | 167,555,072 | 1,063 | 20.89 | 151.72 |
+| Paused 4 | 11.204 | 11.125 | 3,199 | 167,784,448 | 0 | 60.89 | 162.17 |
+
+All 64 responses matched the independent ordered, scoped reference and
+projected values. Warm waves issued zero device reads. With eight observations
+the nearest-rank p95 equals the maximum. Both paused waves missed 50 ms
+warm, although both passed 12 s cold. Active 2 missed 15 s cold.
+The first scorer rejected the added synchronization test before polling
+for equality. We rescored the original log with the two-test parser.
+The remaining peers advanced from 8485 to 8560 in process.
+
+Before preparation, the four peer starts returned the acknowledged
+document in 2.23, 13.04, 2.35 and 10.34 s from launch, including setup.
+Request times were 0.82, 11.73, 1.02 and 8.91 s. These cold starts
+are separate from the bounded HTTP trial's post-write restart checks.
+
+#### Recovery budget sensitivity
+
+Two additional active waves limited only the peer cgroup to 60 read
+IOPS from just before resume through warm completion, then cleared
+that child limit. The common 300 read IOPS cap stayed in effect through
+catch-up. This external limit applies to all peer reads, including
+foreground work inside that container.
+
+| Trial | Cold wave s | Slowest service s | Serving reads / bytes | Peer reads / bytes | Warm max ms | Equality from dispatch s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 17.167 | 16.968 | 3,236 / 172,298,240 | 815 / 97,665,024 | 50.62 | 193.50 |
+| 2 | 16.554 | 16.343 | 3,182 / 168,890,368 | 707 / 53,940,224 | 44.08 | 163.56 |
+
+All 32 responses matched and warm device reads were zero. Both peers
+advanced from 8485 to 8560. Neither wave beat both uncapped trials or
+met 15 s. The ranges overlap for both latency and catch-up. These
+measurements do not support a fixed production throttle.
+
+### Bounded HTTP trials on 1cf274e5e8
+
+The same server used the retained index's persisted codec, separate
+from the fresh 4-bit DB fixture. Each trial wrote 32 batches of 32
+supplied vectors with `sync_level=write` on its own overlay. Trace arms
+used the two diagnostic flags described above for 8f382f5460.
+Targeted visibility, applied/target equality and first broad rank one
+are independent samples from last acknowledgement.
+
+| Trial | Rows/s | Write p95 / max ms | Scheduled reads | Read p95 / p99 / max ms | Targeted / equality / rank one s | Restart s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 156 | 337 / 409 | 149 | 150 / 197 / 321 | 59.88 / 63.66 / 67.96 | 1.135 |
+| Defaults 1 | 279 | 151 / 175 | 11 | 139 / 139 / 139 | 1.37 / 1.95 / 2.13 | 1.087 |
+| Defaults 2 | 212 | 178 / 633 | 13 | 143 / 143 / 149 | 0.97 / 1.36 / 2.12 | 1.674 |
+| Trace 3 | 298 | 184 / 223 | 10 | 153 / 153 / 153 | 1.36 / 1.92 / 1.42 | 0.877 |
+
+All four reached 9110 and verified rank one before restart. All 183
+scheduled reads succeeded without skips or scope violations. The longer
+freshness wait in trace 0 extended its scheduled window. There were
+1,044 successful post-readiness checks. Both default trials passed.
+
+Trace 0 missed freshness. A generation 69 delta worker at sequence 9078
+spent 80.53 s in append, 80.67 s wall total, 154 ms thread CPU and
+113 ms in deliberate pacing. It deferred without publication, reporting
+zero pending projections. The next delta at 9110 took 495 ms and
+published 611 scan rows. The no-op path requires an empty captured WAL,
+zero source values and zero scan rows written. It can still visit
+previously deferred leaves, resolve current scan views and probe dirty
+state. The trace cannot assign time among these operations or establish
+how much of the visibility delay was caused by this worker. Measure
+pending-leaf discovery and rebuild separately before changing admission
+or durability.
+
+Later builds emit `dense checkpoint delta scan` with generation and
+sequence. Use the `delta_scan` group from the publication summarizer.
+Discovery includes selection of changed and previously pending leaves.
+Source begin measures the projection callback. Rebuild covers the row
+loop including retained rows, dirty skips and writes. All three are
+nested in delta append. The original receipts lack that breakdown.
