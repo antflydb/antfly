@@ -805,8 +805,16 @@ for resident observations. Mixed local and remote graph reads keep the
 local shard on its mounted voter across query phases.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
-Identified DAG writes, stale-authority retry across disjoint voter sets,
-and recovery through concurrent placement changes remain release gates.
+A QuePaxa row write committed before DAG activation can replay its original
+receipt after activation and a cold restart of both quorums. The test discards
+the first successful reply, verifies that the replay leaves the increment
+applied once, and rejects a changed payload under the same key. Fresh writes
+still require the graph coordinator when a DAG constraint is active.
+[Hosted graph tests](../../e2e/antfly/test_graph.py)
+
+Identified writes first admitted through the DAG coordinator, stale-authority
+retry across disjoint voter sets, and recovery through concurrent placement
+changes remain release gates.
 
 The shared public recovery workload verifies a named full-text index and its
 search results after cold Raft and QuePaxa metadata and data quorum restarts.

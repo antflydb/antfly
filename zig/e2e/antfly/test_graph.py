@@ -973,6 +973,132 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             assert "parents" not in target.json(), target.text
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_batch_replays_across_dag_index_activation(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "identified_dag_activation"
+    path = f"/tables/{table}"
+    with requests.Session() as session:
+        cluster._enroll_store_roots()
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        _, (group,) = topology
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"source": {"counter": 0, "parents": ["target"]}, "target": {}},
+        )
+
+        def increment(amount):
+            return {
+                "sync_level": "write",
+                "transforms": [
+                    {
+                        "key": "source",
+                        "operations": [
+                            {"op": "$inc", "path": "counter", "value": amount}
+                        ],
+                    }
+                ],
+            }
+
+        headers = {"Idempotency-Key": f"{group}:increment-before-activation"}
+
+        class LostReply(requests.ConnectionError):
+            pass
+
+        def discard_committed_reply(response, **_):
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed", response.text
+            response.close()
+            raise LostReply
+
+        with pytest.raises(LostReply):
+            session.post(
+                f"{cluster.data_api_urls[0]}{path}/batch",
+                headers=headers,
+                json=increment(1),
+                hooks={"response": discard_committed_reply},
+                timeout=30,
+            )
+
+        _add_taxonomy_to_hosted_table(cluster, session, cluster.data_api_urls[0], table)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+
+        base = cluster.data_api_urls[1]
+
+        def replay(amount, expected_status):
+            last_response = None
+
+            def attempt():
+                nonlocal last_response
+                response = session.post(
+                    f"{base}{path}/batch",
+                    headers=headers,
+                    json=increment(amount),
+                    timeout=10,
+                )
+                last_response = (response.status_code, response.text)
+                if response.status_code == 503:
+                    return None
+                assert response.status_code == expected_status, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=45, ready_when=lambda r: r is not None
+            )
+            assert result is not None, (last_response, cluster.debug_logs())
+            return result
+
+        assert replay(1, 201).json()["status"] == "committed"
+        assert (
+            replay(2, 409).text
+            == "Idempotency-Key was already used for a different batch"
+        )
+        row = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert row.status_code == 200, row.text
+        assert row.json() == {"counter": 1, "parents": ["target"]}, row.text
+
+        # A fresh identity must still go through admission. This reverse edge
+        # would form a cycle if receipt replay accidentally permitted a write.
+        rejected = session.post(
+            f"{base}{path}/batch",
+            headers={"Idempotency-Key": f"{group}:fresh-cycle"},
+            json={
+                "sync_level": "write",
+                "inserts": {"target": {"parents": ["source"]}},
+            },
+            timeout=10,
+        )
+        assert rejected.status_code == 400 and "Idempotency-Key" in rejected.text, (
+            rejected.status_code,
+            rejected.text,
+        )
+        target = session.get(
+            f"{base}{path}/documents/target",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert target.status_code == 200 and target.json() == {}, target.text
+
+
 def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
     # Commit distinct work owners while the table has no graph jobs.
     for voter, shard in enumerate(shards):
