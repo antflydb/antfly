@@ -38,6 +38,70 @@ def assert_no_cleartext(root, markers):
                 tail = window[-overlap:]
 
 
+def assert_armor_interoperability(antfly, reference, psycopg, plaintext, password):
+    ciphertext = reference.execute(
+        "SELECT pgp_sym_encrypt(%s, %s, 'cipher-algo=aes256')", (plaintext, password)
+    ).fetchone()[0]
+    for value in (b"", b"\x00", bytes(range(256)), ciphertext):
+        expected = reference.execute("SELECT armor(%s)", (value,)).fetchone()[0]
+        assert (
+            antfly.execute("SELECT armor(%s)", (value,), prepare=True).fetchone()[0]
+            == expected
+        )
+        assert (
+            antfly.execute("SELECT dearmor(%s)", (expected,), prepare=True).fetchone()[
+                0
+            ]
+            == value
+        )
+
+    headers = ["Version", "Comment", "Comment"]
+    values = ["Application 1", "", "second header"]
+    statement = "SELECT armor(%s, %s::text[], %s::text[])"
+    expected = reference.execute(statement, (ciphertext, headers, values)).fetchone()[0]
+    armored = antfly.execute(
+        statement, (ciphertext, headers, values), prepare=True
+    ).fetchone()[0]
+    assert armored == expected
+    assert (
+        reference.execute(
+            "SELECT pgp_sym_decrypt(dearmor(%s), %s)", (armored, password)
+        ).fetchone()[0]
+        == plaintext
+    )
+    imported = "Mail export\r\n" + armored.replace("\n", "\r\n") + "End of export"
+    assert (
+        antfly.execute(
+            "SELECT pgp_sym_decrypt(dearmor(%s), %s)",
+            (imported, password),
+            prepare=True,
+        ).fetchone()[0]
+        == plaintext
+    )
+    assert antfly.execute(
+        "SELECT armor(NULL::bytea), dearmor(NULL::text), armor('x'::bytea,NULL::text[], ARRAY['x'])"
+    ).fetchone() == (None, None, None)
+
+    body = armored.splitlines()
+    body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
+    for query, params, state in (
+        ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
+        (
+            "SELECT dearmor(%s)",
+            (armored[: armored.rindex("\n=")] + "\n-----END PGP MESSAGE-----",),
+            "39000",
+        ),
+        (statement, (ciphertext, ["Comment"], ["雪"]), "22023"),
+        (statement, (ciphertext, ["Comment"], [None]), "22004"),
+        (statement, (ciphertext, ["Comment"], []), "2202E"),
+        (statement, (ciphertext, [["Comment"]], [["note"]]), "2202E"),
+    ):
+        for conn in (reference, antfly):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(query, params)
+            assert failure.value.sqlstate == state
+
+
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
 def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
@@ -73,6 +137,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
+            assert_armor_interoperability(antfly, reference, psycopg, text, password)
             for digest, modes in (("sha1", (0, 1)), ("md5", (0, 1, 3))):
                 for mode in modes:
                     for session_key in (0, 1):

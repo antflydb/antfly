@@ -4511,7 +4511,20 @@ derivation so callers can migrate them to a supported SHA profile.
 Clients can state these PostgreSQL defaults explicitly with
 `s2k-mode=3,disable-mdc=0`. Encryption rejects `s2k-mode=0`, `s2k-mode=1`
 and `disable-mdc=1`.
-[Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
+For text transport, `armor(bytea)` emits PostgreSQL-compatible OpenPGP
+ASCII armor. The three-argument `armor(bytea, text[], text[])` overload
+accepts paired one-dimensional ASCII header arrays. `dearmor(text)`
+validates the CRC-24 checksum and returns the original `bytea`.
+Use `pgp_sym_decrypt(dearmor(value), password)` to authenticate and
+decrypt an armored encrypted message. The ASCII armor checksum detects
+format corruption. The OpenPGP message carries the integrity protection.
+The codec bounds output and charges the same SQL work budget as the
+value encryption functions. The stripped macOS arm64 CLI `9d469b87c297`
+matched PostgreSQL 18.7's emitted bytes and exchanged armored encrypted
+values over prepared pgwire statements. Both servers rejected a missing
+or damaged checksum and invalid header arrays.
+[Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py) ·
+[PostgreSQL armor functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
 The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
 exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through

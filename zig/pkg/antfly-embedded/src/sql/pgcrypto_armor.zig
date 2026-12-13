@@ -1,0 +1,205 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! PostgreSQL pgcrypto symmetric message profiles (RFC 4880).
+//! The passphrase controls the value and is independent of database keys.
+const std = @import("std");
+const Alloc = std.mem.Allocator;
+const Context = @import("numeric/value.zig").Context;
+const Array = @import("array/value.zig").Value;
+const Crc = std.hash.crc.@"CRC-24/OPENPGP";
+const b64 = std.base64.standard;
+
+const begin = "-----BEGIN PGP MESSAGE-----\n";
+const end = "-----END PGP MESSAGE-----\n";
+const line_bytes = 57;
+const whitespace = " \t\r\n";
+
+pub const Headers = struct {
+    keys: *const Array,
+    values: *const Array,
+
+    fn validate(self: Headers) !usize {
+        const count = self.keys.cardinality();
+        if (self.keys.dimensions.len > 1 or self.values.dimensions.len > 1 or count != self.values.cardinality())
+            return error.SqlArraySubscriptError;
+        if (self.keys.element_type != .text or self.values.element_type != .text)
+            return error.SqlUndefinedFunction;
+        return count;
+    }
+
+    fn part(array: *const Array, index: usize) ![]const u8 {
+        const value = array.flatCell(index);
+        if (value.sql_null) return error.SqlNullValueNotAllowed;
+        if (value.value != .string) return error.SqlTypeMismatch;
+        return value.value.string;
+    }
+};
+
+fn add(left: usize, right: usize, max_bytes: usize) !usize {
+    const n = std.math.add(usize, left, right) catch return error.SqlProgramLimitExceeded;
+    if (n > max_bytes) return error.SqlProgramLimitExceeded;
+    return n;
+}
+
+fn validateHeader(bytes: []const u8, work: *Context) !void {
+    try work.charge(1 + bytes.len / 64);
+    for (bytes, 0..) |byte, i| {
+        if (i % 4096 == 0) try work.pollCheckpoint(@min(bytes.len - i, 4096));
+        if (byte == 0 or byte == '\n' or !std.ascii.isAscii(byte)) return error.InvalidPgpArmorHeader;
+    }
+}
+
+pub fn encode(a: Alloc, data: []const u8, headers: ?Headers, max_bytes: usize, work: *Context) ![]u8 {
+    const groups = std.math.divCeil(usize, data.len, 3) catch unreachable;
+    const base64_len = std.math.mul(usize, groups, 4) catch return error.SqlProgramLimitExceeded;
+    const lines = std.math.divCeil(usize, data.len, line_bytes) catch unreachable;
+    var size = try add(begin.len + end.len + 1 + 6, base64_len, max_bytes);
+    size = try add(size, lines, max_bytes);
+    const count = if (headers) |h| try h.validate() else 0;
+    for (0..count) |i| {
+        const key = try Headers.part(headers.?.keys, i);
+        const value = try Headers.part(headers.?.values, i);
+        try validateHeader(key, work);
+        try validateHeader(value, work);
+        size = try add(size, key.len, max_bytes);
+        size = try add(size, value.len, max_bytes);
+        size = try add(size, 3, max_bytes);
+    }
+    try work.charge(1 + data.len / 64);
+    const result = try a.alloc(u8, size);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        a.free(result);
+    }
+    var writer = std.Io.Writer.fixed(result);
+    try writer.writeAll(begin);
+    for (0..count) |i| {
+        try writer.writeAll((try Headers.part(headers.?.keys, i)));
+        try writer.writeAll(": ");
+        try writer.writeAll((try Headers.part(headers.?.values, i)));
+        try writer.writeByte('\n');
+    }
+    try writer.writeByte('\n');
+    var crc = Crc.init();
+    var rest = data;
+    var line: [76]u8 = undefined;
+    defer std.crypto.secureZero(u8, &line);
+    while (rest.len != 0) {
+        const n = @min(rest.len, line_bytes);
+        try work.pollCheckpoint(n);
+        const part = rest[0..n];
+        try writer.writeAll(b64.Encoder.encode(&line, part));
+        try writer.writeByte('\n');
+        crc.update(part);
+        rest = rest[n..];
+    }
+    var digest: [3]u8 = undefined;
+    std.mem.writeInt(u24, &digest, crc.final(), .big);
+    try writer.writeByte('=');
+    try writer.writeAll(b64.Encoder.encode(&line, &digest));
+    try writer.writeByte('\n');
+    try writer.writeAll(end);
+    std.debug.assert(writer.end == size);
+    return result;
+}
+
+fn nextLine(lines: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
+    const line = lines.next() orelse return null;
+    return if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
+}
+
+fn delimiter(line: []const u8, prefix: []const u8) bool {
+    return line.len >= prefix.len + 5 and std.mem.startsWith(u8, line, prefix) and std.mem.endsWith(u8, line, "-----");
+}
+
+pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) ![]u8 {
+    try work.charge(1 + armored.len / 64);
+    var lines = std.mem.splitScalar(u8, armored, '\n');
+    while (nextLine(&lines)) |line| {
+        try work.pollCheckpoint(line.len + 1);
+        if (delimiter(line, "-----BEGIN ")) break;
+    } else return error.InvalidPgpArmor;
+    while (nextLine(&lines)) |line| {
+        try work.pollCheckpoint(line.len + 1);
+        if (line.len == 0) break;
+        if (std.mem.indexOfScalar(u8, line, ':') == null) return error.InvalidPgpArmor;
+    } else return error.InvalidPgpArmor;
+
+    const body = lines.rest();
+    var end_offset: usize = undefined;
+    var digest: [3]u8 = undefined;
+    var chars: usize = 0;
+    var padding: usize = 0;
+    while (true) {
+        end_offset = body.len - lines.rest().len;
+        const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
+        if (line.len != 0 and line[0] == '=') {
+            if (line.len != 5) return error.InvalidPgpArmor;
+            b64.Decoder.decode(&digest, line[1..]) catch return error.InvalidPgpArmor;
+            break;
+        }
+        for (line, 0..) |byte, i| {
+            if (i % 4096 == 0) try work.pollCheckpoint(@min(line.len - i, 4096));
+            if (std.mem.indexOfScalar(u8, whitespace, byte) != null) continue;
+            chars += 1;
+            if (byte == '=') padding += 1;
+        }
+        try work.pollCheckpoint(1);
+    }
+    const footer = nextLine(&lines) orelse return error.InvalidPgpArmor;
+    if (!delimiter(footer, "-----END ") or chars % 4 != 0 or padding > 2)
+        return error.InvalidPgpArmor;
+    const size = std.math.sub(usize, chars / 4 * 3, padding) catch return error.InvalidPgpArmor;
+    if (size > max_bytes) return error.SqlProgramLimitExceeded;
+    const result = try a.alloc(u8, size);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        a.free(result);
+    }
+    const decoder = comptime b64.decoderWithIgnore(whitespace);
+    const written = decoder.decode(result, body[0..end_offset]) catch return error.InvalidPgpArmor;
+    if (written != size or Crc.hash(result) != std.mem.readInt(u24, &digest, .big))
+        return error.InvalidPgpArmor;
+    return result;
+}
+
+test "pgcrypto ASCII armor matches PostgreSQL and checks the checksum" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const armored = try encode(a, "abc", null, 256, &work);
+    defer a.free(armored);
+    try std.testing.expectEqualStrings(begin ++ "\nYWJj\n=uhx7\n" ++ end, armored);
+    const decoded = try decode(a, armored, 3, &work);
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("abc", decoded);
+
+    const empty = try encode(a, "", null, 256, &work);
+    defer a.free(empty);
+    try std.testing.expectEqualStrings(begin ++ "\n=twTO\n" ++ end, empty);
+    const decoded_empty = try decode(a, empty, 0, &work);
+    defer a.free(decoded_empty);
+    try std.testing.expectEqual(@as(usize, 0), decoded_empty.len);
+
+    const imported = "export\r\n-----BEGIN PGP MESSAGE-----\r\nComment: PgCrypto\r\n\r\nYW Jj\r\n=uhx7\r\n-----END PGP MESSAGE-----\r\n";
+    const imported_bytes = try decode(a, imported, 3, &work);
+    defer a.free(imported_bytes);
+    try std.testing.expectEqualStrings("abc", imported_bytes);
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, begin ++ "\nYWJk\n=uhx7\n" ++ end, 10, &work));
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, begin ++ "\nYWJj\n=AAAAuhx7\n" ++ end, 10, &work));
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, begin ++ "\nYWJj\n" ++ end, 10, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, decode(a, armored, 2, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encode(a, "abc", null, 8, &work));
+}
