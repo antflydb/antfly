@@ -18,12 +18,53 @@
 //! neither physical DB types nor one callback per record leak to consumers.
 
 const std = @import("std");
+const merge_contract = @import("antfly_local_sources").storage_db_merge_contract;
 
 /// Hard envelope for single-entry control-lane recovery. Larger families need
 /// their own streaming contract, not an unbounded projection allocation.
 pub const max_committed_entry_bytes: usize = 128 * 1024 * 1024;
 
 pub const TopologyRejection = enum(u8) { busy = 1, scope_changed = 2 };
+
+/// Local apply state that fences an ordinary replicated batch.
+pub const BatchAdmission = struct {
+    protocol_version: u16 = 0,
+    split_active: bool = false,
+    split_finalized: bool = false,
+    merge_source_blocked: bool = false,
+    merge_receiver: ?merge_contract.State = null,
+
+    pub fn deinit(self: *BatchAdmission, alloc: std.mem.Allocator) void {
+        if (self.merge_receiver) |*state| state.deinit(alloc);
+        self.* = undefined;
+    }
+
+    pub fn encode(self: BatchAdmission, alloc: std.mem.Allocator) ![]u8 {
+        var writer = try Writer.init(alloc, .batch_admission);
+        errdefer writer.deinit();
+        var flags: u8 = 0;
+        if (self.split_active) flags |= 1;
+        if (self.split_finalized) flags |= 2;
+        if (self.merge_source_blocked) flags |= 4;
+        try writer.byte(flags);
+        try writer.int(u16, self.protocol_version);
+        if (self.merge_receiver) |state| try merge_contract.encode(&writer.bytes_list, alloc, state);
+        return writer.finish();
+    }
+
+    pub fn decode(alloc: std.mem.Allocator, encoded: []const u8) !BatchAdmission {
+        var reader = try Reader.init(encoded, .batch_admission);
+        const flags = try reader.byte();
+        if (flags & ~@as(u8, 7) != 0) return error.InvalidProjectionWire;
+        return .{
+            .protocol_version = try reader.int(u16),
+            .split_active = flags & 1 != 0,
+            .split_finalized = flags & 2 != 0,
+            .merge_source_blocked = flags & 4 != 0,
+            .merge_receiver = if (reader.position < encoded.len) try merge_contract.decodeAlloc(alloc, encoded[reader.position..]) else null,
+        };
+    }
+};
 
 const magic = "AFRP";
 const format_version: u8 = 1;
@@ -34,6 +75,7 @@ const Kind = enum(u8) {
     group_state_page = 3,
     split_deltas = 4,
     byte_range = 5,
+    batch_admission = 6,
 };
 
 pub const ReturnReceiptMatch = union(enum) {

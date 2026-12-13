@@ -424,13 +424,13 @@ pub fn compareGroupSnapshot(
 }
 
 pub fn currentSplitState(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
-    const key = try groupSplitStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitStateAt(&probe, alloc, group_id);
+}
+
+fn splitStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitStateKeyAlloc)) orelse return null;
     const decoded = try decodeSplitStateAlloc(alloc, raw);
     if (decoded.phase == .none) {
         freeSplitState(alloc, decoded);
@@ -449,13 +449,13 @@ pub fn currentMergeSourceState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?AppliedMergeSourceState {
-    const key = try groupMergeSourceStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeSourceStateAt(&probe, alloc, group_id);
+}
+
+fn mergeSourceStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedMergeSourceState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeSourceStateKeyAlloc)) orelse return null;
     return try decodeMergeSourceState(raw);
 }
 
@@ -464,13 +464,13 @@ pub fn currentMergeReceiverState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?merge_state.State {
-    const key = try groupMergeReceiverStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeReceiverStateAt(&probe, alloc, group_id);
+}
+
+fn mergeReceiverStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?merge_state.State {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeReceiverStateKeyAlloc)) orelse return null;
     return try merge_state.decodeAlloc(alloc, raw);
 }
 
@@ -531,14 +531,47 @@ pub fn currentSplitAcknowledgement(store: *docstore.DocStore, alloc: std.mem.All
 }
 
 pub fn currentSplitTerminal(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
-    const key = try groupSplitTerminalKeyAlloc(alloc, group_id);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitTerminalAt(&probe, alloc, group_id);
+}
+
+fn splitTerminalAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitTerminalKeyAlloc)) orelse return null;
+    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+fn probeMetadata(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64, comptime keyAlloc: fn (std.mem.Allocator, u64) anyerror![]u8) !?[]const u8 {
+    const key = try keyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
+    return probe.get(key) catch |err| switch (err) {
+        error.NotFound => null,
         else => return err,
     };
-    defer alloc.free(raw);
-    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+/// The apply-store shard lock keeps the live projection fixed for this probe.
+pub fn observeBatchAdmission(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    var observation: @import("../../storage/data_raft_projection_wire.zig").BatchAdmission = .{
+        .protocol_version = try snapshotProtocolVersion(&probe, alloc, group_id),
+    };
+    if (try splitStateAt(&probe, alloc, group_id)) |state| {
+        freeSplitState(alloc, state);
+        observation.split_active = true;
+        return observation;
+    }
+    if (try splitTerminalAt(&probe, alloc, group_id)) |terminal| {
+        defer freeSplitTerminal(alloc, terminal);
+        observation.split_finalized = terminal.outcome == .finalized;
+    }
+    if (try mergeSourceStateAt(&probe, alloc, group_id)) |source| {
+        observation.merge_source_blocked = source.phase != .rolled_back;
+        if (observation.merge_source_blocked) return observation;
+    }
+    observation.merge_receiver = try mergeReceiverStateAt(&probe, alloc, group_id);
+    return observation;
 }
 
 pub fn freeSplitTerminal(alloc: std.mem.Allocator, terminal: AppliedSplitTerminal) void {

@@ -276,6 +276,17 @@ fixture stops all three data voters and reopens the two that did not originate
 the writes. The cold majority must recover every counter at its final
 acknowledged value before the harness deletes the keys.
 
+QuePaxa batches now read the active decoder floor and split and merge
+admission state with a single apply-store probe. On the arm64 macOS
+workstation, two stripped Debug runs per binary used
+`--mixed-rows 16 48 --mixed-named-full-text --mixed-read-voters 2
+--mixed-row-lifecycle --mixed-catalog-creates 4`. The previous binary
+measured 350 and 377 operations/sec. The new binary measured 373 and 403
+operations/sec. The p99 of the reads paired with updates was 124–132 ms
+before and 136–192 ms after. All four completed runs verified cold data
+and catalog recovery. An additional baseline trial stopped when a catalog
+create returned a SQL execution capacity error.
+
 #### Indexed document lifecycles
 
 Add `--mixed-row-lifecycle` to the full-stack mixed workload. Each client
