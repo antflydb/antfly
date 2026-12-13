@@ -997,12 +997,16 @@ def test_hosted_dag_transactions_across_replica_sets(
         assert members[narrow] < members[wide], members
 
         def submit(endpoint, batch):
+            last_response = None
+
             def attempt():
+                nonlocal last_response
                 response = session.post(
                     f"{endpoint}/batch",
                     json={"tables": batch, "sync_level": "write"},
                     timeout=30,
                 )
+                last_response = (response.status_code, response.text)
                 if response.status_code == 503:
                     outcome = response.json()
                     if outcome.get("retryable") and outcome.get("code") in {
@@ -1015,7 +1019,7 @@ def test_hosted_dag_transactions_across_replica_sets(
             response = wait_until(
                 attempt, timeout_s=60, ready_when=lambda value: value is not None
             )
-            assert response is not None, cluster.debug_logs()
+            assert response is not None, (last_response, cluster.debug_logs())
             return response
 
         initial = {
@@ -1050,9 +1054,11 @@ def test_hosted_dag_transactions_across_replica_sets(
                 assert result["tables"][table]["inserted"] == 1, response.text
 
         # Remove one voter from the narrow group and one exclusive to the
-        # wide group. Each group must recover from exactly its own quorum.
+        # wide group. Cold-open the catalog as well, while the delivery fault
+        # is still held and the original ingress process is gone.
         stopped = {min(members[narrow]), min(members[wide] - members[narrow])}
         survivors = members[wide] - stopped
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
         cluster.restart_cold_majority(
             metadata=False, voters=tuple(node - 4 for node in sorted(survivors))
         )
@@ -1095,6 +1101,31 @@ def test_hosted_dag_transactions_across_replica_sets(
             for voter in sorted(voters & survivors):
                 assert wait_until(
                     lambda: visible(voter, table, "target", {}), timeout_s=60
+                ), cluster.debug_logs()
+
+        # The recovered transaction must release its source intents and graph
+        # locks. Reparent those same sources through the surviving gateway.
+        reparented = submit(
+            endpoint,
+            {
+                table: {
+                    "inserts": {"source": {"parents": "new-target"}, "new-target": {}}
+                }
+                for table in replica_counts
+            },
+        )
+        assert reparented.status_code in (201, 202), (
+            reparented.text,
+            cluster.debug_logs(),
+        )
+        for table, voters in members.items():
+            for voter in sorted(voters & survivors):
+                assert wait_until(
+                    lambda: visible(voter, table, "source", {"parents": "new-target"}),
+                    timeout_s=60,
+                ), cluster.debug_logs()
+                assert wait_until(
+                    lambda: visible(voter, table, "new-target", {}), timeout_s=60
                 ), cluster.debug_logs()
 
 

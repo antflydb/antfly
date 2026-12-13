@@ -1880,6 +1880,16 @@ pub const ApplyStore = struct {
         return try shard_state_store.currentMergeSourceState(&group_store.store, alloc, group_id);
     }
 
+    pub fn observeBatchAdmission(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
+        return try shard_state_store.observeBatchAdmission(&group_store.store, alloc, group_id);
+    }
+
     /// Read lifecycle fences and their watermark atomically with respect to
     /// raw apply and snapshot installation. No native DB open is needed on the
     /// Raft owner thread. Generation preparation fails closed instead of waiting.

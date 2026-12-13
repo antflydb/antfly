@@ -1312,12 +1312,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn requireFinalizedSourceRange(self: *Self, a: std.mem.Allocator, routing: *const catalog.AuthoritativeTableRoutingSnapshot, observed: anytype) !void {
             const terminal = observed.terminal orelse return;
             if (terminal.outcome != .finalized) return;
+            try self.requirePublishedSourceRange(a, routing, if (observed.state) |state| state.original_range_end else null);
+        }
+
+        fn requirePublishedSourceRange(self: *Self, a: std.mem.Allocator, routing: *const catalog.AuthoritativeTableRoutingSnapshot, original_end: ?[]const u8) !void {
             const group = self.peer.log.config.group;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const projected = try projection.currentRange(a, group);
             defer a.free(projected.start);
             defer a.free(projected.end);
-            const end = if (observed.state) |state| state.original_range_end else projected.end;
+            const end = original_end orelse projected.end;
             for (routing.ranges) |range| {
                 if (range.group_id == group and std.mem.eql(u8, range.start_key, projected.start) and
                     std.mem.eql(u8, range.end_key orelse "", end)) return;
@@ -2133,7 +2137,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         const activation = try self.peer.log.receipt(0, @TypeOf(self.peer.log.*).digest(0, barrier));
                         if (activation != 1) return error.WrongTableApplication;
                     }
-                    const active = try projection.raftBatchProtocolVersionForRequest(group);
+                    var topology_arena = std.heap.ArenaAllocator.init(a);
+                    defer topology_arena.deinit();
+                    const temp = topology_arena.allocator();
+                    const check_split = req.split_transition == null and req.split_checkpoint == null;
+                    const batch_admission = if (check_split and !online_merge)
+                        try projection.observeBatchAdmission(temp, group)
+                    else
+                        null;
+                    const active = if (batch_admission) |state| state.protocol_version else try projection.raftBatchProtocolVersionForRequest(group);
                     if (active < row_protocol or active > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = if (work.history_control) |control|
                         @max(row_protocol, history_entry.requiredProtocol(control.command))
@@ -2154,19 +2166,25 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // authorize the slot. The receiver may copy into a wider
                     // physical range before metadata publishes it.
                     {
-                        var arena = std.heap.ArenaAllocator.init(a);
-                        defer arena.deinit();
-                        const temp = arena.allocator();
-                        if (req.split_transition == null and req.split_checkpoint == null) {
+                        if (batch_admission) |state| {
+                            if (state.split_active) return error.TopologyChanged;
+                            if (state.split_finalized) try self.requirePublishedSourceRange(temp, &routing, null);
+                        } else if (check_split) {
                             var split_control = try projection.observeSplitControl(temp, group);
                             defer split_control.deinit(temp);
                             if (split_control.state != null) return error.TopologyChanged;
                             try self.requireFinalizedSourceRange(temp, &routing, split_control);
                         }
                         if (!online_merge) {
-                            if (try projection.currentMergeSourceState(temp, group)) |donor|
-                                if (donor.phase != .rolled_back) return error.TopologyChanged;
-                            if (try projection.currentMergeReceiverState(temp, group)) |receiver| {
+                            const receiver_state = if (batch_admission) |state| receiver: {
+                                if (state.merge_source_blocked) return error.TopologyChanged;
+                                break :receiver state.merge_receiver;
+                            } else receiver: {
+                                if (try projection.currentMergeSourceState(temp, group)) |donor|
+                                    if (donor.phase != .rolled_back) return error.TopologyChanged;
+                                break :receiver try projection.currentMergeReceiverState(temp, group);
+                            };
+                            if (receiver_state) |receiver| {
                                 const published = receiver.phase == .finalized and
                                     (receiver.cutover_qualified or mergeReceiverRoutePublished(&routing, fence, receiver));
                                 if (req.transaction != null and receiver.phase == .accepting) {

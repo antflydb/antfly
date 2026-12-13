@@ -1026,6 +1026,7 @@ pub const DataApplyProjectionKind = enum(u32) {
     verify_native_raft_return = 14,
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
+    observe_batch_admission = 16,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.

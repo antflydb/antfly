@@ -265,6 +265,14 @@ reads within eight seconds and honors `Retry-After` for writes rejected by the
 public admission gate within a 35-second write budget. It also retries the
 HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` response within the same budget. This
 response identifies transport rejection before the application handler ran.
+For concurrent catalog creates, the harness retries SQL execution capacity
+rejections when the server explicitly reports that the one-shot statement
+was never admitted. It honors `Retry-After` within the original request
+budget. If SQL instead returns an unknown mutation outcome with a receipt,
+the harness looks up that receipt.
+With a write-admission limit of two, stripped Raft and QuePaxa stacks
+both recovered 12 catalog creates after a cold restart. The QuePaxa run
+counted two definite SQL execution capacity rejections and their retries.
 The JSON report counts each retry class and includes its time in latency and
 throughput. An ambiguous write outcome, expired deadline, unexpected response,
 or mismatched value fails the run.
@@ -275,6 +283,17 @@ also counts applied log slots during the timed interval. In either engine, the
 fixture stops all three data voters and reopens the two that did not originate
 the writes. The cold majority must recover every counter at its final
 acknowledged value before the harness deletes the keys.
+
+QuePaxa batches now read the active decoder floor and split and merge
+admission state with a single apply-store probe. On the arm64 macOS
+workstation, two stripped Debug runs per binary used
+`--mixed-rows 16 48 --mixed-named-full-text --mixed-read-voters 2
+--mixed-row-lifecycle --mixed-catalog-creates 4`. The previous binary
+measured 350 and 377 operations/sec. The new binary measured 373 and 403
+operations/sec. The p99 of the reads paired with updates was 124–132 ms
+before and 136–192 ms after. All four completed runs verified cold data
+and catalog recovery. An additional baseline trial stopped when a catalog
+create returned a SQL execution capacity error.
 
 #### Indexed document lifecycles
 
@@ -424,7 +443,10 @@ QuePaxa catalog worker while the 16 data clients are still running. It times
 the first catalog commit and first acknowledged update whose requests started
 after the crash. Both stacks must recover all indexed counters on a cold data
 majority and the exact sequence identities on a cold metadata majority. The
-killed metadata voter stays offline throughout verification.
+killed metadata voter stays offline throughout verification. After the cold
+metadata restart, a data voter queries the public SQL status endpoint for
+each original receipt and checks the complete response. It also checks that
+an unsubmitted nonce for an existing sequence still has an unknown outcome.
 
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400
@@ -443,6 +465,12 @@ Early runs also exposed an index deletion error after a metadata voter
 was lost. The surviving authority returned index-not-found, which generic
 endpoint failover replaced with a later connection error. Index mutations
 now use the metadata mutation router and preserve definitive responses.
+
+A subsequent stripped pair used the same client counts with
+`--mixed-named-full-text --mixed-row-lifecycle`. Both stacks recovered
+all 16 receipts and counters and verified that all 16 deleted documents
+remained absent. The first new catalog commit after the crash took 65 ms
+on QuePaxa and 5,383 ms on Raft in this pair.
 
 #### Indexed inserts during a data writer crash
 
@@ -1015,7 +1043,10 @@ the snapshot checkpoint and WAL format before activation.
 Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
 compacted successor online. The fresh voter must recover the original
 identified write, apply later decisions, and form a cold quorum with that
-successor after both restart.
+successor after both restart. The predecessor commits 264 identified increments
+so the fresh voter imports a receipt prefix larger than 64 KiB. After cold
+recovery, the new voter replays sampled receipts across the prefix, rejects
+changed payloads for those keys, and both voters read the exact counter.
 
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 The retiring voter must publish the sealed archive and durable application
@@ -1072,7 +1103,10 @@ unique pair of documents. The fixture requires committed requests during
 the drain and a committed request after both shards activate their new
 rosters. It reconciles ambiguous responses through strong reads on both
 cold survivors and checks that every pair is either fully present or
-fully absent.
+fully absent. The cold successor also accepts a new transaction using
+versions read before replacement. After that transaction changes a row on
+one shard, reusing its old version aborts a second transaction and leaves
+both of its writes absent.
 
 Three runs with stripped production binaries on December 11, 2026 verified
 183 acknowledged commits and three explicit aborts across both shards. The
@@ -1088,7 +1122,10 @@ repair at the current catalog cut. Cold metadata and data majorities
 must recover the placement and the original write receipt.
 
 Use `--split-after-voter-replacement` to continue from that recovered
-placement. The fixture grows the successor shard past the split threshold,
+placement. The fixture captures a real work token before replacement. The
+cold successor serves an authenticated merge status request with its current
+token and rejects the predecessor token even when paired with the current
+placement. The fixture then grows the successor shard past the split threshold,
 checks that both ranges use the successor voters, and reads all seeded
 documents after cold restarts of the metadata and data majorities.
 

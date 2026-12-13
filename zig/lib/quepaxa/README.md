@@ -509,6 +509,14 @@ directory lets the original voter catch up.
 
 Ordinary SQL views use the shared prepared catalog journal. The production recovery harness checks that a table and its nested views disappear in one catalog revision when `DROP TABLE … CASCADE` completes. It recovers the same committed operation receipt after a cold metadata majority restart. [Production recovery harness](../../bench/consensus/README.md#production-sql-reads)
 
+The shared SQL sequence test drops the metadata reply after a successful
+`CREATE SEQUENCE` and blocks the submitting gateway's outcome lookup.
+The gateway returns a recovery token. A different gateway uses that token
+after a cold metadata restart that excludes the responding voter. Both
+engines recover the original sequence identity, generation, and catalog
+revision from the receipt and accept a new catalog write.
+[Metadata transport fault tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
+
 Logical table renames use the shared catalog mutation in Raft and QuePaxa. The distributed catalog test renames a table through REST and SQL, then renames its namespace and database. After restarting two voters in each role and stopping the remaining original voters, it verifies the original catalog identities, shard ranges, indexed rows, and the SQL comments on the database and namespace. It also updates a row through the renamed path and reads it from the other restarted data voter. [Distributed catalog test](../../e2e/antfly/test_system_catalog.py)
 
 Schema updates and stamped definition replacements share Raft's catalog validation and outcome checks. QuePaxa conditions the replacement on the applied prefix used for validation. Its configuration epoch fills the existing receipt field named `term`, which identifies the replay position together with the index and catalog incarnation. The process fixture races two schema mutations at the same expected version and checks stale definition replacement in both engines. If another QuePaxa decision supersedes a stamped replacement, the metadata response proves non-application. The data server can retry the exact expected and replacement records within its request budget. A lost or inconclusive response still requires observation before replay.
@@ -530,9 +538,13 @@ process test runs Raft and QuePaxa on separate three-by-three clusters and
 checks every seeded row after an automatic split and a cold data-majority
 restart. It then commits an update and delete in each resulting range with one
 cross-shard batch and verifies the effects through both surviving voters.
-The matched case first activates the transaction protocol with all voters
-available. The QuePaxa-only case also exercises the first cross-shard write
-after the split with one voter already offline. [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
+One scenario warms the transaction path before the restart. A second reopens
+both data and catalog on cold majorities and commits its first cross-shard
+write with a voter still offline in each role. It also checks that a
+transaction using earlier document versions aborts across both ranges.
+Raft's destination checkpoint activates the split decoder floor before
+publication, while every voter can confirm support.
+[Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
 
 The hosted outage-replacement case stops a voter, allows metadata to reserve and
 activate a replacement, and reopens a cold successor quorum. The quorum recovers
@@ -571,8 +583,10 @@ reads the recovered rows, and submits the first cross-shard update and delete.
 Five-voter online merges use the same fenced donor and receiver workflow.
 Upgraded owners check the five-voter merge capability across their group
 before admission. The merge process test cold-starts three of five data voters
-after cutover, drops the first successful donor-release reply, and verifies
-that the donor is retired and the merged rows remain readable.
+after cutover, leaving the worker that held the original donor-release token
+offline. A different worker takes over with a fresh token and durably releases
+the donor. The test drops that successful reply and verifies that the donor
+is retired and the merged rows remain readable.
 With upgraded metadata, worker discovery asks for the five-voter merge
 capability. The rolling data test verifies that a pending merge remains in
 prepare while one previous data executable is still serving. After all voters
@@ -701,6 +715,12 @@ preserve claims, references, and retained cascades during copy. They also
 complete a new cascade after cutover. QuePaxa orders a receiver publication
 receipt before retiring the catalog transition. Its five-voter cold recovery
 test completes with three voters and a lost release reply.
+
+After donor retirement, the cold recovery test updates rows from both original
+ranges through the receiver and checks them with strong reads. In the QuePaxa
+variants, a retry of the receiver's pre-merge identified batch returns its
+original outcome and leaves the later update intact. Changing the payload
+conflicts, and the retired donor's shard-scoped key fails on the new route.
 [Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production
@@ -772,9 +792,13 @@ revision serializes decision progress, and the participants accept only the
 exact recorded decision and source evidence. The shared hosted suite
 commits one mutation across three- and five-voter graph shards through
 an ingress that mounts neither group. It separately loses an applied
-resolution reply and blocks source delivery until both quorums reopen.
-It verifies both rows after recovery and checks that a subsequent cycle
-aborts the whole two-table transaction.
+resolution reply and blocks source delivery until the metadata majority and
+both data majorities reopen. It verifies both rows after recovery, checks that
+a subsequent cycle aborts the whole two-table transaction, and then reparents
+both sources through a surviving gateway. In one QuePaxa blocked-delivery run,
+the committed rows recovered but the next mutation remained retryable until the
+test deadline. The isolated rerun passed. This case remains a qualification gap
+for new graph writes after failover.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 The data server exposes routed writes and participant delivery through
@@ -814,13 +838,18 @@ A QuePaxa row write committed before DAG activation can replay its original
 receipt after activation and a cold restart of both quorums. The test discards
 the first successful reply, verifies that the replay leaves the increment
 applied once, and rejects a changed payload under the same key. Fresh writes
-still require the graph coordinator when a DAG constraint is active.
+still require the graph coordinator when a DAG constraint is active. The
+coordinator allocates an internal transaction ID. A public idempotency key
+for a write first admitted through that coordinator still needs a durable
+binding to its request and terminal outcome.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 When the DAG coordinator loses the successful metadata handoff reply, it
 reads the exact command's durable journal outcome. The same process test drops
-the reply on Raft and QuePaxa, then requires a committed response and verifies
-the document on the public read path.
+the reply on Raft and QuePaxa and requires a committed response. With the
+responding metadata voter offline, a cold quorum returns the exact original
+handoff result. Strong reads from both cold data voters verify the source
+document and the new endpoint.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
 Identified writes first admitted through the DAG coordinator, stale-authority
@@ -838,6 +867,10 @@ search results after cold Raft and QuePaxa metadata and data quorum restarts.
 Both engines create the index on populated data before the fault. The hot
 standby fixture seeds the index through a checkpoint and runs the same search
 assertions after promotion, including removal of a deleted document.
+The QuePaxa case withholds a successful identified document write reply before
+creating the index. After a later update and both cold restarts, each surviving
+gateway returns the original public receipt and rejects a changed payload with
+the same key. The document and index still reflect the later update.
 [Quorum recovery tests](../../e2e/antfly/test_replication_recovery.py) ·
 [Standby promotion tests](../../e2e/antfly/test_standby.py)
 

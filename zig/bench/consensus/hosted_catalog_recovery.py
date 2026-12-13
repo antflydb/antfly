@@ -44,6 +44,9 @@ PREPARED_DATABASE_RETIREMENT = (
 FORCED_DATABASE_RETIREMENT = ("database-force", *PREPARED_DATABASE_RETIREMENT)
 DATABASE_RETIREMENT = ("database", *FORCED_DATABASE_RETIREMENT)
 SCOPE_RETIREMENT = ("schema", *DATABASE_RETIREMENT)
+SQL_EXECUTION_NOT_ADMITTED = (
+    "SQL execution capacity is temporarily exhausted. No statement was admitted."
+)
 
 
 def service_token(credentials):
@@ -255,6 +258,13 @@ def increment_cutover_counter(key):
             }
         ],
     }
+
+
+def snapshot_receipt_bytes(path):
+    with path.open("rb") as file:
+        header = file.read(88)
+    assert len(header) == 88 and header[:8] == b"AFQASNP2", (path, header[:8])
+    return int.from_bytes(header[80:88], "big")
 
 
 def exercise_public_cutover_traffic(
@@ -536,7 +546,7 @@ def exercise_cross_shard_relocation(writer, reader, tables, relocate):
         ),
         flush=True,
     )
-    return active, attempts
+    return active, attempts, read_set
 
 
 def verify_relocated_transactions(api_url, tables, attempts):
@@ -632,6 +642,7 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
 
 def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
     samples = []
+    receipts = []
     outcomes = Counter()
     endpoint = api + "/db/v1/sql"
     fault = None
@@ -644,7 +655,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
         while True:
             remaining = deadline - time.monotonic()
             assert remaining > 0, name
-            status, body = json_request(
+            status, body, headers = json_response(
                 endpoint,
                 "POST",
                 {"statement": f"CREATE SEQUENCE {name} START 100 CACHE 1"},
@@ -660,10 +671,14 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
             outcomes["admission_retries"] += 1
             if reply["code"] == "55P03":
                 outcomes["not_applied_retries"] += 1
-            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            if reply.get("message", "").startswith(SQL_EXECUTION_NOT_ADMITTED):
+                outcomes["execution_capacity_retries"] += 1
+            retry_after = headers.get("Retry-After", "")
+            delay = int(retry_after) if retry_after.isdecimal() else 0.5
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
-            recover_sql_catalog_create(
+            receipt = recover_sql_catalog_create(
                 observer + "/db/v1/sql", receipt, time.monotonic() + 25
             )
             outcomes["recovered_commit_receipts"] += 1
@@ -674,7 +689,9 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
                 reply,
             )
         samples.append((begin, time.monotonic_ns()))
-    return samples, outcomes, receipt, fault
+        assert receipt["name"] == name, receipt
+        receipts.append(receipt)
+    return samples, outcomes, receipts, fault
 
 
 def assert_exact_sql_catalog_receipt(api, receipt):
@@ -1039,13 +1056,13 @@ def measure_public_mixed_rows(
         ready.wait()
         results = [future.result() for future in futures]
         data_finished = time.monotonic_ns()
-        catalog_samples, catalog_outcomes, catalog_receipt, catalog_fault = (
+        catalog_samples, catalog_outcomes, catalog_receipts, catalog_fault = (
             catalog_future.result()
             if catalog_future is not None
-            else ([], Counter(), None, None)
+            else ([], Counter(), [], None)
         )
-    if catalog_receipt is not None:
-        assert_exact_sql_catalog_receipt(readers[0], catalog_receipt)
+    if catalog_receipts:
+        assert_exact_sql_catalog_receipt(readers[0], catalog_receipts[-1])
     elapsed = data_finished - begin
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
@@ -1107,6 +1124,9 @@ def measure_public_mixed_rows(
             "committed_during_data": completed,
             "admission_retries": catalog_outcomes["admission_retries"],
             "not_applied_retries": catalog_outcomes["not_applied_retries"],
+            "execution_capacity_retries": catalog_outcomes[
+                "execution_capacity_retries"
+            ],
             "dispatch_retries": catalog_outcomes["dispatch_retries"],
             "recovered_commit_receipts": catalog_outcomes["recovered_commit_receipts"],
             "verified_exact_receipt": True,
@@ -1142,7 +1162,7 @@ def measure_public_mixed_rows(
         ),
         flush=True,
     )
-    return keys
+    return keys, catalog_receipts
 
 
 def await_ready(cluster, nodes, expected=200):
@@ -1415,6 +1435,7 @@ def ddl_not_admitted(status, reply):
     before_catalog_submission = reply.get("code") == "53300" and message.startswith(
         (
             "A consistent SQL statement read is temporarily unavailable.",
+            SQL_EXECUTION_NOT_ADMITTED,
             "The relation catalog publication is not ready to authorize this DDL. No schema change was admitted.",
             "The metadata cluster is not yet ready for coordinated catalog publication. No schema change was admitted.",
         )
@@ -3056,7 +3077,7 @@ def assert_initial_placement(
         # Keep the other endpoints available across metadata failure.
         metadata_endpoints = [metadata_seed]
         if (
-            mixed_catalog_crash is not None
+            mixed_catalog_creates
             or voter_replacement == "coordinator"
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
@@ -3923,10 +3944,9 @@ def assert_initial_placement(
             (selector,) = selectors(local)
             generation = selector.read_bytes()
             snapshot_dir = selector.parent / f"quepaxa-wal-{generation[4:20].hex()}"
-            with (snapshot_dir / "quepaxa-compaction-snapshot.v1").open("rb") as file:
-                header = file.read(88)
-            assert len(header) == 88 and header[:8] == b"AFQASNP2", header[:8]
-            receipt_bytes = int.from_bytes(header[80:88], "big")
+            receipt_bytes = snapshot_receipt_bytes(
+                snapshot_dir / "quepaxa-compaction-snapshot.v1"
+            )
             assert receipt_bytes > 64 * 1024, receipt_bytes
             print(
                 json.dumps({"phase": "receipt_prefix", "receipt_bytes": receipt_bytes}),
@@ -4064,6 +4084,11 @@ def assert_initial_placement(
                     (key, expected_columns)
                 ], hits
 
+        batch_path = "/db/v1/tables/placed/batch"
+        streamed_counter = "streamed-receipts"
+        streamed_count = 264  # More than 64 KiB of 256-byte result records.
+        streamed_receipts = []
+
         def catalog_snapshot():
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
@@ -4091,6 +4116,7 @@ def assert_initial_placement(
                 sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
             )
             assert any(b"QPC2" in segment for _, segment in frames), checkpoint
+            return resident
 
         def register_data_root(voter):
             start_data(voter)
@@ -4180,6 +4206,28 @@ def assert_initial_placement(
         stores = register_data_root(replacement)
         if bootstrap_compacted:
             stores = register_data_root(fresh_joiner)
+            predecessor_api = stores[donor]["api_url"]
+            status, body = json_request(
+                predecessor_api + batch_path,
+                "POST",
+                {"sync_level": "write", "inserts": {streamed_counter: {"count": 0}}},
+            )
+            assert status == 201, (status, body)
+            for step in range(streamed_count):
+                headers = {"Idempotency-Key": f"{group}:snapshot-prefix-{step}"}
+                status, body = json_request(
+                    predecessor_api + batch_path,
+                    "POST",
+                    increment_cutover_counter(streamed_counter),
+                    headers=headers,
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    step,
+                    status,
+                    body,
+                )
+                if step in (0, 255, streamed_count - 1):
+                    streamed_receipts.append((headers, json.loads(body)))
 
         def physical_root(voter):
             store = stores[voter]
@@ -4198,6 +4246,57 @@ def assert_initial_placement(
             "predecessor": [physical_root(i) for i in predecessor],
             "successor": [physical_root(i) for i in successor],
         }
+
+        def work_placement(voter, version):
+            return {
+                "metadata_group": plan["metadata_group"],
+                "metadata_incarnation": plan["metadata_incarnation"],
+                "table_id": table_id,
+                "node": voter,
+                "placement_version": version,
+            }
+
+        def decode_work_token(payload):
+            encoded = json.loads(payload)
+            token = encoded.encode() if isinstance(encoded, str) else bytes(encoded)
+            assert len(token) == 104 and int.from_bytes(token[:8], "big") == group
+            assert int.from_bytes(token[8:16], "big") == application
+            return token
+
+        previous_work = None
+        if split_after_replacement:
+            deadline = time.monotonic() + 25
+            while previous_work is None and time.monotonic() < deadline:
+                for intent in placed:
+                    record = intent["record"]
+                    voter = record["local_node_id"]
+                    query = work_placement(voter, record["metadata_version"])
+                    status, payload = json_request(
+                        stores[voter]["api_url"]
+                        + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                        "POST",
+                        query,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Antfly-Trusted-Principal": service_token(
+                                cluster.credentials
+                            ),
+                        },
+                        timeout=4,
+                    )
+                    if status in (503, 504):
+                        continue
+                    assert status == 200, (status, payload)
+                    token = decode_work_token(payload)
+                    assert int.from_bytes(token[48:56], "big") == 1
+                    assert int.from_bytes(token[56:64], "big") == voter
+                    previous_work = {"placement": query, "token": list(token)}
+                    break
+                if previous_work is None:
+                    time.sleep(0.2)
+            assert previous_work is not None, (
+                "Could not capture the predecessor's work assignment"
+            )
 
         def catalog_repair_plan(retiring_voter, expected):
             shutdown = f"/internal/v1/nodes/{retiring_voter}/shutdown"
@@ -4332,6 +4431,7 @@ def assert_initial_placement(
         shutdown = retired_node + "/shutdown"
         relocation_counts = {}
         relocation_transactions = []
+        relocation_read_set = []
         if live_drain:
             status, body = request(cluster, node, "DELETE", retired_node)
             assert status == 409 and body == b"node is not ready to finalize", (
@@ -4350,11 +4450,13 @@ def assert_initial_placement(
                 return first
 
             if cross_shard:
-                ready, relocation_transactions = exercise_cross_shard_relocation(
-                    stores[donor]["api_url"],
-                    stores[witness]["api_url"],
-                    tables,
-                    request_live_drain,
+                ready, relocation_transactions, relocation_read_set = (
+                    exercise_cross_shard_relocation(
+                        stores[donor]["api_url"],
+                        stores[witness]["api_url"],
+                        tables,
+                        request_live_drain,
+                    )
                 )
             else:
                 ready, relocation_counts = exercise_public_cutover_traffic(
@@ -4612,7 +4714,75 @@ def assert_initial_placement(
                 "Both cold voters verified atomic outcomes across the relocated shards",
                 flush=True,
             )
-        batch_path = "/db/v1/tables/placed/batch"
+            # The read versions were captured on the original placement.
+            # The cold successor must validate both and commit a new mutation.
+            # Advance only the companion's version to isolate its stale check.
+            commit_uri = fresh + "/db/v1/transactions/commit"
+            status, body = json_request(
+                commit_uri,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "read_set": relocation_read_set,
+                    "tables": {
+                        tables[0]: {"inserts": {"after-cold-cutover": {"count": 2}}},
+                        tables[1]: {"inserts": {"first": {"count": 2}}},
+                    },
+                },
+                timeout=35,
+            )
+            assert status == 200 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            stale_key = "after-cold-cutover-stale"
+            rejected = {"count": 3}
+            status, body = json_request(
+                commit_uri,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "read_set": relocation_read_set,
+                    "tables": {
+                        table: {"inserts": {stale_key: rejected}} for table in tables
+                    },
+                },
+                timeout=35,
+            )
+            assert status == 409 and json.loads(body)["status"] == "aborted", (
+                status,
+                body,
+            )
+            conflict = json.loads(body)["conflict"]
+            assert (conflict["kind"], conflict["table"], conflict["key"]) == (
+                "version_conflict",
+                tables[1],
+                "first",
+            ), conflict
+            for voter in quorum:
+                api = restarted[voter]["api_url"]
+                for table, key in zip(
+                    tables, ("after-cold-cutover", "first"), strict=True
+                ):
+                    status, body = json_request(
+                        api
+                        + f"/db/v1/tables/{table}/documents/{key}?consistency=read_index",
+                        "GET",
+                    )
+                    assert status == 200 and json.loads(body) == {"count": 2}, (
+                        voter,
+                        table,
+                        status,
+                        body,
+                    )
+                verify_relocated_transactions(
+                    api, tables, [(stale_key, rejected, "aborted", None)]
+                )
+            print(
+                "The cold successor accepted pre-cutover versions and rejected "
+                "a stale companion version without publishing either write",
+                flush=True,
+            )
 
         def assert_original_receipt(writer):
             status, body = json_request(
@@ -4739,7 +4909,6 @@ def assert_initial_placement(
             owner = None
             while owner is None and time.monotonic() < deadline:
                 current = catalog_snapshot()
-                authority = current["status"]
                 placements = {
                     intent["record"]["local_node_id"]: intent["record"]
                     for intent in current["placement_intents"]
@@ -4750,13 +4919,7 @@ def assert_initial_placement(
                         restarted[voter]["api_url"]
                         + f"/internal/v1/groups/{group}/quepaxa/work-owner"
                     )
-                    query = {
-                        "metadata_group": authority["metadata_group_id"],
-                        "metadata_incarnation": authority["metadata_incarnation"],
-                        "table_id": table["table_id"],
-                        "node": voter,
-                        "placement_version": placements[voter]["metadata_version"],
-                    }
+                    query = work_placement(voter, placements[voter]["metadata_version"])
                     headers = {
                         "Content-Type": "application/json",
                         "X-Antfly-Trusted-Principal": service_token(
@@ -4769,13 +4932,7 @@ def assert_initial_placement(
                     if status in (503, 504):
                         continue
                     assert status == 200, (status, payload)
-                    encoded = json.loads(payload)
-                    token = (
-                        encoded.encode() if isinstance(encoded, str) else bytes(encoded)
-                    )
-                    assert len(token) == 104
-                    assert int.from_bytes(token[:8], "big") == group
-                    assert int.from_bytes(token[8:16], "big") == application
+                    token = decode_work_token(payload)
                     assert int.from_bytes(token[48:56], "big") == 2
                     assert int.from_bytes(token[56:64], "big") == voter
                     assert int.from_bytes(token[64:72], "big") > 0
@@ -4845,6 +5002,30 @@ def assert_initial_placement(
                     observed = json.loads(payload)
                     assert observed["scope"]["fence"]["owner_group_id"] == group
                     assert observed.get("progress") is None
+                    # Retry with the actual previous assignment, then bind
+                    # its token to the current placement as a negative control.
+                    for stale in (
+                        previous_work,
+                        {"placement": query, "token": previous_work["token"]},
+                    ):
+                        status, payload = json_request(
+                            observe_uri,
+                            "POST",
+                            observe,
+                            headers={
+                                **headers,
+                                "X-Antfly-Shard-Work": json.dumps(stale),
+                            },
+                            timeout=6,
+                        )
+                        assert (
+                            status == 409
+                            and payload == b"online merge scope or receipt changed"
+                        ), (
+                            stale["placement"],
+                            status,
+                            payload,
+                        )
                     status, payload = json_request(
                         observe_uri, "POST", observe, headers=headers
                     )
@@ -4868,7 +5049,7 @@ def assert_initial_placement(
                 "No shard work owner responded on the cold majority"
             )
             print(
-                "Discovered authenticated shard work and read the donor on the cold quorum",
+                "The cold quorum accepted current work authority and rejected the predecessor token",
                 flush=True,
             )
             start_data(witness)
@@ -5035,7 +5216,8 @@ def assert_initial_placement(
                 "The unstaged voter did not apply the successor's writes"
             )
         if bootstrap_compacted:
-            assert_compacted_checkpoint(witness)
+            inherited_image = assert_compacted_checkpoint(witness)
+            assert snapshot_receipt_bytes(inherited_image) > 64 * 1024, inherited_image
             assert_original_receipt(current_stores[witness]["api_url"])
             print(
                 "A fresh voter bootstrapped from the only online compacted donor",
@@ -5069,14 +5251,33 @@ def assert_initial_placement(
                 current_stores, (replacement, witness), read_path
             )
             fresh = current_stores[replacement]["api_url"]
-            assert_original_receipt(current_stores[witness]["api_url"])
+            bootstrapped = current_stores[witness]["api_url"]
+            assert_original_receipt(bootstrapped)
+            for headers, expected in streamed_receipts:
+                retry = increment_cutover_counter(streamed_counter)
+                status, body = json_request(
+                    bootstrapped + batch_path, "POST", retry, headers=headers
+                )
+                assert status == 201 and json.loads(body) == expected, (status, body)
+                retry["transforms"][0]["operations"][0]["value"] = 2
+                status, body = json_request(
+                    bootstrapped + batch_path, "POST", retry, headers=headers
+                )
+                assert status == 409 and b"already used" in body, (status, body)
+            for api in (fresh, bootstrapped):
+                assert_mixed_document(
+                    api, streamed_counter, streamed_count, indexed=False, cold=True
+                )
             status, body = json_request(
-                current_stores[witness]["api_url"]
-                + read_path.replace("/first?", "/late?"),
+                bootstrapped + read_path.replace("/first?", "/late?"),
                 "GET",
             )
             assert status == 200 and json.loads(body)["count"] == 3, (status, body)
-            print("The two compacted voters reopened as a cold quorum", flush=True)
+            print(
+                "The cold quorum recovered the multi-chunk receipt prefix "
+                "and replayed sampled increments without changing the counter",
+                flush=True,
+            )
 
         if voter_replacement in ("repeated", "repeated-compacted"):
             assert set(cluster.processes) == set(metadata_quorum)
@@ -5634,6 +5835,17 @@ def assert_initial_placement(
         )
         return restarted
 
+    def verify_mixed_catalog(api_url, catalog_receipts):
+        if catalog_receipts:
+            verify_cold_catalog_sequences(
+                cluster,
+                api_url,
+                catalog_receipts,
+                metadata_backend,
+                "quepaxa" if quepaxa_data else "raft",
+                crashed=mixed_catalog_crash is not None,
+            )
+
     try:
         if data_voters == 5:
             tablespace = catalog_call(
@@ -5856,12 +6068,13 @@ def assert_initial_placement(
                             return intents
                         peer = stores[101]["api_url"]
                         mixed_keys = []
+                        catalog_receipts = []
                         if mixed_rows is not None:
                             checkpoints = list(
                                 (cluster.root / "data-100").rglob("quepaxa-applied.v1")
                             )
                             assert len(checkpoints) == 1, checkpoints
-                            mixed_keys = measure_public_mixed_rows(
+                            mixed_keys, catalog_receipts = measure_public_mixed_rows(
                                 writer,
                                 [
                                     stores[voter]["api_url"]
@@ -5952,6 +6165,7 @@ def assert_initial_placement(
                         )
                         status, body = json_request(right + read_path, "GET")
                         assert status == 404, (status, body)
+                        verify_mixed_catalog(right, catalog_receipts)
                         processes[102].kill()
                         processes[102].wait(timeout=15)
                         status, body = json_request(left + read_path, "GET")
@@ -6036,8 +6250,9 @@ def assert_initial_placement(
                         return intents
                     followers = [i for i in ids if i != leader]
                     follower = followers[0]
+                    catalog_receipts = []
                     if mixed_rows is not None:
-                        mixed_keys = measure_public_mixed_rows(
+                        mixed_keys, catalog_receipts = measure_public_mixed_rows(
                             stores[leader]["api_url"],
                             [
                                 stores[voter]["api_url"]
@@ -6086,6 +6301,7 @@ def assert_initial_placement(
                     assert_public_index_lifecycle(
                         stores[leader]["api_url"], stores[follower]["api_url"], 1
                     )
+                    verify_mixed_catalog(stores[follower]["api_url"], catalog_receipts)
                     return intents
             time.sleep(0.2)
         observed = None if last is None else last["placement_intents"]
@@ -6734,6 +6950,59 @@ def catalog_sequence_identities(cluster, voter, names):
     return identities
 
 
+def verify_cold_catalog_sequences(
+    cluster, api_url, receipts, metadata_backend, placement_backend, *, crashed
+):
+    names = [receipt["name"] for receipt in receipts]
+    live = (
+        await_raft_metadata_leader(cluster)
+        if metadata_backend == "raft"
+        else min(cluster.processes)
+    )
+    identities = catalog_sequence_identities(cluster, live, names)
+    assert identities == {
+        receipt["name"]: int(receipt["object_id"]) for receipt in receipts
+    }, identities
+    cold_started = time.monotonic_ns()
+    if not crashed:
+        cluster.stop(1)
+    survivors = tuple(sorted(cluster.processes))
+    assert len(survivors) == 2, survivors
+    restart_catalog_majority(
+        cluster, placement_backend, metadata_backend=metadata_backend, voters=survivors
+    )
+    voter = (
+        await_raft_metadata_leader(cluster)
+        if metadata_backend == "raft"
+        else survivors[0]
+    )
+    assert catalog_sequence_identities(cluster, voter, names) == identities
+    catalog_verified = time.monotonic_ns()
+    endpoint = api_url + "/db/v1/sql"
+    for original in receipts:
+        recovered = observe_sql_catalog_operation(endpoint, original)
+        assert recovered == original, (original["name"], recovered["state"])
+    # A new nonce for an existing sequence must still yield an unknown outcome.
+    assert_exact_sql_catalog_receipt(api_url, receipts[0])
+    print(
+        json.dumps(
+            {
+                "phase": "cold_metadata_majority",
+                "metadata_backend": metadata_backend,
+                "verified_catalog_creates": len(identities),
+                "verified_catalog_receipts": len(receipts),
+                "catalog_verified_ms": round(
+                    (catalog_verified - cold_started) / 1e6, 3
+                ),
+                "receipts_verified_ms": round(
+                    (time.monotonic_ns() - cold_started) / 1e6, 3
+                ),
+            }
+        ),
+        flush=True,
+    )
+
+
 def exercise_placed(
     binary,
     root,
@@ -6809,48 +7078,6 @@ def exercise_placed(
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
-        catalog_names = mixed_catalog_sequences(
-            workload.get("mixed_catalog_creates", 0)
-        )
-        if catalog_names:
-            live = (
-                await_raft_metadata_leader(cluster)
-                if metadata_backend == "raft"
-                else min(cluster.processes)
-            )
-            identities = catalog_sequence_identities(cluster, live, catalog_names)
-            cold_started = time.monotonic_ns()
-            if not mixed_metadata_crash:
-                cluster.stop(1)
-            survivors = tuple(sorted(cluster.processes))
-            assert len(survivors) == 2, survivors
-            restart_catalog_majority(
-                cluster,
-                placement_backend,
-                metadata_backend=metadata_backend,
-                voters=survivors,
-            )
-            voter = (
-                await_raft_metadata_leader(cluster)
-                if metadata_backend == "raft"
-                else survivors[0]
-            )
-            assert (
-                catalog_sequence_identities(cluster, voter, catalog_names) == identities
-            )
-            print(
-                json.dumps(
-                    {
-                        "phase": "cold_metadata_majority",
-                        "metadata_backend": metadata_backend,
-                        "verified_catalog_creates": len(identities),
-                        "catalog_verified_ms": round(
-                            (time.monotonic_ns() - cold_started) / 1e6, 3
-                        ),
-                    }
-                ),
-                flush=True,
-            )
 
 
 def exercise_restore_coordinator(binary, root, metadata_backend, previous_binary):

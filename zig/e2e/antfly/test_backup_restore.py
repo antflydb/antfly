@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
@@ -2120,13 +2120,21 @@ class ThreeByThreeBackupCluster:
                 processes=[(f"restarted node {index}", procs[index])],
             ), self.debug_logs()
 
-    def restart_cold_majority(self, *, metadata: bool, voters=(1, 2)) -> None:
+    def restart_cold_majority(
+        self,
+        *,
+        metadata: bool,
+        voters=(1, 2),
+        inspect_stopped: Callable[[], None] | None = None,
+    ) -> None:
         """Crash one role and reopen only the selected quorum on its original disks."""
         processes = self.metadata_procs if metadata else self.data_procs
         for process in processes:
             process.kill()
         for process in processes:
             process.wait(timeout=10)
+        if inspect_stopped is not None:
+            inspect_stopped()
         with ThreadPoolExecutor(max_workers=len(voters)) as pool:
             restarts = [
                 pool.submit(self.restart_crashed_node, metadata=metadata, index=index)
@@ -3564,16 +3572,12 @@ def test_three_by_three_automatically_splits_oversized_shard(
     )
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
-    indirect=True,
-)
+@_replication_backends(automatic_split_bytes=32 * 1024)
 def test_oversized_split_accepts_first_cross_shard_write_after_cold_restart(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
     _exercise_cold_split_writes(
-        three_by_three_backup_cluster, write_before_restart=False
+        three_by_three_backup_cluster, write_before_restart=False, cold_catalog=True
     )
 
 
@@ -3620,7 +3624,10 @@ def _create_full_roster_table(
 
 
 def _exercise_cold_split_writes(
-    cluster: ThreeByThreeBackupCluster, *, write_before_restart: bool
+    cluster: ThreeByThreeBackupCluster,
+    *,
+    write_before_restart: bool,
+    cold_catalog: bool = False,
 ) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
@@ -3693,21 +3700,42 @@ def _exercise_cold_split_writes(
             key: {**rows[key], "updated_after_restart": True} for key in update_keys
         }
 
-        # Stop all voters before opening a cold majority. The restarted
-        # processes must serve both ranges on their own.
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        if cluster.backend == "quepaxa":
-            sentinels = tuple(
-                rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
-            )
-            _assert_quepaxa_table_protection(cluster, split[1], sentinels)
+        # Reopen both split ranges on a cold data majority. In the
+        # first-write scenario, also reopen the catalog on a cold majority
+        # whose original node is offline.
+        if cold_catalog:
+            cluster.restart_cold_majority(metadata=True)
         data_count = len(cluster.data_node_ids)
         quorum = data_count // 2 + 1
-        for index in range(quorum):
-            cluster.restart_crashed_node(metadata=False, index=index)
+
+        def inspect_stopped():
+            if cluster.backend == "quepaxa":
+                sentinels = tuple(
+                    rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
+                )
+                _assert_quepaxa_table_protection(cluster, split[1], sentinels)
+
+        cluster.restart_cold_majority(
+            metadata=False, voters=tuple(range(quorum)), inspect_stopped=inspect_stopped
+        )
+
+        if cold_catalog:
+            for voter in (1, 2):
+
+                def recovered_catalog():
+                    observed = cluster.metadata_snapshot(voter, request_timeout_s=5)
+                    if observed is None:
+                        return False
+                    return {
+                        int(entry["group_id"]): (entry["start_key"], entry["end_key"])
+                        for entry in observed["ranges"]
+                        if int(entry["table_id"]) == split[0]
+                    } == {
+                        group: (entry["start_key"], entry["end_key"])
+                        for group, entry in ranges.items()
+                    }
+
+                assert wait_until(recovered_catalog, timeout_s=30), cluster.debug_logs()
 
         recovery_endpoints = cluster.data_api_urls[:quorum]
 
@@ -3738,6 +3766,19 @@ def _exercise_cold_split_writes(
                 recovery_endpoints[index % len(recovery_endpoints)], key, expected
             )
 
+        read_set = []
+        if cold_catalog:
+            for key in update_keys:
+                observed = session.get(
+                    f"{recovery_endpoints[0]}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                assert observed.status_code == 200, observed.text
+                version = observed.headers.get("X-Antfly-Version")
+                assert version, observed.headers
+                read_set.append({"table": table, "key": key, "version": version})
+
         # Update and delete one existing row in each range in a single
         # write-level batch while the minority remains offline.
         counts = _batch_cluster_docs_when_writable(
@@ -3747,9 +3788,36 @@ def _exercise_cold_split_writes(
             inserts=changes,
             deletes=tuple(deletes),
             offline_data=tuple(range(quorum, data_count)),
+            offline_metadata=0 if cold_catalog else None,
         )
         assert counts is not None, "post-split batch did not return an acknowledgement"
         assert counts["inserted"] == len(changes) and counts["deleted"] == len(deletes)
+        if read_set:
+            for key, expected in changes.items():
+                check_row(recovery_endpoints[-1], key, expected)
+            # Both recorded reads preceded the cross-range write. A later
+            # transaction with these versions must leave both ranges intact.
+            stale = session.post(
+                f"{recovery_endpoints[-1]}/transactions/commit",
+                json={
+                    "sync_level": "write",
+                    "read_set": read_set,
+                    "tables": {
+                        table: {
+                            "inserts": {
+                                key: {**row, "rank": -1} for key, row in changes.items()
+                            }
+                        }
+                    },
+                },
+                timeout=30,
+            )
+            assert stale.status_code == 409, (stale.status_code, stale.text)
+            outcome = stale.json()
+            assert outcome["status"] == "aborted", outcome
+            assert outcome["conflict"]["table"] == table, outcome
+            assert outcome["conflict"]["key"] in update_keys, outcome
+
         for endpoint in recovery_endpoints:
             for key, expected in changes.items():
                 check_row(endpoint, key, expected)

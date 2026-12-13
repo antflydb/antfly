@@ -335,6 +335,12 @@ pub const RaftApplyStore = struct {
         return try std.json.parseFromSliceLeaky(?projection_wire.AppliedMergeSourceState, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
+    pub fn observeBatchAdmission(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !projection_wire.BatchAdmission {
+        var response = try self.projection(.{ .kind = .observe_batch_admission, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        return try projection_wire.BatchAdmission.decode(alloc, response.slice());
+    }
+
     pub fn observeMergeMembership(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !@import("../data/merge_membership_admission.zig").Observation {
         var response = try self.projection(.{ .kind = .merge_membership, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);

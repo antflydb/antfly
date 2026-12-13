@@ -5194,6 +5194,17 @@ pub fn dataApplyStoreProjection(
             break :blk data_raft_projection_wire.encodeSplitControlAlloc(alloc, observation) catch |err|
                 return storageOwnerStatusFromError(err);
         },
+        .observe_batch_admission => blk: {
+            if (request.group_id == 0 or !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
+                .kind = .observe_batch_admission,
+                .group_id = request.group_id,
+            })) return .invalid_argument;
+            var observation = handle.store.observeBatchAdmission(alloc, request.group_id) catch |err|
+                return storageOwnerStatusFromError(err);
+            defer observation.deinit(alloc);
+            break :blk observation.encode(alloc) catch |err|
+                return storageOwnerStatusFromError(err);
+        },
         .current_range => blk: {
             const byte_range = handle.store.currentRange(alloc, request.group_id) catch |err|
                 return storageOwnerStatusFromError(err);
