@@ -9120,7 +9120,7 @@ fn mediaPassInputDigest(runtime: *EnrichmentRuntime, request: enrichment_types.G
     boundary.required = true;
     boundary.execute = true;
     boundary.language = null;
-    boundary.diarize = false;
+    boundary.diarization = null;
     boundary.top_k = 5;
     const plan_config = try std.json.Stringify.valueAlloc(a, .{ .source_field = request.source_field, .source_template = request.source_template, .boundary = boundary, .policy = config.policy, .text = config.text, .audio = config.audio, .provider = config.provider, .api_url = config.api_url }, .{ .emit_null_optional_fields = false });
     hash.update(plan_config);
@@ -29474,6 +29474,7 @@ fn runtimeGeneratedTextSpansAlloc(alloc: Allocator, object: std.json.ObjectMap, 
             .end_ms = @intFromFloat(end_ms),
             .words = words,
             .speaker = runtimeGeneratedTextJsonStringField(item.object, "speaker"),
+            .speakers = try runtimeGeneratedTextJsonStringArrayFieldAlloc(scratch, item.object, "speakers"),
         };
         count += 1;
     }
@@ -29818,6 +29819,20 @@ fn parseRuntimeReaderRegionsAlloc(
 fn runtimeGeneratedTextJsonStringField(object: std.json.ObjectMap, field: []const u8) ?[]const u8 {
     const value = object.get(field) orelse return null;
     return if (value == .string) value.string else null;
+}
+
+/// Every speaker label of a `speakers` array field, for overlapping speech.
+fn runtimeGeneratedTextJsonStringArrayFieldAlloc(alloc: Allocator, object: std.json.ObjectMap, field: []const u8) ![]const []const u8 {
+    const value = object.get(field) orelse return &.{};
+    if (value != .array or value.array.items.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, value.array.items.len);
+    var count: usize = 0;
+    for (value.array.items) |item| {
+        if (item != .string) continue;
+        out[count] = item.string;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 fn runtimeGeneratedTextJsonFloatField(object: std.json.ObjectMap, field: []const u8) ?f64 {
@@ -32514,7 +32529,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
             try chunkTextWithProviderForEnrichment(runtime, alloc, unit.text, config.chunker_json, runtime.config.chunk_provider)
         else
             try chunker_mod.chunkText(alloc, unit.text, config.chunk_size, config.chunk_overlap);
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, desired);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(alloc, unit, desired);
     }
     const count = @max(input.previous.count, desired.len);
     if (count >= ordered_publication.max_mutations) return error.ResourceBudgetExceeded;
@@ -32557,7 +32572,7 @@ fn appendRuntimeDocumentUnitChunkWrites(
             try chunker_mod.chunkText(working_alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
         defer chunker_mod.freeChunks(working_alloc, chunks);
         if (chunks.len == 0) continue;
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, chunks);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(working_alloc, unit, chunks);
 
         const include_default_full_text = entry.full_text_index or
             try chunking_types_mod.parseHasFullTextIndexFromSlice(working_alloc, entry.chunker_json);
@@ -32790,6 +32805,16 @@ fn prepareOrderedGraphPublications(runtime: *EnrichmentRuntime, alloc: Allocator
         defer alloc.free(logical);
         try materializeGraphAssetForRuntime(context, request, value, logical, &window, null);
     } else try materializeGraphAssetDeleteForRuntime(context, request, &window, null);
+    for (context.catalog.entries) |entry| {
+        if (!entry.drops.any()) continue;
+        // Keep the snapshot planner independent of the primary writer. Pin
+        // the open generation only while publishing operational telemetry.
+        if (!runtime.index_manager.tryAcquireCatalogRead()) continue;
+        defer runtime.index_manager.releaseCatalogRead();
+        if (runtime.index_manager.graphIndex(entry.config.name)) |live| {
+            if (live.config.coverage_generation == entry.config.coverage_generation) live.recordDrops(entry.drops);
+        }
+    }
     // Own the bytes and receipt keys before closing the snapshot. Queue
     // admission must run after the graph planning state is released.
     try encoded.ensureTotalCapacity(alloc, context.commands.items.len);
@@ -32993,8 +33018,13 @@ fn prepareGraphAssetForRuntime(
         const source = runtime.index_manager.graphArtifactSourceForArtifact(graph_entry.config.name, artifact_name) orelse continue;
 
         const edge_limit = graph_asset_state.effectiveEdgeLimit(graph_entry.max_edges_per_document);
-        var graph_writes = try runtimeGraphWritesWithResolutionsAlloc(runtime.alloc, graph_entry.config.name, request.doc_key, value, source, request.content_type, raw_doc, endpoint_resolutions, graph_asset_state.hard_max_relation_items_per_artifact);
+        var drops: types.GraphRelationDrops = .{};
+        var graph_writes = try runtimeGraphWritesWithResolutionsAlloc(runtime.alloc, graph_entry.config.name, request.doc_key, value, source, request.content_type, raw_doc, endpoint_resolutions, graph_asset_state.hard_max_relation_items_per_artifact, &drops);
         defer runtimeFreeGraphWrites(runtime.alloc, graph_writes);
+        if (drops.any()) {
+            const entry = runtime.index_manager.graphIndex(graph_entry.config.name) orelse return error.IndexNotFound;
+            entry.recordDrops(drops);
+        }
         if (comptime @hasDecl(@typeInfo(@TypeOf(runtime)).pointer.child, "getResolutionAlloc")) {
             if (source.mention_edge_type.len > 0) for (runtime.index_manager.resolvers.items) |*cfg| {
                 if (!std.mem.eql(u8, cfg.source_artifact, artifact_name)) continue;
@@ -33922,7 +33952,7 @@ fn runtimeGraphWritesFromArtifactValueAlloc(
     raw_doc: ?[]const u8,
     edge_limit: usize,
 ) ![]types.GraphEdgeWrite {
-    return runtimeGraphWritesWithResolutionsAlloc(alloc, index_name, doc_key, raw, source, artifact_content_type, raw_doc, null, edge_limit);
+    return runtimeGraphWritesWithResolutionsAlloc(alloc, index_name, doc_key, raw, source, artifact_content_type, raw_doc, null, edge_limit, null);
 }
 
 fn runtimeGraphWritesWithResolutionsAlloc(
@@ -33935,6 +33965,7 @@ fn runtimeGraphWritesWithResolutionsAlloc(
     raw_doc: ?[]const u8,
     endpoint_resolutions: ?[]const u8,
     edge_limit: usize,
+    drops: ?*types.GraphRelationDrops,
 ) ![]types.GraphEdgeWrite {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
@@ -33949,25 +33980,8 @@ fn runtimeGraphWritesWithResolutionsAlloc(
     defer if (parsed_doc) |*doc| doc.deinit();
     const doc_value: ?std.json.Value = if (parsed_doc) |doc| doc.value else null;
 
-    var writes = std.ArrayListUnmanaged(types.GraphEdgeWrite).empty;
-    errdefer {
-        for (writes.items) |write| runtimeFreeGraphWriteFields(alloc, write);
-        writes.deinit(alloc);
-    }
-
-    switch (source.format) {
-        .extraction_relation => try runtimeAppendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit),
-        .extraction_graph => {
-            if (source.path.len > 0) {
-                try runtimeAppendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-            } else if (parsed.value == .object) {
-                if (parsed.value.object.get("relations")) |relations| try runtimeAppendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, relations, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-                if (parsed.value.object.get("edges")) |edges| try runtimeAppendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, edges, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-            }
-        },
-    }
-
-    return try writes.toOwnedSlice(alloc);
+    var ignored: types.GraphRelationDrops = .{};
+    return @import("../graph_restore_materialization.zig").renderAll(alloc, index_name, doc_key, parsed.value, source, artifact_content_type, doc_value, edge_limit, drops orelse &ignored);
 }
 
 fn runtimeFreeGraphWrites(alloc: Allocator, writes: []types.GraphEdgeWrite) void {
@@ -34055,94 +34069,6 @@ test "enrichment runtime graph materializer rejects non-finite mapped weights" {
     try std.testing.expectError(error.InvalidGraphEdges, processPlannedAsset(runtime, request, &.{dependent}, &queued, &sources, &window));
     try std.testing.expectEqual(fingerprint, runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(u32, 0), runtime.consecutive_retry_count);
-}
-
-fn runtimeAppendRelationItemsFromPath(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    root: std.json.Value,
-    path: []const u8,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    if (path.len == 0 or std.mem.eql(u8, path, "$")) return runtimeAppendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, root, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    const selected = runtimeSelectGraphArtifactPath(root, path) orelse return;
-    try runtimeAppendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, selected, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-}
-
-fn runtimeSelectGraphArtifactPath(root: std.json.Value, path: []const u8) ?std.json.Value {
-    var trimmed = path;
-    if (std.mem.startsWith(u8, trimmed, "$.")) trimmed = trimmed[2..];
-    if (std.mem.endsWith(u8, trimmed, "[*]")) trimmed = trimmed[0 .. trimmed.len - 3];
-    if (trimmed.len == 0) return root;
-
-    var current = root;
-    var parts = std.mem.splitScalar(u8, trimmed, '.');
-    while (parts.next()) |part| {
-        if (part.len == 0) return null;
-        if (current != .object) return null;
-        current = current.object.get(part) orelse return null;
-    }
-    return current;
-}
-
-fn runtimeAppendRelationValueItems(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    value: std.json.Value,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    if (value == .array) {
-        for (value.array.items, 0..) |item, i| try runtimeAppendRelationItem(alloc, writes, index_name, doc_key, doc_value, item, i, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    } else {
-        try runtimeAppendRelationItem(alloc, writes, index_name, doc_key, doc_value, value, 0, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    }
-}
-
-fn runtimeAppendRelationItem(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    item: std.json.Value,
-    item_index: usize,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    // Replay and recovery must interpret extraction endpoints identically.
-    // In particular, an unresolved source belongs to the producer document
-    // when no resolver is configured, rather than silently dropping its edge.
-    try @import("../graph_restore_materialization.zig").appendRelationItem(
-        alloc,
-        writes,
-        index_name,
-        doc_key,
-        doc_value,
-        item,
-        item_index,
-        mapping,
-        artifact_name,
-        artifact_content_type,
-        artifact_value,
-        edge_limit,
-    );
 }
 
 fn sameChunkedDenseBatchKey(
@@ -37430,7 +37356,7 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
         _ = try freestandingOrderedUnavailable(runtime);
         return null;
     }
-    var token = capture: {
+    var captured: ?producer_input.Token = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
         var read = try runtime.store.beginProbe();
@@ -37440,17 +37366,30 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
         const source_owner = try @import("../artifact_publication_owner.zig").documentAlloc(runtime.alloc, source_key);
         defer runtime.alloc.free(source_owner);
         try intent_guard.check(&read, source_owner);
-        if (try ordered_publication.authority(&read) == null) return null;
+        if (try ordered_publication.authority(&read) == null) break :capture null;
         var plan = try runtime.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        break :capture (try producer_input.capture(runtime.alloc, &read, runtime.config.root_incarnation, request, plan.plan(), source_key, logical_input, .{
+        break :capture try producer_input.capture(runtime.alloc, &read, runtime.config.root_incarnation, request, plan.plan(), source_key, logical_input, .{
             .ptr = runtime.index_manager,
             .materialize = materializeProducerInput,
-        })) orelse return null;
+        });
     };
-    errdefer token.deinit();
-    if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(&token))) return error.ArtifactPublicationPending;
-    return token;
+    errdefer if (captured) |*token| token.deinit();
+    if (captured) |*token| {
+        if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(token)))
+            return error.ArtifactPublicationPending;
+    }
+    if (runtime.artifact_publication_dispatcher) |dispatcher| {
+        const work = try dispatcher.acquireWork();
+        if (captured) |*token| {
+            token.work_token = work;
+        } else if (work != null) {
+            // The shard has an assigned worker but publication is not ready.
+            // Defer replay until the ordered source proof can be captured.
+            return error.ArtifactPublicationPending;
+        }
+    }
+    return captured;
 }
 
 fn baseVectorFlightOwner(token: *const producer_input.Token) u64 {
@@ -37480,7 +37419,8 @@ fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_i
         try validateRuntimeStoreWriteFenceTxn(runtime, &read, fence);
     }
     if (try producerInputAccepted(runtime, token)) return;
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    dispatcher.work_token = token.work_token;
     const command = token.command(&.{.{ .family = .base_vector, .key = key, .value = payload, .source_index = 0 }});
     const owner = baseVectorFlightOwner(token);
     if (try runtime.publication_flights.reconcile(runtime, owner)) return error.ArtifactPublicationPending;
@@ -43818,7 +43758,7 @@ fn enrichmentConfigLessThan(_: void, lhs: types.EnrichmentConfig, rhs: types.Enr
     return std.mem.lessThan(u8, lhs.name, rhs.name);
 }
 
-fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *const index_manager_mod.IndexManager) !u64 {
+fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *index_manager_mod.IndexManager) !u64 {
     const configs = try index_manager.listEnrichmentsPublic(alloc);
     defer types.freeEnrichmentConfigs(alloc, configs);
     std.mem.sort(types.EnrichmentConfig, configs, {}, enrichmentConfigLessThan);
@@ -48789,12 +48729,13 @@ test "ordered artifact inventory authored document callbacks bypass providers an
 
 test "ordered artifact inventory direct producers carry unchanged input across unrelated row changes" {
     for ([_]u64{ 0, 1 }) |generation| {
-        try testOrderedDirectProducerCarry(true, generation);
-        try testOrderedDirectProducerCarry(false, generation);
+        try testOrderedDirectProducerCarry(true, generation, false);
+        try testOrderedDirectProducerCarry(false, generation, false);
     }
+    try testOrderedDirectProducerCarry(true, 0, true);
 }
 
-fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void {
+fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced: bool) !void {
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const publication = ordered_publication;
@@ -48803,6 +48744,9 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
         publications: usize = 0,
         provider_calls: usize = 0,
         generation: u8 = 1,
+        work_generation: u8 = 1,
+        handoff_on_embed: bool = false,
+        stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
         fn enqueue(ptr: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -48815,6 +48759,21 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
                 self.pressure_on_dispatch = null;
             }
         }
+        fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            token.* = @splat(self.work_generation);
+            return .ok;
+        }
+        fn enqueueOwned(ptr: *anyopaque, namespace: *const publication.Namespace, bytes: [*]const u8, len: usize, token: *const publication.WorkToken, receipt: *publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.allEqual(u8, token, self.work_generation)) {
+                self.stale_submissions += 1;
+                return @import("kernel_error_identity").statusFromError(error.NotLeader);
+            }
+            enqueue(ptr, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            receipt.* = .{};
+            return .ok;
+        }
         fn caps(ptr: *anyopaque, _: Allocator, _: []const u8) !inference_work.InferenceCapabilities {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{ .task = .embed, .input_modalities = .{ .text = true }, .accepted_mime_types = .{ .text_plain = true }, .input_granularity = .chunk, .output = .embedding, .model_revision = @splat(self.generation) };
@@ -48826,6 +48785,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
         fn embed(ptr: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.provider_calls += 1;
+            if (self.handoff_on_embed) {
+                self.handoff_on_embed = false;
+                self.work_generation += 1;
+            }
             return a.dupe(f32, &.{ @floatFromInt(self.provider_calls), 2 });
         }
         fn planned(raw: *anyopaque, a: Allocator, name: []const u8, texts: []const []const u8, dims: u32, _: ?inference_request_context.RequestContext, _: inference_work.CapabilityLease) ![]const []const f32 {
@@ -48855,7 +48818,19 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/direct-carry", .{tmp.sub_path});
     defer alloc.free(path);
-    var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false, .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue } });
+    var db = try db_mod.DB.open(alloc, path, .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .artifact_publication_dispatcher = .{
+            .ptr = &harness,
+            .enqueue = if (fenced) null else Harness.enqueue,
+            .acquire_work_status = if (fenced) Harness.acquire else null,
+            .enqueue_owned_status = if (fenced) Harness.enqueueOwned else null,
+        },
+    });
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
     try db.addEnrichment(.{ .name = "model", .kind = .embedding, .field = "body", .expected_dims = if (dense) 2 else 0 });
@@ -48866,12 +48841,8 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
     defer catalog.catalogs.deinit(alloc);
     // Exercise admission's actual protocol selection for dense AND sparse.
     try std.testing.expectEqual(@as(u16, 17), catalog.binding.effect_protocol);
-    index += 1;
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = index });
     var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
-    index += 1;
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = index });
     try db.reconfigureEnrichmentRuntimePaused(.{
         .enable_without_producers = true,
         .dense_embedder = .{ .ptr = &harness, .dense_embed_fn = Harness.embed, .cache_revision_fn = Harness.revision, .capabilities_fn = Harness.caps, .dense_embed_batch_planned_fn = Harness.planned },
@@ -48884,6 +48855,17 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
     var request = pin.plan().generated_templates[0];
     request.doc_key = "doc";
     request.reprocess_generation = reprocess_generation;
+    if (fenced) {
+        const primary = try documentSourceStoreKeyAlloc(runtime, request.doc_key);
+        defer runtime.alloc.free(primary);
+        const raw = (try storeGetOptionalDocumentAllocWithRetry(runtime, primary)).?;
+        defer runtime.alloc.free(raw);
+        try std.testing.expectError(error.ArtifactPublicationPending, captureProducerInput(runtime, request, primary, raw));
+    }
+    index += 1;
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = index });
+    index += 1;
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = index });
     if (reprocess_generation != 0) {
         const intent = @import("../artifact_reprocess_intent.zig");
         const key = try intent.embeddingKeyAlloc(alloc, "doc", requestEmbeddingName(request));
@@ -48926,7 +48908,15 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64) !void 
         try expect.expectError(error.ResourceTemporarilyUnavailable, enqueueProducerArtifact(runtime, &token, output, null));
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
-    // First execution calls the provider and publishes through ordered apply.
+    if (fenced) {
+        harness.handoff_on_embed = true;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.stale_submissions);
+        try expect.expectEqual(@as(usize, 0), harness.publications);
+        harness.provider_calls = 0;
+    }
+    // The provider result publishes through ordered apply under the current assignment.
     try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
     try expect.expectEqual(@as(usize, 1), harness.provider_calls);
     {
@@ -53817,12 +53807,12 @@ test "capi graph replay injects canonical endpoints and isolates malformed resol
     const a = std.testing.allocator;
     const raw = "{\"entities\":[{\"id\":\"e0\",\"label\":\"concept\",\"text\":\"Alias\"},{\"id\":\"e1\",\"label\":\"concept\",\"text\":\"Parent\"}],\"relations\":[{\"type\":\"is_a\",\"source\":\"e0\",\"target\":\"e1\"}]}";
     const source = index_manager_mod.GraphArtifactSource{ .artifact_name = @constCast("kg"), .format = .extraction_graph, .mention_edge_type = @constCast("mentions") };
-    const writes = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{\"e0\":{\"key\":\"concept/canonical\",\"table\":\"entities\"},\"e1\":{\"key\":\"concept/parent\",\"table\":\"entities\"}}", 10);
+    const writes = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{\"e0\":{\"key\":\"concept/canonical\",\"table\":\"entities\"},\"e1\":{\"key\":\"concept/parent\",\"table\":\"entities\"}}", 10, null);
     defer runtimeFreeGraphWrites(a, writes);
     try std.testing.expectEqual(@as(usize, 1), writes.len);
     try std.testing.expectEqualStrings("concept/canonical", writes[0].source);
     try std.testing.expectEqualStrings("concept/parent", writes[0].target);
-    const malformed = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{", 10);
+    const malformed = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{", 10, null);
     defer runtimeFreeGraphWrites(a, malformed);
     // No inferred/fallback edge may be substituted for missing canonical refs.
     try std.testing.expectEqual(@as(usize, 0), malformed.len);
@@ -57492,10 +57482,10 @@ test "model aware media diarized repair receipts reuse source identities and det
     defer arena.deinit();
     const alloc = arena.allocator();
     const O = @import("inference_chunker").outputs;
-    const target = O.Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarize = true };
+    const target = O.Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarization = .{} };
     const primary: [64]u8 = @splat('a');
     const speaker: [64]u8 = @splat('b');
-    var receipt = O.Result{ .name = "speech", .kind = .transcribe, .model = "whisper", .required = true, .model_identity = &primary, .model_revision = &primary, .speaker_model_revision = &speaker, .recipe_id = "", .status = .complete, .speaker_scope = .source, .start_ns = 0, .end_ns = 1, .spans = &.{.{ .text = "hello", .start_ns = 0, .end_ns = 1, .speaker_index = 0 }} };
+    var receipt = O.Result{ .name = "speech", .kind = .transcribe, .model = "whisper", .required = true, .model_identity = &primary, .model_revision = &primary, .speaker_model_revision = &speaker, .recipe_id = "", .status = .complete, .start_ns = 0, .end_ns = 1, .spans = &.{.{ .text = "hello", .start_ns = 0, .end_ns = 1, .speaker = .{ .index = 0 } }} };
     const recipe = try target.receiptRecipeIdentity(alloc, receipt);
     receipt.recipe_id = &recipe;
     var metadata = @import("inference_chunker").types.ModelMetadata{ .descriptor = .{ .ordinal = 0, .input_tokens = 0, .coordinates = .{ .kind = .audio, .start_ns = 0, .end_ns = 1 } }, .inference_id = "plan:0", .source_fingerprint = "source", .source_version = "v1", .plan_id = "plan", .model = "whisper", .model_identity = &primary, .task_type = "TRANSCRIBE", .dimensions = 0, .policy = .{}, .outputs_json = try std.json.Stringify.valueAlloc(alloc, &[_]O.Result{receipt}, .{ .emit_null_optional_fields = false }) };
@@ -57505,9 +57495,10 @@ test "model aware media diarized repair receipts reuse source identities and det
     deployed.speaker_model_revision = &next_speaker;
     try std.testing.expect((try mediaRepairDecision(alloc, target, &metadata, deployed)).needed);
     var configured = target;
-    configured.diarization = .{ .similarity_threshold = 0.7 };
+    configured.diarization = .{ .max_speakers = 4 };
     try std.testing.expect((try mediaRepairDecision(alloc, configured, &metadata, receipt)).needed);
-    // Legacy local labels cannot satisfy a request for the new source scope.
+    // A receipt with no speaker-model revision at all cannot satisfy a
+    // request for diarization.
     var legacy = receipt;
     legacy.speaker_model_revision = null;
     const legacy_recipe = try target.recipeIdentity(alloc, legacy.model_identity, legacy.model_revision);

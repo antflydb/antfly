@@ -2574,6 +2574,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configureConsumer(b, sql_owner_lifecycle_test_mod);
+    sql_owner_lifecycle_test_mod.addImport("quepaxa", antfly_imports.quepaxa);
     sql_owner_lifecycle_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     sql_owner_lifecycle_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     sql_owner_lifecycle_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3548,6 +3549,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_fk_drop_test_mod);
+    hosted_fk_drop_test_mod.addImport("quepaxa", antfly_imports.quepaxa);
     hosted_fk_drop_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_fk_drop_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_fk_drop_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3709,7 +3711,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "staged restore worker rebuilds a dependency complete mixed portable cohort",
             "staged restore worker rewrites retained acknowledged writes and reopens hidden mixed owners",
             "restore admission unknown response preserves recovery",
-            "restore worker authority is fenced across leadership reacquisition",
+            "restore worker authority is ",
             "restore ownership backoff is interruptible without polling",
         },
         .test_runner = .{

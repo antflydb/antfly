@@ -406,6 +406,17 @@ pub inline fn convolutionOutput(input: usize, kernel: usize, stride: usize, padd
     return (padded - kernel) / stride + 1;
 }
 
+/// Symmetric padding, explicit dilation: the receptive field is the dilated
+/// (a.k.a. "effective") kernel size `dilation * (kernel - 1) + 1`. `dilation
+/// == 1` reduces to `convolutionOutput`.
+pub inline fn convolutionOutputDilated(input: usize, kernel: usize, stride: usize, padding: usize, dilation: usize) !usize {
+    if (kernel == 0 or stride == 0 or dilation == 0) return error.InvalidShape;
+    const effective_kernel = try std.math.add(usize, try std.math.mul(usize, kernel - 1, dilation), 1);
+    const padded = try std.math.add(usize, input, try std.math.mul(usize, padding, 2));
+    if (effective_kernel > padded) return error.InvalidShape;
+    return (padded - effective_kernel) / stride + 1;
+}
+
 test "shared row and convolution geometry preserve empty bounds and overflow" {
     const empty = try DenseRows.init(0, 4);
     try std.testing.expectEqual(@as(usize, 0), empty.rows);
@@ -424,6 +435,13 @@ test "shared row and convolution geometry preserve empty bounds and overflow" {
     try std.testing.expectError(error.InvalidShape, convolutionOutput(1, 3, 1, 0));
     try std.testing.expectError(error.InvalidShape, convolutionOutput(1, 1, 0, 0));
     try std.testing.expectError(error.Overflow, convolutionOutput(1, 1, 1, std.math.maxInt(usize)));
+    try std.testing.expectEqual(try convolutionOutput(7, 3, 2, 1), try convolutionOutputDilated(7, 3, 2, 1, 1));
+    // kernel 3, dilation 2 -> effective kernel 5.
+    try std.testing.expectEqual(@as(usize, 1), try convolutionOutputDilated(5, 3, 1, 0, 2));
+    try std.testing.expectEqual(@as(usize, 5), try convolutionOutputDilated(9, 3, 1, 0, 2));
+    try std.testing.expectError(error.InvalidShape, convolutionOutputDilated(4, 3, 1, 0, 2));
+    try std.testing.expectError(error.InvalidShape, convolutionOutputDilated(7, 3, 2, 1, 0));
+    try std.testing.expectError(error.Overflow, convolutionOutputDilated(1, 3, 1, 0, std.math.maxInt(usize)));
 }
 
 /// Resolve the shared target-shape convention after callers resolve their input.

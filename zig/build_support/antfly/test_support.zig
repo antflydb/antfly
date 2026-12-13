@@ -257,6 +257,13 @@ pub fn addRuntimeSkipTestFilters(run: *std.Build.Step.Run, filters: []const []co
     }
 }
 
+pub const hot_standby_protocol_test_filter = "replication.hot_standby.";
+
+pub const hot_standby_test_filters = [_][]const u8{
+    "storage.hot_standby",
+    hot_standby_protocol_test_filter,
+};
+
 pub fn configureUnitStorageTestRun(
     b: *std.Build,
     run: *std.Build.Step.Run,
@@ -270,10 +277,13 @@ pub fn configureUnitStorageTestRun(
     addRuntimeTestFilters(b, run, runtime_filters);
     if (allow_empty_filter) run.addArg("--allow-empty-test-filter");
     addRuntimeSkipTestFilters(run, unit_skip_filters);
-    for (root_skip_filters) |filter| {
-        // `storage.hot_standby` keeps the HA suite out of broad root-module test runs.
-        // Applying it to the dedicated shard would select zero tests.
-        if (is_ha_shard and std.mem.eql(u8, filter, "storage.hot_standby")) continue;
+    root_skip: for (root_skip_filters) |filter| {
+        // The HA shard owns both the protocol and its storage adapters.
+        if (is_ha_shard) {
+            for (hot_standby_test_filters) |ha_filter| {
+                if (std.mem.eql(u8, filter, ha_filter)) continue :root_skip;
+            }
+        }
         run.addArgs(&.{ "--skip-test-filter", filter });
     }
     addRuntimeSkipTestFilters(run, extra_skip_filters);

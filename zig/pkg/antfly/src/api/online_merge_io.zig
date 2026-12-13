@@ -18,6 +18,22 @@
 const std = @import("std");
 const operation = @import("antfly_local_sources").api_operation;
 pub const contract = @import("antfly_local_sources").storage_db_online_merge_io_contract;
+pub const work_routing = @import("../replication/shard_work_routing.zig");
+pub const work_header = "X-Antfly-Shard-Work";
+
+pub const OwnedPort = struct {
+    ptr: *anyopaque,
+    execute_fn: Execute,
+    boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
+
+    const Execute = *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, contract.Request, work_routing.Assignment, operation.RequestContext) anyerror![]u8;
+    const BoundaryAbi = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct { execute_fn: Execute });
+
+    pub fn execute(self: OwnedPort, alloc: std.mem.Allocator, group: u64, table: []const u8, request: contract.Request, assignment: work_routing.Assignment, context: operation.RequestContext) ![]u8 {
+        return BoundaryAbi.call("execute_fn", self.boundary_dispatch, self.execute_fn, .{ self.ptr, alloc, group, table, request, assignment, context });
+    }
+};
+
 pub const Port = struct {
     ptr: *anyopaque,
     execute_fn: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, contract.Request, operation.RequestContext) anyerror![]u8,

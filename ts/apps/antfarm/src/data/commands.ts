@@ -1,9 +1,8 @@
 import type { ProductId } from "@/config/products";
-import rawCommandDefinitions from "@/data/command-definitions.json";
 import rawCommandIndex from "@/data/command-index.json";
 
 export type CommandType = "navigation" | "action";
-export type CommandGroup = "navigation" | "tools" | "quickActions";
+export type CommandGroup = "navigation" | "playground" | "quickActions";
 export type CommandAction = "toggle-theme";
 
 export interface CommandDefinition {
@@ -16,7 +15,6 @@ export interface CommandDefinition {
   action?: CommandAction;
   icon: string;
   product?: ProductId;
-  adminOnly?: boolean;
   semantic: boolean;
 }
 
@@ -33,5 +31,4 @@ export interface CommandIndexData {
   commands: SemanticCommand[];
 }
 
-export const commandDefinitions = rawCommandDefinitions as CommandDefinition[];
 export const commandIndex = rawCommandIndex as CommandIndexData;

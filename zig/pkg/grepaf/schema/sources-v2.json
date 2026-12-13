@@ -42,6 +42,13 @@
             "minLength": 1,
             "maxLength": 512
           },
+          "provider": {
+            "type": "string"
+          },
+          "last_sync": {
+            "type": "integer",
+            "description": "Unix seconds of the last successful sync, omitted when unknown."
+          },
           "alias": {
             "type": "string",
             "minLength": 1

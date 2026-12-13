@@ -1,0 +1,171 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Private data-shard ingress for one ordered online merge effect.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const online = @import("../metadata/online_merge.zig");
+const routing = @import("shard_work_routing.zig");
+const types = local.storage_db_types;
+
+pub const suffix = "/quepaxa/online-merge-write";
+pub const max_body_bytes = 16 * 1024 * 1024;
+pub const budget = local.storage_db_online_merge_io_contract;
+
+pub const Request = struct {
+    owner: routing.Assignment,
+    expected: online.State,
+    cancel: bool,
+    batch_json: []const u8,
+};
+
+pub const Admission = struct {
+    state: online.State,
+    cancel: bool,
+    placement: routing.Request,
+};
+
+pub const Port = struct {
+    ptr: *anyopaque,
+    apply: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, local.api_operation.RequestContext) anyerror!void,
+};
+
+pub fn catalogRecord(snapshot: *const @import("../metadata/api.zig").AdminSnapshot, assigned: routing.Request, group: u64, transition: u64) !@import("../metadata/transition_state.zig").MergeTransitionRecord {
+    if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id != assigned.metadata_group or
+        !std.meta.eql(snapshot.status.metadata_incarnation, @as(?[32]u8, assigned.metadata_incarnation))) return error.TopologyChanged;
+    for (snapshot.placement_intents) |intent| {
+        if (intent.record.group_id != group or intent.record.local_node_id != assigned.node) continue;
+        if (intent.record.bootstrap_mode != .quepaxa_genesis or intent.serving_state != .serving or
+            intent.record.metadata_version != assigned.placement_version) return error.TopologyChanged;
+        break;
+    } else return error.TopologyChanged;
+    for (snapshot.merge_transitions) |record| {
+        if (record.transition_id == transition and record.table_contract.table_id == assigned.table_id and
+            (record.donor_group_id == group or record.receiver_group_id == group)) return record;
+    }
+    return error.OnlineMergeRevisionChanged;
+}
+
+pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void {
+    try state.validate();
+    const scope = state.scope;
+    if (req.sync_level != .write or state.terminal()) return error.InvalidOnlineMergeCommand;
+    if (group == scope.fence.owner_group_id) {
+        if (req.online_source) |command| {
+            try local.storage_db_online_source_contract.validateRequest(req);
+            if (!std.meta.eql(command.scope(), scope)) return error.InvalidOnlineMergeCommand;
+            switch (command) {
+                .admit => |admit| if (state.phase != .admit or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog)) return error.InvalidOnlineMergeCommand,
+                .publish_certificate => if (state.phase != .publish) return error.InvalidOnlineMergeCommand,
+                .final_fence => if (state.phase != .freeze) return error.InvalidOnlineMergeCommand,
+                .acknowledge => if (state.phase != .tail and state.phase != .final_tail) return error.InvalidOnlineMergeCommand,
+                .reclaim => if (state.phase != .tail and state.phase != .final_tail and state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,
+                .release => if (state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,
+            }
+            const install = req.artifact_catalog;
+            if (install) |catalog| {
+                if (command != .admit or !std.meta.eql(@as(@TypeOf(state.artifact_catalog), catalog.binding), state.artifact_catalog))
+                    return error.InvalidOnlineMergeCommand;
+            }
+            return validateFields(req, &.{ "online_source", "artifact_catalog" });
+        }
+        if (req.relational_topology) |control| {
+            if (!control.fence.eql(scope.fence) or control.transfer != null or
+                !((state.phase == .freeze and control.action == .begin) or
+                    (state.phase == .cancel_release and control.action == .abort_transition)))
+                return error.InvalidOnlineMergeCommand;
+            return validateFields(req, &.{"relational_topology"});
+        }
+        if (req.merge_source_transition) |control| {
+            if (state.phase != .cancel_release or control.kind != .rollback or control.transition_id != scope.fence.transition_id or
+                control.receiver_group_id != scope.fence.peer_group_id) return error.InvalidOnlineMergeCommand;
+            return validateFields(req, &.{"merge_source_transition"});
+        }
+        return error.InvalidOnlineMergeCommand;
+    }
+
+    if (group != scope.fence.peer_group_id or !state.needsReceiver()) return error.InvalidOnlineMergeCommand;
+    const transfer = req.merge_replication orelse return error.InvalidOnlineMergeCommand;
+    if (transfer.transition_id != scope.fence.transition_id or transfer.donor_group_id != scope.fence.owner_group_id or
+        transfer.receiver_group_id != group or !transfer.identity_namespace.eql(scope.receiver_namespace))
+        return error.InvalidOnlineMergeCommand;
+    if (req.merge_checkpoint) |checkpoint| {
+        if (checkpoint.transition_id != transfer.transition_id or checkpoint.donor_group_id != transfer.donor_group_id or checkpoint.receiver_group_id != group or
+            !std.meta.eql(checkpoint.copy_attempt, transfer.copy_attempt)) return error.InvalidOnlineMergeCommand;
+        if (checkpoint.allow_doc_identity_reassignment or checkpoint.receiver_identity_reassignment_namespace != null or
+            (checkpoint.page_receiver_namespace != null and !checkpoint.page_receiver_namespace.?.eql(scope.receiver_namespace)))
+            return error.InvalidOnlineMergeCommand;
+        const unbound_rollback = checkpoint.kind == .rollback and std.meta.eql(checkpoint.copy_attempt, types.MergeCopyAttempt{});
+        if (checkpoint.kind == .rollback and state.phase != .cancel_receiver) return error.InvalidOnlineMergeCommand;
+        if (checkpoint.kind != .accept and !unbound_rollback and !std.meta.eql(checkpoint.copy_attempt, scope.copy_attempt))
+            return error.InvalidOnlineMergeCommand;
+        switch (checkpoint.kind) {
+            .accept => if (!std.meta.eql(checkpoint.copy_attempt, types.MergeCopyAttempt{})) return error.InvalidOnlineMergeCommand,
+            .begin_copy => if (state.phase == .cancel_receiver) return error.InvalidOnlineMergeCommand,
+            .rollback => {},
+            .bootstrap_complete, .finalize => if (state.phase != .cutover or checkpoint.bootstrap_applied_index != state.final_applied_index) return error.InvalidOnlineMergeCommand,
+            else => return error.InvalidOnlineMergeCommand,
+        }
+        if (checkpoint.page_source) |source| {
+            if (!source.eql(try state.sourceIdentity())) return error.InvalidOnlineMergeCommand;
+        }
+        if (req.artifact_catalog) |catalog| {
+            if (checkpoint.kind != .accept or !std.meta.eql(@as(@TypeOf(state.receiver_artifact_catalog), catalog.binding), state.receiver_artifact_catalog))
+                return error.InvalidOnlineMergeCommand;
+        }
+        return validateFields(req, &.{ "merge_checkpoint", "merge_replication", "artifact_catalog" });
+    }
+    const page = req.merge_page orelse return error.InvalidOnlineMergeCommand;
+    if (state.phase != .snapshot and state.phase != .tail and state.phase != .final_tail) return error.InvalidOnlineMergeCommand;
+    if (!std.meta.eql(transfer.copy_attempt, scope.copy_attempt) or !page.source.eql(try state.sourceIdentity()))
+        return error.InvalidOnlineMergeCommand;
+    try local.storage_db_merge_page_contract.validateRequest(req);
+    return validateFields(req, &.{ "merge_replication", "merge_page", "writes", "deletes" });
+}
+
+pub fn validateFields(req: types.BatchRequest, comptime allowed: []const []const u8) !void {
+    const empty: types.BatchRequest = .{};
+    inline for (@typeInfo(types.BatchRequest).@"struct".field_names, @typeInfo(types.BatchRequest).@"struct".field_types) |name, field_type| {
+        const permitted = comptime blk: {
+            for (allowed) |field| if (std.mem.eql(u8, field, name)) break :blk true;
+            break :blk false;
+        };
+        if (!permitted) {
+            const value = @field(req, name);
+            if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
+                if (value.len != 0) return error.InvalidOnlineMergeCommand;
+            } else if (comptime std.mem.eql(u8, name, "document_version_scheme")) {
+                if (value != .admit_current and value != .legacy) return error.InvalidOnlineMergeCommand;
+            } else if (!std.meta.eql(value, @field(empty, name))) return error.InvalidOnlineMergeCommand;
+        }
+    }
+}
+
+pub fn validateReceiverRange(req: types.BatchRequest, donor: anytype, receiver: @TypeOf(donor)) !void {
+    const donor_first = std.mem.order(u8, donor.start_key, receiver.start_key) == .lt;
+    const left = if (donor_first) donor else receiver;
+    const right = if (donor_first) receiver else donor;
+    const boundary = left.end_key orelse return error.TopologyChanged;
+    if (!std.mem.eql(u8, boundary, right.start_key)) return error.TopologyChanged;
+    if (req.merge_checkpoint) |checkpoint| {
+        if (!std.mem.eql(u8, checkpoint.receiver_base_start, receiver.start_key) or
+            !std.mem.eql(u8, checkpoint.receiver_base_end, receiver.end_key orelse "") or
+            !std.mem.eql(u8, checkpoint.merged_start, left.start_key) or
+            !std.mem.eql(u8, checkpoint.merged_end, right.end_key orelse "")) return error.TopologyChanged;
+    }
+    const transfer: types.ByteRange = .{ .start = donor.start_key, .end = donor.end_key orelse "" };
+    for (req.writes) |row| if (!transfer.contains(row.key)) return error.TopologyChanged;
+    for (req.deletes) |key| if (!transfer.contains(key)) return error.TopologyChanged;
+}

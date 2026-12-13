@@ -23,6 +23,8 @@
 const std = @import("std");
 const platform_time = @import("antfly_platform").time;
 
+pub const GroupWorkToken = @import("../common/group_work.zig").Token;
+
 pub const ApiError = error{
     Canceled,
     DeadlineExceeded,
@@ -137,6 +139,10 @@ pub const SQLCompletionOwner = struct {
     publication_id: ?[16]u8 = null,
 };
 
+/// A public batch retry is bound to the selected shard and the authenticated
+/// credential. The HTTP adapter derives the opaque ID before dispatch.
+pub const ShardWriteIdentity = struct { group: u64, id: u128 };
+
 pub const RequestContext = struct {
     pub fn checkCatalogIncarnation(self: RequestContext, epoch: ?@import("../system_catalog/relation_reconciliation.zig").Epoch) !void {
         const expected = self.bound_catalog_incarnation orelse return;
@@ -157,6 +163,7 @@ pub const RequestContext = struct {
     }
     /// Incarnation attested when a pgwire portal bound its physical targets.
     bound_catalog_incarnation: ?[16]u8 = null,
+    batch_identity: ?ShardWriteIdentity = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.
     /// Set only at the first possible durable submission (or existing job).
@@ -180,6 +187,9 @@ pub const RequestContext = struct {
     /// under its command lease. Never parsed from public request JSON or
     /// borrowed from a cached table owner. Native host epochs are per table.
     sql_relation_owner: ?@import("../common/relation_persistence.zig").Owner = null,
+    /// Captured by the restore scheduler before it starts an attempt. Native
+    /// callers turn it into a typed catalog mutation at the boundary.
+    restore_work: ?GroupWorkToken = null,
     /// Process-local body-bound signer for native range activation. Never decoded.
     sql_relation_owner_minter: ?@import("../common/relation_owner_authority.zig").Minter = null,
     /// Borrowed preparation broker; never serialized or invoked by Raft apply.
@@ -216,6 +226,9 @@ pub const RequestContext = struct {
     relational_recovery: enum { none, repair, retry, retire } = .none,
     relational_retirement_target: ?[]const u8 = null,
     relational_retirement_drop: bool = false,
+    /// Borrowed authority for a locally scheduled shard retirement step.
+    /// Receivers never reconstruct this from an HTTP request.
+    retirement_work_token: ?[]const u8 = null,
     cancellation: CancellationToken = .none,
     /// Absolute monotonic deadline. This deliberately does not use a wall
     /// clock or a transport timeout duration.

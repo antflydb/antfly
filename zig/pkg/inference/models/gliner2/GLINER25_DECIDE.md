@@ -42,8 +42,15 @@ writer. Only the encoder and head differ.
   text. Logits are reassembled in schema order and presented once, so
   cross-task constraints still apply. A text that does not fit in 512 tokens
   with even one task is rejected (`413 EXTRACTION_LIMIT_EXCEEDED`); long texts
-  need text windowing, not task splitting. At most 8 sequences per input and
-  65,536 encoded tokens per request are accepted. Below 512 tokens the route
+  can use `options.long_document.mode = "window"`. Each window repeats the
+  full task schema, including labels, prompts and examples. Windowing does
+  not split tasks. An oversized prompt returns `413 EXTRACTION_LIMIT_EXCEEDED`.
+  Each input and window spends the same 512-token budget on text, prompts,
+  label definitions and examples. The limits are 8 sequences per input and
+  65,536 encoded tokens per request. A 413 response names the limit in
+  `limit.name` (`sequence_tokens`, `sequences_per_input` or `request_tokens`)
+  and includes `used` and `allowed`. When `lower_bound` is true, encoding
+  stopped at the first overflow. Below 512 tokens the route
   is identical to upstream. Splitting is an extension: labels in different
   sequences cannot attend to one another, so scores and threshold-sensitive
   decisions can differ from a hypothetical longer early-fusion run. On an
@@ -55,8 +62,8 @@ writer. Only the encoder and head differ.
   `threshold` of its own, preserving its v1 meaning; otherwise the upstream
   per-task default of 0.5 applies. `hypothesis_template` (an NLI concept) is
   rejected rather than ignored.
-- Mixed classification + span tasks in one `schema_version: 2` request, and
-  `long_document` windows, are rejected with `400
+- Mixed classification + span tasks in one `schema_version: 2` request
+  are rejected with `400
   UNSUPPORTED_EXTRACTION_FEATURE`. Only checkpoints declaring the supported
   span marker contract (`architecture: span`, config version 3, architecture
   version 1, `span_head.span_mode: markerV0`) take this route; other span

@@ -7,7 +7,6 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.chunk_output_result_kind import ChunkOutputResultKind
-from ..models.chunk_output_result_speaker_scope import ChunkOutputResultSpeakerScope
 from ..models.chunk_output_result_status import ChunkOutputResultStatus
 from ..types import UNSET, Unset
 
@@ -34,12 +33,12 @@ class ChunkOutputResult:
             coverage policy.
         sub_index (int):
         status (ChunkOutputResultStatus):
-        speaker_model_revision (str | Unset): SHA-256 of the speaker ONNX bytes used for this output. Included in recipe
-            identity for diarization and paired transcription or embedding boundaries.
-        speaker_scope (ChunkOutputResultSpeakerScope | Unset): Speaker indices are shared across all windows of this
-            source and diarization recipe.
-        speaker_spans (list[ChunkSpeakerSpan] | Unset): Timed voice annotations for kind=diarize, including unassigned
-            intervals. No transcript is required.
+        speaker_model_revision (str | Unset): SHA-256 revision of the diarization model used for this output. Included
+            in recipe identity for diarization and paired transcription or embedding boundaries.
+        speaker_spans (list[ChunkSpeakerSpan] | Unset): Speech of each speaker in this window for kind=diarize, ordered
+            by start then speaker. Spans may overlap; silence has no span. No transcript is required.
+        speakers_saturated (bool | Unset): Every speaker slot of the diarizer has been used in this source so far; the
+            recording may hold more voices than it can separate.
         start_ns (int | Unset):
         end_ns (int | Unset):
         attempts (int | Unset): Durable repair attempts made by the enrichment consumer.
@@ -60,8 +59,8 @@ class ChunkOutputResult:
     sub_index: int
     status: ChunkOutputResultStatus
     speaker_model_revision: str | Unset = UNSET
-    speaker_scope: ChunkOutputResultSpeakerScope | Unset = UNSET
     speaker_spans: list[ChunkSpeakerSpan] | Unset = UNSET
+    speakers_saturated: bool | Unset = UNSET
     start_ns: int | Unset = UNSET
     end_ns: int | Unset = UNSET
     attempts: int | Unset = UNSET
@@ -93,16 +92,14 @@ class ChunkOutputResult:
 
         speaker_model_revision = self.speaker_model_revision
 
-        speaker_scope: str | Unset = UNSET
-        if not isinstance(self.speaker_scope, Unset):
-            speaker_scope = self.speaker_scope.value
-
         speaker_spans: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.speaker_spans, Unset):
             speaker_spans = []
             for speaker_spans_item_data in self.speaker_spans:
                 speaker_spans_item = speaker_spans_item_data.to_dict()
                 speaker_spans.append(speaker_spans_item)
+
+        speakers_saturated = self.speakers_saturated
 
         start_ns = self.start_ns
 
@@ -149,10 +146,10 @@ class ChunkOutputResult:
         )
         if speaker_model_revision is not UNSET:
             field_dict["speaker_model_revision"] = speaker_model_revision
-        if speaker_scope is not UNSET:
-            field_dict["speaker_scope"] = speaker_scope
         if speaker_spans is not UNSET:
             field_dict["speaker_spans"] = speaker_spans
+        if speakers_saturated is not UNSET:
+            field_dict["speakers_saturated"] = speakers_saturated
         if start_ns is not UNSET:
             field_dict["start_ns"] = start_ns
         if end_ns is not UNSET:
@@ -199,13 +196,6 @@ class ChunkOutputResult:
 
         speaker_model_revision = d.pop("speaker_model_revision", UNSET)
 
-        _speaker_scope = d.pop("speaker_scope", UNSET)
-        speaker_scope: ChunkOutputResultSpeakerScope | Unset
-        if isinstance(_speaker_scope, Unset):
-            speaker_scope = UNSET
-        else:
-            speaker_scope = ChunkOutputResultSpeakerScope(_speaker_scope)
-
         _speaker_spans = d.pop("speaker_spans", UNSET)
         speaker_spans: list[ChunkSpeakerSpan] | Unset = UNSET
         if _speaker_spans is not UNSET:
@@ -214,6 +204,8 @@ class ChunkOutputResult:
                 speaker_spans_item = ChunkSpeakerSpan.from_dict(speaker_spans_item_data)
 
                 speaker_spans.append(speaker_spans_item)
+
+        speakers_saturated = d.pop("speakers_saturated", UNSET)
 
         start_ns = d.pop("start_ns", UNSET)
 
@@ -256,8 +248,8 @@ class ChunkOutputResult:
             sub_index=sub_index,
             status=status,
             speaker_model_revision=speaker_model_revision,
-            speaker_scope=speaker_scope,
             speaker_spans=speaker_spans,
+            speakers_saturated=speakers_saturated,
             start_ns=start_ns,
             end_ns=end_ns,
             attempts=attempts,

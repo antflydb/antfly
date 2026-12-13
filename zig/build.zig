@@ -794,7 +794,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     const raft_library_test_step = b.step("lib-raft-test", "Run standalone raft library tests");
     raft_library_test_step.dependOn(&run_raft_library_tests.step);
 
+    const quepaxa_mod = antfly_imports.quepaxa;
     const owner_tests = antfly_tests_build.addTests(b, .{
+        .quepaxa = quepaxa_mod,
         .native_inference = embedded.native_inference,
         .strip = strip,
         .inference_enable_cuda = inference_enable_cuda,
@@ -1051,6 +1053,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     tokenizer_bench_step.dependOn(&b.addInstallArtifact(tokenizer_bench, .{}).step);
 
     const benchmarks = antfly_benches_build.addBenchmarks(b, .{
+        .quepaxa = quepaxa_mod,
         .vopr = vopr_mod,
         .api_bench_standalone = api_bench_standalone,
         .optimize = optimize,

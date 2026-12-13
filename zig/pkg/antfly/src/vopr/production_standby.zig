@@ -19,7 +19,7 @@
 const std = @import("std");
 const runtime = @import("../data/runtime.zig");
 const admin_api = @import("../admin/mod.zig");
-const hot_standby = @import("../storage/hot_standby/mod.zig");
+const hot_standby = @import("../replication/hot_standby/mod.zig");
 const storage_io = @import("antfly_local_sources").storage_lsm_backend_storage_io;
 const wal = @import("antfly_local_sources").storage_wal;
 const http = @import("antfly_local_sources").common_http_http_common;
@@ -27,6 +27,9 @@ const catalog = @import("../api/table_catalog.zig");
 const api = @import("../api/http_server.zig");
 const metadata_api = @import("../metadata/api.zig");
 const table_manager = @import("../metadata/table_manager.zig");
+const system_catalog = @import("antfly_local_sources").system_catalog_domain;
+const catalog_call = @import("../system_catalog/server_call.zig");
+const operation = @import("antfly_local_sources").api_operation;
 const api_client = @import("../api/http_client.zig");
 const background = @import("antfly_local_sources").storage_background_runtime;
 
@@ -123,14 +126,44 @@ pub const Owners = struct {
     fn catalogSource(self: *Owners) catalog.CatalogSource {
         return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
     }
+    fn systemCatalog(_: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, call: catalog_call.Call) ![]u8 {
+        try context.ensureActive();
+        const table = tables[0];
+        if (call == .write_validation) {
+            if (!std.mem.eql(u8, call.write_validation, table.name)) return error.TableNotFound;
+            return std.json.Stringify.valueAlloc(alloc, .{ .schema_json = table.schema_json }, .{});
+        }
+        if (call != .resolve_many) return error.UnsupportedOperation;
+        const request = call.resolve_many;
+        if (request.expected_revision) |revision| if (revision != 1) return error.CatalogGenerationChanged;
+        const forward = request.targets.len == 1 and request.storage_names.len == 0;
+        const reverse = request.targets.len == 0 and request.storage_names.len == 1;
+        if (!forward and !reverse) return error.UnsupportedOperation;
+        if (forward) {
+            const target = request.targets[0];
+            if (!std.mem.eql(u8, target.database, system_catalog.default_database_name) or
+                !std.mem.eql(u8, target.namespace, system_catalog.default_namespace_name) or
+                !std.mem.eql(u8, target.table, table.name)) return error.TableNotFound;
+        } else if (!std.mem.eql(u8, request.storage_names[0], table.name)) return error.TableNotFound;
+        var binding = system_catalog.ResolvedTable.fromTable(table);
+        if (request.include_query_definitions) binding.query_definition = system_catalog.QueryDefinition.fromTable(table);
+        const bindings = [_]?system_catalog.ResolvedTable{binding};
+        const logical_names = [_]?[]const u8{table.name};
+        return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{
+            .revision = 1,
+            .tables = if (forward) &bindings else &.{},
+            .logical_names = if (reverse) &logical_names else &.{},
+            .storage_tables = if (reverse and request.include_storage_bindings) &bindings else &.{},
+        }, .{});
+    }
     fn statusSource(self: *Owners) api.StatusSource {
-        return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
+        return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting, .system_catalog = systemCatalog } };
     }
     pub fn startPrimary(self: *Owners, backend: *background.BackendRuntime) !void {
         self.primary_server = runtime.DataServer.initFromLocalMetadataSources(self.alloc, .{
             .replica_root_dir = self.primary_root,
             .backend_runtime = backend,
-            .api_server_cfg = .{ .admin_bearer_token = token },
+            .api_server_cfg = .{ .admin_bearer_token = token, .deployment_mode = .standalone },
             .hot_standby = self.primaryConfig(),
         }, self.catalogSource(), self.statusSource());
         try self.primary_server.?.startPublicHttp();
@@ -140,7 +173,10 @@ pub const Owners = struct {
         var client = api_client.ApiHttpClient.init(self.alloc, executor);
         var response = try client.fetchBatchResponse(uri, "standby_docs", body);
         defer response.deinit(self.alloc);
-        if (response.status != 201 and response.status != 202) return error.ProductionStandbyPublicWriteRejected;
+        if (response.status != 201 and response.status != 202) {
+            std.debug.print("standby write status={d} body={s}\n", .{ response.status, response.body });
+            return error.ProductionStandbyPublicWriteRejected;
+        }
     }
     pub fn verify(self: *Owners, executor: http.RequestExecutor, uri: []const u8, key: []const u8, value: []const u8) !void {
         // Standby reads explicitly request the supported stale-read policy;
@@ -158,7 +194,7 @@ pub const Owners = struct {
     pub fn startStandby(self: *Owners, backend: *background.BackendRuntime) !void {
         self.server = runtime.DataServer.initFromLocalMetadataSources(self.alloc, .{
             .replica_root_dir = self.replica_root,
-            .api_server_cfg = .{},
+            .api_server_cfg = .{ .deployment_mode = .standalone },
             .backend_runtime = backend,
             .hot_standby = .{
                 .admin_context = .{ .standby = &self.standby.?, .standby_node_id = "standby", .fence_store = &self.fences.? },

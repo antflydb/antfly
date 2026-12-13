@@ -194,7 +194,7 @@ pub fn releaseResultPayloads(a: Allocator, metadata: *chunker.types.ModelMetadat
 test "model aware media compacted speaker receipts retain dependency identity without timeline payloads" {
     const a = std.testing.allocator;
     const revision: [64]u8 = @splat('a');
-    const output = chunker.outputs.Result{ .name = "voices", .kind = .diarize, .required = true, .model = "speaker", .model_identity = &revision, .model_revision = &revision, .speaker_model_revision = &revision, .recipe_id = &revision, .status = .complete, .start_ns = 0, .end_ns = 1, .speaker_scope = .source, .speaker_spans = &.{.{ .start_ns = 0, .end_ns = 1, .speaker_index = 0 }} };
+    const output = chunker.outputs.Result{ .name = "voices", .kind = .diarize, .required = true, .model = "speaker", .model_identity = &revision, .model_revision = &revision, .speaker_model_revision = &revision, .recipe_id = &revision, .status = .complete, .start_ns = 0, .end_ns = 1, .speaker_spans = &.{.{ .start_ns = 0, .end_ns = 1, .speaker = .{ .index = 0 } }} };
     var metadata = chunker.types.ModelMetadata{ .descriptor = .{ .ordinal = 0, .input_tokens = 0, .coordinates = .{ .kind = .audio, .start_ns = 0, .end_ns = 1 } }, .inference_id = "plan:0", .source_fingerprint = "source", .source_version = "v1", .plan_id = "plan", .model = "speaker", .model_identity = &revision, .task_type = "DIARIZE", .dimensions = 0, .policy = .{}, .outputs_json = try std.json.Stringify.valueAlloc(a, &[_]chunker.outputs.Result{output}, .{ .emit_null_optional_fields = false }) };
     defer if (metadata.outputs_json) |bytes| a.free(bytes);
     try releaseResultPayloads(a, &metadata);

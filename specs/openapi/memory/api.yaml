@@ -11,6 +11,114 @@ tags:
 - name: memory
   description: Evidence-backed temporal agent memory
 paths:
+  /memory/v1/spaces/{space}/join:
+    post:
+      operationId: joinMemoryClaims
+      tags:
+      - memory
+      parameters:
+      - name: space
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Antfly-Database
+        in: header
+        schema:
+          type: string
+          default: default
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      - name: X-Antfly-Namespace
+        in: header
+        schema:
+          type: string
+          default: public
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      - name: X-Antfly-Memory-Branch
+        in: header
+        schema:
+          type: string
+          default: ''
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryJoinResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryJoinRequest'
   /memory/v1/spaces:
     post:
       operationId: createMemorySpace
@@ -238,6 +346,121 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/MemorySpaceConfig'
+    delete:
+      operationId: deleteMemorySpace
+      tags:
+      - memory
+      parameters:
+      - name: space
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Antfly-Database
+        in: header
+        schema:
+          type: string
+          default: default
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      - name: X-Antfly-Namespace
+        in: header
+        schema:
+          type: string
+          default: public
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      - name: X-Antfly-Memory-Branch
+        in: header
+        schema:
+          type: string
+          default: ''
+          x-go-type-skip-optional-pointer: false
+        description: Catalog scope for this memory space.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          maxLength: 256
+        description: Stable per-principal operation key. Conflicting reuse returns
+          409.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryDeleteSpaceResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability,
+            or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryDeleteSpaceRequest'
     get:
       operationId: getMemorySpace
       tags:
@@ -5438,6 +5661,16 @@ paths:
           minimum: 1
           maximum: 256
           x-go-type-skip-optional-pointer: false
+      - name: lifecycle
+        in: query
+        schema:
+          type: string
+          enum:
+          - active
+          - disputed
+          - superseded
+          - retracted
+          x-go-type-skip-optional-pointer: false
       - name: subject
         in: query
         schema:
@@ -8488,6 +8721,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -8867,6 +9103,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -9045,6 +9284,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -10249,6 +10491,10 @@ components:
               - model
               default: explicit
               x-go-type-skip-optional-pointer: false
+            prefer_authority:
+              type: boolean
+              default: false
+              x-go-type-skip-optional-pointer: false
           additionalProperties: false
         intake_screening:
           $ref: '#/components/schemas/MemoryIntakeScreening'
@@ -10675,6 +10921,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only,
+            up to 4096 encoded bytes per object.
+          default: null
+          nullable: true
       required:
       - id
       additionalProperties: false
@@ -10789,6 +11042,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -10829,6 +11085,9 @@ components:
                       - start
                       - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text.
+                        The start is inclusive and the end is exclusive. Both must
+                        fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -10912,6 +11171,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only,
+            up to 4096 encoded bytes per object.
+          default: null
+          nullable: true
       required:
       - id
       - subject
@@ -10923,6 +11189,15 @@ components:
     MemoryObservationRequest:
       type: object
       properties:
+        recorded_at:
+          type: integer
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          format: int64
+          x-go-type: int64
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         scoped_evidence_ids:
           type: boolean
           default: false
@@ -11155,6 +11430,9 @@ components:
                       - start
                       - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text.
+                        The start is inclusive and the end is exclusive. Both must
+                        fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -11213,6 +11491,9 @@ components:
                       - start
                       - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text.
+                        The start is inclusive and the end is exclusive. Both must
+                        fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -11240,8 +11521,58 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MemoryAssertion'
-      required:
-      - assertions
+        append_support:
+          type: object
+          properties:
+            id:
+              type: string
+            expected_revision:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              format: uint64
+              x-go-type: uint64
+            evidence:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  span:
+                    type: object
+                    properties:
+                      start:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                      end:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                    required:
+                    - start
+                    - end
+                    additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text.
+                      The start is inclusive and the end is exclusive. Both must fall
+                      on code point boundaries.
+                    default: null
+                    nullable: true
+                required:
+                - id
+                additionalProperties: false
+          required:
+          - id
+          - expected_revision
+          - evidence
+          additionalProperties: false
+          default: null
+          nullable: true
       additionalProperties: false
     MemoryCorrection:
       type: object
@@ -11297,6 +11628,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -11352,6 +11686,16 @@ components:
     MemoryRecallRequest:
       type: object
       properties:
+        lifecycle:
+          type: string
+          enum:
+          - active
+          - disputed
+          - superseded
+          - retracted
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         graph:
           type: object
           properties:
@@ -11790,6 +12134,9 @@ components:
                     - start
                     - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text.
+                      The start is inclusive and the end is exclusive. Both must fall
+                      on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -11830,6 +12177,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -11913,6 +12263,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -11972,6 +12329,9 @@ components:
                         - start
                         - end
                         additionalProperties: false
+                        description: Half-open UTF-8 byte offsets into evidence.text.
+                          The start is inclusive and the end is exclusive. Both must
+                          fall on code point boundaries.
                         default: null
                         nullable: true
                     required:
@@ -12167,6 +12527,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -12754,6 +13117,9 @@ components:
                             - start
                             - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text.
+                              The start is inclusive and the end is exclusive. Both
+                              must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -12797,6 +13163,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -12974,6 +13343,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -13045,6 +13417,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -13147,6 +13522,9 @@ components:
                     - start
                     - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text.
+                      The start is inclusive and the end is exclusive. Both must fall
+                      on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -13259,6 +13637,9 @@ components:
                       - start
                       - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text.
+                        The start is inclusive and the end is exclusive. Both must
+                        fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -13334,6 +13715,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -13642,6 +14026,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean
+                          values only, up to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                     - id
                     additionalProperties: false
@@ -13966,6 +14357,14 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and
+                                boolean values only, up to 4096 encoded bytes per
+                                object.
+                              default: null
+                              nullable: true
                           required:
                           - id
                           additionalProperties: false
@@ -14173,6 +14572,9 @@ components:
                     - start
                     - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text.
+                      The start is inclusive and the end is exclusive. Both must fall
+                      on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -14213,6 +14615,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -14296,6 +14701,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -14412,6 +14824,9 @@ components:
                             - start
                             - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text.
+                              The start is inclusive and the end is exclusive. Both
+                              must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -14542,6 +14957,9 @@ components:
                     - start
                     - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text.
+                      The start is inclusive and the end is exclusive. Both must fall
+                      on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -14582,6 +15000,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -14665,6 +15086,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -14767,6 +15195,9 @@ components:
                 - start
                 - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The
+                  start is inclusive and the end is exclusive. Both must fall on code
+                  point boundaries.
                 default: null
                 nullable: true
             required:
@@ -14844,6 +15275,22 @@ components:
           items:
             type: object
             properties:
+              evidence_metadata:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    metadata:
+                      type: object
+                      additionalProperties: true
+                      description: Application metadata. String, number and boolean
+                        values only, up to 4096 encoded bytes per object.
+                  required:
+                  - id
+                  - metadata
+                  additionalProperties: false
               memory:
                 type: object
                 properties:
@@ -14958,6 +15405,9 @@ components:
                               - start
                               - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text.
+                                The start is inclusive and the end is exclusive. Both
+                                must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -14998,6 +15448,10 @@ components:
                                     - start
                                     - end
                                     additionalProperties: false
+                                    description: Half-open UTF-8 byte offsets into
+                                      evidence.text. The start is inclusive and the
+                                      end is exclusive. Both must fall on code point
+                                      boundaries.
                                     default: null
                                     nullable: true
                                 required:
@@ -15081,6 +15535,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean
+                          values only, up to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                     - id
                     - subject
@@ -15140,6 +15601,9 @@ components:
                                   - start
                                   - end
                                   additionalProperties: false
+                                  description: Half-open UTF-8 byte offsets into evidence.text.
+                                    The start is inclusive and the end is exclusive.
+                                    Both must fall on code point boundaries.
                                   default: null
                                   nullable: true
                               required:
@@ -15330,6 +15794,9 @@ components:
                       - start
                       - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text.
+                        The start is inclusive and the end is exclusive. Both must
+                        fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -15426,6 +15893,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -15538,6 +16008,9 @@ components:
                             - start
                             - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text.
+                              The start is inclusive and the end is exclusive. Both
+                              must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -15847,6 +16320,14 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and
+                                boolean values only, up to 4096 encoded bytes per
+                                object.
+                              default: null
+                              nullable: true
                           required:
                           - id
                           additionalProperties: false
@@ -16072,6 +16553,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -16112,6 +16596,9 @@ components:
                                 - start
                                 - end
                                 additionalProperties: false
+                                description: Half-open UTF-8 byte offsets into evidence.text.
+                                  The start is inclusive and the end is exclusive.
+                                  Both must fall on code point boundaries.
                                 default: null
                                 nullable: true
                             required:
@@ -16195,6 +16682,13 @@ components:
                     default: null
                     nullable: true
                     x-go-type-skip-optional-pointer: false
+                  metadata:
+                    type: object
+                    additionalProperties: true
+                    description: Application metadata. String, number and boolean
+                      values only, up to 4096 encoded bytes per object.
+                    default: null
+                    nullable: true
                 required:
                 - id
                 - subject
@@ -16254,6 +16748,9 @@ components:
                               - start
                               - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text.
+                                The start is inclusive and the end is exclusive. Both
+                                must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -16475,6 +16972,9 @@ components:
                           - start
                           - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text.
+                            The start is inclusive and the end is exclusive. Both
+                            must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -16623,6 +17123,10 @@ components:
                       - deterministic
                       - model
                       default: explicit
+                      x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
                       x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
@@ -16997,6 +17501,10 @@ components:
                       - model
                       default: explicit
                       x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
+                      x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
                   type: object
@@ -17315,6 +17823,46 @@ components:
               maximum: 9223372036854775807
               format: int64
               x-go-type: int64
+            recall_index:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                backfill_complete:
+                  type: boolean
+                pending_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                blocked_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                counts_truncated:
+                  type: boolean
+                last_progress_at:
+                  type: integer
+                  minimum: -9223372036854775808
+                  maximum: 9223372036854775807
+                  format: int64
+                  x-go-type: int64
+                  nullable: true
+                  x-go-type-skip-optional-pointer: false
+              required:
+              - ready
+              - backfill_complete
+              - pending_items
+              - blocked_items
+              - counts_truncated
+              - last_progress_at
+              additionalProperties: false
+              default: null
+              nullable: true
+              x-go-type-skip-optional-pointer: false
           required:
           - database
           - namespace
@@ -17870,6 +18418,71 @@ components:
       - revision
       - config_generation
       additionalProperties: false
+    MemoryJoinRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - table
+      - query
+      properties:
+        table:
+          type: string
+        query:
+          type: object
+          additionalProperties: true
+        graph:
+          type: string
+          description: Traversal name to join on node keys instead of hit IDs.
+        claims:
+          $ref: '#/components/schemas/MemoryRecallRequest'
+    MemoryJoinResult:
+      type: object
+      required:
+      - claims
+      - result
+      - matches
+      properties:
+        claims:
+          $ref: '#/components/schemas/MemoryRecordPage'
+        result:
+          type: object
+          additionalProperties: true
+        matches:
+          type: array
+          items:
+            type: object
+            required:
+            - row
+            - claim
+            properties:
+              row:
+                type: integer
+                minimum: 0
+              claim:
+                type: integer
+                minimum: 0
+    MemoryDeleteSpaceRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expected_revision
+      - table_id
+      properties:
+        expected_revision:
+          type: integer
+          format: uint64
+          minimum: 1
+        table_id:
+          type: integer
+          format: uint64
+          minimum: 1
+    MemoryDeleteSpaceResult:
+      type: object
+      required:
+      - deleted
+      properties:
+        deleted:
+          type: boolean
     MemoryCreateSpaceRequest:
       type: object
       additionalProperties: false
@@ -17900,3 +18513,7 @@ components:
           type: string
         retryable:
           type: boolean
+        evidence_id:
+          type: string
+        detector:
+          type: string

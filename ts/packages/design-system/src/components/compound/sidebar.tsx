@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useConsole } from "@/console/provider";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
 
@@ -169,6 +170,23 @@ function Sidebar({
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
 
+  // At phone width the sidebar is a sheet over the page. Following a link in
+  // it, or any other change of page, closes it, so the page that was asked
+  // for is what the person sees.
+  const { pathname } = useConsole();
+  const shownAt = React.useRef(pathname);
+  React.useEffect(() => {
+    if (shownAt.current === pathname) return;
+    shownAt.current = pathname;
+    setOpenMobile(false);
+  }, [pathname, setOpenMobile]);
+  const closeOnLink = (event: React.MouseEvent<HTMLDivElement>) => {
+    // A press that opens the link in another tab or window leaves this page as it is.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    // A link to the page that is already shown changes no path, and still closes the sheet.
+    if ((event.target as Element).closest("a[href]")) setOpenMobile(false);
+  };
+
   if (collapsible === "none") {
     return (
       <div
@@ -203,7 +221,11 @@ function Sidebar({
             <SheetTitle>Sidebar</SheetTitle>
             <SheetDescription>Displays the mobile sidebar.</SheetDescription>
           </SheetHeader>
-          <div className="flex h-full w-full flex-col">{children}</div>
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: the links inside take the press; this only hears it. */}
+          {/* biome-ignore lint/a11y/useKeyWithClickEvents: Enter on a link fires its click. */}
+          <div className="flex h-full w-full flex-col" onClick={closeOnLink}>
+            {children}
+          </div>
         </SheetContent>
       </Sheet>
     );

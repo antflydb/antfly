@@ -3532,6 +3532,10 @@ pub const IndexManager = struct {
     }
 
     pub const GraphIndex = struct {
+        // Operational counters for the lifetime of this open index. A render
+        // publishes one delta per artifact, never one atomic per relation.
+        relation_drops: types.GraphRelationDrops = .{},
+
         read_owner: ?*GraphReadOwner = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
@@ -3555,6 +3559,20 @@ pub const IndexManager = struct {
         rebuild_root_path: []u8,
         inline_writer: @import("../../commit_participant.zig").WriterViewQueue(graph_mod.GraphIndex.InlineWriterView) = .{},
         index: graph_mod.GraphIndex,
+
+        pub fn recordDrops(self: *GraphIndex, drops: types.GraphRelationDrops) void {
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field| {
+                const delta = @field(drops, field);
+                if (delta != 0) _ = @atomicRmw(u64, &@field(self.relation_drops, field), .Add, delta, .monotonic);
+            }
+        }
+
+        pub fn relationDrops(self: *const GraphIndex) types.GraphRelationDrops {
+            var result: types.GraphRelationDrops = .{};
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field|
+                @field(result, field) = @atomicLoad(u64, &@field(self.relation_drops, field), .monotonic);
+            return result;
+        }
 
         pub fn invalidateNeighborSource(self: *@This()) void {
             self.neighbor_source_sequence = 0;
@@ -17355,7 +17373,11 @@ pub const IndexManager = struct {
         return try enrichmentToPublic(alloc, cfg.*);
     }
 
-    pub fn listEnrichmentsPublic(self: *const IndexManager, alloc: Allocator) ![]types.EnrichmentConfig {
+    /// Enrichments change under `catalog_mutex` while maintenance workers
+    /// read them, so the copy is taken under the shared lock.
+    pub fn listEnrichmentsPublic(self: *IndexManager, alloc: Allocator) ![]types.EnrichmentConfig {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
         const out = try alloc.alloc(types.EnrichmentConfig, self.enrichments.items.len);
         var initialized: usize = 0;
         errdefer {
@@ -18444,6 +18466,8 @@ pub const IndexManager = struct {
         return algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
     }
 
+    pub threadlocal var test_after_analysis_lock: ?*const fn (*TextIndex) anyerror!void = null;
+
     pub fn planFullTextLexicalAccessPathAlloc(
         self: *IndexManager,
         alloc: Allocator,
@@ -18455,16 +18479,23 @@ pub const IndexManager = struct {
         const entry = self.textIndexEntry(name) orelse return null;
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
+        if (@import("builtin").is_test) if (test_after_analysis_lock) |hook| try hook(entry);
         const resolved_analyzer = if (analyzer) |explicit| blk: {
             if (!textFieldAnalyzerMatches(entry, field, explicit)) return null;
             break :blk explicit;
         } else textFieldAnalyzerName(entry, field) orelse return null;
-        return try self.planTypedAccessPathAlloc(alloc, .{
+        // The resolved analyzer and its dictionary belong to this lease.
+        // Re-entering the generic planner would take analysis_mutex again
+        // and deadlock if replay queued a writer after the first acquisition.
+        _ = alloc;
+        const identity = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer);
+        const path = algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
+        return algebraic_mod.ir.selectUniqueAccessPath(&.{path}, .{
             .fragment = fragment,
             .layout = .full_text_postings,
             .output_dims = &.{.doc},
             .owner = entry.config.name,
-            .dictionary = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer),
+            .dictionary = identity,
         });
     }
 
@@ -19145,7 +19176,7 @@ pub const IndexManager = struct {
                 }
             }
             const stream_started = nowNs();
-            _ = try src_entry.index.streamSplitMembers(split_key, dense_split_batch_size, &ctx, Context.consume);
+            _ = try src_entry.index.streamSplitMembersTo(dest_entry.index, split_key, dense_split_batch_size, &ctx, Context.consume);
             handoffs[i].stream_ns += elapsedSince(stream_started);
 
             const before_insert = dest_entry.index.getWriteProfile();
@@ -38309,7 +38340,8 @@ const DenseConfig = struct {
     use_random_ortho_trans: bool = false,
     /// `quantization_bits` in the index config (1 to 8). Above 1 also turns
     /// on `use_random_ortho_trans`, which extended RaBitQ codes assume.
-    quantization_bits: u8 = 1,
+    /// Zero defers selection to HBC creation or persisted metadata.
+    quantization_bits: u8 = 0,
     quantization_refine: @FieldType(hbc_mod.HBCConfig, "quantization_refine") = .near_cutoff,
     lazy_posting_maintenance: bool = false,
     auto_posting_maintenance_max_postings: usize = 0,
@@ -39275,6 +39307,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
+    const leann = try parseLeannDenseOptions(root.object);
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39293,7 +39326,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             null,
         .embedding_names = embedding_names,
-        .leann = try parseLeannDenseOptions(root.object),
+        .leann = leann,
         .external = if (root.object.get("external")) |value|
             switch (value) {
                 .bool => value.bool,
@@ -39354,7 +39387,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
             if (value != .integer or value.integer < 1 or value.integer > 8) return error.InvalidIndexConfig;
             break :blk @intCast(value.integer);
-        } else 1,
+        } else if (leann != null) 1 else 0, // LEANN keeps an empty HBC root.
         .quantization_refine = if (root.object.get("quantization_refine")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;
@@ -39409,6 +39442,14 @@ pub const TextArtifactConsumer = struct {
         return self.config.source_artifact_names.len == 0 and include_default;
     }
 };
+
+/// Configurations reconstructible from the local committed document store.
+pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
+    if (config.kind != .full_text) return false;
+    const text = try parseTextConfig(alloc, config.config_json);
+    defer text.deinit(alloc);
+    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+}
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
@@ -56655,6 +56696,9 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expectEqual(@as(usize, 0), prepared.input_rows);
     try std.testing.expect(entry.apply_mutex.tryLock());
     entry.apply_mutex.unlock();
+    // Prepared vectors are in the index's rotated coordinate system.
+    var expected: [2]f32 = undefined;
+    _ = prepared.rot.transform(&.{ 1, 2 }, &expected);
     // CURRENT now contains a tombstone. Detached work must retain the old
     // source and old metadata, never consult this replacement generation.
     try ann.appendBatch(2, &.{.{ .kind = .tombstone, .key = artifact_key, .source_sequence = 2, .revision = 2 }}, 2, .{});
@@ -56662,7 +56706,7 @@ test "detached posting input pins native references across source replacement an
     manager.installVectorBlockGeneration(next);
     try std.testing.expect(try manager.remove(&primary, "model"));
     try prepared.build();
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, prepared.vectors);
+    try std.testing.expectEqualSlices(f32, &expected, prepared.vectors);
     try std.testing.expectEqual(@as(usize, 1), prepared.input_rows);
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);

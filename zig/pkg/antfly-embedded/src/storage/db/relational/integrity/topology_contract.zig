@@ -284,11 +284,30 @@ pub const Command = struct {
     }
 };
 
-/// Reject every other batch effect, including fields added in the future.
-/// Empty slices are compared semantically because decoders own their storage.
 pub fn validateSqlDropBatch(request: anytype) !void {
     const command = request.relational_topology orelse return error.InvalidBatchRequest;
     if (!command.isSqlDropControl()) return error.InvalidBatchRequest;
+    try validateIsolatedControlBatch(request);
+}
+
+pub fn validateBackupControlBatch(request: anytype) !void {
+    const command = request.relational_topology orelse return error.InvalidBatchRequest;
+    const fence = command.fence;
+    if (fence.role != .backup_snapshot or fence.owner_group_id != fence.peer_group_id)
+        return error.InvalidBatchRequest;
+    switch (command.action) {
+        .begin, .release, .cancel => {},
+        else => return error.InvalidBatchRequest,
+    }
+    if (!std.meta.eql(command, Command{ .fence = fence, .action = command.action }))
+        return error.InvalidBatchRequest;
+    _ = try fence.encode();
+    try validateIsolatedControlBatch(request);
+}
+
+/// Reject every other batch effect, including fields added in the future.
+/// Empty slices are compared semantically because decoders own their storage.
+fn validateIsolatedControlBatch(request: anytype) !void {
     const defaults: @TypeOf(request) = .{};
     inline for (@typeInfo(@TypeOf(request)).@"struct".field_names) |name| {
         if (comptime std.mem.eql(u8, name, "relational_topology") or std.mem.eql(u8, name, "sync_level") or std.mem.eql(u8, name, "timestamp_ns")) continue;

@@ -1,5 +1,3 @@
-"use client";
-
 import {
   CommandDialog,
   CommandEmpty,
@@ -11,71 +9,26 @@ import {
   Spinner,
 } from "@antfly/design-system";
 import {
-  ArrowUpDown,
   Bot,
-  ClipboardCheck,
   FileInput,
-  FileStack,
   HelpCircle,
-  KeyRound,
-  Library,
-  Mic,
-  Moon,
-  Network,
-  Plug,
+  type LucideIcon,
   Plus,
-  Repeat2,
-  RotateCw,
-  ScanLine,
-  Scissors,
+  RefreshCw,
   Search,
-  Shield,
-  Sun,
-  Table,
-  Tag,
+  SunMoon,
+  Table as TableIcon,
   Upload,
-  Users,
-  Waypoints,
 } from "lucide-react";
 import * as React from "react";
-import { useNavigate } from "react-router-dom";
-import { isProductEnabled, type ProductId } from "@/config/products";
-import { type CommandAction, type CommandDefinition, commandDefinitions } from "@/data/commands";
+import { useLocation, useNavigate } from "react-router-dom";
+import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
-import { useAuth } from "@/hooks/use-auth";
-import { useTable } from "@/hooks/use-table";
 import { useTheme } from "@/hooks/use-theme";
+import { instanceNav, type NavGroup, tableNav } from "@/lib/navigation";
+import { entryContainsText, paletteScore, rankEntries } from "@/lib/palette-match";
+import { CREATE_TABLE_PATH, parseTableRoute, tablePagePath, tablePath } from "@/lib/routes";
 import { type SemanticResult, semanticSearch } from "@/lib/semantic-search";
-import { isExternalAuthMode } from "@/runtime-config";
-
-// Map icon names to components
-const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
-  Table,
-  Plus,
-  Library,
-  Users,
-  FileInput,
-  FileStack,
-  Shield,
-  KeyRound,
-  Scissors,
-  Tag,
-  HelpCircle,
-  Network,
-  Plug,
-  ClipboardCheck,
-  Bot,
-  Search,
-  Upload,
-  Waypoints,
-  ArrowUpDown,
-  Repeat2,
-  RotateCw,
-  ScanLine,
-  Mic,
-  Moon,
-  Sun,
-};
 
 interface CommandPaletteContextType {
   isOpen: boolean;
@@ -85,75 +38,131 @@ interface CommandPaletteContextType {
 
 const CommandPaletteContext = React.createContext<CommandPaletteContextType | undefined>(undefined);
 
-interface PaletteCommand {
+/** One entry of the palette. It opens a page's own route. */
+interface PaletteEntry {
   id: string;
-  icon: React.ComponentType<{ className?: string }>;
+  icon: LucideIcon;
   label: string;
-  href?: string;
-  action?: CommandAction;
-  product?: ProductId;
-  adminOnly?: boolean;
+  href: string;
+  /** The name of the sidebar group the page is in, which the typed text also matches. */
+  group?: string;
 }
 
-function isSupportedAction(action?: string) {
-  return !action || action === "toggle-theme";
+const TOGGLE_THEME = "Toggle theme";
+
+/** The sidebar's items, each with the name of its group. */
+function groupEntries(groups: NavGroup[]): PaletteEntry[] {
+  return groups.flatMap((group) => group.items.map((item) => ({ ...item, group: group.label })));
 }
 
-function toPaletteCommand(command: CommandDefinition): PaletteCommand {
-  return {
-    id: command.id,
-    icon: iconMap[command.icon] ?? HelpCircle,
-    label: command.label,
-    href: command.href,
-    action: command.action,
-    product: command.product,
-    adminOnly: command.adminOnly,
-  };
+/** The instance's entries: its sidebar items, and "Create table". */
+function instanceEntries(): PaletteEntry[] {
+  const entries: PaletteEntry[] = groupEntries(instanceNav());
+  if (isProductEnabled("antfly")) {
+    entries.push({
+      id: "create-table",
+      icon: Plus,
+      label: "Create table",
+      href: CREATE_TABLE_PATH,
+    });
+  }
+  return entries;
+}
+
+/** A table's entries: its sidebar items, and what is done to a table from its Overview. */
+function tableEntries(table: string): PaletteEntry[] {
+  return [
+    ...groupEntries(tableNav(table)),
+    {
+      id: "upload-documents",
+      icon: Upload,
+      label: "Upload documents",
+      href: tablePagePath(table, "uploadDocuments"),
+    },
+    {
+      id: "add-document",
+      icon: FileInput,
+      label: "Add document",
+      href: tablePagePath(table, "addDocument"),
+    },
+    {
+      id: "create-index",
+      icon: Plus,
+      label: "Create index",
+      href: tablePagePath(table, "createIndex"),
+    },
+    {
+      id: "reprocess-table",
+      icon: RefreshCw,
+      label: "Reprocess table",
+      href: tablePagePath(table, "reprocess"),
+    },
+  ];
+}
+
+/**
+ * Outside any table, the entries for the table last opened, each named with
+ * the table, so the palette reaches it from any page.
+ */
+function lastTableEntries(table: string): PaletteEntry[] {
+  return [
+    { id: "last-table-overview", icon: TableIcon, label: `Open ${table}`, href: tablePath(table) },
+    {
+      id: "last-table-search",
+      icon: Search,
+      label: `Search ${table}`,
+      href: tablePagePath(table, "search"),
+    },
+    {
+      id: "last-table-ask",
+      icon: Bot,
+      label: `Ask ${table}`,
+      href: tablePagePath(table, "ask"),
+    },
+    {
+      id: "last-table-upload",
+      icon: Upload,
+      label: `Upload documents to ${table}`,
+      href: tablePagePath(table, "uploadDocuments"),
+    },
+    {
+      id: "last-table-create-index",
+      icon: Plus,
+      label: `Create index for ${table}`,
+      href: tablePagePath(table, "createIndex"),
+    },
+  ];
 }
 
 export function CommandPaletteProvider({ children }: { children: React.ReactNode }) {
   const [isOpen, setIsOpen] = React.useState(false);
-  const [mounted, setMounted] = React.useState(false);
   const [searchValue, setSearchValue] = React.useState("");
   const [semanticResults, setSemanticResults] = React.useState<SemanticResult[]>([]);
   const [isSearching, setIsSearching] = React.useState(false);
   const navigate = useNavigate();
+  const { pathname } = useLocation();
 
-  const { hasPermission } = useAuth();
-  const { selectedTable, graphIndexes, isLoadingIndexes } = useTable();
   const { theme, setTheme } = useTheme();
   const { inferenceUrl } = useApiConfig();
-  const showLocalAdminRoutes = !isExternalAuthMode();
-  const showAdmin = showLocalAdminRoutes && hasPermission("*", "*", "admin");
 
-  const isCommandAvailable = React.useCallback(
-    (item: { href?: string; action?: string; product?: ProductId; adminOnly?: boolean }) => {
-      if (!isSupportedAction(item.action)) {
-        return false;
-      }
-      if (item.product && !isProductEnabled(item.product)) {
-        return false;
-      }
-      if (item.adminOnly && !showAdmin) {
-        return false;
-      }
-      if (item.href === "/retrieval/graph" && !isLoadingIndexes && graphIndexes.length === 0) {
-        return false;
-      }
-      return true;
-    },
-    [graphIndexes.length, isLoadingIndexes, showAdmin]
-  );
-
+  const table = isProductEnabled("antfly") ? (parseTableRoute(pathname)?.table ?? null) : null;
+  const instance = React.useMemo(instanceEntries, []);
+  // The table last opened in this tab, kept in memory only.
+  const [lastTable, setLastTable] = React.useState<string | null>(null);
   React.useEffect(() => {
-    setMounted(true);
-  }, []);
+    if (table !== null) setLastTable(table);
+  }, [table]);
+  const inTable = React.useMemo(
+    () =>
+      table !== null ? tableEntries(table) : lastTable !== null ? lastTableEntries(lastTable) : [],
+    [table, lastTable]
+  );
 
   const toggle = React.useCallback(() => {
     setIsOpen((prev) => !prev);
   }, []);
 
-  // Global keyboard shortcut for command palette (⌘K)
+  // ⌘K, or Ctrl+K, opens and closes the palette from anywhere.
   React.useEffect(() => {
     const down = (e: KeyboardEvent) => {
       if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
@@ -166,84 +175,19 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     return () => document.removeEventListener("keydown", down);
   }, [toggle]);
 
-  const navigationCommands = React.useMemo(() => {
-    const commands = commandDefinitions
-      .filter((command) => command.group === "navigation")
-      .map(toPaletteCommand);
-    return commands.filter(isCommandAvailable);
-  }, [isCommandAvailable]);
-
-  const toolCommands = React.useMemo(() => {
-    const commands = commandDefinitions
-      .filter((command) => command.group === "tools")
-      .map(toPaletteCommand);
-    return commands.filter(isCommandAvailable);
-  }, [isCommandAvailable]);
-
-  const quickActionCommands = React.useMemo(() => {
-    const commands = commandDefinitions
-      .filter((command) => command.group === "quickActions")
-      .map(toPaletteCommand);
-    return commands.filter(isCommandAvailable);
-  }, [isCommandAvailable]);
-
-  const contextualCommands = React.useMemo<PaletteCommand[]>(() => {
-    if (!selectedTable) return [];
-    const tablePath = `/tables/${encodeURIComponent(selectedTable)}`;
-    return [
-      {
-        id: "context-create-index",
-        icon: Plus,
-        label: `Create index for ${selectedTable}`,
-        href: `${tablePath}?section=indexes`,
-        product: "antfly",
-      },
-      {
-        id: "context-upload-data",
-        icon: Upload,
-        label: `Upload data to ${selectedTable}`,
-        href: `${tablePath}?section=bulk`,
-        product: "antfly",
-      },
-      {
-        id: "context-search-table",
-        icon: Search,
-        label: `Search ${selectedTable}`,
-        href: `${tablePath}?section=semantic`,
-        product: "antfly",
-      },
-      {
-        id: "context-view-retrieval-trace",
-        icon: ClipboardCheck,
-        label: `View retrieval trace for ${selectedTable}`,
-        href: `${tablePath}?section=semantic`,
-        product: "antfly",
-      },
-    ];
-  }, [selectedTable]);
-
-  // All command items for string matching check
-  const allItems = React.useMemo(
-    () => [
-      ...navigationCommands.map((c) => c.label),
-      ...toolCommands.map((c) => c.label),
-      ...contextualCommands.map((c) => c.label),
-      ...quickActionCommands.map((c) => c.label),
-    ],
-    [navigationCommands, toolCommands, contextualCommands, quickActionCommands]
+  // Whether any entry, by its name or its sidebar group's, contains what was
+  // typed. When none does, the phrase is matched to the closest pages by meaning.
+  const hasStringMatches = React.useMemo(
+    () =>
+      [{ label: TOGGLE_THEME }, ...instance, ...inTable].some((entry) =>
+        entryContainsText(entry, searchValue)
+      ),
+    [searchValue, instance, inTable]
   );
 
-  // Check if cmdk's string filter would find any matches
-  const hasStringMatches = React.useMemo(() => {
-    if (!searchValue) return true;
-    const query = searchValue.toLowerCase();
-    return allItems.some((label) => label.toLowerCase().includes(query));
-  }, [searchValue, allItems]);
-
-  // Debounced semantic search when no string matches
   React.useEffect(() => {
     if (hasStringMatches || searchValue.length < 2) {
-      setSemanticResults([]);
+      setSemanticResults((current) => (current.length > 0 ? [] : current));
       return;
     }
 
@@ -251,8 +195,14 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     const timer = setTimeout(async () => {
       try {
         const results = await semanticSearch(searchValue, inferenceUrl("embed"));
-        const filteredResults = results.filter((result) => isCommandAvailable(result.item));
-        setSemanticResults(filteredResults);
+        // A match is shown only when its page exists in this build.
+        setSemanticResults(
+          results.filter(
+            (result) =>
+              result.item.action === "toggle-theme" ||
+              instance.some((entry) => entry.href === result.item.href)
+          )
+        );
       } catch (e) {
         console.error("Semantic search failed:", e);
         setSemanticResults([]);
@@ -261,9 +211,8 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [searchValue, hasStringMatches, inferenceUrl, isCommandAvailable]);
+  }, [searchValue, hasStringMatches, inferenceUrl, instance]);
 
-  // Reset search state when dialog closes
   React.useEffect(() => {
     if (!isOpen) {
       setSearchValue("");
@@ -272,17 +221,30 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     }
   }, [isOpen]);
 
-  const handleSelect = React.useCallback(
-    (href?: string, action?: string) => {
+  const open = React.useCallback(
+    (href: string) => {
       setIsOpen(false);
-
-      if (action === "toggle-theme") {
-        setTheme(theme === "system" ? "light" : theme === "light" ? "dark" : "system");
-      } else if (href) {
-        navigate(href);
-      }
+      navigate(href);
     },
-    [navigate, theme, setTheme]
+    [navigate]
+  );
+
+  const toggleTheme = React.useCallback(() => {
+    setIsOpen(false);
+    setTheme(theme === "system" ? "light" : theme === "light" ? "dark" : "system");
+  }, [theme, setTheme]);
+
+  const entryItem = (entry: PaletteEntry) => (
+    <CommandItem
+      key={entry.id}
+      value={entry.label}
+      keywords={entry.group ? [entry.group] : undefined}
+      onSelect={() => open(entry.href)}
+      className="flex cursor-pointer items-center gap-2"
+    >
+      <entry.icon className="h-4 w-4" />
+      <span>{entry.label}</span>
+    </CommandItem>
   );
 
   return (
@@ -295,7 +257,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     >
       {children}
 
-      <CommandDialog open={isOpen} onOpenChange={setIsOpen}>
+      <CommandDialog open={isOpen} onOpenChange={setIsOpen} filter={paletteScore}>
         <CommandInput
           placeholder="Type a command or search..."
           value={searchValue}
@@ -313,102 +275,51 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
             )}
           </CommandEmpty>
 
-          {/* Semantic Search Results - shown when no string matches */}
           {!hasStringMatches && semanticResults.length > 0 && (
-            <CommandGroup heading="Closest Matches">
+            <CommandGroup heading="Closest matches">
               {semanticResults.map((result) => {
-                const Icon = iconMap[result.item.icon] || HelpCircle;
+                const entry = instance.find((candidate) => candidate.href === result.item.href);
+                const Icon = entry?.icon ?? (result.item.action ? SunMoon : HelpCircle);
                 return (
                   <CommandItem
                     key={result.item.id}
-                    value={`${searchValue} ${result.item.label}`}
-                    onSelect={() => handleSelect(result.item.href, result.item.action)}
+                    // The typed phrase is in the value, so the palette's own filter keeps the match.
+                    value={`${searchValue} ${result.item.id}`}
+                    onSelect={() => (entry ? open(entry.href) : toggleTheme())}
+                    className="flex cursor-pointer items-center gap-2"
                   >
                     <Icon className="h-4 w-4" />
-                    <span>{result.item.label}</span>
+                    <span>{entry?.label ?? TOGGLE_THEME}</span>
                   </CommandItem>
                 );
               })}
             </CommandGroup>
           )}
 
-          {/* Quick Actions */}
-          <CommandGroup heading="Quick Actions">
-            {quickActionCommands.map((command) => {
-              const Icon = command.icon;
-              let DynamicIcon = Icon;
-              let DynamicLabel = command.label;
-
-              // Update icon and label based on current state (only when mounted to avoid hydration issues)
-              if (mounted) {
-                if (command.action === "toggle-theme") {
-                  DynamicIcon = theme === "dark" ? Sun : Moon;
-                  DynamicLabel = theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode";
-                }
-              }
-
-              return (
-                <CommandItem
-                  key={command.id}
-                  onSelect={() => handleSelect(undefined, command.action)}
-                  className="flex items-center gap-2 cursor-pointer"
-                >
-                  <DynamicIcon className="h-4 w-4" />
-                  <span>{DynamicLabel}</span>
-                </CommandItem>
-              );
-            })}
-          </CommandGroup>
-
-          <CommandSeparator />
-
-          {/* Navigation */}
-          <CommandGroup heading="Navigation">
-            {navigationCommands.map((command) => (
-              <CommandItem
-                key={command.id}
-                onSelect={() => handleSelect(command.href)}
-                className="flex items-center gap-2 cursor-pointer"
-              >
-                <command.icon className="h-4 w-4" />
-                <span>{command.label}</span>
-              </CommandItem>
-            ))}
-          </CommandGroup>
-
-          <CommandSeparator />
-
-          {contextualCommands.length > 0 && (
+          {inTable.length > 0 && (
             <>
-              <CommandGroup heading="Current Table">
-                {contextualCommands.map((command) => (
-                  <CommandItem
-                    key={command.id}
-                    onSelect={() => handleSelect(command.href)}
-                    className="flex items-center gap-2 cursor-pointer"
-                  >
-                    <command.icon className="h-4 w-4" />
-                    <span>{command.label}</span>
-                  </CommandItem>
-                ))}
+              <CommandGroup heading={`Current table: ${table ?? lastTable}`}>
+                {rankEntries(inTable, searchValue).map(entryItem)}
               </CommandGroup>
-
               <CommandSeparator />
             </>
           )}
 
-          {/* Tools */}
-          <CommandGroup heading="Tools">
-            {toolCommands.map((command) => (
-              <CommandItem
-                key={command.id}
-                onSelect={() => handleSelect(command.href)}
-                className="flex items-center gap-2 cursor-pointer"
-              >
-                <command.icon className="h-4 w-4" />
-                <span>{command.label}</span>
-              </CommandItem>
-            ))}
+          <CommandGroup heading="Instance">
+            {rankEntries(instance, searchValue).map(entryItem)}
+          </CommandGroup>
+
+          <CommandSeparator />
+
+          <CommandGroup heading="Appearance">
+            <CommandItem
+              value={TOGGLE_THEME}
+              onSelect={toggleTheme}
+              className="flex cursor-pointer items-center gap-2"
+            >
+              <SunMoon className="h-4 w-4" />
+              <span>{TOGGLE_THEME}</span>
+            </CommandItem>
           </CommandGroup>
         </CommandList>
       </CommandDialog>

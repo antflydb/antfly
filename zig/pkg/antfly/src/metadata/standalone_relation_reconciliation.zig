@@ -18,7 +18,6 @@
 //! as replicated metadata, without manufacturing Raft terms or apply receipts.
 const std = @import("std");
 const worker = @import("relation_reconciliation_worker.zig");
-const control = @import("relation_reconciliation_command.zig");
 const protocol = @import("topology_protocol.zig");
 const r = @import("antfly_local_sources").system_catalog_relation_reconciliation;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
@@ -75,29 +74,10 @@ pub const Coordinator = struct {
                 };
             }
         }
-        const command: control.Command = blk: {
-            // Share the replicated worker's generation-building migration.
-            // A relation-only seal is not proof of constraint-name coverage.
-            var occupancy = activation;
-            occupancy.version = protocol.constraint_occupancy_version;
-            if (try worker.coverageMigration(work, group, occupancy)) |migration| {
-                try store.cancelRelationPublicationProof(group);
-                break :blk migration;
-            }
-            if (!(self.prefer_gc and work.garbage != null)) {
-                if (work.current) |state| {
-                    if (state.epoch.eql(work.epoch.?) and state.phase == .ready and state.failure == .none and
-                        (work.root == null or !work.root.?.eql(r.Generation.of(&state))))
-                    {
-                        const proof = (try store.stepRelationPublicationProof(state, now_ns)) orelse return .scanning;
-                        var publication_activation = activation;
-                        publication_activation.version = control.publicationVersion(proof.state.coverage);
-                        break :blk .{ .publish = .{ .state = proof.state, .prior = proof.root, .activation = publication_activation } };
-                    }
-                }
-            }
-            try store.cancelRelationPublicationProof(group);
-            break :blk (try worker.nextIntent(work, group, self.prefer_gc)) orelse return .idle;
+        const command = switch (try worker.plan(store, work, group, activation, self.prefer_gc, now_ns)) {
+            .idle => return .idle,
+            .scanning => return .scanning,
+            .command => |value| value,
         };
         const bytes = try command.encodeAlloc(alloc);
         defer alloc.free(bytes);

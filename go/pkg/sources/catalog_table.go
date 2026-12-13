@@ -47,6 +47,12 @@ func NewCatalogRecord(binding Binding, provider, revision string, permissions Pe
 	if binding.Alias == "" {
 		binding.Alias = binding.ID
 	}
+	// A fresh sync constructs a new binding. Metadata-only republishes
+	// already carry their prior revision and must preserve its timestamp,
+	// including an unknown timestamp on legacy records.
+	if binding.Status == "searchable" && revision != "" && binding.PublishedRevision == "" && binding.LastSync == 0 {
+		binding.LastSync = time.Now().Unix()
+	}
 	binding.PublishedRevision = revision
 	binding.AccessID = "" // Cloud proofs are derived from current authenticated policy.
 	version := binding.DocumentVersion
@@ -175,8 +181,7 @@ func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]Catalo
 	totalBytes := 0
 	for start := 0; start < len(ids); start += 100 {
 		keys := ids[start:min(start+100, len(ids))]
-		query, _ := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "limit": len(keys), "fields": []string{"acquisition_id", "version", "doc_type", "source", "provider", "document_version", "published_revision", "permissions"}, "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
-		data, err := s.Client.Query(ctx, s.table(), query)
+		data, err := s.readPage(ctx, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -222,6 +227,42 @@ func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]Catalo
 	}
 	return out, nil
 }
+
+func (s CatalogStore) readPage(ctx context.Context, keys []string) ([]byte, error) {
+	request := map[string]any{"query": documentIDsQuery(keys), "limit": len(keys), "fields": []string{"acquisition_id", "version", "doc_type", "source", "provider", "document_version", "published_revision", "permissions"}, "order_by": []any{map[string]any{"field": "_id", "desc": false}}}
+	setBudget := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return context.DeadlineExceeded
+			}
+			request["timeout_ms"] = max(int64(1), remaining.Milliseconds())
+		}
+		return nil
+	}
+	// The publisher owns HTTP retries. Recompute the budget at each dispatch
+	// to include time spent on earlier pages, attempts, and retry backoff.
+	if publisher, ok := s.Client.(*Publisher); ok {
+		return retrySourceRead(ctx, func(wait context.Context) ([]byte, error) {
+			if err := setBudget(wait); err != nil {
+				return nil, err
+			}
+			return publisher.callContentType(wait, "POST", tablePath(s.table())+"/query", request, "application/json")
+		})
+	}
+	if err := setBudget(ctx); err != nil {
+		return nil, err
+	}
+	query, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	return s.Client.Query(ctx, s.table(), query)
+}
+
 func (p *Publisher) Query(ctx context.Context, table string, body []byte) ([]byte, error) {
 	return p.callRead(ctx, "POST", tablePath(table)+"/query", json.RawMessage(body))
 }

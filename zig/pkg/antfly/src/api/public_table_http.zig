@@ -109,6 +109,8 @@ pub const TableApi = struct {
     pub const ExecuteBatchError = error{
         RelationalIndexKeyTooLarge,
         InvalidBatchRequest,
+        IdentifiedBatchUnsupported,
+        RequestConflict,
         Forbidden,
         UnsupportedSyncLevel,
         UnsupportedCommitRequirement,
@@ -339,6 +341,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -371,6 +374,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -840,9 +844,7 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
-pub const MetadataMutationOutcome = enum {
-    unknown,
-};
+pub const MetadataMutationOutcome = @import("../metadata/authority.zig").MutationOutcome;
 
 const index_mutation_outcome_unknown_json =
     "{\"error\":\"metadata_mutation_outcome_unknown\",\"message\":\"index mutation outcome is unknown; observe index state before retrying\",\"retryable\":false}";
@@ -866,6 +868,20 @@ fn indexMutationOutcomeUnknownResponse(alloc: std.mem.Allocator) !OwnedResponse 
         .body = try alloc.dupe(u8, index_mutation_outcome_unknown_json),
         .json = true,
         .metadata_mutation_outcome = .unknown,
+    };
+}
+
+fn indexMutationNotAppliedResponse(alloc: std.mem.Allocator, message: []const u8) !OwnedResponse {
+    return .{
+        .status = 503,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "metadata_mutation_not_applied",
+            .message = message,
+            .retryable = true,
+        }, .{}),
+        .json = true,
+        .retry_after_seconds = 1,
+        .metadata_mutation_outcome = .not_applied,
     };
 }
 
@@ -1163,6 +1179,27 @@ pub const UnsupportedQueryError = struct {
     message: []const u8 = "unsupported query request",
     retryable: bool = false,
 };
+
+pub fn unsupportedMatchBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
+    var parsed = ant_json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const queries = parsed.value.object.get("graph_queries") orelse return null;
+    if (queries != .object or queries.object.count() != 1) return null;
+    const op = queries.object.values()[0];
+    if (op != .object) return null;
+    const pattern = op.object.get("match") orelse return null;
+    if (pattern != .object) return null;
+    const edges = pattern.object.get("edges") orelse return null;
+    const nodes = pattern.object.get("nodes") orelse return null;
+    if (edges != .array or edges.array.items.len < 2 or nodes != .object) return null;
+    for (nodes.object.values()) |node| {
+        if (node == .object and node.object.contains("table")) {
+            return try graphQueryUnsupportedBodyForDiagnostic(alloc, .{ .operation = queries.object.keys()[0], .feature = "match", .reason = "qualified_multi_hop_match_not_supported" });
+        }
+    }
+    return null;
+}
 
 pub fn unsupportedQueryBody(alloc: std.mem.Allocator) ![]u8 {
     return try std.json.Stringify.valueAlloc(alloc, UnsupportedQueryError{}, .{});
@@ -1572,6 +1609,8 @@ fn graphQueryUnsupportedBodyForDiagnostic(
 }
 
 fn graphQueryUnsupportedMessage(reason: []const u8) []const u8 {
+    if (std.mem.eql(u8, reason, "qualified_multi_hop_match_not_supported"))
+        return "this qualified multi-hop MATCH plan cannot run in one query. Split at the table boundary and start the next traversal with table-qualified identities";
     if (std.mem.eql(u8, reason, "qualified_start_identity_required"))
         return "incoming traversal on a cross-table resolver graph requires start.identities with an explicit table and key; bare keys name source-table documents";
     if (std.mem.eql(u8, reason, "deduplicate_nodes_must_be_true"))
@@ -1857,6 +1896,8 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
+        error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
+        error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid batch request") },
         error.UnsupportedCommitRequirement => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported commit_requires on this mutation surface") },
         error.UnsupportedSyncLevel => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported sync_level") },
@@ -2096,7 +2137,7 @@ pub fn handleTableQueryRequest(
             ),
             error.UnsupportedQueryRequest => return .{
                 .status = 422,
-                .body = try unsupportedQueryBody(alloc),
+                .body = (try unsupportedMatchBody(alloc, body)) orelse try unsupportedQueryBody(alloc),
                 .json = true,
             },
             error.UnsupportedHierarchyGrouping => return .{
@@ -2664,6 +2705,7 @@ pub fn handleTableCreateIndex(
     const response_body = api.executeTableCreateIndex(alloc, table_name, index_name, body) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
@@ -2712,6 +2754,7 @@ pub fn handleTableDeleteIndex(
     api.executeTableDeleteIndex(alloc, table_name, index_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index deletion was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
@@ -7162,4 +7205,15 @@ test "public artifact enrichment preserves missing ambiguous and internal failur
         try std.testing.expect(!parsed.value.object.get("retryable").?.bool);
         if (case[0] == error.InternalFailure) try std.testing.expectEqualStrings("enrichment-test", parsed.value.object.get("request_id").?.string);
     }
+}
+
+test "native memory graph join reports a qualified multi-hop MATCH error" {
+    const a = std.testing.allocator;
+    const diagnostic = (try unsupportedMatchBody(a,
+        \\{"graph_queries":{"relation":{"match":{"nodes":{"a":{"table":"entities"}},"edges":[{},{}]}}}}
+    )).?;
+    defer a.free(diagnostic);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "qualified_multi_hop_match_not_supported") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "\"operation\":\"relation\"") != null);
+    try std.testing.expect(try unsupportedMatchBody(a, "{}") == null);
 }

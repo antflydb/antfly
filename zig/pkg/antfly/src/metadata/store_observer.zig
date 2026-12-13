@@ -642,6 +642,7 @@ pub fn runtimeStatusEqual(
             left.doc_count != right.doc_count or
             left.term_count != right.term_count or
             left.edge_count != right.edge_count or
+            !std.meta.eql(left.graph_relation_drops, right.graph_relation_drops) or
             left.node_count != right.node_count or
             left.root_node != right.root_node or
             left.publication_target_count != right.publication_target_count or

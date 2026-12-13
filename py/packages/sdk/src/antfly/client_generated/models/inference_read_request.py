@@ -28,8 +28,8 @@ class InferenceReadRequest:
                 storage remains models_dir/transcribers/. Example: lightonai/LightOnOCR-3-0.8B.
             audio_options (InferenceAudioReadOptions | Unset): Recognition options, checked against every selected backend
                 and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma
-                supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is
-                substituted to satisfy an option.
+                supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a
+                whole. No backend is substituted to satisfy an option.
             audio (str | Unset): Base64-encoded audio, a data URI, or a supported source URL, mutually exclusive with images
                 and documents. Audio tracks in supported video containers are transcribed; frames are not captioned. Whisper
                 preserves long-recording windowing; Gemma is bounded to 30 seconds. All audio reads use document orchestration,

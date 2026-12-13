@@ -172,6 +172,23 @@ pub fn chunksFromFieldsAlloc(comptime chunker: type, alloc: Allocator, fields: [
         };
         if (comptime @hasField(chunker.Chunk, "speaker_index")) chunk.speaker_index = field.speaker;
         initialized += 1;
+        if (comptime @hasField(chunker.Chunk, "speakers")) chunk.speakers = @truncate(field.speakers);
+        if (comptime @hasField(chunker.Chunk, "speaker_order")) {
+            var unseen = field.speakers;
+            if (unseen == 0) continue;
+            const order = try alloc.alloc(u8, @popCount(unseen));
+            chunk.speaker_order = order;
+            var count: usize = 0;
+            for (field.speaker_labels) |label| {
+                const id = try artifact_seeds.parseSpeaker(label);
+                const bit = @as(u256, 1) << id;
+                if (unseen & bit == 0) continue;
+                order[count] = id;
+                count += 1;
+                unseen &= ~bit;
+            }
+            if (unseen != 0) order[count] = @intCast(@ctz(unseen));
+        }
     }
     return chunks;
 }
@@ -699,7 +716,9 @@ test "seeded unit chunk records bind each unit to its text" {
             start_time_ms: ?f32 = null,
             end_time_ms: ?f32 = null,
             speaker_index: ?u8 = null,
+            speaker_order: []const u8 = &.{},
             pub fn deinit(self: *Chunk, a: Allocator) void {
+                a.free(self.speaker_order);
                 if (self.text) |text| a.free(text);
             }
         };
@@ -717,6 +736,16 @@ test "seeded unit chunk records bind each unit to its text" {
         alloc.free(chunks);
     }
     try std.testing.expectEqual(@as(?u8, 2), chunks[0].speaker_index);
+    try std.testing.expectEqualSlices(u8, &.{2}, chunks[0].speaker_order);
+    var mixed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"_chunk_id":1,"_content":"Hi","_speakers":["SPEAKER_254","SPEAKER_02","SPEAKER_18"]}
+    , .{});
+    defer mixed.deinit();
+    const fields = try artifact_seeds.parseChunkObject(mixed.value);
+    const overlap = try chunksFromFieldsAlloc(Chunker, alloc, &.{fields});
+    defer alloc.free(overlap);
+    defer overlap[0].deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &.{ 254, 2, 18 }, overlap[0].speaker_order);
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000001", "Hi then", Config{})) == null);
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000002", "Hi there", Config{})) == null);
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000001", "Hi there", Config{ .chunk_size = 4 })) == null);

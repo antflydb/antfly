@@ -49,8 +49,8 @@ const doc_set = @import("antfly_local_sources").storage_db_doc_set;
 const doc_identity = if (control_only_storage_sources) struct {} else @import("antfly_local_sources").storage_db_doc_identity;
 const db_embedder = if (control_only_storage_sources) struct {} else @import("antfly_local_sources").storage_db_enrichment_embedder;
 const hot_standby_public_gate_state = @import("../storage/hot_standby/public_gate_state.zig");
-const hot_standby_read_gate_mod = @import("../storage/hot_standby/read_gate.zig");
-const hot_standby_standby_mod = @import("../storage/hot_standby/standby.zig");
+const hot_standby_read_gate_mod = @import("../replication/hot_standby/read_gate.zig");
+const hot_standby_standby_mod = @import("../replication/hot_standby/standby.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;
 const dynamic_field_capability = @import("antfly_local_sources").storage_db_dynamic_field_capability;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
@@ -5521,7 +5521,6 @@ pub const ProvisionedTableReadSource = struct {
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        try distributed_graph.validateIncomingStartIdentities(alloc, self.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, self.catalog, queryRoutingDeadline(self.catalog, req))
         else
@@ -8382,7 +8381,6 @@ pub const HostedProvisionedTableReadSource = struct {
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        try distributed_graph.validateIncomingStartIdentities(alloc, hosted.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, hosted.catalog, queryRoutingDeadline(hosted.catalog, req))
         else

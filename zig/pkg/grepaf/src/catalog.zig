@@ -19,6 +19,8 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const indexed = @import("indexed.zig");
 pub const Source = struct {
+    provider: ?[]const u8 = null,
+    last_sync: ?i64 = null,
     acquisition_id: ?[]const u8 = null,
     knowledge: ?std.json.Value = null,
     search_version: u32 = 1,
@@ -85,16 +87,18 @@ pub fn table(source: Source) !indexed.Table {
 pub const Output = union(enum) {
     tables,
     all_tables,
-    list: struct { json: bool, max_bytes: usize },
+    list: struct { doctor: bool = false, json: bool, max_bytes: usize },
 
     pub fn fromOptions(o: *const @import("options.zig").Options) Output {
-        if (o.source_list) return .{ .list = .{ .json = o.json, .max_bytes = o.max_output_bytes } };
+        if (o.source_list) return .{ .list = .{ .doctor = o.doctor, .json = o.json, .max_bytes = o.max_output_bytes } };
         for (o.sources.items) |selector| if (std.mem.eql(u8, selector, "all")) return .all_tables;
         return .tables;
     }
 };
 
 const Row = struct {
+    provider: ?[]const u8,
+    last_sync: ?i64,
     id: []const u8,
     alias: ?[]const u8,
     status: []const u8,
@@ -104,12 +108,19 @@ const Row = struct {
     }
 };
 
-fn writeRows(w: *std.Io.Writer, rows: []const Row, json: bool) !void {
+fn writeRows(w: *std.Io.Writer, rows: []const Row, json: bool, now: i64) !void {
     if (json) {
-        try std.json.Stringify.value(rows, .{}, w);
+        try std.json.Stringify.value(rows, .{ .emit_null_optional_fields = false }, w);
         try w.writeByte('\n');
-    } else for (rows) |row| {
-        try w.print("{f}\t{f}\t{s}\n", .{ std.zig.fmtString(row.id), std.zig.fmtString(row.alias orelse ""), row.status });
+    } else {
+        try w.writeAll("SOURCE\tPROVIDER\tSTATUS\tLAST SYNC\n");
+        for (rows) |row| {
+            try w.print("{f}\t{f}\t{f}\t", .{ std.zig.fmtString(row.alias orelse row.id), std.zig.fmtString(row.provider orelse "-"), std.zig.fmtString(row.status) });
+            if (row.last_sync) |ts| {
+                const minutes = @divTrunc(now -| ts, 60);
+                try w.print("{d}m ago\n", .{@max(minutes, 0)});
+            } else try w.writeAll("-\n");
+        }
     }
 }
 
@@ -132,7 +143,7 @@ fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, sources: []co
     for (sources, rows) |source, *row| {
         if (source.legacyMedia()) try validateIdentity(source) else _ = try table(source);
         const expired = std.mem.eql(u8, source.status, "searchable") and if (source.valid_until) |until| now >= until else false;
-        row.* = .{ .id = source.id, .alias = source.alias, .status = if (expired) "expired" else source.status };
+        row.* = .{ .provider = source.provider, .last_sync = source.last_sync, .id = source.id, .alias = source.alias, .status = if (expired) "expired" else source.status };
     }
     std.mem.sort(Row, rows, {}, Row.less);
     for (rows, 0..) |row, i| {
@@ -143,11 +154,11 @@ fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, sources: []co
     if (output.list.max_bytes != std.math.maxInt(usize)) {
         var buffer: [4096]u8 = undefined;
         var count = std.Io.Writer.Discarding.init(&buffer);
-        try writeRows(&count.writer, rows, output.list.json);
+        try writeRows(&count.writer, rows, output.list.json, now);
         if (count.fullCount() > output.list.max_bytes) return error.OutputBudgetExceeded;
         try result.ensureTotalCapacityPrecise(@intCast(count.fullCount()));
     }
-    try writeRows(&result.writer, rows, output.list.json);
+    try writeRows(&result.writer, rows, output.list.json, now);
     return result.toOwnedSlice();
 }
 
@@ -168,18 +179,59 @@ pub fn loadOutput(a: A, io: std.Io, path: []const u8, output: Output) ![]const u
     return formatCatalog(a, state, io, catalog.endpoint, catalog.sources, catalog.principals, output);
 }
 
+// A gateway can wrap the upstream error in an RFC 7807 detail and a gateway
+// envelope. Expose only bounded machine identifiers in CLI diagnostics.
+fn safeDiagnosticID(value: []const u8) ?[]const u8 {
+    if (value.len == 0 or value.len > 128) return null;
+    for (value) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '.') return null;
+    }
+    return value;
+}
+
+fn catalogErrorCode(a: A, body: []const u8, depth: u8) ?[]const u8 {
+    if (body.len == 0 or body.len > 16 * 1024 or depth > 2) return null;
+    const envelope = std.json.parseFromSliceLeaky(struct {
+        code: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+        detail: ?[]const u8 = null,
+        title: ?[]const u8 = null,
+    }, a, body, .{ .ignore_unknown_fields = true }) catch return null;
+    if (envelope.code) |code| if (safeDiagnosticID(code)) |valid| return valid;
+    if (envelope.@"error") |value| {
+        if (safeDiagnosticID(value)) |code| return code;
+        if (catalogErrorCode(a, value, depth + 1)) |code| return code;
+    }
+    if (envelope.detail) |detail| if (catalogErrorCode(a, detail, depth + 1)) |code| return code;
+    if (envelope.title) |title| return safeDiagnosticID(title);
+    return null;
+}
+
+test "catalog diagnostics preserve wrapped backend codes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const backend = try std.json.Stringify.valueAlloc(a, .{ .code = "index_rebuilding" }, .{});
+    const gateway = try std.json.Stringify.valueAlloc(a, .{ .@"error" = backend }, .{});
+    const problem = try std.json.Stringify.valueAlloc(a, .{ .title = "GatewayError", .detail = gateway }, .{});
+    try std.testing.expectEqualStrings("index_rebuilding", catalogErrorCode(a, problem, 0).?);
+    const policy = try std.json.Stringify.valueAlloc(a, .{ .title = "source_policy_unavailable", .detail = "Unable to resolve current source policy" }, .{});
+    try std.testing.expectEqualStrings("source_policy_unavailable", catalogErrorCode(a, policy, 0).?);
+    try std.testing.expect(safeDiagnosticID("invalid\nidentifier") == null);
+}
+
 /// Discover ordinary catalog-table rows through the caller's data-plane identity.
 /// Server authentication/RLS controls which catalog and content rows are visible.
 pub fn discover(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64) ![]const u8 {
     return discoverWithSession(a, io, endpoint, catalog_table, credential, principals, timeout_ms, null);
 }
-pub fn discoverWithSession(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session) ![]const u8 {
+pub fn discoverWithSession(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("connection.zig").Session) ![]const u8 {
     return discoverOutput(a, io, endpoint, catalog_table, credential, principals, timeout_ms, session, .tables);
 }
-pub fn discoverOutput(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session, output: Output) ![]const u8 {
+pub fn discoverOutput(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("connection.zig").Session, output: Output) ![]const u8 {
     return discoverSelected(a, io, endpoint, catalog_table, credential, principals, timeout_ms, session, null, output);
 }
-fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session, source_id: ?[]const u8, output: Output) ![]const u8 {
+fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("connection.zig").Session, source_id: ?[]const u8, output: Output) ![]const u8 {
     try @import("providers.zig").validateCustom(endpoint);
     if (catalog_table.len == 0 or std.mem.eql(u8, catalog_table, ".") or std.mem.eql(u8, catalog_table, "..")) return error.InvalidSourceCatalog;
     const httpx = @import("httpx");
@@ -196,6 +248,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
     var previous: ?[]const u8 = null;
     var wire_bytes: usize = 0;
     var policy: ?[]const u8 = null;
+    var managed_offset: ?usize = if (session != null and source_id == null and std.mem.eql(u8, catalog_table, "antfly_sources")) 0 else null;
     const query = if (source_id) |id|
         try std.json.Stringify.valueAlloc(state, .{ .doc_id = .{ .ids = [_][]const u8{id} } }, .{})
     else
@@ -210,55 +263,84 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
         .max_regex_work = 1_000_000,
     } };
     for (0..1024) |_| {
-        const body = try std.json.Stringify.valueAlloc(state, .{ .query = try std.json.parseFromSliceLeaky(std.json.Value, state, query, .{}), .execution = execution, .fields = [_][]const u8{ "version", "doc_type", "source", "document_version", "published_revision" }, .limit = @as(u32, 64), .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_id", .desc = false }}, .remote_snapshot = snapshot, .search_after = if (previous) |id| @as(?[1][]const u8, .{id}) else null }, .{ .emit_null_optional_fields = false });
+        const body = try std.json.Stringify.valueAlloc(state, .{ .query = try std.json.parseFromSliceLeaky(std.json.Value, state, query, .{}), .execution = execution, .fields = [_][]const u8{ "version", "doc_type", "source", "provider", "document_version", "published_revision" }, .limit = @as(u32, 64), .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_id", .desc = false }}, .remote_snapshot = snapshot, .search_after = if (previous) |id| @as(?[1][]const u8, .{id}) else null }, .{ .emit_null_optional_fields = false });
         var response = response: {
             for (0..2) |attempt| {
-                const token = if (session) |cloud| cloud.token() else credential;
+                const token = if (session != null and session.?.token().len != 0) session.?.token() else credential;
                 const auth = if (token) |value| try std.fmt.allocPrint(state, "Bearer {s}", .{value}) else null;
                 var headers: std.ArrayList([2][]const u8) = .empty;
                 try headers.append(state, .{ "Content-Type", "application/json" });
                 try headers.append(state, .{ "Prefer", "retained-snapshot" });
                 try headers.append(state, .{ "User-Agent", "grepaf/" ++ @import("grep_build_options").version });
                 if (auth) |value| try headers.append(state, .{ "Authorization", value });
+                if (managed_offset) |offset| try headers.append(state, .{ "X-Antfly-Catalog-Page", try std.fmt.allocPrint(state, "{d}", .{offset}) });
                 if (policy) |value| try headers.append(state, .{ "X-Antfly-Catalog-Access", value });
                 var result = try http.post(url, .{ .borrowed_body = body, .headers = headers.items, .timeout_ms = timeout_ms, .max_response_size = 1024 * 1024, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
-                if (result.status.code == 401 and attempt == 0 and session != null) {
+                if (result.status.code == 401 and attempt == 0 and session != null and token != null) {
                     result.deinit();
                     try session.?.refresh(token.?);
                     continue;
                 }
                 errdefer result.deinit();
-                if (session != null and result.status.code == 409) return error.CloudDiscoveryChanged;
-                if (!result.ok()) return error.SourceCatalogUnavailable;
+                if (session != null and result.status.code == 409) return error.DiscoveryChanged;
+                if (!result.ok()) {
+                    const code = catalogErrorCode(state, result.body orelse "", 0) orelse "unknown";
+                    const request_id = safeDiagnosticID(result.header("x-request-id") orelse "") orelse "unknown";
+                    std.debug.print("catalog query failed (HTTP {d}, code={s}, request_id={s})\n", .{ result.status.code, code, request_id });
+                    return error.SourceCatalogUnavailable;
+                }
                 break :response result;
             }
-            return error.CloudLoginRequired;
+            return error.AuthenticationRequired;
         };
         defer response.deinit();
-        if (session) |cloud| {
-            try cloud.checkSubject(response.header("x-antfly-subject"));
-            const current = response.header("x-antfly-catalog-access") orelse return error.InvalidCloudSourcePolicy;
-            if (current.len == 0 or current.len > 128) return error.InvalidCloudSourcePolicy;
+        if (session != null and (session.?.profile.require_publication_proofs or response.header("x-antfly-subject") != null or policy != null or response.header("x-antfly-catalog-access") != null or response.header("x-antfly-catalog-next") != null)) {
+            // Only initial discovery may establish a managed session. A
+            // continuation or publication recheck cannot change the policy
+            // used by an already selected page or concurrent content reads.
+            if (policy == null and (source_id != null or previous != null)) return error.DiscoveryChanged;
+            const connection = session.?;
+            try connection.checkSubject(response.header("x-antfly-subject"));
+            const current = response.header("x-antfly-catalog-access") orelse return error.InvalidSourcePolicy;
+            if (current.len == 0 or current.len > 128) return error.InvalidSourcePolicy;
             if (policy) |expected| {
-                if (!std.mem.eql(u8, expected, current)) return error.CloudDiscoveryChanged;
+                if (!std.mem.eql(u8, expected, current)) return error.DiscoveryChanged;
             } else policy = try state.dupe(u8, current);
         }
         const bytes = response.body orelse return error.InvalidSourceCatalog;
         wire_bytes += bytes.len;
         if (wire_bytes > 32 * 1024 * 1024) return error.SourceCatalogBudgetExceeded;
-        const Record = struct { version: u32, doc_type: []const u8, source: Source, document_version: u32, published_revision: []const u8 = "" };
+        const Record = struct { provider: ?[]const u8 = null, version: u32, doc_type: []const u8, source: Source, document_version: u32, published_revision: []const u8 = "" };
         const Hit = struct { _id: []const u8, _source: Record };
         const Envelope = struct { responses: []const struct { status: u32, live_read: bool = false, remote_snapshot: ?[]const u8 = null, @"error": ?std.json.Value = null, hits: struct { hits: []const Hit } } };
         const page = try std.json.parseFromSliceLeaky(Envelope, state, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (page.responses.len == 1 and page.responses[0].status == 200 and page.responses[0].live_read)
-            return error.RetainedSnapshotUnavailable;
         if (page.responses.len != 1 or page.responses[0].status != 200 or page.responses[0].@"error" != null) return error.InvalidSourceCatalog;
         const result = page.responses[0];
-        const received = result.remote_snapshot orelse return error.InvalidSourceCatalog;
-        if (received.len == 0) return error.InvalidSourceCatalog;
-        if (snapshot) |pinned| {
-            if (!std.mem.eql(u8, pinned, received)) return error.SourceCatalogChanged;
-        } else snapshot = received;
+        var managed = false;
+        if (managed_offset) |offset| {
+            if (response.header("x-antfly-catalog-next")) |cursor| {
+                managed = true;
+                if (!result.live_read and (result.remote_snapshot == null or result.remote_snapshot.?.len == 0)) return error.InvalidSourceCatalog;
+                if (std.mem.eql(u8, cursor, "end")) {
+                    managed_offset = null;
+                } else {
+                    const next = std.fmt.parseInt(usize, cursor, 10) catch return error.InvalidSourceCatalog;
+                    if (next != offset + 64 or next >= 1000) return error.InvalidSourceCatalog;
+                    managed_offset = next;
+                }
+            } else {
+                if (offset != 0) return error.DiscoveryChanged;
+                managed_offset = null;
+            }
+        }
+        if (!managed) {
+            if (result.live_read) return error.RetainedSnapshotUnavailable;
+            const received = result.remote_snapshot orelse return error.InvalidSourceCatalog;
+            if (received.len == 0) return error.InvalidSourceCatalog;
+            if (snapshot) |pinned| {
+                if (!std.mem.eql(u8, pinned, received)) return error.SourceCatalogChanged;
+            } else snapshot = received;
+        }
         if (result.hits.hits.len > 64) return error.InvalidSourceCatalog;
         for (result.hits.hits) |hit| {
             if (source_id) |id| if (!std.mem.eql(u8, id, hit._id)) return error.InvalidSourceCatalog;
@@ -271,11 +353,19 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
                 if (source_id != null) return error.UnsupportedSourceKind;
             }
             var binding = hit._source.source;
+            if (binding.provider == null) binding.provider = hit._source.provider;
             binding.published_revision = hit._source.published_revision;
             try sources.append(state, binding);
             if (sources.items.len > 1000) return error.SourceCatalogBudgetExceeded;
         }
-        if (result.hits.hits.len < 64) {
+        if (if (managed) managed_offset == null else result.hits.hits.len < 64) {
+            if (output == .list and output.list.doctor) {
+                for (sources.items) |source| {
+                    if (source.legacyMedia()) try validateIdentity(source) else _ = try table(source);
+                }
+                try diagnose(state, io, endpoint, sources.items, if (session != null and session.?.token().len > 0) session.?.token() else credential, timeout_ms);
+                return a.dupe(u8, "");
+            }
             return formatCatalog(a, state, io, endpoint, sources.items, principals, output);
         }
     }
@@ -287,13 +377,13 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
 /// visible. This ordering closes the discovery/query race without a cross-table
 /// transaction. Continuations stay on the already validated content snapshot.
 pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zig").Options, endpoint: []const u8, expected: indexed.Table) !void {
-    // Cloud validates around snapshot acquisition on the server. Fetch requires
+    // The gateway validates around snapshot acquisition on the server. Fetch requires
     // its publication response fence and pins it for all continuation requests.
-    if (!options.sourced() or options.cloud_session != null) return;
+    if (!options.sourced() or options.fenced()) return;
     const bytes = if (options.source_catalog) |path|
         try load(a, io, path)
     else
-        try discoverSelected(a, io, endpoint, options.source_table, options.table_token, options.source_principals.items, options.timeout_ms, null, expected.source_id, .tables);
+        try discoverSelected(a, io, endpoint, options.source_table, options.table_token, options.source_principals.items, options.timeout_ms, options.source_session, expected.source_id, .tables);
     defer a.free(bytes);
     const parsed = try std.json.parseFromSlice(indexed.Config, a, bytes, .{});
     defer parsed.deinit();
@@ -339,4 +429,45 @@ test "portable source acquisition and knowledge metadata survive strict catalog 
     const binding = try table(parsed.value.sources[0]);
     try std.testing.expectEqualStrings("current-config", binding.acquisition_id.?);
     try std.testing.expectEqual(@as(i64, 1), binding.knowledge.?.object.get("version").?.integer);
+}
+
+const Replay = struct { replay_applied_sequence: u64, replay_target_sequence: u64 };
+
+fn replayStatus(a: A, http: *@import("httpx").Client, endpoint: []const u8, table_name: []const u8, credential: ?[]const u8, timeout: u64) !Replay {
+    const url = try std.fmt.allocPrint(a, "{s}/tables/{s}/indexes/full_text_index_v0", .{ endpoint, try indexed.escape(a, table_name) });
+    var headers: std.ArrayList([2][]const u8) = .empty;
+    if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
+    var result = try http.get(url, .{ .headers = headers.items, .timeout_ms = @min(timeout, 3000), .max_response_size = 1024 * 1024, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
+    defer result.deinit();
+    if (!result.ok()) return error.IndexStatusUnavailable;
+    const parsed = try std.json.parseFromSlice(struct { status: Replay }, a, result.body orelse return error.IndexStatusUnavailable, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.status;
+}
+
+fn diagnose(a: A, io: std.Io, endpoint: []const u8, sources: []const Source, credential: ?[]const u8, timeout: u64) !void {
+    var http = @import("httpx").Client.init(a, io);
+    defer http.deinit();
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    var searchable: usize = 0;
+    var probes: usize = 0;
+    std.debug.print("✓ Connected to Antfly\n✓ Source catalog accessible\n", .{});
+    if (credential != null) std.debug.print("✓ Authenticated catalog request succeeded\n", .{});
+    for (sources) |source| {
+        if (std.mem.eql(u8, source.status, "searchable") and (source.valid_until orelse 0) > now) {
+            searchable += 1;
+            continue;
+        }
+        const alias = std.zig.fmtString(source.alias orelse source.id);
+        std.debug.print("✗ {f} ({f})", .{ alias, std.zig.fmtString(source.status) });
+        if (probes < 8) {
+            probes += 1;
+            if (replayStatus(a, &http, endpoint, source.table, credential, timeout)) |s| {
+                if (s.replay_applied_sequence < s.replay_target_sequence) std.debug.print("  full-text replay behind at {d}/{d}", .{ s.replay_applied_sequence, s.replay_target_sequence });
+            } else |_| std.debug.print("  index status unavailable", .{});
+        }
+        std.debug.print("\n", .{});
+    }
+    std.debug.print("✓ {d} searchable sources\n", .{searchable});
+    if (searchable != sources.len) return error.SourceNotSearchable;
 }

@@ -4,6 +4,9 @@ import { useConnectionStatus } from "./use-connection-status";
 
 const config = vi.hoisted(() => ({ apiUrl: "/db/v1", inferenceApiUrl: "", inference: true }));
 vi.mock("@/hooks/use-api-config", () => ({ useApiConfig: () => config }));
+vi.mock("@/hooks/use-api-connection", () => ({
+  useApiConnection: () => ({ apiUrl: config.apiUrl, authorization: "Basic abc" }),
+}));
 vi.mock("@/config/products", () => ({
   isProductEnabled: (product: string) => product !== "inference" || config.inference,
 }));

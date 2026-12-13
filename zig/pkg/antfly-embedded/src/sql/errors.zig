@@ -497,7 +497,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.FileBusy, error.WouldBlock => .{ .code = "55P03", .message = "The database resource is temporarily locked.", .hint = "Retry the complete statement after the competing operation finishes.", .retryable = true },
         // These identities are assigned only at a commit boundary that has
         // proved the statement was not applied (see `notApplied`).
-        error.SqlMutationNotAppliedBusy => .{ .code = "55P03", .message = "The database was busy with competing work; the statement was not applied.", .hint = "Retry the complete statement after a bounded delay.", .retryable = true },
+        error.SqlMutationNotAppliedBusy, error.MetadataMutationNotApplied => .{ .code = "55P03", .message = "The database was busy with competing work; the statement was not applied.", .hint = "Retry the complete statement after a bounded delay.", .retryable = true },
         error.SqlMutationNotAppliedNoSpace => .{ .code = "53100", .message = "The database has no storage capacity left for this statement; it was not applied.", .hint = "Free disk space or raise the storage budget, then retry.", .retryable = false },
         error.SqlMutationNotApplied => .{ .code = "58000", .message = "The statement failed before it committed; it was not applied.", .hint = "It is safe to retry; if the failure repeats, contact the operator.", .retryable = true },
         error.PreDecisionDeadlineExceeded => .{ .code = "57014", .message = "The statement's deadline expired before it committed; nothing was applied.", .hint = "Retry with a longer deadline.", .retryable = true },
@@ -529,6 +529,7 @@ test "SQL sequence diagnostics retain PostgreSQL identities and distinguish conf
         .{ .err = error.SqlSequenceOwnershipScope, .code = "55000" },
         .{ .err = error.SequenceCatalogChanged, .code = "40001", .retryable = true },
         .{ .err = error.SequenceCounterChanged, .code = "40001", .retryable = true },
+        .{ .err = error.MetadataMutationNotApplied, .code = "55P03", .retryable = true },
         .{ .err = error.SqlMutationOutcomeUnknown, .code = "40003" },
     }) |example| {
         const diagnostic = describe(example.err);

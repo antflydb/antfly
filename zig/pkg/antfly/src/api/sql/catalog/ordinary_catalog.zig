@@ -238,7 +238,13 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     // Generated labels are compiler placeholders, not public constraint/index
     // identities. The existing native preparation and atomic admission select
     // namespace-aware names even for connectionless statements.
-    if (context.sql_command_fence == null and view == null and relation == null and security_label == null and request.mutation.kind != .collation and request.mutation.kind != .subscription and request.generated_constraint_names.len == 0) return .{ .legacy = try server.source.systemCatalog(allocators.result, context, .{ .mutate = request }) };
+    // A concurrent catalog mutation can supersede the last-command marker before
+    // the CREATE DATABASE caller sees it. Use the retained operation receipt
+    // when this distributed ingress can authorize the journal RPCs.
+    const journal_database_create = request.mutation.kind == .database and
+        request.mutation.action == .create and server.cfg.deployment_mode == .distributed and
+        server.cfg.effectiveSettingAuthority() != null;
+    if (!journal_database_create and context.sql_command_fence == null and view == null and relation == null and security_label == null and request.mutation.kind != .collation and request.mutation.kind != .subscription and request.generated_constraint_names.len == 0) return .{ .legacy = try server.source.systemCatalog(allocators.result, context, .{ .mutate = request }) };
     var region: std.heap.ArenaAllocator = .init(allocators.scratch);
     defer region.deinit();
     const scratch = region.allocator();
@@ -300,7 +306,10 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     const table_id_text = if (request.mutation.kind == .table and request.mutation.action == .create) try std.fmt.allocPrint(allocators.result, "{d}", .{observation.target.table_id}) else null;
     errdefer if (table_id_text) |text| allocators.result.free(text);
     try context.ensureActive();
-    const reply = server.source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = command }) catch null;
+    const reply = server.source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = command }) catch |err| switch (err) {
+        error.MetadataMutationNotApplied => return err,
+        else => null,
+    };
     var outcome = if (reply) |value| decodeOutcome(scratch, value, observation) else null;
     if (outcome == null) outcome = observe(server, identity, context, scratch, observation);
     if (outcome) |known| {

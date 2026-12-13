@@ -15,6 +15,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
     from ..models.memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
+    from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
     from ..models.memory_record_assertion_support_sets_item import MemoryRecordAssertionSupportSetsItem
 
 
@@ -53,6 +54,8 @@ class MemoryRecordAssertion:
         embedding (list[float] | None | Unset):
         embedding_model (MemoryRecordAssertionEmbeddingModelType0 | None | Unset):
         reconciliation_reason (None | str | Unset):
+        metadata (MemoryRecordAssertionMetadataType0 | None | Unset): Application metadata. String, number and boolean
+            values only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -83,9 +86,11 @@ class MemoryRecordAssertion:
     embedding: list[float] | None | Unset = UNSET
     embedding_model: MemoryRecordAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
+    metadata: MemoryRecordAssertionMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
+        from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
 
         id = self.id
 
@@ -210,6 +215,14 @@ class MemoryRecordAssertion:
         else:
             reconciliation_reason = self.reconciliation_reason
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecordAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -266,6 +279,8 @@ class MemoryRecordAssertion:
             field_dict["embedding_model"] = embedding_model
         if reconciliation_reason is not UNSET:
             field_dict["reconciliation_reason"] = reconciliation_reason
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
@@ -273,6 +288,7 @@ class MemoryRecordAssertion:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
         from ..models.memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
+        from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
         from ..models.memory_record_assertion_support_sets_item import MemoryRecordAssertionSupportSetsItem
 
         d = dict(src_dict)
@@ -441,6 +457,23 @@ class MemoryRecordAssertion:
 
         reconciliation_reason = _parse_reconciliation_reason(d.pop("reconciliation_reason", UNSET))
 
+        def _parse_metadata(data: object) -> MemoryRecordAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecordAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecordAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_record_assertion = cls(
             id=id,
             subject=subject,
@@ -470,6 +503,7 @@ class MemoryRecordAssertion:
             embedding=embedding,
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
+            metadata=metadata,
         )
 
         return memory_record_assertion

@@ -181,6 +181,27 @@ class CloudTests(unittest.TestCase):
                         if test.mode == "missing-policy"
                         else {"X_Antfly_Catalog_Access": proof}
                     )
+                    if test.mode == "managed-pages":
+                        cursor = self.headers.get("X-Antfly-Catalog-Page")
+                        if cursor not in ("0", "64"):
+                            self.reply(400)
+                            return
+                        self.reply(
+                            200,
+                            {
+                                "responses": [
+                                    {
+                                        "status": 200,
+                                        "live_read": True,
+                                        "hits": {"hits": [] if cursor == "0" else hits},
+                                    }
+                                ]
+                            },
+                            X_Antfly_Catalog_Next="64" if cursor == "0" else "end",
+                            X_Antfly_Subject=subject,
+                            **headers,
+                        )
+                        return
                     self.reply(
                         200,
                         {
@@ -321,6 +342,19 @@ class CloudTests(unittest.TestCase):
         }
         self.env.update(GREPAF_CONFIG_PATH="", RIPGREP_CONFIG_PATH="")
 
+        self.env["HOME"] = str(self.directory)
+        profiles = self.directory / ".config" / "antfly" / "profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "fixture.json").write_text(
+            json.dumps(
+                {
+                    "url": self.root + self.instance_root,
+                    "credential_command": [str(self.cli)],
+                    "require_publication_proofs": True,
+                }
+            )
+        )
+
     def write_cli(self):
         self.cli.write_text(
             "#!"
@@ -341,7 +375,7 @@ class CloudTests(unittest.TestCase):
 
     def run_cli(self, *args):
         return subprocess.run(
-            [BINARY, "--cloud-cli", str(self.cli), *args],
+            [BINARY, "--profile", "fixture", *args],
             cwd=self.directory,
             env=self.env,
             capture_output=True,
@@ -363,7 +397,7 @@ class CloudTests(unittest.TestCase):
         )
 
     def test_source_list_and_all_use_only_the_authorized_catalog(self):
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
@@ -382,16 +416,16 @@ class CloudTests(unittest.TestCase):
 
     def test_listing_is_atomic_and_reports_expired_or_empty_sources(self):
         self.mode = "expired"
-        result = self.run_cli("--source-list")
+        result = self.run_cli("sources")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines()[0], b"source-000\tmanuals\texpired")
+        self.assertEqual(result.stdout.splitlines()[1], b"manuals\t-\texpired\t-")
         self.mode = "empty"
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
         self.mode = "catalog-policy-changed"
         self.long_catalog = True
-        result = self.run_cli("--source-list", "--json")
+        result = self.run_cli("sources", "--json")
         self.assertEqual(result.returncode, 2)
         self.assertFalse(result.stdout)
         self.assertFalse(self.content_requests)
@@ -400,7 +434,7 @@ class CloudTests(unittest.TestCase):
         self.aliases[0] = "all"
         result = self.run_cli("--source", "all", "retry budget")
         self.assertEqual(result.returncode, 2)
-        self.assertIn(b"--source-list", result.stderr)
+        self.assertIn(b"sources", result.stderr)
         self.assertFalse(self.content_requests)
         result = self.run_cli("--source", "source-000", "retry budget")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -415,6 +449,12 @@ class CloudTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count(b"Doc retry budget"), count)
+
+    def test_managed_catalog_continues_after_a_filtered_empty_page(self):
+        self.mode = "managed-pages"
+        result = self.run_cli("--source", "manuals", "retry budget")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.catalog_requests), 2)
 
     def test_catalog_snapshot_pagination_uses_current_policy_proof(self):
         self.long_catalog = True
@@ -436,8 +476,8 @@ class CloudTests(unittest.TestCase):
 
     def test_identity_and_instance_changes_are_explicit(self):
         for mode, error in (
-            ("identity-changed", b"CloudIdentityChanged"),
-            ("instance-changed", b"CloudContextChanged"),
+            ("identity-changed", b"IdentityChanged"),
+            ("instance-changed", b"CredentialEndpointChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -479,7 +519,7 @@ class CloudTests(unittest.TestCase):
                 self.mode = mode
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(b"CloudSourceAccessChanged", result.stderr)
+                self.assertIn(b"SourceAccessChanged", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
                 self.assertTrue(self.content_requests[-1][1])
 

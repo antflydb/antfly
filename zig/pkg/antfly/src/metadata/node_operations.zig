@@ -59,6 +59,26 @@ pub const Registration = struct {
     }
 };
 
+pub const RegistrationBackend = struct {
+    ptr: *anyopaque,
+    call: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, *Registration) anyerror!void,
+
+    pub fn register(self: RegistrationBackend, alloc: std.mem.Allocator, request: operation.RequestContext, registration: *Registration) !void {
+        try validateRegistration(request, registration);
+        return self.call(self.ptr, alloc, request, registration);
+    }
+};
+
+fn validateRegistration(ctx: operation.RequestContext, registration: *const Registration) !void {
+    try ctx.ensureActive();
+    const node = registration.node orelse return error.InvalidArgument;
+    if (node.node_id == 0) return error.InvalidArgument;
+    if (registration.store) |store| {
+        if (store.store_id == 0 or store.node_id != node.node_id or store.store_id != node.node_id)
+            return error.StoreIdentityMismatch;
+    }
+}
+
 /// Owns a status report until it is transferred to the source callback.
 pub const StatusReport = struct {
     value: ?table_manager.StoreStatusReport,
@@ -73,27 +93,21 @@ pub const Operations = struct {
     source: Source,
 
     pub fn register(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, registration: *Registration) !void {
-        try ctx.ensureActive();
-        const node = registration.node orelse return error.InvalidArgument;
-        if (node.node_id == 0) return error.InvalidArgument;
-        if (registration.store) |store| {
-            if (store.store_id == 0 or store.node_id != node.node_id or store.store_id != node.node_id)
-                return error.StoreIdentityMismatch;
-            if (!self.source.supports_upsert_store) return error.UnsupportedOperation;
-        }
+        try validateRegistration(ctx, registration);
+        if (registration.store != null and !self.source.supports_upsert_store) return error.UnsupportedOperation;
         if (!self.source.supports_upsert_node) return error.UnsupportedOperation;
         const upsert_node = self.source.vtable.upsert_node.?;
 
         var snapshot = try self.source.vtable.snapshot(self.source.ptr);
         defer self.source.vtable.free_snapshot(self.source.ptr, &snapshot);
-        try preserveLifecycleAndDrainIntent(alloc, &snapshot, registration);
+        try preserveLifecycleAndDrainIntent(alloc, snapshot.nodes, snapshot.stores, registration);
 
         const owned_node = registration.node.?;
         registration.node = null;
         try upsert_node(self.source.ptr, alloc, owned_node);
         if (registration.store) |owned_store| {
             registration.store = null;
-            try self.source.vtable.upsert_store.?(self.source.ptr, alloc, owned_store);
+            self.source.vtable.upsert_store.?(self.source.ptr, alloc, owned_store) catch |err| return metadata_authority.afterPossibleAdmission(err);
         }
     }
 
@@ -254,10 +268,10 @@ pub const Operations = struct {
     }
 };
 
-fn preserveLifecycleAndDrainIntent(alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, registration: *Registration) !void {
+pub fn preserveLifecycleAndDrainIntent(alloc: std.mem.Allocator, nodes: []const table_manager.NodeRecord, stores: []const table_manager.StoreRecord, registration: *Registration) !void {
     var node = &registration.node.?;
     if (table_manager.nodeLifecycleActive(node.lifecycle)) {
-        for (snapshot.nodes) |existing| {
+        for (nodes) |existing| {
             if (existing.node_id != node.node_id) continue;
             if (!table_manager.nodeLifecycleActive(existing.lifecycle)) {
                 const lifecycle = try alloc.dupe(u8, existing.lifecycle);
@@ -269,7 +283,7 @@ fn preserveLifecycleAndDrainIntent(alloc: std.mem.Allocator, snapshot: *const me
     }
     if (registration.store) |*store| {
         if (store.drain_requested) return;
-        for (snapshot.nodes) |existing| {
+        for (nodes) |existing| {
             if (existing.node_id != store.node_id) continue;
             if (!table_manager.nodeLifecycleActive(existing.lifecycle)) {
                 store.drain_requested = true;
@@ -277,7 +291,7 @@ fn preserveLifecycleAndDrainIntent(alloc: std.mem.Allocator, snapshot: *const me
             }
             break;
         }
-        for (snapshot.stores) |existing| {
+        for (stores) |existing| {
             if (existing.store_id != store.store_id) continue;
             store.drain_requested = existing.drain_requested;
             return;

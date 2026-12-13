@@ -1358,6 +1358,19 @@ pub const IndexLifecycleWorkClass = enum(u8) {
 };
 
 pub const RuntimeIndexStatusReport = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            // Released sparse-report JSON readers reject unknown fields.
+            const is_graph_drops = comptime std.mem.eql(u8, name, "graph_relation_drops");
+            if (!is_graph_drops or self.graph_relation_drops.any()) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     name: []const u8 = "",
     kind: []const u8 = "",
     /// Stable error name for an index artifact that cannot be trusted or
@@ -1368,6 +1381,7 @@ pub const RuntimeIndexStatusReport = struct {
     term_count: u64 = 0,
     edge_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: index_repair_status.GraphRelationDrops = .{},
     node_count: u64 = 0,
     root_node: u64 = 0,
     /// Exact physical artifact cardinality for the reported incarnation.
@@ -3130,6 +3144,7 @@ pub fn cloneRuntimeIndexStatusReport(alloc: std.mem.Allocator, record: RuntimeIn
         .term_count = record.term_count,
         .edge_count = record.edge_count,
         .graph_counts_pending = record.graph_counts_pending,
+        .graph_relation_drops = record.graph_relation_drops,
         .node_count = record.node_count,
         .root_node = record.root_node,
         .publication_target_count = record.publication_target_count,
@@ -3987,4 +4002,31 @@ test "index alias object table mutation permits prospective policy while retaini
     defer a.free(changed);
     after.indexes_json = changed;
     try std.testing.expectError(error.ObjectTableDefinitionConflict, validateObjectTableMutation(a, before, after));
+}
+
+pub fn storeRegistrationVisible(
+    stores: []const StoreRecord,
+    record: StoreRecord,
+) bool {
+    for (stores) |store| {
+        if (store.store_id != record.store_id) continue;
+        if (store.node_id != record.node_id) continue;
+        if (!std.mem.eql(u8, store.role, record.role)) continue;
+        if (!std.mem.eql(u8, store.api_url, record.api_url)) continue;
+        if (!std.mem.eql(u8, store.raft_url, record.raft_url)) continue;
+        // A zero committed incarnation is a legacy rolling-upgrade record.
+        // Once the v15 safety profile is active, registration visibility requires the exact
+        // process incarnation and stale processes lose report authority.
+        if (store.reporter_incarnation != 0 and
+            store.reporter_incarnation != record.reporter_incarnation) continue;
+        if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
+        if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
+        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
+        if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
+        if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
+        if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
+        if (!std.meta.eql(store.schema_reader, record.schema_reader)) continue;
+        return true;
+    }
+    return false;
 }

@@ -9,6 +9,7 @@ from ..models.memory_evidence_visibility import MemoryEvidenceVisibility
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.memory_evidence_metadata_type_0 import MemoryEvidenceMetadataType0
     from ..models.memory_evidence_resource_selector_type_0 import MemoryEvidenceResourceSelectorType0
     from ..models.memory_evidence_resource_type_0 import MemoryEvidenceResourceType0
 
@@ -37,6 +38,8 @@ class MemoryEvidence:
         managed (bool | Unset):  Default: False.
         visibility (MemoryEvidenceVisibility | Unset):  Default: MemoryEvidenceVisibility.PRIVATE.
         expires_at (int | None | Unset):
+        metadata (MemoryEvidenceMetadataType0 | None | Unset): Application metadata. String, number and boolean values
+            only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -56,8 +59,10 @@ class MemoryEvidence:
     managed: bool | Unset = False
     visibility: MemoryEvidenceVisibility | Unset = MemoryEvidenceVisibility.PRIVATE
     expires_at: int | None | Unset = UNSET
+    metadata: MemoryEvidenceMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.memory_evidence_metadata_type_0 import MemoryEvidenceMetadataType0
         from ..models.memory_evidence_resource_selector_type_0 import MemoryEvidenceResourceSelectorType0
         from ..models.memory_evidence_resource_type_0 import MemoryEvidenceResourceType0
 
@@ -141,6 +146,14 @@ class MemoryEvidence:
         else:
             expires_at = self.expires_at
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryEvidenceMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -180,11 +193,14 @@ class MemoryEvidence:
             field_dict["visibility"] = visibility
         if expires_at is not UNSET:
             field_dict["expires_at"] = expires_at
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.memory_evidence_metadata_type_0 import MemoryEvidenceMetadataType0
         from ..models.memory_evidence_resource_selector_type_0 import MemoryEvidenceResourceSelectorType0
         from ..models.memory_evidence_resource_type_0 import MemoryEvidenceResourceType0
 
@@ -314,6 +330,23 @@ class MemoryEvidence:
 
         expires_at = _parse_expires_at(d.pop("expires_at", UNSET))
 
+        def _parse_metadata(data: object) -> MemoryEvidenceMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryEvidenceMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryEvidenceMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_evidence = cls(
             id=id,
             source_id=source_id,
@@ -332,6 +365,7 @@ class MemoryEvidence:
             managed=managed,
             visibility=visibility,
             expires_at=expires_at,
+            metadata=metadata,
         )
 
         return memory_evidence

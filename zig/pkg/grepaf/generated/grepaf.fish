@@ -1,4 +1,4 @@
-complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth doctor skill cache workspace'
+complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth sources doctor decision-doctor skill cache workspace'
 complete -c grepaf -n '__fish_seen_subcommand_from cache' -a clear
 complete -c grepaf -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from serve' -a serve
 complete -c grepaf -l after-context -r
@@ -19,8 +19,9 @@ complete -c grepaf -l cache-dir -r -a '(__fish_complete_directories)'
 complete -c grepaf -l cache-ttl -r
 complete -c grepaf -l cached-only
 complete -c grepaf -l case-sensitive
+complete -c grepaf -l catalog -r
+complete -c grepaf -l catalog-table -r
 complete -c grepaf -l chunk-lines -r
-complete -c grepaf -l cloud-cli -r
 complete -c grepaf -l color -r -f -a 'auto always never ansi'
 complete -c grepaf -l colors -r
 complete -c grepaf -l column
@@ -154,6 +155,7 @@ complete -c grepaf -l pcre2-version
 complete -c grepaf -l pre -r
 complete -c grepaf -l pre-glob -r
 complete -c grepaf -l pretty
+complete -c grepaf -l profile -r
 complete -c grepaf -l provider -r -f -a 'antfly openai local custom'
 complete -c grepaf -l query -r
 complete -c grepaf -l quiet
@@ -170,11 +172,7 @@ complete -c grepaf -l sort -r -f -a 'none path modified accessed created'
 complete -c grepaf -l sort-files
 complete -c grepaf -l sortr -r -f -a 'none path modified accessed created'
 complete -c grepaf -l source -r -f -a 'all'
-complete -c grepaf -l source-catalog -r
-complete -c grepaf -l source-endpoint -r
-complete -c grepaf -l source-list
 complete -c grepaf -l source-principal -r
-complete -c grepaf -l source-table -r
 complete -c grepaf -l stats
 complete -c grepaf -l stdin
 complete -c grepaf -l stop-on-nonmatch
@@ -196,6 +194,7 @@ complete -c grepaf -l type-not -r -f -a 'ada agda aidl alire amake asciidoc asm 
 complete -c grepaf -l unicode
 complete -c grepaf -l unit -r -f -a 'line block'
 complete -c grepaf -l unrestricted
+complete -c grepaf -l url -r
 complete -c grepaf -l version
 complete -c grepaf -l vimgrep
 complete -c grepaf -l with-filename

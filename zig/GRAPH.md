@@ -204,9 +204,11 @@ index; equal keys in other tables cannot match it. Returned paths retain the
 seed table, including paths that finish in the query table. Entirely local paths
 keep the compact representation without an additional table array.
 
-Server incoming queries on cross-table resolver graphs require explicit start
-identities; bare keys return `qualified_start_identity_required` rather than a
-misleading empty result. Distributed traversal requires `deduplicate_nodes=true`;
+Bare keys select the queried table for incoming, outgoing and bidirectional
+traversals. To follow incoming edges from a foreign resolver target, use
+`start.identities` with the target's logical `table` and `key`.
+
+Distributed traversal requires `deduplicate_nodes=true`;
 an unsupported false value reports `deduplicate_nodes_must_be_true`, including
 for incoming queries. Use separate queries per seed with `include_paths=true`
 when separate seed provenance is required.

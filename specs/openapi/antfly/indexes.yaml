@@ -5,6 +5,24 @@ info:
   version: "0.0.1"
 components:
   schemas:
+    TranscriberDiarizationConfig:
+      type: object
+      additionalProperties: false
+      description: "Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it."
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: "Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization."
+        model_identity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: "Optional SHA-256 pin of the diarization model revision."
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
     IndexAliasRequest:
       type: object
       additionalProperties: false
@@ -1418,7 +1436,7 @@ components:
           description: "Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity."
         transcriber:
           $ref: "#/components/schemas/TranscriberEnrichmentConfig"
-          description: "Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json."
+          description: "Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json."
     EnrichmentSeedMapping:
       type: object
       additionalProperties: false
@@ -1827,10 +1845,9 @@ components:
           default: true
           description: "Request timestamped transcript segments so chunks carry recording offsets. Providers without segment timing return plain text."
         diarization:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          default: false
-          description: "Request speaker labels on transcript segments where the provider supports them."
+          x-go-type-skip-optional-pointer: false
+          description: "Label transcript phrases with their speakers. Present (even empty) enables diarization: locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone who did."
+          $ref: '#/components/schemas/TranscriberDiarizationConfig'
         max_download_bytes:
           x-go-type-skip-optional-pointer: true
           type: integer
@@ -2612,7 +2629,7 @@ components:
           maximum: 8
           description: |
             RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
-            HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+            HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
             candidates, which improves recall and reduces exact reranking at the cost of index size
             (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
             of vectors.
@@ -4230,6 +4247,22 @@ components:
           type: integer
           format: uint64
           description: "Total number of edges in the graph"
+        dropped_relations:
+          type: object
+          description: "Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint."
+          properties:
+            unmatched:
+              type: integer
+              format: uint64
+              description: "Endpoint has no matching mention or usable document reference."
+            ambiguous:
+              type: integer
+              format: uint64
+              description: "Repeated mention text without a unique exact span match."
+            unresolved:
+              type: integer
+              format: uint64
+              description: "Matched mention awaiting a canonical document identity."
         counts_pending:
           x-go-type-skip-optional-pointer: true
           type: boolean

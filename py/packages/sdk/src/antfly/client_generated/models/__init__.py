@@ -73,6 +73,7 @@ from .artifact_seed_source import ArtifactSeedSource
 from .artifact_sources_capability_state import ArtifactSourcesCapabilityState
 from .artifact_view import ArtifactView
 from .audio_chunk_options import AudioChunkOptions
+from .audio_diarization_options import AudioDiarizationOptions
 from .audio_read_options import AudioReadOptions
 from .auth_subject import AuthSubject
 from .auth_subject_kind import AuthSubjectKind
@@ -161,7 +162,6 @@ from .chunk_coordinates import ChunkCoordinates
 from .chunk_coordinates_kind import ChunkCoordinatesKind
 from .chunk_coordinates_picture_basis import ChunkCoordinatesPictureBasis
 from .chunk_descriptor import ChunkDescriptor
-from .chunk_diarization_config import ChunkDiarizationConfig
 from .chunk_embedding_context import ChunkEmbeddingContext
 from .chunk_embedding_error import ChunkEmbeddingError
 from .chunk_embedding_event import ChunkEmbeddingEvent
@@ -182,7 +182,6 @@ from .chunk_output_coverage import ChunkOutputCoverage
 from .chunk_output_label import ChunkOutputLabel
 from .chunk_output_result import ChunkOutputResult
 from .chunk_output_result_kind import ChunkOutputResultKind
-from .chunk_output_result_speaker_scope import ChunkOutputResultSpeakerScope
 from .chunk_output_result_status import ChunkOutputResultStatus
 from .chunk_output_target import ChunkOutputTarget
 from .chunk_output_target_kind import ChunkOutputTargetKind
@@ -381,6 +380,7 @@ from .derived_coverage_observation_incomplete_reason import DerivedCoverageObser
 from .derived_coverage_policy import DerivedCoveragePolicy
 from .derived_coverage_status import DerivedCoverageStatus
 from .derived_coverage_status_policy import DerivedCoverageStatusPolicy
+from .diarization_config import DiarizationConfig
 from .disjunction_query import DisjunctionQuery
 from .distance_metric import DistanceMetric
 from .distance_range import DistanceRange
@@ -912,6 +912,7 @@ from .graph_index_stats import GraphIndexStats
 from .graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
 from .graph_index_stats_algebraic_graph_traversal import GraphIndexStatsAlgebraicGraphTraversal
 from .graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+from .graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
 from .graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
 from .graph_index_stats_index_type import GraphIndexStatsIndexType
 from .graph_index_stats_promotion import GraphIndexStatsPromotion
@@ -1405,6 +1406,7 @@ from .linkup_search_config_output_type import LinkupSearchConfigOutputType
 from .linkup_search_config_provider import LinkupSearchConfigProvider
 from .list_chat_gpt_models_response_200 import ListChatGPTModelsResponse200
 from .list_document_artifact_manifests_detail import ListDocumentArtifactManifestsDetail
+from .list_memories_lifecycle import ListMemoriesLifecycle
 from .list_namespace_table_privacy_findings_response_403 import ListNamespaceTablePrivacyFindingsResponse403
 from .list_namespace_table_privacy_findings_response_412 import ListNamespaceTablePrivacyFindingsResponse412
 from .list_namespace_table_privacy_findings_response_422 import ListNamespaceTablePrivacyFindingsResponse422
@@ -1459,8 +1461,16 @@ from .memory_assertion_embedding_model_type_0 import MemoryAssertionEmbeddingMod
 from .memory_assertion_evidence_item import MemoryAssertionEvidenceItem
 from .memory_assertion_evidence_item_span_type_0 import MemoryAssertionEvidenceItemSpanType0
 from .memory_assertion_kind import MemoryAssertionKind
+from .memory_assertion_metadata_type_0 import MemoryAssertionMetadataType0
 from .memory_assertion_modality import MemoryAssertionModality
 from .memory_assertion_request import MemoryAssertionRequest
+from .memory_assertion_request_append_support_type_0 import MemoryAssertionRequestAppendSupportType0
+from .memory_assertion_request_append_support_type_0_evidence_item import (
+    MemoryAssertionRequestAppendSupportType0EvidenceItem,
+)
+from .memory_assertion_request_append_support_type_0_evidence_item_span_type_0 import (
+    MemoryAssertionRequestAppendSupportType0EvidenceItemSpanType0,
+)
 from .memory_assertion_role import MemoryAssertionRole
 from .memory_assertion_stability import MemoryAssertionStability
 from .memory_assertion_support_sets_item import MemoryAssertionSupportSetsItem
@@ -1489,6 +1499,8 @@ from .memory_correction_lifecycle import MemoryCorrectionLifecycle
 from .memory_correction_stability import MemoryCorrectionStability
 from .memory_count import MemoryCount
 from .memory_create_space_request import MemoryCreateSpaceRequest
+from .memory_delete_space_request import MemoryDeleteSpaceRequest
+from .memory_delete_space_result import MemoryDeleteSpaceResult
 from .memory_embedding_batch import MemoryEmbeddingBatch
 from .memory_embedding_batch_items_item import MemoryEmbeddingBatchItemsItem
 from .memory_embedding_batch_model import MemoryEmbeddingBatchModel
@@ -1586,6 +1598,9 @@ from .memory_episode_page_items_item_turns_item_evidence import MemoryEpisodePag
 from .memory_episode_page_items_item_turns_item_evidence_evidence import (
     MemoryEpisodePageItemsItemTurnsItemEvidenceEvidence,
 )
+from .memory_episode_page_items_item_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_episode_page_items_item_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1611,6 +1626,9 @@ from .memory_episode_request import MemoryEpisodeRequest
 from .memory_episode_turns_item import MemoryEpisodeTurnsItem
 from .memory_episode_turns_item_evidence import MemoryEpisodeTurnsItemEvidence
 from .memory_episode_turns_item_evidence_evidence import MemoryEpisodeTurnsItemEvidenceEvidence
+from .memory_episode_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_episode_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1673,6 +1691,7 @@ from .memory_evaluation_submit_model_type_0 import MemoryEvaluationSubmitModelTy
 from .memory_evaluation_task_page import MemoryEvaluationTaskPage
 from .memory_evaluation_verdict import MemoryEvaluationVerdict
 from .memory_evidence import MemoryEvidence
+from .memory_evidence_metadata_type_0 import MemoryEvidenceMetadataType0
 from .memory_evidence_resource_selector_type_0 import MemoryEvidenceResourceSelectorType0
 from .memory_evidence_resource_selector_type_0_kind import MemoryEvidenceResourceSelectorType0Kind
 from .memory_evidence_resource_type_0 import MemoryEvidenceResourceType0
@@ -1770,6 +1789,7 @@ from .memory_inspection_state_pending_config_type_0_semantic_discovery import (
 from .memory_inspection_state_pending_config_type_0_source_rules_item import (
     MemoryInspectionStatePendingConfigType0SourceRulesItem,
 )
+from .memory_inspection_state_recall_index_type_0 import MemoryInspectionStateRecallIndexType0
 from .memory_intake_materialization import MemoryIntakeMaterialization
 from .memory_intake_materialization_screening import MemoryIntakeMaterializationScreening
 from .memory_intake_screening import MemoryIntakeScreening
@@ -1777,6 +1797,11 @@ from .memory_intake_screening_custom_rules_item import MemoryIntakeScreeningCust
 from .memory_intake_screening_custom_rules_item_alphabet import MemoryIntakeScreeningCustomRulesItemAlphabet
 from .memory_intake_screening_mode import MemoryIntakeScreeningMode
 from .memory_intake_screening_report import MemoryIntakeScreeningReport
+from .memory_join_request import MemoryJoinRequest
+from .memory_join_request_query import MemoryJoinRequestQuery
+from .memory_join_result import MemoryJoinResult
+from .memory_join_result_matches_item import MemoryJoinResultMatchesItem
+from .memory_join_result_result import MemoryJoinResultResult
 from .memory_lineage_checkpoint_request import MemoryLineageCheckpointRequest
 from .memory_lineage_fork import MemoryLineageFork
 from .memory_lineage_fork_visibility import MemoryLineageForkVisibility
@@ -1825,6 +1850,7 @@ from .memory_recall_request import MemoryRecallRequest
 from .memory_recall_request_embedding_model_type_0 import MemoryRecallRequestEmbeddingModelType0
 from .memory_recall_request_graph_type_0 import MemoryRecallRequestGraphType0
 from .memory_recall_request_kind import MemoryRecallRequestKind
+from .memory_recall_request_lifecycle import MemoryRecallRequestLifecycle
 from .memory_recall_request_missing_relationship import MemoryRecallRequestMissingRelationship
 from .memory_recall_request_relationship import MemoryRecallRequestRelationship
 from .memory_recall_result import MemoryRecallResult
@@ -1854,6 +1880,9 @@ from .memory_recall_result_episodes_item_turns_item_evidence import MemoryRecall
 from .memory_recall_result_episodes_item_turns_item_evidence_evidence import (
     MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence,
 )
+from .memory_recall_result_episodes_item_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_recall_result_episodes_item_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1881,6 +1910,10 @@ from .memory_recall_result_items_item_citations_item import MemoryRecallResultIt
 from .memory_recall_result_items_item_citations_item_span_type_0 import (
     MemoryRecallResultItemsItemCitationsItemSpanType0,
 )
+from .memory_recall_result_items_item_evidence_metadata_item import MemoryRecallResultItemsItemEvidenceMetadataItem
+from .memory_recall_result_items_item_evidence_metadata_item_metadata import (
+    MemoryRecallResultItemsItemEvidenceMetadataItemMetadata,
+)
 from .memory_recall_result_items_item_memory import MemoryRecallResultItemsItemMemory
 from .memory_recall_result_items_item_memory_assertion import MemoryRecallResultItemsItemMemoryAssertion
 from .memory_recall_result_items_item_memory_assertion_embedding_model_type_0 import (
@@ -1893,6 +1926,9 @@ from .memory_recall_result_items_item_memory_assertion_evidence_item_span_type_0
     MemoryRecallResultItemsItemMemoryAssertionEvidenceItemSpanType0,
 )
 from .memory_recall_result_items_item_memory_assertion_kind import MemoryRecallResultItemsItemMemoryAssertionKind
+from .memory_recall_result_items_item_memory_assertion_metadata_type_0 import (
+    MemoryRecallResultItemsItemMemoryAssertionMetadataType0,
+)
 from .memory_recall_result_items_item_memory_assertion_modality import (
     MemoryRecallResultItemsItemMemoryAssertionModality,
 )
@@ -1935,6 +1971,7 @@ from .memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertio
 from .memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
 from .memory_record_assertion_evidence_item_span_type_0 import MemoryRecordAssertionEvidenceItemSpanType0
 from .memory_record_assertion_kind import MemoryRecordAssertionKind
+from .memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
 from .memory_record_assertion_modality import MemoryRecordAssertionModality
 from .memory_record_assertion_role import MemoryRecordAssertionRole
 from .memory_record_assertion_stability import MemoryRecordAssertionStability
@@ -1967,6 +2004,7 @@ from .memory_record_page_items_item_assertion_evidence_item_span_type_0 import (
     MemoryRecordPageItemsItemAssertionEvidenceItemSpanType0,
 )
 from .memory_record_page_items_item_assertion_kind import MemoryRecordPageItemsItemAssertionKind
+from .memory_record_page_items_item_assertion_metadata_type_0 import MemoryRecordPageItemsItemAssertionMetadataType0
 from .memory_record_page_items_item_assertion_modality import MemoryRecordPageItemsItemAssertionModality
 from .memory_record_page_items_item_assertion_role import MemoryRecordPageItemsItemAssertionRole
 from .memory_record_page_items_item_assertion_stability import MemoryRecordPageItemsItemAssertionStability
@@ -2002,6 +2040,7 @@ from .memory_relationship_proposal_assertion_evidence_item_span_type_0 import (
     MemoryRelationshipProposalAssertionEvidenceItemSpanType0,
 )
 from .memory_relationship_proposal_assertion_kind import MemoryRelationshipProposalAssertionKind
+from .memory_relationship_proposal_assertion_metadata_type_0 import MemoryRelationshipProposalAssertionMetadataType0
 from .memory_relationship_proposal_assertion_modality import MemoryRelationshipProposalAssertionModality
 from .memory_relationship_proposal_assertion_role import MemoryRelationshipProposalAssertionRole
 from .memory_relationship_proposal_assertion_stability import MemoryRelationshipProposalAssertionStability
@@ -2026,6 +2065,9 @@ from .memory_relationship_proposal_request_assertion_evidence_item_span_type_0 i
     MemoryRelationshipProposalRequestAssertionEvidenceItemSpanType0,
 )
 from .memory_relationship_proposal_request_assertion_kind import MemoryRelationshipProposalRequestAssertionKind
+from .memory_relationship_proposal_request_assertion_metadata_type_0 import (
+    MemoryRelationshipProposalRequestAssertionMetadataType0,
+)
 from .memory_relationship_proposal_request_assertion_modality import MemoryRelationshipProposalRequestAssertionModality
 from .memory_relationship_proposal_request_assertion_role import MemoryRelationshipProposalRequestAssertionRole
 from .memory_relationship_proposal_request_assertion_stability import (
@@ -2828,6 +2870,7 @@ from .transaction_stage_write_request import TransactionStageWriteRequest
 from .transaction_stage_write_request_document import TransactionStageWriteRequestDocument
 from .transaction_status_response import TransactionStatusResponse
 from .transaction_write_error import TransactionWriteError
+from .transcriber_diarization_config import TranscriberDiarizationConfig
 from .transcriber_enrichment_config import TranscriberEnrichmentConfig
 from .transcript_span_seed import TranscriptSpanSeed
 from .transform import Transform
@@ -2956,6 +2999,7 @@ __all__ = (
     "ArtifactSourcesCapabilityState",
     "ArtifactView",
     "AudioChunkOptions",
+    "AudioDiarizationOptions",
     "AudioReadOptions",
     "AuthSubject",
     "AuthSubjectKind",
@@ -3044,7 +3088,6 @@ __all__ = (
     "ChunkCoordinatesKind",
     "ChunkCoordinatesPictureBasis",
     "ChunkDescriptor",
-    "ChunkDiarizationConfig",
     "ChunkEmbeddingContext",
     "ChunkEmbeddingError",
     "ChunkEmbeddingEvent",
@@ -3068,7 +3111,6 @@ __all__ = (
     "ChunkOutputLabel",
     "ChunkOutputResult",
     "ChunkOutputResultKind",
-    "ChunkOutputResultSpeakerScope",
     "ChunkOutputResultStatus",
     "ChunkOutputs",
     "ChunkOutputTarget",
@@ -3264,6 +3306,7 @@ __all__ = (
     "DerivedCoveragePolicy",
     "DerivedCoverageStatus",
     "DerivedCoverageStatusPolicy",
+    "DiarizationConfig",
     "DisjunctionQuery",
     "DistanceMetric",
     "DistanceRange",
@@ -3787,6 +3830,7 @@ __all__ = (
     "GraphIndexStatsAlgebraicGraph",
     "GraphIndexStatsAlgebraicGraphTraversal",
     "GraphIndexStatsAsyncIndexing",
+    "GraphIndexStatsDroppedRelations",
     "GraphIndexStatsEdgeTypes",
     "GraphIndexStatsIndexType",
     "GraphIndexStatsPromotion",
@@ -4280,6 +4324,7 @@ __all__ = (
     "LinkupSearchConfigProvider",
     "ListChatGPTModelsResponse200",
     "ListDocumentArtifactManifestsDetail",
+    "ListMemoriesLifecycle",
     "ListNamespaceTablePrivacyFindingsResponse403",
     "ListNamespaceTablePrivacyFindingsResponse412",
     "ListNamespaceTablePrivacyFindingsResponse422",
@@ -4334,8 +4379,12 @@ __all__ = (
     "MemoryAssertionEvidenceItem",
     "MemoryAssertionEvidenceItemSpanType0",
     "MemoryAssertionKind",
+    "MemoryAssertionMetadataType0",
     "MemoryAssertionModality",
     "MemoryAssertionRequest",
+    "MemoryAssertionRequestAppendSupportType0",
+    "MemoryAssertionRequestAppendSupportType0EvidenceItem",
+    "MemoryAssertionRequestAppendSupportType0EvidenceItemSpanType0",
     "MemoryAssertionRole",
     "MemoryAssertionStability",
     "MemoryAssertionSupportSetsItem",
@@ -4362,6 +4411,8 @@ __all__ = (
     "MemoryCorrectionStability",
     "MemoryCount",
     "MemoryCreateSpaceRequest",
+    "MemoryDeleteSpaceRequest",
+    "MemoryDeleteSpaceResult",
     "MemoryEmbeddingBatch",
     "MemoryEmbeddingBatchItemsItem",
     "MemoryEmbeddingBatchModel",
@@ -4443,6 +4494,7 @@ __all__ = (
     "MemoryEpisodePageItemsItemTurnsItem",
     "MemoryEpisodePageItemsItemTurnsItemEvidence",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidence",
+    "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceType0",
@@ -4454,6 +4506,7 @@ __all__ = (
     "MemoryEpisodeTurnsItem",
     "MemoryEpisodeTurnsItemEvidence",
     "MemoryEpisodeTurnsItemEvidenceEvidence",
+    "MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceType0",
@@ -4504,6 +4557,7 @@ __all__ = (
     "MemoryEvaluationTaskPage",
     "MemoryEvaluationVerdict",
     "MemoryEvidence",
+    "MemoryEvidenceMetadataType0",
     "MemoryEvidenceResourceSelectorType0",
     "MemoryEvidenceResourceSelectorType0Kind",
     "MemoryEvidenceResourceType0",
@@ -4565,6 +4619,7 @@ __all__ = (
     "MemoryInspectionStatePendingConfigType0Processing",
     "MemoryInspectionStatePendingConfigType0SemanticDiscovery",
     "MemoryInspectionStatePendingConfigType0SourceRulesItem",
+    "MemoryInspectionStateRecallIndexType0",
     "MemoryIntakeMaterialization",
     "MemoryIntakeMaterializationScreening",
     "MemoryIntakeScreening",
@@ -4572,6 +4627,11 @@ __all__ = (
     "MemoryIntakeScreeningCustomRulesItemAlphabet",
     "MemoryIntakeScreeningMode",
     "MemoryIntakeScreeningReport",
+    "MemoryJoinRequest",
+    "MemoryJoinRequestQuery",
+    "MemoryJoinResult",
+    "MemoryJoinResultMatchesItem",
+    "MemoryJoinResultResult",
     "MemoryLineageCheckpointRequest",
     "MemoryLineageFork",
     "MemoryLineageForkVisibility",
@@ -4606,6 +4666,7 @@ __all__ = (
     "MemoryRecallRequestEmbeddingModelType0",
     "MemoryRecallRequestGraphType0",
     "MemoryRecallRequestKind",
+    "MemoryRecallRequestLifecycle",
     "MemoryRecallRequestMissingRelationship",
     "MemoryRecallRequestRelationship",
     "MemoryRecallResult",
@@ -4623,6 +4684,7 @@ __all__ = (
     "MemoryRecallResultEpisodesItemTurnsItem",
     "MemoryRecallResultEpisodesItemTurnsItemEvidence",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence",
+    "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceType0",
@@ -4634,12 +4696,15 @@ __all__ = (
     "MemoryRecallResultItemsItem",
     "MemoryRecallResultItemsItemCitationsItem",
     "MemoryRecallResultItemsItemCitationsItemSpanType0",
+    "MemoryRecallResultItemsItemEvidenceMetadataItem",
+    "MemoryRecallResultItemsItemEvidenceMetadataItemMetadata",
     "MemoryRecallResultItemsItemMemory",
     "MemoryRecallResultItemsItemMemoryAssertion",
     "MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItem",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItemSpanType0",
     "MemoryRecallResultItemsItemMemoryAssertionKind",
+    "MemoryRecallResultItemsItemMemoryAssertionMetadataType0",
     "MemoryRecallResultItemsItemMemoryAssertionModality",
     "MemoryRecallResultItemsItemMemoryAssertionRole",
     "MemoryRecallResultItemsItemMemoryAssertionStability",
@@ -4660,6 +4725,7 @@ __all__ = (
     "MemoryRecordAssertionEvidenceItem",
     "MemoryRecordAssertionEvidenceItemSpanType0",
     "MemoryRecordAssertionKind",
+    "MemoryRecordAssertionMetadataType0",
     "MemoryRecordAssertionModality",
     "MemoryRecordAssertionRole",
     "MemoryRecordAssertionStability",
@@ -4680,6 +4746,7 @@ __all__ = (
     "MemoryRecordPageItemsItemAssertionEvidenceItem",
     "MemoryRecordPageItemsItemAssertionEvidenceItemSpanType0",
     "MemoryRecordPageItemsItemAssertionKind",
+    "MemoryRecordPageItemsItemAssertionMetadataType0",
     "MemoryRecordPageItemsItemAssertionModality",
     "MemoryRecordPageItemsItemAssertionRole",
     "MemoryRecordPageItemsItemAssertionStability",
@@ -4699,6 +4766,7 @@ __all__ = (
     "MemoryRelationshipProposalAssertionEvidenceItem",
     "MemoryRelationshipProposalAssertionEvidenceItemSpanType0",
     "MemoryRelationshipProposalAssertionKind",
+    "MemoryRelationshipProposalAssertionMetadataType0",
     "MemoryRelationshipProposalAssertionModality",
     "MemoryRelationshipProposalAssertionRole",
     "MemoryRelationshipProposalAssertionStability",
@@ -4713,6 +4781,7 @@ __all__ = (
     "MemoryRelationshipProposalRequestAssertionEvidenceItem",
     "MemoryRelationshipProposalRequestAssertionEvidenceItemSpanType0",
     "MemoryRelationshipProposalRequestAssertionKind",
+    "MemoryRelationshipProposalRequestAssertionMetadataType0",
     "MemoryRelationshipProposalRequestAssertionModality",
     "MemoryRelationshipProposalRequestAssertionRole",
     "MemoryRelationshipProposalRequestAssertionStability",
@@ -5481,6 +5550,7 @@ __all__ = (
     "TransactionStageWriteRequestDocument",
     "TransactionStatusResponse",
     "TransactionWriteError",
+    "TranscriberDiarizationConfig",
     "TranscriberEnrichmentConfig",
     "TranscriptSpanSeed",
     "Transform",

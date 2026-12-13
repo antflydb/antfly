@@ -24,10 +24,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const backup_manifest = @import("backup_manifest.zig");
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const session = @import("session.zig");
-const standby_mod = @import("standby.zig");
+const session = @import("../../replication/hot_standby/session.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 
 var test_path_counter: u64 = 0;
 

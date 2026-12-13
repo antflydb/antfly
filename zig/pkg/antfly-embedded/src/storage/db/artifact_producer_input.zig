@@ -88,6 +88,8 @@ pub const Token = struct {
     execution_identity: ?publication.Digest = null,
     output_guard: ?publication.ArtifactSource = null,
     effect_protocol: u16 = 14,
+    /// Process-local authority from before the provider attempt.
+    work_token: ?publication.WorkToken = null,
 
     pub fn deinit(self: *@This()) void {
         if (self.output_guard) |guard| self.alloc.free(@constCast(guard.key));

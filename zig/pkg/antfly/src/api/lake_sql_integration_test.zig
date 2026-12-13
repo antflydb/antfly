@@ -128,6 +128,9 @@ const Fixture = struct {
             if (self.policy_catalog_changed) return error.RowPolicyCatalogChanged;
             return alloc.dupe(u8, "null");
         }
+        // Serializable transactions pin the database cohort at first read.
+        // Its lake table is external: reads use accepted-token admission.
+        if (call == .sql_snapshot_cohort) return std.json.Stringify.valueAlloc(alloc, .{ .revision = 1, .tables = .{.{ .id = 7, .table = "events", .schema_version = 0, .external = true }} }, .{});
         if (call != .resolve_many) return error.UnexpectedCatalogCall;
         const input = call.resolve_many;
         if (input.expected_revision) |revision| if (revision != 1) return error.CatalogGenerationChanged;
@@ -769,7 +772,9 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         source.recreate_on_snapshot = change;
         var conflict = try server.handlePublicTableQueryWithContentType("docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null, null);
         defer conflict.deinit(a);
-        try std.testing.expectEqual(@as(u16, 409), conflict.status);
+        // A binding race is retryable: the retry binds the new incarnation.
+        try std.testing.expectEqual(@as(u16, 503), conflict.status);
+        try std.testing.expect(std.mem.indexOf(u8, conflict.body, "storage_read_temporarily_unavailable") != null);
         source.table[0] = original;
         source.recreate_on_snapshot = change;
         try std.testing.expectError(error.TableGenerationChanged, server.executeCatalogRetrievalQuery(a, .{}, "docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null));

@@ -338,7 +338,7 @@ pub const Cache = struct {
 
     fn prepareEntry(self: *Cache, a: std.mem.Allocator, identity: [32]u8, data: Input, admission: Admission, planning: ?Planning) ?*Entry {
         const estimate = switch (data) {
-            .speaker_analysis => |value| @sizeOf(@import("inference_chunker").diarization.Registry) + value.spanCount() * @sizeOf(@import("inference_chunker").diarization.Span),
+            .speaker_analysis => |value| value.analysis.len + value.spanCount() * @sizeOf(@import("inference_chunker").diarization.Span),
             .audio_plan => |plan| plan.points.len * @sizeOf(@import("media_audio_plan.zig").Point) + plan.hot_ordinals.len * @sizeOf(u64),
             .aac => |owner| @import("media_chunking_audio_source.zig").Mp4.Snapshot.estimatedBytes(owner),
             .audio => |index| index.estimatedBytes(),
@@ -754,7 +754,6 @@ test "model aware media concurrent checkpoint updates preserve same-tail repair 
 test "model aware media speaker cache owns immutable progress and cannot regress a newer timeline" {
     const a = std.testing.allocator;
     const Speaker = @import("media_speaker_state.zig");
-    const D = @import("inference_chunker").diarization;
     const Fixture = struct {
         controller: @import("../runtime/tier/memory.zig").AdmissionController = .{},
         acquisitions: usize = 0,
@@ -768,12 +767,9 @@ test "model aware media speaker cache owns immutable progress and cannot regress
     const admission = Cache.Admission{ .context = &fixture, .acquire = Fixture.acquire };
     var cache = Cache{};
     defer cache.deinit();
-    const registry = try a.create(D.Registry);
-    defer a.destroy(registry);
-    registry.* = .{ .count = 1 };
-    registry.sums[0][0] = 1;
-    const initial = Speaker.Snapshot{ .registry = registry, .spans = &.{.{ .start_ns = 0, .end_ns = 1500 * std.time.ns_per_ms, .speaker_index = 0 }}, .sample_rate = 16000, .next_window = 1, .covered_samples = 24000, .total_samples = 48000 };
-    const advanced = Speaker.Snapshot{ .registry = registry, .spans = &.{.{ .start_ns = 0, .end_ns = 3 * std.time.ns_per_s, .speaker_index = 0 }}, .sample_rate = 16000, .next_window = 2, .covered_samples = 48000, .total_samples = 48000, .complete = true };
+    var state = [_]u8{ 1, 2, 3 };
+    const initial = Speaker.Snapshot{ .analysis = &state, .spans = &.{.{ .start_ns = 0, .end_ns = 1500 * std.time.ns_per_ms, .speakers = 0b01 }}, .sample_rate = 16000, .next_window = 1, .covered_samples = 24000, .total_samples = 48000 };
+    const advanced = Speaker.Snapshot{ .analysis = &state, .spans = &.{.{ .start_ns = 0, .end_ns = 3 * std.time.ns_per_s, .speakers = 0b01 }}, .sample_rate = 16000, .next_window = 2, .covered_samples = 48000, .total_samples = 48000, .complete = true };
     cache.remember(a, @splat(1), .{ .speaker_analysis = initial }, admission);
     const pinned = cache.get(@splat(1)).?;
     const initial_acquisitions = fixture.acquisitions;
@@ -788,8 +784,8 @@ test "model aware media speaker cache owns immutable progress and cannot regress
     try std.testing.expectEqual(advanced_acquisitions, fixture.acquisitions);
     const complete = cache.get(@splat(1)).?;
     try std.testing.expect(complete.data.speaker_analysis.complete);
-    registry.sums[0][0] = 0.25;
-    try std.testing.expectEqual(@as(f32, 1), complete.data.speaker_analysis.registry.sums[0][0]);
+    state[0] = 9;
+    try std.testing.expectEqual(@as(u8, 1), complete.data.speaker_analysis.analysis[0]);
     cache.release(complete);
     try std.testing.expect(Cache.reclaim(&cache, Cache.max_bytes) > 0);
     try std.testing.expectEqual(@as(usize, 0), fixture.controller.snapshot().hostTotalBytes());

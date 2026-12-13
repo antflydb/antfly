@@ -130,28 +130,25 @@ def _two_speaker_wav_b64() -> str:
 
 @pytest.mark.multimodal
 def test_whisper_tiny_diarizes_two_speakers(api):
-    """Local diarization labels every phrase with a speaker it found.
+    """Local diarization finds both voices and labels every phrase.
 
-    Needs the speaker model:
-    ``antfly inference pull csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx``
+    Needs the diarization model:
+    ``antfly inference pull nvidia/Nemotron-3-Diarization:safetensors``
 
-    The clip alternates two voices, but whisper-tiny often returns it as one
-    phrase whose word timing is estimated, so the number of speakers found is
-    not stable enough to assert. What must hold is the contract: every segment
-    carries a label, the labels are exactly the reported speakers, and the
-    transcript is the same one an undiarized request returns.
+    The clip alternates two voices. whisper-tiny may return it as few long
+    phrases, so a phrase can hold both voices: its ``speaker`` is the one heard
+    longest and ``speakers`` lists everyone heard. Diarization must not change
+    the transcript of the same timestamped recognition.
     """
     audio_uri = "data:audio/wav;base64," + _two_speaker_wav_b64()
-    resp = api.read_audio(
-        audio=audio_uri, model="openai/whisper-tiny", diarization=True
-    )
+    resp = api.read_audio(audio=audio_uri, model="openai/whisper-tiny", diarization={})
     assert_openai_list_response(resp, expected_len=1)
     item = resp["data"][0]
 
     speakers = item["audio"].get("speakers")
-    assert speakers, f"diarization returned no speakers: {item!r}"
-    # Dense and numbered in order of first appearance.
-    assert speakers == [f"SPEAKER_{i:02d}" for i in range(len(speakers))]
+    # Dense, numbered in order of first appearance, and both voices found.
+    assert speakers == ["SPEAKER_00", "SPEAKER_01"], f"speakers {speakers!r}"
+    assert item["audio"].get("speakers_saturated") is False
 
     segments = item["audio"]["segments"]
     assert segments, "diarized response has no segments"
@@ -160,11 +157,12 @@ def test_whisper_tiny_diarizes_two_speakers(api):
         f"unlabelled segments: {labels!r}"
     )
     assert labels[0] == "SPEAKER_00"
-    assert sorted(set(labels)) == sorted(speakers), (
-        f"speakers {speakers!r} do not match the labels used {sorted(set(labels))!r}"
-    )
-    # Compare the same timestamped recognition mode: diarization itself must
-    # not change its transcript. Untimed decoding may choose different tokens.
+    heard = set(labels)
+    for segment in segments:
+        overlap = segment.get("speakers") or []
+        assert all(label in speakers for label in overlap), overlap
+        heard.update(overlap)
+    assert sorted(heard) == speakers, f"segments name {sorted(heard)!r}"
     plain = api.read_audio(
         audio=audio_uri, model="openai/whisper-tiny", timestamps=True
     )

@@ -728,7 +728,7 @@ The TypeScript `AntflyClient.inference` API shares database authentication.
 `models()` lists canonical targets; `invoke(operation, body, signal)` returns the
 live response, including SSE or audio, and issues each mutation once. The
 existing typed `InferenceClient` and generated API client remain available.
-Antfarm's **Models → Gateway** playground lists the same IDs and supports
+Antfarm's **Inference gateway** page (`/gateway`, under Models in the sidebar) lists the same IDs and supports
 cancellation, streamed output and synthesized audio. Chat samples enable streaming
 only when the selected model explicitly advertises gateway streaming support.
 Delayed discovery and catalog refreshes preserve edited JSON and explicit operation

@@ -5,6 +5,7 @@ pub const types = @import("types.zig");
 
 pub const A4bResidencyMode = types.A4bResidencyMode;
 pub const AudioChunkConfig = types.AudioChunkConfig;
+pub const AudioDiarizationOptions = types.AudioDiarizationOptions;
 pub const AudioReadCapabilities = types.AudioReadCapabilities;
 pub const AudioReadMetadata = types.AudioReadMetadata;
 pub const AudioReadOptions = types.AudioReadOptions;
