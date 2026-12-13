@@ -42,6 +42,7 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
     REPO_ROOT,
+    _e2e_backup_connections,
     _read_log_tail,
     annotate_metadata_table_names,
     antfly_public_api_url,
@@ -5695,6 +5696,151 @@ def _cross_backend_table_recovery(
                     ), target.debug_logs()
         finally:
             target.stop()
+
+
+@pytest.mark.objectstore_integration
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("archive_format", ["afb", "afe"])
+def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
+    from test_encrypted_volume_recovery import keyring, recovery_cli
+
+    location = _remote_backup_location("s3")
+    bucket, prefix = location.removeprefix("s3://").split("/", 1)
+    aws = shutil.which("aws")
+    if not aws:
+        pytest.skip("requires AWS CLI to verify staged objects")
+    endpoint = os.environ.get("AWS_ENDPOINT_URL")
+    aws_prefix = [aws, "--endpoint-url", endpoint] if endpoint else [aws]
+
+    def s3(*args):
+        result = subprocess.run(
+            [*aws_prefix, "s3api", *args], capture_output=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        return result.stdout
+
+    def objects():
+        return json.loads(
+            s3("list-objects-v2", "--bucket", bucket, "--prefix", prefix + "/")
+        ).get("Contents", [])
+
+    def read_object(name):
+        output = tmp_path / "verified-object"
+        s3("get-object", "--bucket", bucket, "--key", f"{prefix}/{name}", str(output))
+        return output.read_bytes()
+
+    connection = f"{BACKUP_CONNECTION}-s3"
+
+    class RemoteRecoveryCluster(ThreeByThreeBackupCluster):
+        def _write_config(self):
+            super()._write_config()
+            config = json.loads(self.config_path.read_text())
+            config["connections"][connection] = _e2e_backup_connections()[connection]
+            self.config_path.write_text(json.dumps(config))
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    repository = tmp_path / "backup"
+    repository.mkdir()
+    scratch = tmp_path / "unavailable-scratch"
+    scratch.write_bytes(b"reserved")
+    archive = tmp_path / f"retained.{archive_format}"
+    key_args = (
+        ["--keyring", keyring(tmp_path / "recovery.json", "recovery")]
+        if archive_format == "afe"
+        else []
+    )
+    documents = {
+        name: {"body": secrets.token_hex(150 * 1024)}
+        for name in ("0:low", "8:middle", "z:high")
+    }
+    source = RemoteRecoveryCluster(binary, root_parent=tmp_path)
+    try:
+        with requests.Session() as session:
+            _create_cluster_table_when_admitted(
+                source, session, "source", {"num_shards": 3}
+            )
+            assert wait_until(
+                lambda: source.fully_replicated_topology("source"), timeout_s=90
+            )
+            _seed_cluster_docs_when_writable(source, session, "source", documents)
+        leader = source.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None
+        cli(
+            tmp_path,
+            "backup",
+            "--table",
+            "source",
+            "--backup-id",
+            "retained",
+            "--format",
+            "portable",
+            "--url",
+            source.metadata_admin_urls[leader - 1],
+            "--location",
+            repository.as_uri(),
+            "--connection",
+            BACKUP_CONNECTION,
+            "--out",
+            archive,
+            *key_args,
+        )
+    finally:
+        source.stop()
+    shutil.rmtree(repository)
+
+    target = RemoteRecoveryCluster(binary, root_parent=tmp_path)
+    try:
+        leader = target.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None
+        restore = [
+            "restore",
+            "--table",
+            "recovered",
+            "--location",
+            location,
+            "--connection",
+            connection,
+            "--url",
+            target.metadata_admin_urls[leader - 1],
+            "--staging-dir",
+            scratch,
+            "--wait",
+            "--wait-timeout",
+            "180",
+            *key_args,
+        ]
+        damaged = tmp_path / f"truncated.{archive_format}"
+        backup_bytes = archive.read_bytes()
+        damaged.write_bytes(backup_bytes[:-1])
+        assert cli(tmp_path, *restore, "--input", damaged, check=False).returncode != 0
+        assert objects() == []
+        for url in target.data_api_urls:
+            assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
+        cli(tmp_path, *restore, "--input", archive, timeout=200)
+        manifest = json.loads(read_object("retained-metadata.json"))
+        assert len(manifest["shards"]) == 3
+        for shard in manifest["shards"]:
+            data = read_object(shard["snapshot_path"])
+            assert len(data) == shard["artifact_size_bytes"]
+            assert hashlib.sha256(data).hexdigest() == shard["artifact_sha256"]
+        assert scratch.read_bytes() == b"reserved"
+        for path in (archive, damaged, *key_args[1:]):
+            path.unlink()
+        for process in target.data_procs:
+            process.kill()
+        for process in target.data_procs:
+            process.wait(timeout=30)
+        target.restart_crashed_nodes(metadata=False, indices=range(3))
+        topology = wait_until(
+            lambda: target.fully_replicated_topology("recovered"), timeout_s=90
+        )
+        assert topology is not None
+        _assert_group_local_rows(target, topology, documents)
+    finally:
+        target.stop()
+        for entry in objects():
+            s3("delete-object", "--bucket", bucket, "--key", entry["Key"])
 
 
 @pytest.mark.objectstore_integration

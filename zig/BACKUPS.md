@@ -702,6 +702,16 @@ an archive chunk boundary. The QuePaxa run restored 36 documents with
 damaged later shard before creating the repository in either format and
 rejected changed or mismatched plaintext during shard publication.
 
+The same stripped CLI staged both formats into MinIO on encrypted APFS
+with scratch unavailable. An incomplete archive left no objects under the
+destination prefix and no visible table. The valid restores verified the
+size and SHA-256 digest of each of the three shard objects against the
+published repository manifest. After discarding the input archive and
+its key, all three restarted Raft data voters returned the recovered rows
+from their local shards. The test uses the S3 integration settings and
+the AWS CLI for object verification.
+[S3 recovery case](e2e/antfly/test_backup_restore.py)
+
 ### Durable Restore Jobs
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
