@@ -2156,6 +2156,9 @@ pub const IndexManager = struct {
         };
 
         publication_profile: ?*PublicationProfile = null,
+        // Raw snapshot borrowers admitted during publication finish before
+        // rejoin. Retire the previous view after releasing global admission.
+        outgoing_snapshot: ?*index_mod.IndexSnapshot = null,
         segments: [][]u8 = &.{},
         prepared_segments: []persistent_mod.PreparedMergeSegment = &.{},
         prepared_owner: ?*persistent_mod.PersistentIndex = null,
@@ -2319,6 +2322,7 @@ pub const IndexManager = struct {
         }
 
         pub fn deinit(self: *TextMergeResult, alloc: Allocator) void {
+            if (self.outgoing_snapshot) |previous| previous.release();
             const result_alloc = self.owned_alloc orelse alloc;
             result_alloc.free(self.prepared_delta_counts);
             result_alloc.free(self.pending_delta_counts);
@@ -26990,14 +26994,35 @@ pub const IndexManager = struct {
     }
 
     pub fn finishTextMergeTaskWithPublicationLease(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult) !bool {
-        return self.finishTextMergeTaskImpl(task, result, true);
+        return self.finishTextMergeTaskImpl(task, result, true, null);
     }
 
     pub fn finishTextMergeTask(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult) !bool {
-        return self.finishTextMergeTaskImpl(task, result, false);
+        return self.finishTextMergeTaskImpl(task, result, false, null);
     }
 
-    fn finishTextMergeTaskImpl(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult, borrowed_apply_lease: bool) !bool {
+    /// Only a registered runtime turn pins the inline TextIndex across a
+    /// database admission gap. Direct maintenance callers retain their lock.
+    pub const MergeAdmission = struct {
+        global: *apply_rw_lock_mod.ApplyRwLock,
+        borrowed: *?*std.atomic.Mutex,
+
+        fn rejoin(self: MergeAdmission, entry: *TextIndex, profile: ?*TextMergeResult.PublicationProfile) void {
+            // Never reacquire the database lock under either per-index lock.
+            // Replay may already own database admission and need this index.
+            entry.merge_delta_mutex.unlock(entry.io);
+            entry.apply_mutex.unlock();
+            const start = if (profile != null) platform_time.monotonicNs() else 0;
+            self.global.lockExclusive();
+            if (profile) |t| t.rejoin_ns = platform_time.monotonicNs() -| start;
+        }
+    };
+
+    pub fn publishRuntimeTextMerge(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult, admission: MergeAdmission) !bool {
+        return self.finishTextMergeTaskImpl(task, result, admission.borrowed.* != null, admission);
+    }
+
+    fn finishTextMergeTaskImpl(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult, borrowed_apply_lease: bool, admission: ?MergeAdmission) !bool {
         var retire_task = true;
         defer if (retire_task) self.completeTextMergeTaskTracking(task);
 
@@ -27069,6 +27094,23 @@ pub const IndexManager = struct {
 
         const input_bytes = textMergeTaskInputBytes(task);
         const output_stats = textMergeResultOutputStats(result);
+        // Validation sealed the deletion deltas. The persistent transaction
+        // checks active inputs again and publishes its snapshot only after
+        // commit. No scheduler or catalog state is accessed while detached.
+        var detached = false;
+        if (admission) |turn| {
+            std.debug.assert(task.persistent == &entry.persistent);
+            std.debug.assert(turn.borrowed.* == null or turn.borrowed.*.? == entry.apply_mutex);
+            turn.borrowed.* = null;
+            index_apply_locked = false;
+            merge_delta_locked = false;
+            detached = true;
+            turn.global.unlockExclusive();
+            // Replay can have advanced the writer since task.snapshot.
+            // The sealed per-index lease now keeps this tip stable.
+            result.outgoing_snapshot = entry.persistent.acquireSnapshot();
+        }
+        defer if (detached) admission.?.rejoin(entry, result.publication_profile);
         const applied = if (result.prepared_segments.len == 0 and result.segments.len == 0) blk: {
             break :blk try entry.persistent.removeSegmentsIfActive(old_ids);
         } else if (result.prepared_segments.len > 0) blk: {
@@ -27107,10 +27149,15 @@ pub const IndexManager = struct {
                 },
             };
         };
-        entry.merge_delta_mutex.unlock(entry.io);
-        merge_delta_locked = false;
-        if (index_apply_locked) entry.apply_mutex.unlock();
-        index_apply_locked = false;
+        if (admission) |turn| {
+            turn.rejoin(entry, result.publication_profile);
+            detached = false;
+        } else {
+            entry.merge_delta_mutex.unlock(entry.io);
+            merge_delta_locked = false;
+            if (index_apply_locked) entry.apply_mutex.unlock();
+            index_apply_locked = false;
+        }
 
         if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
             TextMergeScheduler.noteComplete(entry);

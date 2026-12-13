@@ -155,6 +155,26 @@ class LatencyBudgetTest(unittest.TestCase):
             path.write_text("\n".join(lines))
             self.assertCountEqual(write_trace(path, 12), lines[:5] + lines[7:10])
 
+    def test_merge_commit_gap_is_outside_both_apply_holds(self):
+        publication = "antfly_stall_text_publish lock=2 op=70 finish_op=72 commit_ns=95"
+        lines = [
+            "antfly_stall_apply event=acquired lock=2 op=70 at_ns=1",
+            "antfly_stall_apply event=released lock=2 op=70 at_ns=5",
+            "antfly_stall_apply event=queued lock=2 batch=12 at_ns=7",
+            "antfly_stall_apply event=acquired lock=2 batch=12 at_ns=8",
+            "antfly_stall_apply event=released lock=2 batch=12 at_ns=10",
+            "antfly_stall_apply event=acquired lock=2 op=72 at_ns=100",
+            "antfly_stall_apply event=queued lock=2 batch=13 at_ns=102",
+            "antfly_stall_apply event=released lock=2 op=72 at_ns=104",
+            "antfly_stall_apply event=acquired lock=2 batch=13 at_ns=105",
+            publication,
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertNotIn(publication, write_trace(path, 12))
+            self.assertEqual(write_trace(path, 13).count(publication), 1)
+
     def test_reader_overlap_uses_lock_and_interval_even_if_logged_late(self):
         lines = [
             "antfly_stall_reader lock=2 operation=early start_ns=1 end_ns=5",

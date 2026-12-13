@@ -3891,3 +3891,52 @@ caller address belongs to the exact binary. This is a release site, and
 a lease can be transferred between tasks. It does not prove the duration
 of a particular reader. The write-stall checker joins these late messages
 to the relevant wait using monotonic timestamps.
+
+### Runtime merge commit and writer admission
+
+The merge fixture holds a real text-index transaction immediately before
+commit. With the original database-wide guard, the foreground batch
+missed the two-second test deadline. The runtime now keeps the index
+lease and deletion fence across the transaction. It pins the outgoing
+snapshot until readers admitted during publication have drained.
+Structural changes must still pause and drain registered merge turns.
+A direct maintenance call has no such lifetime guarantee and retains its
+caller's admission.
+
+In the trace, `op` identifies input validation and `finish_op` identifies
+the scheduler update. Join each separately to its acquired and released
+events on the same lock. `rejoin_ns` measures waiting to reacquire the
+database lock. `total_ns` includes the detached transaction and that wait.
+It cannot be used as an exclusive hold time. Same-index replay and the
+underlying storage device can still contend with foreground traffic.
+
+### Bounded VM baseline before the status and publication changes
+
+ReleaseFast v0.3.x commit `34529ad30b` ran four 32-batch trials of 32 rows
+per batch on the matched VM. All 68 scheduled reads during replacement
+succeeded, with zero skips or scope violations. All 1,032 probes after
+the first successful restart read returned the expected contents or 404
+across two identities and both consistency modes. All four replacements
+reached sequence 9,110 and returned the last vector at rank one.
+
+| Trial | Rows/s | Write p95 ms | Write max ms | Targeted hit s | First document after restart s |
+|---|---:|---:|---:|---:|---:|
+| Control 1 | 202 | 280 | 437 | 2.167 | 1.641 |
+| Shared 1 | 129 | 1,004 | 1,450 | 1.961 | 1.708 |
+| Shared 2 | 181 | 727 | 846 | 0.658 | 1.685 |
+| Control 2 | 162 | 536 | 724 | 0.650 | 1.774 |
+
+The first control exceeded the two-second targeted visibility limit.
+The other trials exceeded the 500 ms write p95 limit. Observed matrix
+loads covered 1,334, 1,336, 1,504 and 1,166 vectors respectively. Only
+the first trial matched the frozen matrix counts. These trials establish
+restart and convergence behavior but cannot isolate a sharing speedup.
+
+One contended writer waited 562 ms for a shared reader. In this binary
+the last release returned into the storage callback with method ID
+`0x18addd545bd4193a`, the FNV-1a hash of
+`runtimeStatusStatsConsistentIfAvailable`. Optional status probes now
+decline a busy publisher and check writer demand during collection.
+An individual in-flight storage call may still block. The same series
+also recorded a 308 ms merge commit and a 947 ms WAL sync on separate
+requests. Remeasure those effects independently on the changed binary.
