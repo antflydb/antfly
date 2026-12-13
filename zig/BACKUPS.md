@@ -810,6 +810,16 @@ on import pages. Other local builds and cluster tests were active. The
 benchmark stopped before the encrypted trial, so this run produced no
 paired timings.
 
+The stripped macOS arm64 Debug package `9f60f5b8a6e6` passed five
+packaged recovery cases after sharing immutable checkpoint capture
+between Raft and QuePaxa. The same public document workload survived
+cold catalog and data quorum restarts on each backend and a fenced
+standby promotion. The encrypted five-voter restore still recovered
+every voter, and the cold restore with a new full-text index verified
+strong reads and index queries across the three shards. Two QuePaxa graph
+cases also recovered generated artifacts across disjoint voter groups,
+with the index supplied at table creation and after shard placement.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
