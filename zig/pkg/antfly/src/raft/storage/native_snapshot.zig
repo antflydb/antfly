@@ -35,6 +35,7 @@ const frozen_magic = wire.frozen_magic;
 pub const managed_magic = wire.managed_magic;
 const lsm = @import("antfly_local_sources").storage_lsm_backend;
 const checkpoint_format = lsm.checkpoint_format;
+const PortablePrimary = @import("antfly_local_sources").storage_db_native_backup.PortablePrimary;
 const protocol = @import("../../common/data_raft_protocol.zig");
 pub const Identity = wire.Identity;
 pub const StreamReceipt = wire.StreamReceipt;
@@ -50,6 +51,13 @@ pub const Capture = struct {
     archive: ?Frozen = null,
     /// Durable group-wide decoder agreement. A bare capture has no such grant.
     activated_protocol: u16 = 0,
+
+    portable: ?Portable = null,
+
+    const Portable = struct {
+        primary: PortablePrimary,
+        frozen: ?PortablePrimary,
+    };
 
     pub const Frozen = struct {
         primary: core.PinnedStoreSnapshot,
@@ -71,13 +79,40 @@ pub const Capture = struct {
 
     pub fn encodedSize(self: *const Capture) !u64 {
         _ = try self.managedWire();
-        var size: u64 = header_size + 32 + try checkpointSize(self.io, &self.primary);
+        const primary = if (self.portable) |*portable| &portable.primary else null;
+        var size: u64 = header_size + 32 + try checkpointSize(self.io, &self.primary, primary);
         if (self.identity.origin != null) size += try self.originSize();
-        if (self.archive) |*archive| size = try std.math.add(u64, size, 8 + try checkpointSize(self.io, &archive.primary));
+        if (self.archive) |*archive| {
+            const history = if (self.portable) |*portable| &portable.frozen.? else null;
+            size = try std.math.add(u64, size, 8 + try checkpointSize(self.io, &archive.primary, history));
+        }
         return size;
     }
 
+    /// Select transfer-only keys for both pinned stores before measuring
+    /// the wire image. The live controls and run paths remain unchanged.
+    pub fn makePortable(self: *Capture, source: ManagedCutKeys, destination: ManagedCutKeys) !void {
+        if (self.portable != null or !try self.managedWire() or
+            (source.frozen != null) != (self.archive != null) or
+            (destination.frozen != null) != (self.archive != null)) return error.InvalidSnapshot;
+        var primary = try portablePrimary(self.alloc, &self.primary, source.primary, destination.primary);
+        errdefer primary.deinit();
+        const history = if (self.archive) |*archive|
+            try portablePrimary(self.alloc, &archive.primary, source.frozen.?, destination.frozen.?)
+        else
+            null;
+        self.portable = .{ .primary = primary, .frozen = history };
+    }
+
+    fn portablePrimary(alloc: std.mem.Allocator, pin: *const core.PinnedStoreSnapshot, source: lsm.DirectoryKey, target: lsm.DirectoryKey) !PortablePrimary {
+        return PortablePrimary.init(alloc, source, pin.lsm.directory_key_envelope.?, pin.lsm.manifest_bytes, target);
+    }
+
     pub fn deinit(self: *Capture) void {
+        if (self.portable) |*portable| {
+            if (portable.frozen) |*history| history.deinit();
+            portable.primary.deinit();
+        }
         if (self.archive) |*archive| {
             archive.primary.deinit();
             archive.release(archive.owner);
@@ -137,12 +172,14 @@ pub const Capture = struct {
             std.mem.writeInt(u64, witness[96..104], base.rows, .little);
             try emit(writer, &overall, &witness);
         }
-        try writeCheckpoint(self.alloc, self.io, &self.primary, writer, &overall, cancellation);
+        const primary = if (self.portable) |*portable| &portable.primary else null;
+        try writeCheckpoint(self.alloc, self.io, &self.primary, primary, writer, &overall, cancellation);
         if (self.archive) |*archive| {
             var archive_count: [8]u8 = undefined;
             std.mem.writeInt(u64, &archive_count, frozen_count, .little);
             try emit(writer, &overall, &archive_count);
-            try writeCheckpoint(self.alloc, self.io, &archive.primary, writer, &overall, cancellation);
+            const history = if (self.portable) |*portable| &portable.frozen.? else null;
+            try writeCheckpoint(self.alloc, self.io, &archive.primary, history, writer, &overall, cancellation);
         }
         try cancellation.check();
         var digest: [32]u8 = undefined;
@@ -172,11 +209,15 @@ fn checkpointCount(primary: *const core.PinnedStoreSnapshot) !u64 {
     return checkpoint.run_ids.len + controls;
 }
 
-fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot) !u64 {
+fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot, portable: ?*const PortablePrimary) !u64 {
     _ = try checkpointCount(primary);
     const checkpoint = &primary.lsm;
     var size: u64 = 0;
-    for (0..checkpoint.controlFileCount()) |i| size += 48 + checkpoint.controlFile(i).bytes.len;
+    if (portable) |cut| {
+        size = 2 * 48 + cut.manifest.len + cut.envelope.len;
+    } else {
+        for (0..checkpoint.controlFileCount()) |i| size += 48 + checkpoint.controlFile(i).bytes.len;
+    }
     for (checkpoint.run_paths) |path| {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -187,7 +228,7 @@ fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot) !u64 {
     return size;
 }
 
-fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.PinnedStoreSnapshot, writer: *std.Io.Writer, overall: *Sha, cancellation: Cancellation) !void {
+fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.PinnedStoreSnapshot, portable: ?*const PortablePrimary, writer: *std.Io.Writer, overall: *Sha, cancellation: Cancellation) !void {
     _ = try checkpointCount(primary);
     const checkpoint = &primary.lsm;
     if (!checkpoint.storage.supportsHostPathGenerationPublication()) return error.UnsupportedSnapshotFormat;
@@ -202,7 +243,14 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
     }.less);
     // ID zero is reserved for the ordered control prefix. In NRSP4 its
     // second frame carries the bounded wrapped key, ahead of all run frames.
-    for (0..checkpoint.controlFileCount()) |i| try emitBytes(writer, overall, 0, checkpoint.controlFile(i).bytes);
+    const run_buffer = if (portable != null) try alloc.create(PortablePrimary.RunBuffer) else null;
+    defer if (run_buffer) |value| alloc.destroy(value);
+    if (portable) |cut| {
+        try emitBytes(writer, overall, 0, cut.manifest);
+        try emitBytes(writer, overall, 0, cut.envelope);
+    } else {
+        for (0..checkpoint.controlFileCount()) |i| try emitBytes(writer, overall, 0, checkpoint.controlFile(i).bytes);
+    }
     var previous: u64 = 0;
     var buffer: [64 * 1024]u8 = undefined;
     for (entries) |entry| {
@@ -217,6 +265,14 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
         std.mem.writeInt(u64, frame[0..8], entry.id, .little);
         std.mem.writeInt(u64, frame[8..16], stat.size, .little);
         try emit(writer, overall, &frame);
+        if (portable) |cut| {
+            var stream = std.Io.Writer.Hashed(Sha).initHasher(writer, overall.*, &.{});
+            var run = std.Io.Writer.Hashed(Sha).initHasher(&stream.writer, Sha.init(.{}), &.{});
+            try cut.writeRun(run_buffer.?, io, file, stat.size, entry.id, &run.writer, cancellation);
+            overall.* = stream.hasher;
+            try emit(writer, overall, &run.hasher.finalResult());
+            continue;
+        }
         var hash = Sha.init(.{});
         var remaining = stat.size;
         var file_reader = file.reader(io, &.{});
@@ -718,7 +774,11 @@ test "relational index system native Raft snapshot enrolls a plaintext primary a
     try exerciseFrozenTransfer(.enroll);
 }
 
-fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
+test "relational index system native Raft snapshot exports managed primary and frozen history with independent portable keys" {
+    try exerciseFrozenTransfer(.portable);
+}
+
+fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !void {
     const local = @import("antfly_local_sources");
     const DB = local.storage_db_mod.DB;
     const a = std.testing.allocator;
@@ -750,12 +810,13 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
     };
     var source_ring: local.common_secret_keyring.Keyring = undefined;
     var target_ring: local.common_secret_keyring.Keyring = undefined;
+    var export_ring: local.common_secret_keyring.Keyring = undefined;
     var transfer: @import("native_snapshot_receiver.zig").Managed = undefined;
     if (mode != .plaintext) {
         source_ring = try fixture.keyring(temp.dir, "source-ring", 'a', scratch);
         target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
         transfer = .{
-            .source = if (mode == .managed) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
+            .source = if (mode == .managed or mode == .portable) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
             .destination = .{
                 .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io },
                 .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io },
@@ -807,7 +868,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
     const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
     {
         var archive_options = opts;
-        if (mode == .managed) archive_options.primary_backend.lsm.directory_key = transfer.source.?.frozen;
+        if (mode == .managed or mode == .portable) archive_options.primary_backend.lsm.directory_key = transfer.source.?.frozen;
         var archive = try DB.open(a, archive_path, archive_options);
         defer archive.close();
         try archive.core.store.put(stage.key, try historical.encode(scratch));
@@ -836,6 +897,17 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
     var capture = try adapter.captureSnapshot(&source, 22, 10);
     defer capture.deinit();
     if (mode != .plaintext) capture.activated_protocol = transfer.activated_protocol;
+    if (mode == .portable) {
+        export_ring = try fixture.keyring(temp.dir, "export-ring", 'c', scratch);
+        const exported: ManagedCutKeys = .{
+            .primary = .{ .provider = export_ring.provider(), .owner = "export-current", .io = io },
+            .frozen = .{ .provider = export_ring.provider(), .owner = "export-frozen", .io = io },
+        };
+        const original = transfer.source.?;
+        try capture.makePortable(original, exported);
+        try std.testing.expectError(error.InvalidSnapshot, capture.makePortable(original, exported));
+        transfer.source = exported;
+    }
 
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
@@ -856,7 +928,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
             defer rejected.deinit();
             try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &rejected, transfer, .none));
         }
-        if (mode == .managed) {
+        if (mode == .managed or mode == .portable) {
             var rejected = try preparation.beginStaging();
             defer rejected.deinit();
             var wrong = transfer;
@@ -871,7 +943,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll }) !void {
         invalid = expected;
         invalid.namespace[0] ^= 1;
         try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
-        if (mode == .managed) try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
+        if (mode == .managed or mode == .portable) try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
         {
             var verified = try receiver.prepare(a, io, output.written(), expected, &preparation, &staged, transfer, .none);
             defer verified.close();

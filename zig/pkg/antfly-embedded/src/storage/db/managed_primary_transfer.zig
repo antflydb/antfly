@@ -32,6 +32,65 @@ const FileStat = std.Io.File.Stat;
 const statsEqual = @import("../../api/backups.zig").localArtifactStatsEqual;
 const AuditTree = @import("native_audit_tree.zig").Tree;
 
+/// Re-encrypt a pinned primary in one pass, using a fresh data key for this
+/// export. The shared wrapping authority receives only that fresh key.
+pub const PortablePrimary = struct {
+    alloc: Allocator,
+    manifest: []u8,
+    envelope: []u8,
+    source: wal.Protection,
+    target: wal.Protection,
+
+    pub fn init(a: Allocator, source_key: keys.Managed, source_envelope: []const u8, source_manifest: []const u8, target_key: keys.Managed) !PortablePrimary {
+        if (std.mem.eql(u8, source_key.owner, target_key.owner)) return error.LsmSplitRequiresDistinctStore;
+        var current = try keys.open(a, source_key, source_envelope);
+        defer current.deinit();
+        var source = wal.Protection.initForManaged(source_key.io, &current);
+        errdefer source.deinit();
+        var parsed = try decodeManifest(a, &source, source_manifest);
+        defer {
+            std.crypto.secureZero(u8, parsed.raw);
+            parsed.deinit(a);
+        }
+        if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
+
+        const managed = @import("../lsm_backend/managed_directory.zig");
+        var material = try managed.createMaterial(target_key, current.required_wal_cipher);
+        defer material.deinit();
+        var target = wal.Protection.initForManaged(target_key.io, &material);
+        errdefer target.deinit();
+        target.setWriteSuite(try managed.writeSuite(target_key, material.required_wal_cipher));
+        const sealed = try checkpoint.seal(a, &target, parsed.raw);
+        errdefer a.free(sealed);
+        const wrapped = try material.wrap(a, target_key.io, target_key);
+        return .{ .alloc = a, .manifest = sealed, .envelope = wrapped, .source = source, .target = target };
+    }
+
+    pub fn deinit(self: *PortablePrimary) void {
+        self.source.deinit();
+        self.target.deinit();
+        self.alloc.free(self.manifest);
+        self.alloc.free(self.envelope);
+        self.* = undefined;
+    }
+
+    pub const RunBuffer = struct {
+        writer: cipher.Writer = undefined,
+        input: [cipher.batch_blocks * cipher.block_len]u8 = undefined,
+    };
+
+    pub fn writeRun(self: *const PortablePrimary, buffer: *RunBuffer, io: std.Io, input: std.Io.File, bytes: u64, id: u64, output: *std.Io.Writer, cancellation: Cancellation) !void {
+        var file_reader = input.reader(io, &buffer.input);
+        const input_source = @import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, bytes);
+        var reader = try cipher.Reader.open(input_source, &self.source.runs.?, id);
+        defer reader.deinit();
+        // Both managed run suites have the same physical framing. Validate
+        // this before emitting a run into the length-delimited snapshot.
+        if (try cipher.physicalSize(reader.length) != bytes) return error.InvalidNativeCheckpoint;
+        try buffer.writer.reencrypt(&reader, output, &self.target.runs.?, id, cancellation);
+    }
+};
+
 fn readControl(a: Allocator, io: std.Io, dir: Dir, name: []const u8, limit: usize) ![]u8 {
     const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
