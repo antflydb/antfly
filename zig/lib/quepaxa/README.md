@@ -779,10 +779,11 @@ two-shard QuePaxa case assigns the source and authority to different work
 owners. [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 Cross-shard activation sends each source fence change through authenticated
-group batch delivery. The source owner verifies its namespace, the
-authority's committed activation phase and pinned plan, then orders the
-change with its own shard work token. It reconstructs release bindings
-from that plan, and the applied release prevents a delayed acquire from
+group batch delivery. On both engines, the source owner verifies its namespace,
+the authority's committed activation phase, and the pinned plan. The source
+rebuilds release bindings from that plan. QuePaxa orders the command with its
+shard work token. Raft checks the source leader's term and replica incarnation
+again before append. The applied release prevents a delayed acquire from
 reopening the same attempt. The shared three-shard test preassigns three
 different QuePaxa work owners. It exercises a cycle across all three shards
 and accepts an atomic batch that removes the conflicting edge, after a

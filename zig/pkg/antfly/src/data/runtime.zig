@@ -17850,7 +17850,19 @@ pub const DataServer = struct {
         const token = try self.availableShardWork(mounted, fence.route.group_id);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const a = scratch.allocator();
+        const admission = try self.authorizeDagSourceFence(scratch.allocator(), table, fence, command, context);
+        var admitted = req;
+        admitted.dag_source_fence = admission.command;
+        try mounted.batchOwned(alloc, admission.route, table, admitted, context.cancellation, token);
+    }
+
+    const DagSourceFenceAdmission = struct {
+        route: antfly.metadata_api.CatalogRouteFence,
+        command: DagAuthority.SourceFenceCommand,
+    };
+
+    fn authorizeDagSourceFence(self: *DataServer, a: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, command: DagAuthority.SourceFenceCommand, context: antfly.public_api.operation.RequestContext) !DagSourceFenceAdmission {
+        try context.ensureActive();
         const catalog = self.write_source.catalog;
         const table_catalog = antfly.public_api.table_catalog;
         var budget = catalog.budget(catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
@@ -17872,13 +17884,7 @@ pub const DataServer = struct {
             .mode = @as(enum { dag_activation_job_status }, .dag_activation_job_status),
             .dag_job = scope,
         })) orelse return error.GraphConstraintNotReady;
-        if (!std.meta.eql(progress.fence, command.fence)) return error.GraphConstraintRevisionChanged;
-        const authorized = switch (command.action) {
-            .acquire => progress.phase == .acquire,
-            .release => progress.phase == .release or progress.phase == .abandon_cycle or progress.phase == .abandon_catalog,
-            else => unreachable,
-        };
-        if (!authorized) return error.GraphConstraintRevisionChanged;
+        try requireDagSourceFencePhase(command, progress);
         const plan_json = (try self.readDagActivationControl(a, table, context.cancellation, ?[]const u8, authority, .{
             .mode = @as(enum { dag_activation_job_plan }, .dag_activation_job_plan),
             .dag_job = scope,
@@ -17897,11 +17903,22 @@ pub const DataServer = struct {
                 if (std.mem.eql(u8, &root.namespace, &source.namespace)) break;
             } else return error.GraphConstraintOwnerChanged;
         }
-        var admitted = req;
-        admitted.dag_source_fence.?.bindings = if (progress.phase == .release) try dagRemoteBindings(a, manifest, plan.catalog, plan.targets) else null;
+        var admitted = command;
+        admitted.bindings = if (progress.phase == .release) try dagRemoteBindings(a, manifest, plan.catalog, plan.targets) else null;
+        try context.ensureActive();
         var current_fence = source.fence;
         table_catalog.narrowRouteFenceBudget(&current_fence, budget);
-        try mounted.batchOwned(alloc, current_fence, table, admitted, context.cancellation, token);
+        return .{ .route = current_fence, .command = admitted };
+    }
+
+    fn requireDagSourceFencePhase(command: DagAuthority.SourceFenceCommand, progress: DagEffects.JobProgress) !void {
+        if (!std.meta.eql(progress.fence, command.fence)) return error.GraphConstraintRevisionChanged;
+        const authorized = switch (command.action) {
+            .acquire => progress.phase == .acquire,
+            .release => progress.phase == .release or progress.phase == .abandon_cycle or progress.phase == .abandon_catalog,
+            .scan, .activation_job => false,
+        };
+        if (!authorized) return error.GraphConstraintRevisionChanged;
     }
 
     /// Acquire the authority and all source cuts for a pinned activation.
@@ -22048,12 +22065,27 @@ pub const DataServer = struct {
             defer if (protocol_activation_entry) |entry| entry.release(self.alloc);
             defer if (protocol_activation_lock_owned) protocol_activation_entry.?.activation_mutex.unlock();
             defer if (routed_write_admission) |*admission| admission.deinit();
-            var sql_lock_region = std.heap.ArenaAllocator.init(alloc);
-            defer sql_lock_region.deinit();
+            var admission_arena = std.heap.ArenaAllocator.init(alloc);
+            defer admission_arena.deinit();
             var authorized_sql_lock: @TypeOf(req.sql_lock) = null;
             var sql_authorization_term: ?u64 = null;
             var sql_authorization_epoch: ?u64 = null;
+            var dag_source_admission: ?struct { command: DagAuthority.SourceFenceCommand, authority: RaftLocalWork } = null;
             if (preflighted_local_leader) {
+                if (req.dag_source_fence) |command| {
+                    if (route.required_local_work == null and (command.action == .acquire or command.action == .release)) {
+                        try DagAuthority.SourceFenceCommand.validateRequest(req);
+                        const fence = route.write_route_fence orelse return error.InvalidCatalogRouteFence;
+                        if (fence.route.group_id != group_id) return error.TopologyChanged;
+                        const local_work = blk: {
+                            lockAtomic(&self.data_raft_mutex);
+                            defer self.data_raft_mutex.unlock();
+                            break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
+                        };
+                        const admission = try self.authorizeDagSourceFence(admission_arena.allocator(), table_name, fence, command, completion_context);
+                        dag_source_admission = .{ .command = admission.command, .authority = local_work };
+                    }
+                }
                 if (req.transaction) |command| if (command == .prepare) if (command.prepare.publication_capture) |demand| {
                     if (demand.owner_group_id != group_id) return error.IdentityNamespaceMismatch;
                     const context: antfly.public_api.operation.RequestContext = .{
@@ -22061,7 +22093,7 @@ pub const DataServer = struct {
                         .deadline_ns = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()),
                         .cancellation = route.visibility_cancellation,
                     };
-                    const a = sql_lock_region.allocator();
+                    const a = admission_arena.allocator();
                     try demand.validate(a);
                     const record = try self.publicationPreparingRecord(a, table_name, demand, context);
                     const granted = demand.capacity orelse return error.LogicalCaptureReceiptPending;
@@ -22101,7 +22133,7 @@ pub const DataServer = struct {
                         sql_authorization_epoch = raft.host.http_host.host.runtime_host.group_incarnations.get(group_id) orelse return error.GroupLeaderUnavailable;
                     }
                     if (req.sql_lock) |command| authorized_sql_lock = try self.authorizeRaftSqlLock(.{
-                        .alloc = sql_lock_region.allocator(),
+                        .alloc = admission_arena.allocator(),
                         .context = .{ .deadline_ns = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()), .cancellation = route.visibility_cancellation },
                         .group = group_id,
                         .table = table_name,
@@ -22109,7 +22141,7 @@ pub const DataServer = struct {
                     });
                     if (source_permit) |permit| {
                         if (permit.owner_group_id != group_id) return error.IdentityNamespaceMismatch;
-                        const a = sql_lock_region.allocator();
+                        const a = admission_arena.allocator();
                         const phase: PublicationRegistry.ReplicationPhase = switch (req.transaction.?) {
                             .prepare => |command| phase: {
                                 if (!std.mem.eql(u8, &command.txn_id, &permit.reference.txn_id) or command.topology_epoch != permit.topology_epoch)
@@ -22410,6 +22442,9 @@ pub const DataServer = struct {
                 if (route.required_local_work) |expected| {
                     try expected.requireCurrent(self.localRaftWorkLocked(group_id));
                 }
+                if (dag_source_admission) |admission| {
+                    try admission.authority.requireCurrent(self.localRaftWorkLocked(group_id));
+                }
                 if (route.required_local_term) |expected| {
                     const status = raft.host.http_host.host.raftStatus(group_id) orelse
                         return error.GroupLeaderUnavailable;
@@ -22521,6 +22556,9 @@ pub const DataServer = struct {
                             active_protocol_version,
                             proposal_time,
                         );
+                        if (dag_source_admission) |admission| {
+                            proposal_req.dag_source_fence = admission.command;
+                        }
                         if (authorized_sql_lock) |authorized| {
                             var checked = authorized;
                             // Revalidate lease time at append, after all
@@ -65916,6 +65954,27 @@ fn implementationTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, server.submitDagActivationBatch(std.testing.allocator, fence, "docs", .{}, .{
                 .owner = .{ .raft = .{ .group = 1, .authority = .{ .term = 4, .replica_epoch = 6 } } },
             }));
+        }
+
+        test "DAG source fence admission requires the durable attempt and phase" {
+            var command: DataServer.DagAuthority.SourceFenceCommand = .{
+                .namespace = @splat(1),
+                .action = .acquire,
+                .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            };
+            var progress: DataServer.DagEffects.JobProgress = .{
+                .fence = command.fence,
+                .catalog_digest = @splat(4),
+                .catalog_epoch = 1,
+                .owner_epoch = 1,
+            };
+            try DataServer.requireDagSourceFencePhase(command, progress);
+            progress.phase = .release;
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, DataServer.requireDagSourceFencePhase(command, progress));
+            command.action = .release;
+            try DataServer.requireDagSourceFencePhase(command, progress);
+            progress.fence.activation = @splat(5);
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, DataServer.requireDagSourceFencePhase(command, progress));
         }
 
         test "graph endpoint cleanup routing worker requires an attached replication owner and Raft generation protocol" {
