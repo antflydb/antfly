@@ -35559,6 +35559,7 @@ pub const DB = struct {
     fn admitArtifactRepairMetadataAfterScan(self: *DB, mode: enum { scheduled, drain }) !bool {
         self.tryLockApplyForPortableRuntime() catch |err| switch (err) {
             error.WriterLocked => {
+                var bounded_gc = false;
                 const reason: []const u8 = reason: {
                     // Writer intent blocks arriving readers until existing readers
                     // finish. Inspect durable work before registering that intent.
@@ -35570,6 +35571,7 @@ pub const DB = struct {
                     switch (source.backgroundCollectionAdmission()) {
                         .idle => if (mode == .scheduled or !source.collectionPending()) return false,
                         .opportunistic => if (mode == .scheduled) return true,
+                        .bounded => bounded_gc = mode == .scheduled,
                         .required => {},
                     }
                     break :reason if (mode == .scheduled) "source_gc_scheduled" else "source_gc_drain";
@@ -35577,6 +35579,25 @@ pub const DB = struct {
                 // Recheck mutable state under exclusive admission.
                 const previous = types.write_stall_trace.enterActivity(reason);
                 defer _ = types.write_stall_trace.enterActivity(previous);
+                if (bounded_gc) {
+                    // Keep writer preference brief on periodic turns. A timed
+                    // out writer unregisters and wakes blocked readers. No
+                    // collection cursor advances until we own the fence.
+                    try self.enforcePortableRuntimeGate();
+                    const mutex = self.core.apply_mutex;
+                    const io = mutex.io orelse self.backend_runtime.io() orelse
+                        if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) return true else std.Io.Threaded.global_single_threaded.io();
+                    mutex.lockExclusiveDeadlineIo(io, .fromNow(io, .{
+                        .raw = .fromMilliseconds(2),
+                        .clock = .awake,
+                    })) catch |wait_err| switch (wait_err) {
+                        error.Timeout => return true,
+                        else => return wait_err,
+                    };
+                    defer self.core.unlockApply();
+                    try self.enforcePortableRuntimeGate();
+                    return self.runArtifactRepairMetadataLocked();
+                }
                 return self.runArtifactRepairMetadataMaintenanceAfterScan();
             },
             else => return err,
@@ -148061,7 +148082,9 @@ test "idle artifact metadata maintenance admits new readers" {
             t.done.set(std.testing.io);
         }
     };
-    for (0..4) |scenario| {
+    // The last case has actual debt without a payload session or checkpoint.
+    // Its scheduled writer must release intent before the first reader exits.
+    for (0..5) |scenario| {
         const scheduled = scenario != 0;
         const blocked_gc = scenario >= 2;
         if (blocked_gc) {
@@ -148083,6 +148106,7 @@ test "idle artifact metadata maintenance admits new readers" {
         db.core.lockApplyShared();
         var held = true;
         defer if (held) db.core.unlockApplyShared();
+        const before = db.core.apply_mutex.snapshot().exclusive_lock_calls;
         const worker = try std.Thread.spawn(.{}, Turn.run, .{&turn});
         defer worker.join();
         turn.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
@@ -148091,6 +148115,7 @@ test "idle artifact metadata maintenance admits new readers" {
             return err;
         };
         try std.testing.expectEqual(blocked_gc, try turn.outcome);
+        if (scenario == 4) try std.testing.expect(db.core.apply_mutex.snapshot().exclusive_lock_calls > before);
         try std.testing.expect(db.core.tryLockApplyShared());
         db.core.unlockApplyShared();
     }

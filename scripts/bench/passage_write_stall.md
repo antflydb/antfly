@@ -4539,3 +4539,59 @@ mark setup. Active marks, collection in progress, explicit drains and
 the existing maximum deferral budget preserve progress. Verify both
 `antfly-cold-storage-test` and `antfly-cold-split-test` for the transition
 back to required admission and the second reader's ability to enter.
+
+### Scheduled cleanup under a long reader
+
+The four bounded HTTP overlays on 47463790da used ReleaseFast server
+SHA-256 `af0e03281b1ef32441d645306ca0a5fb9acff1dc834539bba3eb20d7be8d3d30`.
+They preserved all 208 scheduled reads and reached 9110 with the last
+vector ranked first before restart. The two defaults reached targeted
+visibility in 4.236 and 2.018 s. Their write p95s were 698 and 215 ms.
+All four restarts returned the acknowledged document in 0.916–1.235 s.
+
+A source-session check alone did not eliminate contention. In trace 0,
+two replacement requests entered kernel execution at 0.08 and 1.69 s
+after acknowledgement. Both returned at 44.25 s. Scheduled source
+collection waited 44.165 s for exclusive access and held it for less
+than 1 ms. The first targeted match took 70.213 s. In trace 3 the
+longest observed source collection wait was 815 ms and the first
+targeted match took 1.533 s. These intervals overlap. The queued
+writer can delay the second reader but cannot explain the duration
+of the first search.
+
+The extended DB control holds shared access without a payload session,
+sets a past reclaim deadline and requires a scheduled collection turn
+to yield while another reader enters. On 47463790da it timed out
+after two seconds. The bounded path requests writer preference for
+2 ms on a contended turn, then returns pending on timeout. The source
+store carries the age of the first deferral across retries. Once that
+budget expires, normal fair writer admission applies. An uncontended
+turn still runs immediately. Explicit drains, metadata rebuilds and
+graph cleanup retain their normal admission. The timeout applies to
+lock acquisition only.
+
+### Cold DB controls preceding the cleanup change
+
+These repeat the native protocol above with independent peers. All
+128 cold and warm responses matched the ordered scoped reference and
+all warm waves issued zero device reads. A dash denotes a peer still
+at 8485/8560 at the 180 s post-wave deadline. The process stopped
+there, so later catch-up is unknown.
+
+| Build | Peer | Cold wave s | Serving reads | Peer reads | Warm max ms | Equality from dispatch s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| d390747a59 | Paused 1 | 13.887 | 3,247 | 0 | 57.78 | 188.74 |
+| d390747a59 | Active 2 | 20.673 | 3,264 | 1,359 | 20.88 | 180.68 |
+| d390747a59 | Active 3 | 24.489 | 3,177 | 2,007 | 18.89 | — |
+| d390747a59 | Paused 4 | 14.327 | 3,216 | 0 | 55.35 | 179.72 |
+| 66612ce105 | Paused 1 | 13.877 | 3,264 | 0 | 56.98 | — |
+| 66612ce105 | Active 2 | 23.376 | 3,235 | 1,700 | 20.82 | — |
+| 66612ce105 | Active 3 | 24.300 | 3,186 | 2,053 | 16.52 | — |
+| 66612ce105 | Paused 4 | 14.593 | 3,167 | 0 | 59.33 | 167.50 |
+
+On 66612ce105 the peer logs showed 72–84 one-row delta scans per
+run with a 122-byte WAL at sequence 2273. The serving shard was
+refreshing dirty postings while the replacement needed to advance
+to 8560. Matching source sequences do not establish duplicate work.
+Measure checkpoint frequency separately from useful leaf repairs
+before changing how they are batched.
