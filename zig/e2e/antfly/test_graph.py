@@ -42,6 +42,7 @@ from test_backup_restore import (
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _create_full_roster_table,
+    _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
     both_replication_backends,
@@ -1003,17 +1004,83 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
 @both_replication_backends
 @pytest.mark.parametrize("shard_count", [1, 2])
 def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_count):
-    cluster = three_by_three_backup_cluster
+    _exercise_hosted_generated_dag_publication(
+        three_by_three_backup_cluster, shard_count
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend(data_voters=6)], indirect=True
+)
+def test_hosted_generated_dag_publication_disjoint(three_by_three_backup_cluster):
+    _exercise_hosted_generated_dag_publication(
+        three_by_three_backup_cluster, 2, disjoint=True
+    )
+
+
+def _report_stopped_graph_voters(cluster, survivors):
+    stopped = {
+        node
+        for index, node in enumerate(cluster.data_node_ids)
+        if index not in survivors
+    }
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+    for store in snapshot["stores"]:
+        if int(store["node_id"]) not in stopped:
+            continue
+        store_id = int(store["store_id"])
+        report = {
+            "store_id": store_id,
+            "reporter_incarnation": int(store["reporter_incarnation"]),
+            "status_generation": int(store["status_generation"]),
+            "schema_reader": store["schema_reader"],
+            "group_statuses": store["group_statuses"],
+            "relational_topology_protocol_version": store[
+                "relational_topology_protocol_version"
+            ],
+            "artifact_sources_protocol_version": store[
+                "artifact_sources_protocol_version"
+            ],
+            "dense_native_storage_protocol_version": store[
+                "dense_native_storage_protocol_version"
+            ],
+            "live": False,
+            "health_class": "unhealthy",
+        }
+        response = requests.post(
+            f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{store_id}/status/heartbeat",
+            json=report,
+            headers=internal_service_headers(),
+            timeout=10,
+        )
+        assert response.status_code == 202, response.text
+
+    def stopped_in_catalog():
+        stores = cluster.metadata_snapshot(0, request_timeout_s=10)["stores"]
+        return stopped <= {
+            int(store["node_id"]) for store in stores if not store["live"]
+        }
+
+    assert wait_until(stopped_in_catalog, timeout_s=30), cluster.debug_logs()
+
+
+def _exercise_hosted_generated_dag_publication(cluster, shard_count, *, disjoint=False):
     table = "generated_dag_publication"
     root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
+    survivors = (1, 2)
+    if disjoint:
+        cluster._enroll_store_roots()
 
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        _create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": shard_count}
-        )
+        config = {"num_shards": shard_count}
+        if disjoint:
+            config["indexes"] = {"taxonomy": _generated_dag_index_config()}
+        _create_cluster_table_when_admitted(cluster, session, table, config)
         assert wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=shard_count, replica_count=3
+            ),
             timeout_s=90,
         ), cluster.debug_logs()
         if shard_count == 2:
@@ -1029,16 +1096,32 @@ def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_c
             assert root < authority["end_key"] <= fact
             assert source["start_key"] <= min(leaf, fact, other)
             assert authority["group_id"] != source["group_id"]
-            if cluster.backend == "quepaxa":
+            if disjoint:
+                rosters = [
+                    sorted(
+                        int(intent["record"]["local_node_id"])
+                        - cluster.data_node_ids.start
+                        for intent in snapshot["placement_intents"]
+                        if intent["record"]["group_id"] == shard["group_id"]
+                    )
+                    for shard in (authority, source)
+                ]
+                assert all(len(roster) == 3 for roster in rosters), rosters
+                assert set(rosters[0]).isdisjoint(rosters[1]), rosters
+                survivors = tuple(
+                    sorted(voter for roster in rosters for voter in roster[1:])
+                )
+            elif cluster.backend == "quepaxa":
                 _assign_dag_work_owners(
                     cluster, session, table, snapshot, (authority, source)
                 )
         index = f"/tables/{table}/indexes/taxonomy"
         base = cluster.data_api_urls[0]
-        added = session.post(
-            f"{base}{index}", json=_generated_dag_index_config(), timeout=30
-        )
-        assert added.status_code == 201, (added.text, cluster.debug_logs())
+        if not disjoint:
+            added = session.post(
+                f"{base}{index}", json=_generated_dag_index_config(), timeout=30
+            )
+            assert added.status_code == 201, (added.text, cluster.debug_logs())
 
         def ready():
             response = session.get(f"{base}{index}", timeout=10)
@@ -1056,11 +1139,14 @@ def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_c
                     json={"inserts": {key: value}},
                     timeout=30,
                 )
-                if (
-                    response.status_code == 503
-                    and response.json().get("code") == "graph_constraint_not_ready"
-                ):
-                    return None
+                if response.status_code == 503:
+                    if response.text.strip() == "write unavailable":
+                        return None
+                    if response.headers.get("Content-Type", "").startswith(
+                        "application/json"
+                    ):
+                        if response.json().get("code") == "graph_constraint_not_ready":
+                            return None
                 assert response.status_code in (201, 202), (
                     f"{response.text}\n{cluster.debug_logs()}"
                 )
@@ -1150,8 +1236,12 @@ def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_c
             } == {other}
 
         assert wait_until(lambda: visible(0), timeout_s=90), cluster.debug_logs()
-        cluster.restart_cold_majority(metadata=False)
-        for voter in (1, 2):
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        if disjoint:
+            # Exercise storage recovery with a published health view of the
+            # cold quorum, independently of failure-detector convergence.
+            _report_stopped_graph_voters(cluster, survivors)
+        for voter in survivors:
             assert wait_until(lambda: visible(voter), timeout_s=90), (
                 cluster.debug_logs()
             )

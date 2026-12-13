@@ -7110,6 +7110,7 @@ pub const ProvisionedTableWriteSource = struct {
     /// may only be cooperatively cancellable, so structural lifecycle must not
     /// inherit the maintenance group's draining or shutdown semantics.
     structural_reconcile_work_group: Io.Group = .init,
+    structural_reconcile_node_id: ?u64 = null,
     restore_repair_shutdown: std.atomic.Value(bool) = .init(false),
     restore_repair_completion_mutex: Io.Mutex = .init,
     restore_repair_completion_group: Io.Group = .init,
@@ -8391,6 +8392,19 @@ pub const ProvisionedTableWriteSource = struct {
         return self.local_write_source orelse self.localWriteOwnerSource();
     }
 
+    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, void) {
+        const node_id = self.structural_reconcile_node_id orelse return null;
+        if (table.sql_persistence) |descriptor|
+            return if (descriptor.owner_node_id == node_id) null else .empty;
+        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        errdefer groups.deinit(alloc);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.local_node_id == node_id and intent.serving_state != .retiring)
+                try groups.put(alloc, intent.record.group_id, {});
+        }
+        return groups;
+    }
+
     fn reconcileTableGroupsImmediately(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -8410,7 +8424,15 @@ pub const ProvisionedTableWriteSource = struct {
         );
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
+        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
+        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
+        var local_groups = if (placement) |*snapshot|
+            try self.localStructuralGroups(alloc, snapshot, tables_api.findTableByName(snapshot, table_name) orelse return error.StorageKernelReconcilePending)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (group_ids) |group_id| {
+            if (local_groups) |groups| if (!groups.contains(group_id)) continue;
             const result = (try local_source.reconcileTableGroupLocal(
                 group_id,
                 table_name,
@@ -19208,7 +19230,7 @@ pub const ProvisionedTableWriteSource = struct {
         // One whole-table ReadIndex fence admits each bounded quantum. Runtime
         // observations remain owned and invisible until a second whole-table
         // fence accepts every mutation completed by this quantum.
-        if (!try self.structuralReconcilePlanStillCurrent(request.table_name, &request.plan.?)) {
+        if (!try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) {
             self.resetStructuralReconcilePlan(request, alloc);
             return .blocked;
         }
@@ -19353,7 +19375,7 @@ pub const ProvisionedTableWriteSource = struct {
             // retracts acknowledgements collected under the obsolete group
             // set (including a replacement which reused the numeric group).
             if (attempted != 0 and
-                !try self.structuralReconcilePlanStillCurrent(request.table_name, &request.plan.?))
+                !try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?))
             {
                 try self.renewTargetedStructuralFence(request.table_name, index_name);
                 self.resetStructuralReconcilePlan(request, alloc);
@@ -19446,7 +19468,7 @@ pub const ProvisionedTableWriteSource = struct {
             // authoritative acknowledgement for the new serving owner.
             if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
             const plan = &request.plan.?;
-            const plan_current = self.structuralReconcilePlanStillCurrent(request.table_name, plan) catch |err| {
+            const plan_current = self.structuralReconcilePlanStillCurrent(alloc, request.table_name, plan) catch |err| {
                 self.resetStructuralReconcilePlan(request, alloc);
                 return err;
             };
@@ -19568,9 +19590,8 @@ pub const ProvisionedTableWriteSource = struct {
         const schema_json = try alloc.dupe(u8, table.schema_json);
         errdefer alloc.free(schema_json);
 
-        // Router ownership can change independently of the catalog snapshot.
-        // Build the owned set in one pass so a handoff between a count pass
-        // and a fill pass cannot under-allocate or leave uninitialized slots.
+        // The catalog group set fences whole-table publication. A local
+        // reconcile works on this node's placements within that set.
         var owned_groups = std.ArrayListUnmanaged(StructuralReconcileGroup).empty;
         errdefer {
             for (owned_groups.items) |*group| group.deinit(alloc);
@@ -19578,6 +19599,11 @@ pub const ProvisionedTableWriteSource = struct {
         }
         var catalog_group_ids = std.ArrayListUnmanaged(u64).empty;
         errdefer catalog_group_ids.deinit(alloc);
+        var local_groups = if (requested_group_id == null and self.structural_reconcile_dispatcher == null)
+            try self.localStructuralGroups(alloc, &snapshot, table)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
             try catalog_group_ids.append(alloc, range.group_id);
@@ -19587,6 +19613,7 @@ pub const ProvisionedTableWriteSource = struct {
                 if (!std.meta.eql(tableIdentityNamespaceForRangeId(table.table_id, range), target.identity_namespace))
                     return error.StaleIndexActivationTarget;
             }
+            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
             // Reserve before cloning so allocation failure cannot leak the
             // owned range record between the two operations.
             try owned_groups.ensureUnusedCapacity(alloc, 1);
@@ -19635,13 +19662,13 @@ pub const ProvisionedTableWriteSource = struct {
         const table = tables_api.findTableByName(&snapshot, table_name) orelse
             return try alloc.alloc(u64, 0);
 
-        // As above, local ownership is live router state rather than part of
-        // the immutable catalog snapshot. A one-pass collection makes the
-        // result memory-safe across concurrent replica handoff.
         var owned_group_ids = std.ArrayListUnmanaged(u64).empty;
         defer owned_group_ids.deinit(alloc);
+        var local_groups = try self.localStructuralGroups(alloc, &snapshot, table);
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
+            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
             try owned_group_ids.append(alloc, range.group_id);
         }
         const group_ids = try owned_group_ids.toOwnedSlice(alloc);
@@ -19651,9 +19678,12 @@ pub const ProvisionedTableWriteSource = struct {
 
     fn structuralReconcilePlanStillCurrent(
         self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
         table_name: []const u8,
         plan: *const StructuralReconcilePlan,
     ) !bool {
+        const local_placement_scope = self.structural_reconcile_node_id != null and
+            plan.requested_group_id == null and self.structural_reconcile_dispatcher == null;
         if (self.catalog.vtable.requires_linearizable_publication_fence and
             self.catalog.vtable.validate_table_publication == null)
         {
@@ -19670,7 +19700,9 @@ pub const ProvisionedTableWriteSource = struct {
                 .indexes_json = plan.indexes_json,
                 .topology = plan.topology,
             })) return false;
-            return true;
+            // Placement can change while the table's ranges remain identical.
+            // Rebuild a local plan when its assigned group set changes.
+            if (!local_placement_scope) return true;
         }
 
         var snapshot = try self.catalog.adminSnapshot();
@@ -19688,9 +19720,18 @@ pub const ProvisionedTableWriteSource = struct {
             return false;
 
         var matching_groups: usize = 0;
+        var local_groups = if (local_placement_scope)
+            try self.localStructuralGroups(alloc, &snapshot, table)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != plan.table_id) continue;
-            const group = structuralReconcilePlanGroup(plan, range.group_id) orelse continue;
+            const selected = structuralReconcilePlanGroup(plan, range.group_id);
+            if (local_groups) |groups| {
+                if (groups.contains(range.group_id) != (selected != null)) return false;
+            }
+            const group = selected orelse continue;
             matching_groups += 1;
             if (!metadata_table_manager.rangeRecordsEqual(group.range, range)) return false;
         }
@@ -39572,7 +39613,7 @@ fn consumerTests() type {
 
             var plan = (try source.captureStructuralReconcilePlan(alloc, "docs")) orelse return error.TestUnexpectedResult;
             defer plan.deinit(alloc);
-            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent("docs", &plan)));
+            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan)));
         }
 
         test "structural reconcile production topology fence rejects ranges added after capture" {
@@ -39586,7 +39627,7 @@ fn consumerTests() type {
 
             var plan = (try source.captureStructuralReconcilePlan(alloc, "docs")) orelse return error.TestUnexpectedResult;
             defer plan.deinit(alloc);
-            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent("docs", &plan)));
+            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan)));
             try std.testing.expectEqual(@as(u32, 1), catalog.validation_calls.load(.monotonic));
         }
 
@@ -39603,7 +39644,7 @@ fn consumerTests() type {
             defer plan.deinit(alloc);
             try std.testing.expectError(
                 error.CatalogPublicationFenceUnavailable,
-                source.structuralReconcilePlanStillCurrent("docs", &plan),
+                source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan),
             );
         }
 

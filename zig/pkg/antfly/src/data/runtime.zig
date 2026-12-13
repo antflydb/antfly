@@ -9592,10 +9592,12 @@ pub const DataServer = struct {
         _ = try self.write_source.withHotStandbyWriteGate(replication_write_gate);
         _ = try self.write_source.withHotStandbyMirror(hot_standby_primary_mirror);
         _ = self.write_source.withReplicaRetirementOwnership(self.replicaRetirementOwnership());
+        self.write_source.structural_reconcile_node_id = if (self.data_raft != null) self.dataReadGroupRouter().localNodeId() else null;
         if (comptime linked_storage) {
             _ = self.kernel_owner_source.?.withHotStandbyControls(replication_write_gate, hot_standby_primary_mirror);
         }
         if (self.data_raft_apply) |apply_sm| {
+            apply_sm.write_source.structural_reconcile_node_id = self.write_source.structural_reconcile_node_id;
             _ = apply_sm.write_source.withReplicaRetirementOwnership(self.replicaRetirementOwnership());
             apply_sm.attachProvisionedStorage(&self.provisioned_storage);
             if (comptime linked_storage) {
@@ -14540,6 +14542,11 @@ pub const DataServer = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return dataReadRouterLocalStatus(self.server, group_id);
         }
+        fn localQuorumRead(ptr: *anyopaque, group_id: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const host = self.server.quepaxa_shards orelse return false;
+            return host.route(group_id) == .mounted;
+        }
         fn leader(ptr: *anyopaque, group_id: u64) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.server.data_raft) |raft| {
@@ -14574,6 +14581,7 @@ pub const DataServer = struct {
                 .node_status = status,
                 .node_base_uri = uri,
                 .node_base_uri_for_group = groupUri,
+                .local_quorum_read = localQuorumRead,
             } };
         }
     };

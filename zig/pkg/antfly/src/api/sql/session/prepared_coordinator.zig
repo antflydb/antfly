@@ -1333,7 +1333,7 @@ pub fn commitGraphMutation(
     const authority = source.authority();
     const normalized = try context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
-    _ = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+    const prepared = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
         std.log.debug("DAG transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
@@ -1350,8 +1350,21 @@ pub fn commitGraphMutation(
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
         std.log.debug("DAG transaction delivery failed err={s}", .{@errorName(err)});
-        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
-        if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+        const observed = source.snapshot(scratch, .{ .operation = id }) catch return error.CommitDecisionUnknown;
+        Registry.checkRealm(observed, prepared.identity) catch return error.CommitDecisionUnknown;
+        if (observed.records.len == 0) {
+            // A prepared auto-commit record can only be removed by the
+            // committed handoff in this incarnation. Keep the response
+            // conservative about visibility because its repair state retired.
+            if (prepared.phase == .prepared and prepared.identity.autoCommit())
+                return error.CommitPropagationIncomplete;
+            return error.CommitDecisionUnknown;
+        }
+        if (observed.records.len != 1) return error.CommitDecisionUnknown;
+        const pending = observed.records[0];
+        const expected_owner = prepared.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        const observed_owner = pending.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        if (!expected_owner.eql(observed_owner) or pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
         return error.CommitPropagationIncomplete;
     };
     if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;
