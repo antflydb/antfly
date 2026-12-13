@@ -26,6 +26,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 import test_online_merge_recovery as merge_faults
+from conftest import internal_service_headers, setting_authority_header
 from helpers import PhaseTimings, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -590,6 +591,116 @@ def _schema(parent=None):
             }
         ]
     return result
+
+
+@pytest.mark.parametrize(
+    "owner_link_fault", ["initial_fk_parent_receipt"], indirect=True
+)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(auth_enabled=True)],
+    indirect=True,
+)
+def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "cancel_parent", {"num_shards": 1, "schema": _schema()}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology("cancel_parent", shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        response = session.post(
+            writer + "/tables/cancel_child",
+            json={"schema": _schema("cancel_parent")},
+            timeout=20,
+        )
+        assert response.status_code == 202, response.text
+        child = int(response.json()["table_id"])
+        assert wait_until(owner_link_fault.observed, timeout_s=60), cluster.debug_logs()
+
+        def catalog_call(command, *, admin=False):
+            body = json.dumps(command, separators=(",", ":")).encode()
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin" if admin else "read"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            return session.post(
+                cluster.metadata_admin_urls[0] + "/internal/v1/system-catalog",
+                data=body,
+                headers=headers,
+                timeout=6,
+            )
+
+        def publication_at(phase):
+            observed = catalog_call({"fk_initial_create_status": child})
+            if observed.status_code in (503, 504):
+                return None
+            publication = backups._check_response(observed)
+            return publication if publication["phase"] == phase else None
+
+        staged = wait_until(lambda: publication_at("staging_parents"), timeout_s=30)
+        assert staged, cluster.debug_logs()
+        (child_range,) = staged["plan"]["child_ranges"]
+        group = int(child_range["group_id"])
+        roots = [
+            cluster.root / f"data-{node}-replicas" for node in cluster.data_node_ids
+        ]
+        group_dirs = [root / f"group-{group}" for root in roots]
+        assert wait_until(
+            lambda: all(
+                any(path.glob(".antfly-quepaxa-initial-fk-v1-*")) for path in group_dirs
+            ),
+            timeout_s=20,
+        ), cluster.debug_logs()
+
+        offline = len(roots) - 1
+        cluster.data_procs[offline].kill()
+        cluster.data_procs[offline].wait(timeout=10)
+        canceled = catalog_call(
+            {
+                "fk_initial_create_mutate": {
+                    "catalog_coverage": staged["plan"]["catalog_coverage"],
+                    "plan_id": staged["plan"]["id"],
+                    "child_table_id": child,
+                    "expected_revision": staged["revision"],
+                    "action": "cancel",
+                }
+            },
+            admin=True,
+        )
+        backups._check_response(canceled)
+        assert wait_until(lambda: publication_at("canceled"), timeout_s=60), (
+            cluster.debug_logs()
+        )
+        assert group_dirs[offline].is_dir()
+        cluster.restart_crashed_node(metadata=False, index=offline)
+
+        def retirement_acknowledged():
+            cluster.assert_processes_alive()
+            return all(
+                not directory.exists()
+                and any(
+                    (root / ".antfly-initial-fk-retired").glob(f"group-{group}-*.done")
+                )
+                for directory, root in zip(group_dirs, roots, strict=True)
+            )
+
+        assert wait_until(retirement_acknowledged, timeout_s=75), cluster.debug_logs()
+        assert (
+            session.get(writer + "/tables/cancel_child", timeout=5).status_code == 404
+        )
+        assert session.get(writer + "/tables/cancel_parent", timeout=5).ok
 
 
 @pytest.mark.parametrize(

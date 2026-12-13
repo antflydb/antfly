@@ -435,6 +435,12 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "initial_fk_parent_receipt":
+            return (
+                body.get("_fault_path", "").endswith("/system-catalog")
+                and body.get("fk_initial_create_mutate", {}).get("action")
+                == "parent_staged"
+            )
         if self.window == "dag_source_seal_reply":
             txn = body.get("_transaction", {})
             return (
@@ -1252,9 +1258,12 @@ def owner_link_fault(request, monkeypatch):
     fault = fault_type(request.param)
     params = request.node.callspec.params
     proxy_raft = params.get("crash") == "raft_quorum"
+    proxy_catalog = request.param == "initial_fk_parent_receipt"
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
-    upstreams = [None] * (data_voters * (2 if proxy_raft else 1))
+    upstreams = [None] * (
+        3 if proxy_catalog else data_voters * (2 if proxy_raft else 1)
+    )
     previous = None
     if request.param == "rolling-release":
         previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
@@ -1267,7 +1276,7 @@ def owner_link_fault(request, monkeypatch):
         fault.previous_data_nodes.update(range(data_voters))
 
     def handler(index):
-        is_owner = index < data_voters
+        is_owner = proxy_catalog or index < data_voters
 
         class Proxy(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1418,6 +1427,14 @@ def owner_link_fault(request, monkeypatch):
         original = backups.ThreeByThreeBackupCluster._data_command
 
         def command(cluster, index):
+            if proxy_catalog:
+                upstreams[:] = cluster.metadata_admin_urls
+                destinations = dict(zip(upstreams, urls, strict=True))
+                original_command = original(cluster, index)
+                for i, option in enumerate(original_command[:-1]):
+                    if option == "--metadata-api":
+                        original_command[i + 1] = destinations[original_command[i + 1]]
+                return original_command
             upstreams[index] = cluster.data_urls[index]
             result = [
                 *original(cluster, index),

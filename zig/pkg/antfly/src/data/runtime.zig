@@ -7294,9 +7294,18 @@ pub const DataServer = struct {
             record.local_node_id == ticket.replica.node_id and record.initial_fk_root_generation == ticket.replica.root_generation;
     }
 
+    fn hasQuePaxaInitialFkAdmission(self: *DataServer, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8) !bool {
+        const host = self.quepaxa_shards orelse return false;
+        return @import("fk_retirement_worker.zig").QuePaxaAdmission.fromTicket(ticket).verify(host.io, group_path);
+    }
+
     fn observeInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8) !@import("fk_retirement_worker.zig").Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const worker = @import("fk_retirement_worker.zig");
+        if (try self.hasQuePaxaInitialFkAdmission(ticket, group_path)) return .{
+            .replica = worker.QuePaxaAdmission.fromTicket(ticket).replica,
+            .publication = try self.readColdInitialFkRecord(self.alloc, group_path),
+        };
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var point = blk: {
             lockAtomic(&self.data_raft_mutex);
@@ -7314,10 +7323,40 @@ pub const DataServer = struct {
         return .{ .replica = replica, .publication = try self.readColdInitialFkRecord(self.alloc, group_path) };
     }
 
-    fn quiesceInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, action: @import("fk_retirement_worker.zig").Action) !void {
+    fn quiesceInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8, action: @import("fk_retirement_worker.zig").Action) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
+        if (try self.hasQuePaxaInitialFkAdmission(ticket, group_path)) {
+            const host = self.quepaxa_shards.?;
+            if (host.mountedReplica(ticket.replica.group_id)) |mount| {
+                switch (mount) {
+                    inline else => |opened| {
+                        const proof = opened.mount.binding.fk_reservation orelse return error.InitialFkRetirementWorkChanged;
+                        if (opened.log.config.epoch != 1 or opened.log.config.node != ticket.replica.node_id or
+                            @as(u64, opened.log.local) + 1 != ticket.replica.replica_id or
+                            !std.meta.eql(opened.mount.binding.metadata_incarnation, ticket.metadata_incarnation) or
+                            proof.child_table_id != ticket.replica.child_table_id or proof.range_id != ticket.replica.range_id or
+                            !std.meta.eql(proof.plan_id, ticket.replica.plan_id) or !std.meta.eql(proof.plan_digest, ticket.replica.plan_digest))
+                            return error.InitialFkRetirementWorkChanged;
+                    },
+                }
+                host.retire(ticket.replica.group_id);
+            }
+            // A cold voter can still be held by another process. Keep its
+            // exact directory locked through the durable unlink.
+            const group_dir = try std.Io.Dir.cwd().openDir(host.io, group_path, .{ .follow_symlinks = false });
+            defer group_dir.close(host.io);
+            var node_name: [32]u8 = undefined;
+            const voter_dir = group_dir.openDir(host.io, try std.fmt.bufPrint(&node_name, "node-{d}", .{ticket.replica.node_id}), .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return self.unlinkQuiescedInitialFkReplica(ticket, action),
+                else => return err,
+            };
+            defer voter_dir.close(host.io);
+            const voter_lock = try @import("../replication/replica_root.zig").lockReplica(host.io, voter_dir);
+            defer voter_lock.close(host.io);
+            return self.unlinkQuiescedInitialFkReplica(ticket, action);
+        }
         {
+            const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             var point = (try raft.host.http_host.host.readReplicaCatalogRecord(self.alloc, ticket.replica.group_id)) orelse
@@ -7328,10 +7367,14 @@ pub const DataServer = struct {
             try raft.host.http_host.host.retireReplicaPreservingCatalog(ticket.replica.group_id);
             try raft.host.apply(.{ .replica_intent = .{ .remove_group = ticket.replica.group_id } });
         }
-        // Recompute the next authoritative placement pass; stale cached hidden
-        // intents must not recreate a retired exact generation after ACK.
+        // Recompute the next authoritative placement pass; stale cached
+        // hidden intents cannot recreate an ACKed generation.
         self.freeCachedDataRaftLocalIntents();
-        try self.liveRuntimeWriteSource().withQuiescedInitialFkReplica(self.alloc, ticket.replica.group_id, .{
+        return self.unlinkQuiescedInitialFkReplica(ticket, action);
+    }
+
+    fn unlinkQuiescedInitialFkReplica(self: *DataServer, ticket: @import("fk_retirement_worker.zig").Ticket, action: @import("fk_retirement_worker.zig").Action) !void {
+        return self.liveRuntimeWriteSource().withQuiescedInitialFkReplica(self.alloc, ticket.replica.group_id, .{
             .child_table_id = ticket.replica.child_table_id,
             .plan_id = ticket.replica.plan_id,
             .plan_digest = ticket.replica.plan_digest,
@@ -7343,8 +7386,11 @@ pub const DataServer = struct {
         try self.cancelColdInitialFkRecord(self.alloc, group_path, expected, ticket.cancel_revision);
     }
 
-    fn removeInitialFkRetirementCatalog(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket) !void {
+    fn removeInitialFkRetirementCatalog(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, trash_path: []const u8) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        // QuePaxa's admission lives inside the unlinked root. No detached
+        // placement catalog remains to remove.
+        if (try self.hasQuePaxaInitialFkAdmission(ticket, trash_path)) return;
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
@@ -9216,7 +9262,7 @@ pub const DataServer = struct {
     }
 
     fn runInitialFkRetirementRound(self: *DataServer) !void {
-        if (self.data_raft == null or !self.store_registration_confirmed) return;
+        if ((self.data_raft == null and self.quepaxa_shards == null) or !self.store_registration_confirmed) return;
         const remote = self.remote_metadata orelse return;
         const registration = self.store_registration orelse return;
         if (self.initial_fk_retirement_running.swap(true, .acq_rel)) return;
@@ -29935,6 +29981,16 @@ pub const DataServer = struct {
                     if (retained.get(id)) |transition| host.retainMerge(id, transition);
                     continue;
                 }
+            } else if (host.mountedReplica(id)) |replica| {
+                const needs_ticket = switch (replica) {
+                    inline else => |opened| opened.mount.binding.fk_reservation != null,
+                };
+                // Drain the peer without archiving an initial child's bytes
+                // outside the physical group root covered by signed work.
+                if (needs_ticket) {
+                    host.retire(id);
+                    continue;
+                }
             }
             host.retireWithHistory(id, root, catalog);
         }
@@ -30069,7 +30125,8 @@ pub const DataServer = struct {
                 break :name restored.table_name;
             } else if (admission.private_initial) |private| name: {
                 if (public_range != null) continue;
-                try private.requireReservation(admission.genesis.fk_reservation orelse return error.WrongReplicaPlacement);
+                const proof = admission.genesis.fk_reservation orelse return error.WrongReplicaPlacement;
+                try private.requireReservation(proof);
                 const confirmed_root = self.confirmedHiddenInitialStoreRoot(snapshot, registration);
                 if (confirmed_root == 0) {
                     self.store_root_urgent_probe_requested.store(true, .release);
@@ -30077,7 +30134,21 @@ pub const DataServer = struct {
                 }
                 private_activity = self.liveRuntimeWriteSource().tryBeginGroupRefreshActivity(private.table_name, id.*) orelse
                     return error.TransitionDestinationProvisioningBusy;
-                try self.primeInitialChildBootstrap(id.*, private, confirmed_root);
+                try self.primeInitialChildBootstrap(id.*, private, confirmed_root, .{
+                    .metadata_incarnation = catalog.metadata_incarnation,
+                    .replica = .{
+                        .group_id = id.*,
+                        .replica_id = observed.record.replica_id,
+                        .node_id = registration.node_id,
+                        .root_generation = observed.record.initial_fk_root_generation,
+                    },
+                    .store_id = registration.store_id,
+                    .store_root_incarnation = confirmed_root,
+                    .table_id = proof.child_table_id,
+                    .range_id = proof.range_id,
+                    .plan_id = proof.plan_id,
+                    .plan_digest = proof.plan_digest,
+                });
                 break :name private.table_name;
             } else name: {
                 const range = original_range orelse continue;
@@ -32080,12 +32151,12 @@ pub const DataServer = struct {
             .end_key = owner.range.end_key orelse "",
             .storage = owner.table.storage,
             .bootstrap = bootstrap,
-        }, confirmed_root);
+        }, confirmed_root, null);
     }
 
-    fn primeInitialChildBootstrap(self: *DataServer, group: u64, owner: @import("../metadata/initial_placement.zig").PrivateInitial, confirmed_root: ?u128) !void {
+    fn primeInitialChildBootstrap(self: *DataServer, group: u64, owner: @import("../metadata/initial_placement.zig").PrivateInitial, confirmed_root: ?u128, admission: ?@import("fk_retirement_worker.zig").QuePaxaAdmission) !void {
         if (comptime !linked_storage) return error.InvalidInitialChildPublication;
-        if (self.data_raft != null) {
+        if (self.data_raft != null or admission != null) {
             const runtime = try self.ensureBackendRuntime();
             if (try @import("fk_retirement_worker.zig").blocksPlan(self.alloc, runtime.apiIo() orelse return error.BackendRuntimeUnavailable, self.write_source.replica_root_dir, group, owner.bootstrap.plan_id, owner.bootstrap.plan_digest))
                 return error.InitialFkRetirementWorkChanged;
@@ -32099,6 +32170,13 @@ pub const DataServer = struct {
             }
         }
         try owner.bootstrap.validate();
+        if (admission) |proof| {
+            const host = self.quepaxa_shards orelse return error.InvalidInitialChildPublication;
+            const root = self.write_source.replica_root_dir;
+            const group_path = try std.fmt.allocPrint(self.alloc, "{s}/group-{d}", .{ root, group });
+            defer self.alloc.free(group_path);
+            try proof.persist(host.io, group_path, root);
+        }
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, owner.bootstrap, .{});
         defer self.alloc.free(encoded);
         return (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group, owner.table_name, .{
