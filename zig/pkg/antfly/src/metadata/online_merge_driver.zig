@@ -260,6 +260,15 @@ fn validatePrepared(state: online.State, operation_kind: @FieldType(io_contract.
     if (!command.source.eql(try state.sourceIdentity()) or command.phase != receipt.phase or command.sequence != next_sequence or
         !std.mem.eql(u8, command.after, receipt.cursor)) return error.OnlineMergeReceiptMismatch;
     page.validateRequest(request) catch return error.OnlineMergeReceiptMismatch;
+    if (command.tail) |tail| if (tail == .finish) {
+        // The receiver's authenticated receipt already tells us whether the
+        // fold can finish. Leave proof adoption pending without committing
+        // a completion that the receiver could never apply.
+        _ = page.plan(receipt, request) catch |err| switch (err) {
+            error.OnlineMergeProvenanceAdoptionRequired => return err,
+            else => return error.OnlineMergeReceiptMismatch,
+        };
+    };
 }
 
 fn validateRevocation(state: online.State, result: io_contract.Prepared) !types.BatchRequest {
@@ -876,6 +885,33 @@ test "metadata transition driver online constructs every native checkpoint witho
     stale_page = prepared_page;
     stale_page.request.?.merge_page = null;
     try std.testing.expectError(error.OnlineMergeReceiptMismatch, validatePrepared(state, .{ .cleanup = receipt }, stale_page));
+    var tail_receipt = receipt;
+    tail_receipt.phase = .tail;
+    var finish: types.BatchRequest = .{ .merge_replication = receiver_context, .merge_page = .{
+        .source = tail_receipt.source,
+        .sequence = 1,
+        .phase = .tail,
+        .exhausted = true,
+        .digest = @splat(0),
+        .tail = .{ .finish = .{
+            .through_sequence = tail_receipt.tail_sequence,
+            .applied_index = tail_receipt.source.applied_index,
+            .cut_digest = @splat(7),
+        } },
+    } };
+    finish.merge_page.?.digest = page.commandDigest(finish);
+    try validatePrepared(state, .{ .tail = tail_receipt }, .{ .scope = state.scope, .request = finish });
+
+    var needs_adoption = state;
+    needs_adoption.certificate.?.provenance_required = true;
+    tail_receipt.source = try needs_adoption.sourceIdentity();
+    tail_receipt.provenance_pending = true;
+    finish.merge_page.?.source = tail_receipt.source;
+    finish.merge_page.?.digest = page.commandDigest(finish);
+    try std.testing.expectError(
+        error.OnlineMergeProvenanceAdoptionRequired,
+        validatePrepared(needs_adoption, .{ .tail = tail_receipt }, .{ .scope = needs_adoption.scope, .request = finish }),
+    );
     for ([_]types.BatchRequest{
         .{ .merge_source_transition = .{ .kind = .rollback, .transition_id = state.scope.fence.transition_id, .receiver_group_id = state.scope.fence.peer_group_id } },
         .{ .relational_topology = .{ .fence = state.scope.fence, .action = .abort_transition } },
