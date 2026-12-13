@@ -10656,7 +10656,7 @@ pub const DataServer = struct {
         // coordinator advances publication and recovery progress under a
         // conditional proposal checked against the current shard assignment.
         if (group != token.group)
-            return writeCompletionParticipant(job.server, alloc, authority, group, table, req, forwarding, request);
+            return writeRoutedParticipantBatch(job.server, alloc, authority, group, table, req, forwarding, request);
         const fence = switch (authority) {
             .catalog => |value| value,
             else => return error.InvalidCatalogRouteFence,
@@ -17285,10 +17285,10 @@ pub const DataServer = struct {
     }
 
     pub fn completionParticipantPort(self: *DataServer) @import("../api/completion_participant.zig").Port {
-        return .{ .writer = .{ .ptr = self, .write_fn = writeCompletionParticipant } };
+        return .{ .writer = .{ .ptr = self, .write_fn = writeRoutedParticipantBatch } };
     }
 
-    fn writeCompletionParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
+    fn writeRoutedParticipantBatch(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
         const context = try request.platformDeadline();
@@ -18018,6 +18018,29 @@ pub const DataServer = struct {
         return archives;
     }
 
+    fn submitDagParticipantBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
+        const group = fence.route.group_id;
+        if (self.quepaxa_shards) |host| {
+            // Transaction evidence can be obtained by an ingress or recovery
+            // process that does not mount the source. Let the catalog locate a
+            // serving participant, as it does for completion delivery.
+            if (host.route(group) != .mounted) {
+                _ = (try writeRoutedParticipantBatch(self, alloc, .{ .catalog = fence }, group, table, req, .{
+                    .remaining_ms = 5_000,
+                    .forwards_remaining = 1,
+                    .campaign_allowed = false,
+                }, .{
+                    .deadline_ns = fence.admission_deadline_ns,
+                    .deadline_io = fence.admission_deadline_io,
+                    .cancellation = cancellation,
+                    .internal_dag_source_resolution = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false,
+                })) orelse return error.GroupLeaderUnavailable;
+                return;
+            }
+        }
+        try localRaftBatchGroupRoutedWithCancellation(self, alloc, fence, table, req, cancellation);
+    }
+
     /// Order the source seal after its provisional intents are durable.
     /// A successful reply means the packet and apply receipt are durable.
     pub fn sealDagSourceOnRoute(
@@ -18051,7 +18074,7 @@ pub const DataServer = struct {
         try owner.validate();
         var admission = source_route.fence;
         if (cancellation.ptr != null) admission.admission_cancellation = cancellation;
-        try localRaftBatchGroupRoutedWithCancellation(self, alloc, admission, table_name, .{
+        try self.submitDagParticipantBatch(alloc, admission, table_name, .{
             .sync_level = .write,
             .transaction = .{ .prepare = .{
                 .txn_id = transaction,
@@ -18143,7 +18166,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
         route.admission_cancellation = budget.token();
-        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+        try self.submitDagParticipantBatch(a, route, member.table_name, .{
             .sync_level = .write,
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
@@ -18183,7 +18206,7 @@ pub const DataServer = struct {
                 .raft => {},
             }
         }
-        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, discard, budget.token());
+        try self.submitDagParticipantBatch(a, route, member.table_name, discard, budget.token());
     }
 
     fn discardDagUploadAtOwner(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, mounted: *@import("quepaxa_table.zig").TableHost, context: antfly.public_api.operation.RequestContext) !void {
@@ -18197,7 +18220,30 @@ pub const DataServer = struct {
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
-        return .{ .ptr = self, .resolve = resolveDurableDagSource, .abort_generated = abortDurableDagPublication };
+        return .{
+            .ptr = self,
+            .may_schedule = mayScheduleDagRecovery,
+            .resolve = resolveDurableDagSource,
+            .abort_generated = abortDurableDagPublication,
+        };
+    }
+
+    fn mayScheduleDagRecovery(ptr: *anyopaque, group: u64) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.background_jobs_shutdown.load(.acquire)) return false;
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| {
+                _ = self.availableShardWork(mounted, group) catch |err| switch (err) {
+                    error.NotLeader => return false,
+                    else => return err,
+                };
+                return true;
+            },
+            .unavailable => return false,
+            .raft => {},
+        };
+        const leadership = self.relationalMaintenanceLeadershipSource() orelse return false;
+        return leadership.isLocalLeader(group);
     }
 
     fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) DagKernelAbi.Status {
@@ -18290,7 +18336,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, cancellation, 5_000);
         var admission = fence;
         admission.admission_cancellation = budget.token();
-        localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
+        self.submitDagParticipantBatch(scratch, admission, table, .{
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
                 .status = .committed,
@@ -19451,7 +19497,10 @@ pub const DataServer = struct {
                     var bounded = try request.platformDeadline();
                     const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
                     bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
-                    try self.discardDagUploadAtOwner(alloc, table_name, fence, req, table_host, bounded);
+                    self.discardDagUploadAtOwner(alloc, table_name, fence, req, table_host, bounded) catch |err| return switch (err) {
+                        error.NotLeader, error.ShardWorkChanged => error.StorageReadTemporarilyUnavailable,
+                        else => err,
+                    };
                     return {};
                 };
                 if (!forwarded_backup_control)

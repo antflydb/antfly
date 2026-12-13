@@ -758,8 +758,22 @@ different QuePaxa work owners. It exercises a cycle across all three shards
 and accepts an atomic batch that removes the conflicting edge, after a
 cold QuePaxa data restart or Raft authority leader loss.
 
-Identified DAG writes and transaction recovery with different replica
-placements remain release gates.
+DAG source seals and exact resolutions use catalog-routed participant
+delivery when the QuePaxa process does not mount the source. The receiver
+requires service authentication for the seal and verifies the source's
+ordered transaction evidence. A data host recovers each graph transaction
+under the first source shard's current scheduling authority. The metadata
+revision serializes decision progress, and the participants accept only the
+exact recorded decision and source evidence. The shared hosted suite
+commits one mutation across three- and five-voter graph shards through
+an ingress that mounts neither group. It separately loses an applied
+resolution reply and blocks source delivery until both quorums reopen.
+It verifies both rows after recovery and checks that a subsequent cycle
+aborts the whole two-table transaction.
+[Hosted graph tests](../../e2e/antfly/test_graph.py)
+
+Identified DAG writes and recovery through concurrent placement changes
+remain release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

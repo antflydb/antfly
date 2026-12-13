@@ -764,7 +764,9 @@ pub const TableHost = struct {
             .catalog => |route| route,
             else => return error.InvalidBatchRequest,
         };
-        if (fence.route.group_id != group or fence.route.execution != .raft or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+        if (fence.route.group_id != group or fence.route.execution != .raft) return error.TopologyChanged;
+        if (fence.protocol == metadata.CatalogRouteFence.decision_protocol and !request.internal_dag_source_resolution)
+            return error.TopologyChanged;
         if (hop.remaining_ms == 0) return error.DeadlineExceeded;
         const admission = try (operation.RequestContext{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation }).platformDeadline();
         const hop_deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, hop.remaining_ms) * std.time.ns_per_ms;

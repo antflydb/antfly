@@ -5770,9 +5770,14 @@ pub const AntflyApiHandler = struct {
         };
         defer input.deinit(ctx.allocator);
         const dag_resolution = if (input.req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
+        const dag_control = if (input.req.transaction) |txn| switch (txn) {
+            .prepare => |prepare| prepare.dag_source_seal_version != null,
+            .resolve => |resolve| resolve.dag_publication_cycle or dag_resolution,
+            else => false,
+        } else false;
         const install_restore_handoff = if (input.req.relational_topology) |command| command.action == .install_generation_handoff else false;
         const dag_discard = if (input.req.artifact_publication_transport) |control| control.action == .discard else false;
-        if (batch_api.requiresCompletionProtocol(input.req) or dag_resolution or dag_discard or input.req.dag_source_fence != null or install_restore_handoff) {
+        if (batch_api.requiresCompletionProtocol(input.req) or dag_control or dag_discard or input.req.dag_source_fence != null or install_restore_handoff) {
             // Completion commands, DAG controls, and private restore handoffs require service authority
             // even when legacy Raft forwarding allows unauthenticated peers.
             const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);

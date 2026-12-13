@@ -1337,6 +1337,8 @@ pub const ExternalDagPreparation = struct {
 
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
+    /// Schedule a recovery pass on the current owner of the selected shard.
+    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
 };

@@ -1170,7 +1170,9 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
 /// Each advancement compares the durable revision and checks the native
 /// participant owner, including when QuePaxa data workers race on the same work.
 pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
-    if (!canRunMaintenance(server)) return;
+    const general_maintenance = canRunMaintenance(server);
+    const graph_resolver = if (server.mutationBackgroundExecutionPermitted()) server.cfg.dag_source_resolver else null;
+    if (!general_maintenance and graph_resolver == null) return;
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1186,6 +1188,19 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
     source.database_id = record.identity.database_id;
     const now_ns = time.realtimeNs();
     if ((record.phase == .preparing or record.phase == .prepared) and registry.recoveryDecision(record, now_ns) == null) return;
+    if (record.identity.kind == .graph_commit) {
+        const resolver = graph_resolver orelse return;
+        // Select the same source group on every contender. Its current owner
+        // wakes delivery, while the registry revision and exact decision fence
+        // every durable step across a work handoff.
+        const source_member = for (record.participants) |member| {
+            if (member.dag) |dag| if (dag.capturesSource()) break member;
+        } else return error.InvalidCatalogRecord;
+        if (resolver.may_schedule) |may_schedule| {
+            if (!try may_schedule(resolver.ptr, source_member.route.route.group_id)) return;
+        }
+        source.context.deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s;
+    } else if (!general_maintenance) return;
     if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {
         // An exact live command lease still owns its private completion.
         // Named prepared decisions can be resolved independently of that scope.

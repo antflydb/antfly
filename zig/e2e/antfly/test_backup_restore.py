@@ -1806,15 +1806,19 @@ class ThreeByThreeBackupCluster:
         return False
 
     def fully_replicated_topology(
-        self, table_name: str, *, shard_count: int = 3
+        self, table_name: str, *, shard_count: int = 3, replica_count: int | None = None
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
         expected_node_ids = set(self.data_node_ids)
+        expected_count = (
+            len(expected_node_ids) if replica_count is None else replica_count
+        )
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
 
         topology = None
+        placements = None
         for snapshot in snapshots:
             assert snapshot is not None
             table_id = self.table_ids.get(table_name) or next(
@@ -1850,10 +1854,14 @@ class ThreeByThreeBackupCluster:
                         int(record.get("local_node_id", 0))
                     )
             if any(
-                placed_nodes != expected_node_ids
+                len(placed_nodes) != expected_count
+                or not placed_nodes.issubset(expected_node_ids)
                 for placed_nodes in placed_nodes_by_group.values()
             ):
                 return None
+            if placements is not None and placements != placed_nodes_by_group:
+                return None
+            placements = placed_nodes_by_group
 
             statuses = {
                 int(status.get("group_id", 0)): status
@@ -1868,15 +1876,15 @@ class ThreeByThreeBackupCluster:
                         / f"data-{node_id}-replicas"
                         / f"quepaxa-data-admitted-{group_id}"
                     ).is_file()
-                    for group_id in group_ids
-                    for node_id in expected_node_ids
+                    for group_id, nodes in placed_nodes_by_group.items()
+                    for node_id in nodes
                 ):
                     return None
             elif set(statuses) != group_ids or any(
                 status.get("leader_known") is not True
                 or status.get("voter_count_known") is not True
-                or int(status.get("voter_count", 0)) != len(expected_node_ids)
-                or int(status.get("healthy_voter_reports", 0)) < len(expected_node_ids)
+                or int(status.get("voter_count", 0)) != expected_count
+                or int(status.get("healthy_voter_reports", 0)) < expected_count
                 for status in statuses.values()
             ):
                 return None

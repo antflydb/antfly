@@ -213,6 +213,8 @@ class OwnerLinkFault:
         self.raft_seen = threading.Event()
         self.drop_next_reply = False
         self.reply_dropped = threading.Event()
+        self.held_dag_group = None
+        self.dag_resolution_blocked = threading.Event()
         self.accepted_request = None
         self.pause_after_accept = False
         self.allow_begin_copy = False
@@ -407,11 +409,16 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
-        if self.window == "completion_commit_reply":
+        if self.window in ("completion_commit_reply", "dag_source_commit_reply"):
             txn = body.get("_transaction", {})
+            phase = (
+                "external_resolve_dag_v1"
+                if self.window == "dag_source_commit_reply"
+                else "resolve_completion_v1"
+            )
             return (
                 body.get("_fault_path", "").endswith("/batch-routed-v1")
-                and txn.get("phase") == "resolve_completion_v1"
+                and txn.get("phase") == phase
                 and txn.get("status") == "committed"
                 and txn.get("txn_id") is not None
             )
@@ -450,6 +457,11 @@ class OwnerLinkFault:
 
     def block(self, index, body):
         with self.lock:
+            if self.held_dag_group is not None and self.matches(body):
+                identity = self.transaction_identity(body)
+                if identity is not None and identity[1] == self.held_dag_group:
+                    self.dag_resolution_blocked.set()
+                    return True
             if (
                 self.pause_after_accept
                 and self.allow_begin_copy
@@ -509,7 +521,11 @@ class OwnerLinkFault:
             if not self.drop_next_reply or not self.matches(body):
                 return False
             self.drop_next_reply = False
-            if self.window in ("accept", "completion_commit_reply"):
+            if self.window in (
+                "accept",
+                "completion_commit_reply",
+                "dag_source_commit_reply",
+            ):
                 self.accepted_request = (index, body.copy())
             if self.window == "accept":
                 self.pause_after_accept = True
@@ -567,6 +583,36 @@ def test_owner_link_fault_matches_versioned_control_batches(marker, window, payl
     control = parse_owner_control(body, "/internal/groups/7/batch-routed-v1")
     assert fault.block(0, control)
     assert fault.observed() == {0}
+
+
+def test_owner_link_fault_targets_committed_dag_source_resolution():
+    fault = OwnerLinkFault("dag_source_commit_reply")
+    body = {
+        "_transaction": {
+            "phase": "external_resolve_dag_v1",
+            "txn_id": "a" * 32,
+            "status": "committed",
+        }
+    }
+    narrow = parse_owner_control(
+        json.dumps(body), "/internal/v1/groups/7/tables/a/batch-routed-v1"
+    )
+    wide = parse_owner_control(
+        json.dumps(body), "/internal/v1/groups/8/tables/b/batch-routed-v1"
+    )
+
+    fault.heal()
+    fault.held_dag_group = "8"
+    assert not fault.block(0, narrow)
+    assert fault.block(1, wide)
+    assert fault.dag_resolution_blocked.is_set()
+
+    fault.held_dag_group = None
+    fault.heal_with_lost_reply()
+    assert not fault.block(1, wide)
+    assert fault.drop_reply(1, wide)
+    assert fault.reply_dropped.is_set()
+    assert not fault.drop_reply(0, narrow)
 
 
 def test_owner_link_failed_response_diagnostics_survive_heal_and_stay_bounded():
@@ -1243,7 +1289,11 @@ def owner_link_fault(request, monkeypatch):
                             is_owner
                             and 200 <= response.status_code < 300
                             and (
-                                fault.window != "completion_commit_reply"
+                                fault.window
+                                not in (
+                                    "completion_commit_reply",
+                                    "dag_source_commit_reply",
+                                )
                                 or (
                                     response.status_code == 201
                                     and response.headers.get(
