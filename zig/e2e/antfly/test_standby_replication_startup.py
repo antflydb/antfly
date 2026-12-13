@@ -41,14 +41,14 @@ def _exercise_delayed_replication(ha_cluster, monkeypatch, *, withhold_write_ack
     hold_ack = threading.Event()
     ack_withheld = threading.Event()
     release_ack = threading.Event()
-    original_write = ha_cluster.primary.batch_write_response
+    original_write = ha_cluster.primary.submit_batch_response
 
-    def write_once(table, inserts):
-        if not withhold_write_ack or "doc:first" not in inserts:
-            return original_write(table, inserts)
+    def write_once(table, batch):
+        if not withhold_write_ack or batch.get("inserts") != standby_tests.INITIAL_ROWS:
+            return original_write(table, batch)
         hold_ack.set()
         try:
-            response = original_write(table, inserts)
+            response = original_write(table, batch)
             assert ack_withheld.is_set()
             assert response.status_code == 503
             assert response.text == (
@@ -59,7 +59,7 @@ def _exercise_delayed_replication(ha_cluster, monkeypatch, *, withhold_write_ack
             hold_ack.clear()
             release_ack.set()
 
-    monkeypatch.setattr(ha_cluster.primary, "batch_write_response", write_once)
+    monkeypatch.setattr(ha_cluster.primary, "submit_batch_response", write_once)
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):

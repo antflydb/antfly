@@ -43,6 +43,12 @@ from conftest import (
     wait_for_server,
 )
 from port_reservations import LoopbackPortReservations
+from replication_recovery_workload import (
+    DELETED_KEYS,
+    INITIAL_ROWS,
+    UPDATED_ROWS,
+    assert_workload_state,
+)
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
 # Served as an alias for one minor release; see zig/HOT_STANDBY.md "Naming".
@@ -422,10 +428,15 @@ class HAStandaloneNode:
     def batch_write_response(
         self, table_name: str, inserts: dict[str, dict[str, Any]]
     ) -> requests.Response:
+        return self.submit_batch_response(table_name, {"inserts": inserts})
+
+    def submit_batch_response(
+        self, table_name: str, batch: dict[str, Any]
+    ) -> requests.Response:
         return self._request(
             "POST",
             f"{self.url}{DB_API_ROOT}/tables/{table_name}/batch",
-            json={"inserts": inserts},
+            json=batch,
             timeout=30,
         )
 
@@ -695,11 +706,11 @@ class HACluster:
 
     def seed_identity(self):
         return {
-            "ha_cluster_id": self.primary.cluster_id,
-            "ha_shard_id": self.primary.shard_id or 0,
-            "ha_table_id": self.primary.table_id or 0,
-            "ha_timeline_id": self.primary.timeline_id,
-            "ha_epoch": self.primary.epoch,
+            "cluster_id": self.primary.cluster_id,
+            "shard_id": self.primary.shard_id or 0,
+            "table_id": self.primary.table_id or 0,
+            "timeline_id": self.primary.timeline_id,
+            "epoch": self.primary.epoch,
         }
 
     def activate_captured_seed(self, capture, generation, slot, binding, target):
@@ -1078,6 +1089,10 @@ def _wait_for_primary_slot_applied(
 def _write_and_wait_for_standby_durability(cluster, table_name, inserts):
     """Send once, then require both replay and the primary's durable ACK."""
     response = cluster.primary.batch_write_response(table_name, inserts)
+    return _wait_for_batch_durability(cluster, response)
+
+
+def _wait_for_batch_durability(cluster, response):
     pending = response.status_code == 503 and response.text == (
         "write committed locally; standby durability acknowledgment pending"
     )
@@ -1373,10 +1388,7 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             canonical_node.close()
 
 
-def test_standby_streams_public_writes_restarts_and_rejects_writes(
-    ha_cluster: HACluster,
-):
-    table_name = "ha_standby_docs"
+def _bootstrap_table_standby(ha_cluster: HACluster, table_name: str) -> int:
     ha_cluster.primary.start()
     created = ha_cluster.primary.create_table(table_name)
     assert created["name"] == table_name
@@ -1462,8 +1474,24 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
         ha_cluster, seed["backup_lsn"], require_live_replication=True
     )
 
-    first_lsn, first_snapshot = _write_and_wait_for_standby_durability(
-        ha_cluster, table_name, {"doc:first": {"title": "first"}}
+    return table_id
+
+
+def _submit_recovery_batch(ha_cluster, table_name, inserts, *, deletes=()):
+    batch = ha_cluster.primary.submit_batch_response(
+        table_name,
+        {"inserts": inserts, "deletes": list(deletes), "sync_level": "write"},
+    )
+    return _wait_for_batch_durability(ha_cluster, batch)
+
+
+def test_standby_streams_public_writes_restarts_and_rejects_writes(
+    ha_cluster: HACluster,
+):
+    table_name = "ha_standby_docs"
+    table_id = _bootstrap_table_standby(ha_cluster, table_name)
+    first_lsn, first_snapshot = _submit_recovery_batch(
+        ha_cluster, table_name, INITIAL_ROWS
     )
     assert first_lsn >= 1
     assert first_snapshot["role"] == "standby"
@@ -1510,8 +1538,17 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
     restarted_doc = _wait_for_standby_lookup(ha_cluster, table_name, "doc:first")
     assert restarted_doc["title"] == "first"
 
-    second_lsn, second_snapshot = _write_and_wait_for_standby_durability(
-        ha_cluster, table_name, {"doc:second": {"title": "second"}}
+    with requests.Session() as session:
+        assert_workload_state(
+            session,
+            f"{ha_cluster.primary.url}{DB_API_ROOT}",
+            table_name,
+            table_id,
+            rows=INITIAL_ROWS,
+        )
+
+    second_lsn, second_snapshot = _submit_recovery_batch(
+        ha_cluster, table_name, UPDATED_ROWS, deletes=DELETED_KEYS
     )
     assert second_lsn > first_lsn
     assert second_snapshot["received_lsn"] >= second_lsn
@@ -1704,6 +1741,16 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
     assert fenced_write_check["decision"]["role"] == "fenced_primary"
     assert fenced_write_check["decision"]["action"] == "reject_fenced_primary"
 
+    with requests.Session() as session:
+        assert_workload_state(
+            session,
+            f"{ha_cluster.standby.url}{DB_API_ROOT}",
+            table_name,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
+
     rejoin_request = {
         "node_id": "primary-a",
         "identity": _identity(ha_cluster),
@@ -1810,6 +1857,71 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
         ha_cluster.primary.lookup_key(table_name, "doc:promoted", consistency="stale")
     assert missing_former_primary_copy.value.response is not None
     assert missing_former_primary_copy.value.response.status_code == 404
+
+
+def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
+    ha_cluster: HACluster,
+):
+    table_name = "ha_standby_pending"
+    table_id = _bootstrap_table_standby(ha_cluster, table_name)
+    _submit_recovery_batch(ha_cluster, table_name, INITIAL_ROWS)
+    with requests.Session() as session:
+        assert_workload_state(
+            session,
+            f"{ha_cluster.primary.url}{DB_API_ROOT}",
+            table_name,
+            table_id,
+            rows=INITIAL_ROWS,
+        )
+    applied_lsn, _ = _submit_recovery_batch(
+        ha_cluster, table_name, UPDATED_ROWS, deletes=DELETED_KEYS
+    )
+
+    ha_cluster.standby.stop()
+    # Keep the standby offline until the old primary has stopped so the
+    # locally committed tail cannot receive a remote-apply acknowledgement.
+    tail_key = "doc:pending-tail"
+    tail = ha_cluster.primary.submit_batch_response(
+        table_name,
+        {"inserts": {tail_key: {"title": "local only"}}, "sync_level": "write"},
+    )
+    assert tail.status_code == 503
+    assert (
+        tail.text
+        == "write committed locally; standby durability acknowledgment pending"
+    )
+    assert ha_cluster.primary.lookup_key(table_name, tail_key) == {
+        "title": "local only"
+    }
+    tail_lsn = _primary_lsn(ha_cluster)
+    assert tail_lsn > applied_lsn
+    ha_cluster.primary.stop()
+
+    ha_cluster.standby.restart()
+    replay = _wait_for_standby_applied(ha_cluster, applied_lsn)
+    assert replay["received_lsn"] == replay["applied_lsn"] == applied_lsn
+    fence_request = {
+        **_promotion_fence_request(ha_cluster, tail_lsn),
+        "observed_lsn": applied_lsn,
+        "force": True,
+    }
+    fenced = ha_cluster.standby.admin_post("/fence", fence_request)
+    assert fenced["receipt"]["observed_lsn"] == applied_lsn
+    assert fenced["receipt"]["required_lsn"] == tail_lsn
+    promoted = ha_cluster.standby.admin_post("/promotion/current-fence", {})
+    assert promoted["promotion"]["forced"] is True
+    assert promoted["promotion"]["data_loss_possible"] is True
+    assert promoted["promotion"]["switch_lsn"] == applied_lsn + 1
+
+    with requests.Session() as session:
+        assert_workload_state(
+            session,
+            f"{ha_cluster.standby.url}{DB_API_ROOT}",
+            table_name,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=(*DELETED_KEYS, tail_key),
+        )
 
 
 def test_forced_promotion_receipt_records_lossy_runtime_evidence(ha_cluster: HACluster):
