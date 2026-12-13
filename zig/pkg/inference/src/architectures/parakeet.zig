@@ -38,6 +38,9 @@ pub const TranscribeOptions = struct {
     max_tokens: ?usize = null,
     /// `DictionaryBias.sequences` in this model's token ids: names to prefer. Empty for none. TDT only.
     dictionary_sequences: []const i32 = &.{},
+    /// Frames per joint call in greedy TDT (`tdtGreedyWindowed`); null takes
+    /// `ANTFLY_PARAKEET_TDT_WINDOW`, else 8. One is the step loop.
+    tdt_window: ?usize = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -1492,6 +1495,11 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var predictor_ns: u64 = now() -| mark;
     var joint_ns: u64 = 0;
 
+    // Without dictionary biasing every step needs only its two argmaxes.
+    const window = options.tdt_window orelse tdtWindow();
+    if (options.dictionary_sequences.len == 0 and window > 1)
+        return tdtGreedyWindowed(cb, allocator, config, projected, t, head_w, head_b, &predictor, window, predictor_ns, timing, options);
+
     const joint = try allocator.alloc(f32, h);
     defer allocator.free(joint);
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
@@ -1577,6 +1585,102 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
         if (duration > 0) symbols = 0;
         frame += duration;
+    }
+    if (timing) |out| {
+        out.decode_steps = steps;
+        out.joint_ns = joint_ns;
+        out.predictor_ns = predictor_ns;
+    }
+    return tokens.toOwnedSlice(allocator);
+}
+
+/// Frames whose joint network one batched call evaluates. A blank leaves
+/// the prediction network unchanged, so every frame a run of blanks can
+/// reach shares its output; `ANTFLY_PARAKEET_TDT_WINDOW=1` evaluates one
+/// frame per call, as the step loop does.
+fn tdtWindow() usize {
+    const value = @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_TDT_WINDOW") orelse return 8;
+    return std.fmt.parseInt(usize, value, 10) catch 8;
+}
+
+/// Greedy TDT without dictionary biasing, deciding a window of frames per
+/// joint call. The joint network of frames `[frame, frame + window)` runs
+/// as one batched linear with one readback, against the current prediction
+/// output; the host then walks the window with the step loop's rules (blank
+/// skips, durations, the symbols-per-frame cap) until a token is emitted,
+/// which steps the prediction network and starts a new window at the frame
+/// the loop has reached. The tokens equal `tdtGreedy`'s step loop exactly:
+/// a blank never changes the prediction output the window was computed
+/// with. Device syncs drop from one per step to one per emitted token or
+/// window.
+fn tdtGreedyWindowed(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    projected: []const f32,
+    t: usize,
+    head_w: CT,
+    head_b: CT,
+    predictor: *Predictor,
+    window: usize,
+    predictor_ns_start: u64,
+    timing: ?*Timing,
+    options: TranscribeOptions,
+) ![]Token {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const h: usize = config.decoder_hidden_size;
+    const v: usize = config.vocab_size;
+    const outputs: usize = config.jointOutputs();
+    const blank = config.blank_token_id;
+    const joint = try allocator.alloc(f32, window * h);
+    defer allocator.free(joint);
+    var tokens: std.ArrayListUnmanaged(Token) = .empty;
+    errdefer tokens.deinit(allocator);
+    var predictor_ns = predictor_ns_start;
+    var joint_ns: u64 = 0;
+    var frame: usize = 0;
+    var symbols: u32 = 0;
+    var steps: usize = 0;
+    while (frame < t) {
+        if (options.control) |active| try active.check();
+        const mark = now();
+        const rows = @min(window, t - frame);
+        for (0..rows) |row| {
+            const enc_row = projected[(frame + row) * h ..][0..h];
+            for (joint[row * h ..][0..h], enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
+        }
+        const joint_ct = try cb.fromFloat32Shape(joint[0 .. rows * h], &shapeI32(.{ rows, h }));
+        defer cb.free(joint_ct);
+        const logits_ct = try cb.linear(joint_ct, head_w, head_b, rows, h, outputs);
+        defer cb.free(logits_ct);
+        const logits = try cb.toFloat32(logits_ct, allocator);
+        defer allocator.free(logits);
+        if (logits.len != rows * outputs) return error.InvalidOutputShape;
+        const window_end = frame + rows;
+        var emitted: ?u32 = null;
+        while (frame < window_end) {
+            steps += 1;
+            const row = logits[(frame - (window_end - rows)) * outputs ..][0..outputs];
+            const id: u32 = @intCast(argmax(row[0..v]));
+            var duration = config.durations[argmax(row[v..outputs])];
+            if (id != blank) {
+                try options.checkToken(tokens.items.len);
+                try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
+                symbols += 1;
+                emitted = id;
+            } else if (duration == 0) duration = 1;
+            if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
+            if (duration > 0) symbols = 0;
+            frame += duration;
+            // A token changes the prediction output the window assumed.
+            if (emitted != null) break;
+        }
+        joint_ns += now() -| mark;
+        if (emitted) |id| {
+            const predictor_mark = now();
+            try predictor.step(id);
+            predictor_ns += now() -| predictor_mark;
+        }
     }
     if (timing) |out| {
         out.decode_steps = steps;

@@ -1011,6 +1011,54 @@ test "parakeet export preserves its source and publishes complete output" {
     try std.testing.expectEqualStrings("ctc_head.bias", file.tensors[0].name);
 }
 
+test "parakeet windowed TDT decoding matches the step loop" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    // On each backend this build has: the decode loop syncs with the device
+    // per joint call, so windows pay off where a sync costs.
+    var checked: usize = 0;
+    inline for (.{ Backend.native, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            try checkWindowedTdt(a, &model, @tagName(backend));
+            checked += 1;
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
+fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !void {
+    // Two voices, three times over: about half a minute of speech.
+    var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
+    defer pcm_list.deinit(a);
+    for (0..3) |_| {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
+            defer a.free(bytes);
+            var decoded = try audio.decode(a, bytes, .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+            defer a.free(samples);
+            try pcm_list.appendSlice(a, samples);
+        }
+    }
+    var expected = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = 1 });
+    defer expected.deinit(a);
+    try std.testing.expect(expected.tokens > 0);
+    std.debug.print("parakeet {s} TDT window 1: {d} tokens, {d} steps, decode {d:.1} ms\n", .{ backend, expected.tokens, expected.timing.decode_steps, @as(f64, @floatFromInt(expected.timing.decode_ns)) / 1e6 });
+    for ([_]usize{ 4, 8, 16 }) |window| {
+        var actual = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = window });
+        defer actual.deinit(a);
+        try std.testing.expectEqualStrings(expected.text, actual.text);
+        try std.testing.expectEqual(expected.tokens, actual.tokens);
+        try std.testing.expectEqual(expected.timing.decode_steps, actual.timing.decode_steps);
+        std.debug.print("parakeet {s} TDT window {d}: decode {d:.1} ms\n", .{ backend, window, @as(f64, @floatFromInt(actual.timing.decode_ns)) / 1e6 });
+    }
+}
+
 test "parakeet plan accelerated backends match native eager" {
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
