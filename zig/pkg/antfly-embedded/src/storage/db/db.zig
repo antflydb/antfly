@@ -60412,13 +60412,16 @@ pub const DB = struct {
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
         if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return "document_authority_mode";
-        if (req.include_stored and (req.fields.len == 0 or req.defer_stored_projection or
-            req.document_authority_mode != .none or !RelationalProjectionPlan.supports(req.fields, req.include_all_fields)))
-            return "include_stored";
+        // The HTTP adapter defers ordinary field projection to the response
+        // encoder. The primary reader must supply the same pinned afterimage
+        // in either mode. Derived fields require additional reader lifetimes.
+        if (req.include_stored) {
+            if (req.fields.len == 0) return "all_stored_fields";
+            if (req.document_authority_mode != .none) return "stored_authority";
+            if (!RelationalProjectionPlan.supports(req.fields, req.include_all_fields)) return "special_fields";
+        }
         if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
-        // Default-deny future request fields. This first snapshot path handles
-        // document-member score pages with explicit ID constraints; hydration, grouping and
-        // composed queries keep their existing synchronization.
+        // Default-deny future request fields.
         var remaining = req;
         if (req.include_stored) remaining.fields = &.{};
         const defaults: types.SearchRequest = .{};

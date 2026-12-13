@@ -20928,12 +20928,19 @@ pub const IndexManager = struct {
         var ann = entry.index.captureQuerySnapshot() orelse return null;
         var ann_owned = true;
         defer if (ann_owned) ann.deinit();
-        if (ann.sourceSequence() != sequence) return null;
+        if (ann.sourceSequence() != sequence) {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=ann target={d} actual={d}", .{ sequence, ann.sourceSequence() });
+            return null;
+        }
         const generation = self.acquireVectorBlockGeneration() orelse return null;
         var generation_owned = true;
         defer if (generation_owned) generation.release();
         if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32) return null;
+            generation.opened.scorePrecision() != .authoritative_float32)
+        {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
+            return null;
+        }
         const native_only = if (self.resource_manager) |rm| rm.dense_query_snapshot_native_only else false;
         const retain_primary = !native_only or require_primary;
         // Proof metadata may retain a primary snapshot independently of the
@@ -20943,7 +20950,11 @@ pub const IndexManager = struct {
         var txn = if (retain_primary) try store.beginReadTxn() else try store.beginProbeTxn();
         var txn_owned = true;
         defer if (txn_owned) txn.abort();
-        if (try store.lastReplaySequenceFromTxn(&txn, 0) != sequence) return null;
+        const primary_sequence = try store.lastReplaySequenceFromTxn(&txn, 0);
+        if (primary_sequence != sequence) {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
+            return null;
+        }
         const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return null;
         if (!retain_primary) txn.abort();
         txn_owned = false;
@@ -56960,11 +56971,15 @@ test "dense scoped snapshot keeps two tenant rankings across physical publicatio
 }
 
 fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: bool) !void {
-    try testDenseSnapshotProjection(native_only, with_authority, with_scope, false);
-    if (with_scope) try testDenseSnapshotProjection(native_only, with_authority, with_scope, true);
+    try testDenseSnapshotProjection(native_only, with_authority, with_scope, .none);
+    if (with_scope) {
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .immediate);
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .deferred);
+    }
 }
 
-fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, projected: bool) !void {
+fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, mode: enum { none, immediate, deferred }) !void {
+    const projected = mode != .none;
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
     if (IndexManager.denseVectorBlockPreferredEncoding() != .float32) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -57104,6 +57119,7 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
         if (projected) {
             scoped.include_stored = true;
             scoped.include_all_fields = false;
+            scoped.defer_stored_projection = mode == .deferred;
             scoped.fields = &.{"tenant"};
         }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
