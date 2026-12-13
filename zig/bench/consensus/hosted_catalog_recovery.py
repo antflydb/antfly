@@ -257,6 +257,13 @@ def increment_cutover_counter(key):
     }
 
 
+def snapshot_receipt_bytes(path):
+    with path.open("rb") as file:
+        header = file.read(88)
+    assert len(header) == 88 and header[:8] == b"AFQASNP2", (path, header[:8])
+    return int.from_bytes(header[80:88], "big")
+
+
 def exercise_public_cutover_traffic(
     group, writer, reader, cutover, *, operation="relocation", clients=4, warm_seconds=0
 ):
@@ -3807,10 +3814,9 @@ def assert_initial_placement(
             (selector,) = selectors(local)
             generation = selector.read_bytes()
             snapshot_dir = selector.parent / f"quepaxa-wal-{generation[4:20].hex()}"
-            with (snapshot_dir / "quepaxa-compaction-snapshot.v1").open("rb") as file:
-                header = file.read(88)
-            assert len(header) == 88 and header[:8] == b"AFQASNP2", header[:8]
-            receipt_bytes = int.from_bytes(header[80:88], "big")
+            receipt_bytes = snapshot_receipt_bytes(
+                snapshot_dir / "quepaxa-compaction-snapshot.v1"
+            )
             assert receipt_bytes > 64 * 1024, receipt_bytes
             print(
                 json.dumps({"phase": "receipt_prefix", "receipt_bytes": receipt_bytes}),
@@ -3904,6 +3910,10 @@ def assert_initial_placement(
         assert int.from_bytes(cursor[4:12], "little") == group, checkpoint
         application = int.from_bytes(cursor[12:20], "little")
         assert application != 0 and int.from_bytes(cursor[20:28], "little") > 0
+        batch_path = "/db/v1/tables/placed/batch"
+        streamed_counter = "streamed-receipts"
+        streamed_count = 264  # More than 64 KiB of 256-byte result records.
+        streamed_receipts = []
 
         def catalog_snapshot():
             status, body = request(cluster, node, "POST", admin_route, {})
@@ -3932,6 +3942,7 @@ def assert_initial_placement(
                 sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
             )
             assert any(b"QPC2" in segment for _, segment in frames), checkpoint
+            return resident
 
         def register_data_root(voter):
             start_data(voter)
@@ -4021,6 +4032,28 @@ def assert_initial_placement(
         stores = register_data_root(replacement)
         if bootstrap_compacted:
             stores = register_data_root(fresh_joiner)
+            predecessor_api = stores[donor]["api_url"]
+            status, body = json_request(
+                predecessor_api + batch_path,
+                "POST",
+                {"sync_level": "write", "inserts": {streamed_counter: {"count": 0}}},
+            )
+            assert status == 201, (status, body)
+            for step in range(streamed_count):
+                headers = {"Idempotency-Key": f"{group}:snapshot-prefix-{step}"}
+                status, body = json_request(
+                    predecessor_api + batch_path,
+                    "POST",
+                    increment_cutover_counter(streamed_counter),
+                    headers=headers,
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    step,
+                    status,
+                    body,
+                )
+                if step in (0, 255, streamed_count - 1):
+                    streamed_receipts.append((headers, json.loads(body)))
 
         def physical_root(voter):
             store = stores[voter]
@@ -4505,7 +4538,6 @@ def assert_initial_placement(
                 "a stale companion version without publishing either write",
                 flush=True,
             )
-        batch_path = "/db/v1/tables/placed/batch"
 
         def assert_original_receipt(writer):
             status, body = json_request(
@@ -4830,7 +4862,8 @@ def assert_initial_placement(
                 "The unstaged voter did not apply the successor's writes"
             )
         if bootstrap_compacted:
-            assert_compacted_checkpoint(witness)
+            inherited_image = assert_compacted_checkpoint(witness)
+            assert snapshot_receipt_bytes(inherited_image) > 64 * 1024, inherited_image
             assert_original_receipt(current_stores[witness]["api_url"])
             print(
                 "A fresh voter bootstrapped from the only online compacted donor",
@@ -4864,14 +4897,33 @@ def assert_initial_placement(
                 current_stores, (replacement, witness), read_path
             )
             fresh = current_stores[replacement]["api_url"]
-            assert_original_receipt(current_stores[witness]["api_url"])
+            bootstrapped = current_stores[witness]["api_url"]
+            assert_original_receipt(bootstrapped)
+            for headers, expected in streamed_receipts:
+                retry = increment_cutover_counter(streamed_counter)
+                status, body = json_request(
+                    bootstrapped + batch_path, "POST", retry, headers=headers
+                )
+                assert status == 201 and json.loads(body) == expected, (status, body)
+                retry["transforms"][0]["operations"][0]["value"] = 2
+                status, body = json_request(
+                    bootstrapped + batch_path, "POST", retry, headers=headers
+                )
+                assert status == 409 and b"already used" in body, (status, body)
+            for api in (fresh, bootstrapped):
+                assert_mixed_document(
+                    api, streamed_counter, streamed_count, indexed=False, cold=True
+                )
             status, body = json_request(
-                current_stores[witness]["api_url"]
-                + read_path.replace("/first?", "/late?"),
+                bootstrapped + read_path.replace("/first?", "/late?"),
                 "GET",
             )
             assert status == 200 and json.loads(body)["count"] == 3, (status, body)
-            print("The two compacted voters reopened as a cold quorum", flush=True)
+            print(
+                "The cold quorum recovered the multi-chunk receipt prefix "
+                "and replayed sampled increments without changing the counter",
+                flush=True,
+            )
 
         if voter_replacement in ("repeated", "repeated-compacted"):
             assert set(cluster.processes) == set(metadata_quorum)

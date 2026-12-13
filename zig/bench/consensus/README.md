@@ -1015,7 +1015,10 @@ the snapshot checkpoint and WAL format before activation.
 Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
 compacted successor online. The fresh voter must recover the original
 identified write, apply later decisions, and form a cold quorum with that
-successor after both restart.
+successor after both restart. The predecessor commits 264 identified increments
+so the fresh voter imports a receipt prefix larger than 64 KiB. After cold
+recovery, the new voter replays sampled receipts across the prefix, rejects
+changed payloads for those keys, and both voters read the exact counter.
 
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 The retiring voter must publish the sealed archive and durable application
