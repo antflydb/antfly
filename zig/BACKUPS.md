@@ -900,10 +900,16 @@ the retry published one complete manifest. Encrypted five-voter recovery,
 encrypted recovery after index creation, and QuePaxa cold full-text
 recovery also passed. Two native tests verified coalescing eligibility for
 plain full-text indexes and re-evaluation after a catalog revision change.
+The stripped ReleaseFast binary `14f39b987125` passed the same seven
+packaged recovery cases.
 With engine-level protection enabled, the 36-document pair verified
 all 108 replica reads per format. A 768-document Debug run under concurrent
 compilation seeded and verified the source rows, then hit the CLI response
 timeout while capturing the snapshot. Neither restore trial started.
+The rebuilt ReleaseFast CLI `638601dd3a47` completed a backup whose test
+server delayed its response for 31 seconds within a 40-second budget. The
+previous CLI timed out at 30 seconds with the same request. The rebuilt
+CLI also passed the admitted-restore timeout and job observation test.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
