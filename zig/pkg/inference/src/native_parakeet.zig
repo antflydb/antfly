@@ -1115,7 +1115,7 @@ test "parakeet plan encoder matches eager transcription" {
     defer planned.deinit(a);
     try std.testing.expectEqualStrings(eager.text, planned.text);
     const host_stats = plan.stats;
-    const arena = model.arena.?.stats;
+    const arena = model.arena.?.stats();
     std.debug.print("parakeet plan (host features): {d} forwards, {d} guided, {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees\n", .{ host_stats.forwards, host_stats.guided_forwards, host_stats.segments, host_stats.nodes, host_stats.eager_calls, host_stats.fused_nodes, host_stats.early_frees });
     std.debug.print("parakeet arena: {d} hits ({d} B), {d} misses, buffer {d} B\n", .{ arena.hits, arena.hit_bytes, arena.misses, arena.buffer_bytes });
     try std.testing.expect(arena.hits > arena.misses);

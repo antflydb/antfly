@@ -21,6 +21,7 @@ const platform = @import("antfly_platform");
 
 pub const compute = @import("compute.zig");
 pub const memory = @import("memory.zig");
+pub const layout = @import("layout.zig");
 pub const arena = @import("arena.zig");
 pub const Arena = arena.Arena;
 pub const traits = @import("traits.zig");
@@ -525,6 +526,77 @@ test "plan compute reruns a forward unframed where its frame failed" {
     std.debug.print("frame retry: {d} segments per forward, {d} framed on the guided rerun\n", .{ plan.stats.segments / plan.stats.forwards, Capable.frames_begun - begun });
 }
 
+/// A backend that records each key's device allocations once, like the
+/// CUDA arena: its first guided forward under a key is not ready for frames.
+const Recording = struct {
+    var recorded: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var open_key: ?u64 = null;
+    var begun: usize = 0;
+    var forgotten: usize = 0;
+
+    fn beginForward(_: *anyopaque, forward_key: u64) bool {
+        begun += 1;
+        open_key = forward_key;
+        return recorded.contains(forward_key);
+    }
+
+    fn endForward(_: *anyopaque, keep: bool) void {
+        if (keep) if (open_key) |open| recorded.put(std.testing.allocator, open, {}) catch {};
+        open_key = null;
+    }
+
+    fn forgetForward(_: *anyopaque, forward_key: u64) void {
+        forgotten += 1;
+        _ = recorded.remove(forward_key);
+    }
+};
+
+test "plan compute frames no segment while the backend records allocations" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.commands = .{};
+    vtable.regions.plan_segment = .{
+        .begin = Capable.beginFrame,
+        .submit = Capable.submitAndWaitFrame,
+        .cancel = Capable.cancelFrame,
+        .begin_forward = Recording.beginForward,
+        .end_forward = Recording.endForward,
+        .forget_forward = Recording.forgetForward,
+    };
+    defer Recording.recorded.deinit(a);
+    Recording.begun = 0;
+    Recording.forgotten = 0;
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    var framed: [3]usize = @splat(0);
+    for (&framed) |*count| {
+        const before = Capable.frames_begun;
+        plan.begin(5);
+        const out = try tinyForward(&cb, a, &input, true);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+        count.* = Capable.frames_begun - before;
+    }
+    // Unguided first, then two guided forwards: one recorded, one replayed.
+    // Only the replayed one is framed.
+    try std.testing.expectEqual(@as(usize, 2), Recording.begun);
+    try std.testing.expectEqual(@as(usize, 0), framed[0]);
+    try std.testing.expectEqual(@as(usize, 0), framed[1]);
+    try std.testing.expect(framed[2] > 0);
+    try std.testing.expectEqual(Capable.frames_begun, Capable.frames_submitted);
+    plan.forget(5);
+    try std.testing.expectEqual(@as(usize, 1), Recording.forgotten);
+    try std.testing.expect(!Recording.recorded.contains(5));
+}
+
 test "plan compute defers request structs and outlives the caller's copy" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -749,6 +821,7 @@ test "plan compute leaves entries it cannot represent absent or failing" {
 
 test {
     _ = memory;
+    _ = layout;
     _ = arena;
     _ = compute;
 }

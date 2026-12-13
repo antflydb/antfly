@@ -16,80 +16,32 @@
 //! The planned activation arena, applied (ggml's `ggml_gallocr`).
 //!
 //! `Arena.allocator()` is the allocator a host-memory backend (native CPU,
-//! WASM) is built on. Outside a forward it forwards to its parent. The first
-//! forward under a key records every allocation and release; `memory.place`
-//! turns their lifetimes into offsets in one buffer. Later forwards under
-//! that key serve the n-th allocation from its planned offset, so the
-//! forward's activations and scratch reuse one arena of the planned size
-//! instead of going to the heap.
-//!
-//! Replay never trusts the recording. An allocation takes its planned place
-//! only if its size and alignment match and the place overlaps nothing that
-//! is still live; otherwise it goes to the parent. A forward that allocates
-//! in a different order, keeps a tensor past its end, or runs on several
-//! threads is therefore still correct, only less well packed. Allocations
-//! the recording never released are not planned at all.
+//! WASM) is built on. Outside a forward it forwards to its parent. Inside
+//! one, a `layout.Planner` records the forward's allocations and later
+//! serves them from planned offsets in one buffer, so the forward's
+//! activations and scratch reuse one arena of the planned size instead of
+//! going to the heap. Allocations the planner does not place go to the
+//! parent.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
-const memory = @import("memory.zig");
+const layout = @import("layout.zig");
 
 const Alignment = std.mem.Alignment;
 
 /// Planned offsets keep vector alignment for every tensor.
 const slot_alignment: usize = 64;
-const unplaced = std.math.maxInt(u64);
 
-const Slot = struct { bytes: usize, alignment: Alignment, offset: u64 = unplaced, planned: bool = true };
-
-const Layout = struct {
-    slots: []Slot,
-    bytes: usize,
-
-    fn deinit(self: Layout, allocator: std.mem.Allocator) void {
-        allocator.free(self.slots);
-    }
-};
-
-const Live = struct { offset: usize, bytes: usize };
-
-pub const Stats = struct {
-    /// Forwards whose allocations were recorded, and replayed.
-    recorded: u64 = 0,
-    replayed: u64 = 0,
-    /// Allocations served from the arena, and their bytes.
-    hits: u64 = 0,
-    hit_bytes: u64 = 0,
-    /// Allocations in a replayed forward that went to the parent.
-    misses: u64 = 0,
-    /// Size of the arena buffer.
-    buffer_bytes: u64 = 0,
-    /// Bytes the last recorded forward allocated in planned slots.
-    planned_bytes: u64 = 0,
-};
+pub const Stats = layout.Stats;
 
 pub const Arena = struct {
     parent: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    stats: Stats = .{},
-
-    layouts: std.AutoHashMapUnmanaged(u64, Layout) = .empty,
+    planner: layout.Planner,
     buffer: []align(slot_alignment) u8 = &.{},
-    live: std.ArrayList(Live) = .empty,
-
-    mode: enum { idle, recording, replaying } = .idle,
-    key: u64 = 0,
-    // Recording.
-    recorded: std.ArrayList(Slot) = .empty,
-    events: std.ArrayList(memory.Event) = .empty,
-    open: std.AutoHashMapUnmanaged(usize, u32) = .empty,
-    // Replaying.
-    slots: []const Slot = &.{},
-    cursor: usize = 0,
-    mismatches: usize = 0,
 
     pub fn init(parent: std.mem.Allocator) Arena {
-        return .{ .parent = parent };
+        return .{ .parent = parent, .planner = .init(parent, slot_alignment) };
     }
 
     /// An arena at a stable address, for a backend that keeps its allocator.
@@ -107,13 +59,7 @@ pub const Arena = struct {
 
     /// Every allocation made through `allocator()` must be released first.
     pub fn deinit(self: *Arena) void {
-        var it = self.layouts.valueIterator();
-        while (it.next()) |layout| layout.deinit(self.parent);
-        self.layouts.deinit(self.parent);
-        self.live.deinit(self.parent);
-        self.recorded.deinit(self.parent);
-        self.events.deinit(self.parent);
-        self.open.deinit(self.parent);
+        self.planner.deinit();
         if (self.buffer.len != 0) self.parent.free(self.buffer);
         self.* = undefined;
     }
@@ -122,27 +68,16 @@ pub const Arena = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    pub fn stats(self: *const Arena) Stats {
+        return self.planner.stats;
+    }
+
     /// Start a forward. Its allocations are recorded, or served from the
     /// layout recorded under `key`.
     pub fn begin(self: *Arena, key: u64) void {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        self.key = key;
-        self.mode = .idle;
-        if (self.layouts.get(key)) |layout| {
-            if (!self.fit(layout.bytes)) return;
-            self.slots = layout.slots;
-            self.cursor = 0;
-            self.mismatches = 0;
-            self.mode = .replaying;
-            self.stats.replayed += 1;
-            return;
-        }
-        self.recorded.clearRetainingCapacity();
-        self.events.clearRetainingCapacity();
-        self.open.clearRetainingCapacity();
-        self.mode = .recording;
-        self.stats.recorded += 1;
+        self.planner.begin(key, self);
     }
 
     /// Finish a forward. `keep` is false when the forward failed: its
@@ -150,165 +85,59 @@ pub const Arena = struct {
     pub fn end(self: *Arena, keep: bool) void {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        const mode = self.mode;
-        self.mode = .idle;
-        switch (mode) {
-            .idle => {},
-            .recording => if (keep) self.plan() catch {},
-            // A forward that no longer allocates like its recording gets a
-            // fresh one next time.
-            .replaying => if (self.mismatches * 4 > self.slots.len) {
-                if (self.layouts.fetchRemove(self.key)) |entry| entry.value.deinit(self.parent);
-            },
-        }
-        self.slots = &.{};
+        self.planner.end(keep);
     }
 
     /// Forget the layout of `key`.
     pub fn forget(self: *Arena, key: u64) void {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        if (self.mode == .replaying and self.key == key) {
-            self.mode = .idle;
-            self.slots = &.{};
-        }
-        if (self.layouts.fetchRemove(key)) |entry| entry.value.deinit(self.parent);
+        self.planner.forget(key);
     }
 
-    /// Make the buffer at least `bytes`. It can only move while empty.
-    fn fit(self: *Arena, bytes: usize) bool {
-        if (self.buffer.len >= bytes) return true;
-        if (self.live.items.len != 0) return false;
-        const grown = self.parent.alignedAlloc(u8, .fromByteUnits(slot_alignment), bytes) catch return false;
+    /// Replace the buffer with one of `bytes` (the planner's `grow`).
+    pub fn grow(self: *Arena, bytes: usize) ?u64 {
+        const grown = self.parent.alignedAlloc(u8, .fromByteUnits(slot_alignment), bytes) catch return null;
         if (self.buffer.len != 0) self.parent.free(self.buffer);
         self.buffer = grown;
-        self.stats.buffer_bytes = bytes;
-        return true;
-    }
-
-    /// Turn the recording into a layout.
-    fn plan(self: *Arena) !void {
-        // Whatever is still allocated outlives the forward: leave it to the
-        // parent on replay.
-        var escaped = self.open.valueIterator();
-        while (escaped.next()) |index| self.recorded.items[index.*].planned = false;
-        var kept: std.ArrayList(memory.Event) = .empty;
-        defer kept.deinit(self.parent);
-        for (self.events.items) |event| {
-            if (self.recorded.items[@intCast(event.id)].planned) try kept.append(self.parent, event);
-        }
-        var placements: std.ArrayList(memory.Placement) = .empty;
-        defer placements.deinit(self.parent);
-        const placed = try memory.place(self.parent, kept.items, &placements);
-        const slots = try self.parent.dupe(Slot, self.recorded.items);
-        errdefer self.parent.free(slots);
-        for (placements.items) |placement| slots[@intCast(placement.id)].offset = placement.offset;
-        const entry = try self.layouts.getOrPut(self.parent, self.key);
-        if (entry.found_existing) entry.value_ptr.deinit(self.parent);
-        entry.value_ptr.* = .{ .slots = slots, .bytes = std.math.cast(usize, placed.arena_bytes) orelse return error.OutOfMemory };
-        self.stats.planned_bytes = placed.total_bytes;
-    }
-
-    fn padded(bytes: usize) usize {
-        return std.mem.alignForward(usize, bytes, slot_alignment);
+        return @intFromPtr(grown.ptr);
     }
 
     fn owns(self: *const Arena, address: usize) bool {
-        const base = @intFromPtr(self.buffer.ptr);
-        return self.buffer.len != 0 and address >= base and address < base + self.buffer.len;
-    }
-
-    fn place(self: *Arena, len: usize, alignment: Alignment) ?[*]u8 {
-        const index = self.cursor;
-        self.cursor += 1;
-        if (index >= self.slots.len) {
-            self.mismatches += 1;
-            return null;
-        }
-        const slot = self.slots[index];
-        if (slot.bytes != len or slot.alignment != alignment) {
-            self.mismatches += 1;
-            return null;
-        }
-        if (!slot.planned or slot.offset == unplaced or alignment.toByteUnits() > slot_alignment) return null;
-        const offset: usize = @intCast(slot.offset);
-        const bytes = padded(len);
-        if (offset + bytes > self.buffer.len) return null;
-        for (self.live.items) |live| {
-            if (offset < live.offset + live.bytes and live.offset < offset + bytes) return null;
-        }
-        self.live.append(self.parent, .{ .offset = offset, .bytes = bytes }) catch return null;
-        self.stats.hits += 1;
-        self.stats.hit_bytes += len;
-        return self.buffer.ptr + offset;
+        return self.planner.owns(address);
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Arena = @ptrCast(@alignCast(ctx));
-        if (self.mode == .idle) return self.parent.rawAlloc(len, alignment, ret_addr);
+        if (self.planner.idle()) return self.parent.rawAlloc(len, alignment, ret_addr);
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        switch (self.mode) {
-            .idle => {},
-            .replaying => {
-                if (self.place(len, alignment)) |pointer| return pointer;
-                self.stats.misses += 1;
-            },
-            .recording => {
-                const pointer = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
-                self.record(pointer, len, alignment) catch {
-                    // An incomplete recording must not become a layout.
-                    self.mode = .idle;
-                };
-                return pointer;
-            },
-        }
-        return self.parent.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn record(self: *Arena, pointer: [*]u8, len: usize, alignment: Alignment) !void {
-        const index: u32 = @intCast(self.recorded.items.len);
-        try self.recorded.append(self.parent, .{ .bytes = len, .alignment = alignment });
-        try self.events.append(self.parent, .{ .id = index, .bytes = padded(len), .produced = true });
-        try self.open.put(self.parent, @intFromPtr(pointer), index);
+        if (self.planner.place(len, alignment.toByteUnits())) |address| return @ptrFromInt(address);
+        const pointer = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.planner.record(@intFromPtr(pointer), len, alignment.toByteUnits());
+        return pointer;
     }
 
     // An arena block never grows in place: its neighbor is planned too.
     fn resize(ctx: *anyopaque, block: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *Arena = @ptrCast(@alignCast(ctx));
-        if (self.owns(@intFromPtr(block.ptr)) or self.mode == .recording) return false;
+        if (self.owns(@intFromPtr(block.ptr)) or self.planner.recording()) return false;
         return self.parent.rawResize(block, alignment, new_len, ret_addr);
     }
 
     fn remap(ctx: *anyopaque, block: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *Arena = @ptrCast(@alignCast(ctx));
-        if (self.owns(@intFromPtr(block.ptr)) or self.mode == .recording) return null;
+        if (self.owns(@intFromPtr(block.ptr)) or self.planner.recording()) return null;
         return self.parent.rawRemap(block, alignment, new_len, ret_addr);
     }
 
     fn free(ctx: *anyopaque, block: []u8, alignment: Alignment, ret_addr: usize) void {
         const self: *Arena = @ptrCast(@alignCast(ctx));
         const address = @intFromPtr(block.ptr);
-        if (self.owns(address)) {
+        if (self.owns(address) or self.planner.recording()) {
             platform.sync.lockYielding(&self.lock);
             defer self.lock.unlock();
-            const offset = address - @intFromPtr(self.buffer.ptr);
-            for (self.live.items, 0..) |live, i| {
-                if (live.offset == offset) {
-                    _ = self.live.swapRemove(i);
-                    break;
-                }
-            }
-            return;
-        }
-        if (self.mode == .recording) {
-            platform.sync.lockYielding(&self.lock);
-            defer self.lock.unlock();
-            if (self.open.fetchRemove(address)) |entry| {
-                self.events.append(self.parent, .{ .id = entry.value, .bytes = 0, .produced = false }) catch {
-                    self.mode = .idle;
-                };
-            }
+            if (self.planner.release(address)) return;
         }
         self.parent.rawFree(block, alignment, ret_addr);
     }
@@ -343,7 +172,7 @@ test "arena placement serves a replayed forward from one buffer" {
     arena.begin(1);
     const first = try testForward(a, &widths, 3);
     arena.end(true);
-    try std.testing.expectEqual(@as(u64, 0), arena.stats.hits);
+    try std.testing.expectEqual(@as(u64, 0), arena.stats().hits);
     // The result escaped the forward, so it is not planned.
     try std.testing.expect(!arena.owns(@intFromPtr(first.ptr)));
 
@@ -352,11 +181,11 @@ test "arena placement serves a replayed forward from one buffer" {
     arena.end(true);
     try std.testing.expectEqualSlices(u8, first, second);
     try std.testing.expect(!arena.owns(@intFromPtr(second.ptr)));
-    try std.testing.expectEqual(@as(u64, 0), arena.stats.misses - 1);
-    try std.testing.expect(arena.stats.hits >= 8);
+    try std.testing.expectEqual(@as(u64, 0), arena.stats().misses - 1);
+    try std.testing.expect(arena.stats().hits >= 8);
     // Lifetimes overlap pairwise, so the arena is far smaller than the sum.
-    try std.testing.expect(arena.stats.buffer_bytes < arena.stats.planned_bytes / 2);
-    try std.testing.expectEqual(@as(usize, 0), arena.live.items.len);
+    try std.testing.expect(arena.stats().buffer_bytes < arena.stats().planned_bytes / 2);
+    try std.testing.expectEqual(@as(usize, 0), arena.planner.live.items.len);
     a.free(first);
     a.free(second);
 }
@@ -403,5 +232,5 @@ test "arena placement never hands out a place that is still live" {
     try std.testing.expect(!arena.owns(@intFromPtr(odd.ptr)));
     a.free(odd);
     arena.end(true);
-    try std.testing.expect(!arena.layouts.contains(7));
+    try std.testing.expect(!arena.planner.hasLayout(7));
 }

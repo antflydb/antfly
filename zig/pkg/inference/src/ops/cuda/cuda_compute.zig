@@ -75,6 +75,7 @@ const ops = @import("../ops.zig");
 const kernel_geometry = ops.kernel_descriptor.kernel_geometry;
 const tensor_mod = @import("../../backends/tensor.zig");
 const buffer_mod = @import("buffer.zig");
+const plan_arena = @import("plan_arena.zig");
 const context_mod = @import("context.zig");
 const allocation_ledger = @import("allocation_ledger.zig");
 const CacheQuota = @import("cache_quota.zig").Quota;
@@ -5168,6 +5169,8 @@ pub const CudaCompute = struct {
     /// A plan segment is being recorded as a CUDA graph
     /// (`regions.plan_segment`, `plan_frame.zig`).
     plan_frame: @import("plan_frame.zig").State = .{},
+    /// The device arena of plan forwards (`plan_arena.zig`).
+    plan_arena: @import("plan_arena.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
     debug_cuda_graph_capture_inhibit_once: bool = false,
     debug_cuda_graph_slots: [max_cuda_graph_replay_slots]CudaGraphReplaySlot = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{})),
@@ -7334,6 +7337,7 @@ pub const CudaCompute = struct {
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
+        @import("plan_arena.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
         while (packed_weights.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -16210,7 +16214,10 @@ pub fn allocRetainedDeviceBuffer(self: *CudaCompute, bytes: usize) !buffer_mod.D
 pub fn allocDeviceBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
     if (self.execution_scope) |scope| return allocScopedDeviceBuffer(self, scope, len, .tensor);
-    return allocDeviceBufferOrdinary(self, len);
+    if (plan_arena.place(self, len)) |placed| return placed;
+    const result = try allocDeviceBufferOrdinary(self, len);
+    plan_arena.record(self, result, len);
+    return result;
 }
 
 const ScopedBufferRole = enum { tensor, operation_scratch, scalar_decode_scratch };
@@ -16218,7 +16225,10 @@ const ScopedBufferRole = enum { tensor, operation_scratch, scalar_decode_scratch
 pub fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
     if (self.execution_scope) |scope| return allocScopedDeviceBuffer(self, scope, len, .operation_scratch);
-    return allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
+    if (plan_arena.place(self, len)) |placed| return placed;
+    const result = try allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
+    plan_arena.record(self, result, len);
+    return result;
 }
 
 /// A one-row decode command can claim stable scratch from its first eager
@@ -16501,6 +16511,7 @@ pub fn discardUnpublishedDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.De
 }
 pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer, comptime checked: bool, comptime disposition: enum { recycle, discard_unpublished }) !void {
     if (buffer.ptr == 0) return;
+    if (plan_arena.release(self, buffer)) return;
     if (self.execution_scope) |scope| {
         if (!scope.isBound()) scope.release(buffer.ptr) else if (scope.owns(buffer.ptr)) {
             scope.release(buffer.ptr);
@@ -16570,6 +16581,14 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
         return;
     }
     try evictTempBufferUnlockedUsing(self, buffer, checked);
+}
+
+/// Free a buffer once the work queued on it is done.
+pub fn retireDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    evictTempBufferUnlocked(self, buffer);
+    buffer.* = .{};
 }
 
 fn evictTempBufferUnlocked(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
@@ -35829,6 +35848,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .begin = &@import("plan_frame.zig").beginFrame,
             .submit = &@import("plan_frame.zig").submitFrame,
             .cancel = &@import("plan_frame.zig").cancelFrame,
+            .begin_forward = &@import("plan_arena.zig").beginForward,
+            .end_forward = &@import("plan_arena.zig").endForward,
+            .forget_forward = &@import("plan_arena.zig").forgetForward,
         },
         .replay = .{
             .requested = &debugCudaGraphReplayRequested,

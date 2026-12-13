@@ -760,7 +760,7 @@ test "diarization plan execution matches eager calls" {
     try std.testing.expect(plan.stats.early_frees > 0);
     // The first guided forwards were recorded; the third ones took their
     // host tensors from the planned arena.
-    const arena = model.arena.?.stats;
+    const arena = model.arena.?.stats();
     try std.testing.expectEqual(@as(u64, 2), arena.recorded);
     try std.testing.expectEqual(@as(u64, 2), arena.replayed);
     std.debug.print("diarization arena: {d} hits ({d} B), {d} misses, buffer {d} B, planned {d} B\n", .{ arena.hits, arena.hit_bytes, arena.misses, arena.buffer_bytes, arena.planned_bytes });
@@ -865,17 +865,21 @@ test "nemotron3 diarization accelerated backends match native" {
             if (Model.load(a, null, model_dir, backend)) |loaded| {
                 var model = loaded;
                 defer model.deinit();
-                var actual = try model.diarizePcm(a, pcm.items, .offline, null);
-                defer actual.deinit(a);
-                try std.testing.expectEqual(expected.probabilities.len, actual.probabilities.len);
-                var worst: f32 = 0;
-                var disagreements: usize = 0;
-                for (expected.probabilities, actual.probabilities) |e, x| {
-                    worst = @max(worst, @abs(e - x));
-                    if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+                // Planned: the first run records the plans, the second the
+                // device allocations, and the third replays both in frames.
+                for (0..if (planned) 3 else 1) |_| {
+                    var actual = try model.diarizePcm(a, pcm.items, .offline, null);
+                    defer actual.deinit(a);
+                    try std.testing.expectEqual(expected.probabilities.len, actual.probabilities.len);
+                    var worst: f32 = 0;
+                    var disagreements: usize = 0;
+                    for (expected.probabilities, actual.probabilities) |e, x| {
+                        worst = @max(worst, @abs(e - x));
+                        if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+                    }
+                    std.debug.print("{s} {s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ @tagName(backend), if (planned) "plan" else "eager", worst, disagreements, expected.probabilities.len });
+                    try std.testing.expect(disagreements * 1000 <= expected.probabilities.len);
                 }
-                std.debug.print("{s} {s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ @tagName(backend), if (planned) "plan" else "eager", worst, disagreements, expected.probabilities.len });
-                try std.testing.expect(disagreements * 1000 <= expected.probabilities.len);
                 if (planned) {
                     const plan = model.session.plan orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);

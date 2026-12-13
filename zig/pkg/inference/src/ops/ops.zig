@@ -2676,6 +2676,14 @@ pub const ComputeBackend = struct {
         begin: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         submit: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         cancel: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Bracket a guided forward under `key`, as the host arena is: a
+        /// backend can plan the forward's device allocations. `begin_forward`
+        /// returns false while it records them; segments of that forward,
+        /// and of unguided forwards, run without frames. `keep` is false
+        /// when the forward failed.
+        begin_forward: ?*const fn (ctx: *anyopaque, key: u64) bool = null,
+        end_forward: ?*const fn (ctx: *anyopaque, keep: bool) void = null,
+        forget_forward: ?*const fn (ctx: *anyopaque, key: u64) void = null,
     };
 
     pub const CommandSubmissionRegion = struct {

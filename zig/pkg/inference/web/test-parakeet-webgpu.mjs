@@ -92,18 +92,20 @@ try {
     const started = performance.now();
     const { text, stats } = await runtime.transcribeParakeet({ audio });
     const elapsed = performance.now() - started;
-    // A second request runs the encoder's guided plan.
-    const again = plans ? await runtime.transcribeParakeet({ audio }) : null;
+    // A second request runs warm, and planned, the encoder's guided plan.
+    const againStarted = performance.now();
+    const again = await runtime.transcribeParakeet({ audio });
+    const againElapsed = performance.now() - againStarted;
     const planStats = await runtime.parakeetPlanStats();
     await runtime.unloadParakeetBundle();
-    return { model, text, again: again?.text ?? null, rtf: elapsed / 1000 / stats.audioSeconds, profile: gpu?.profile ?? null, planStats };
+    return { model, text, again: again.text, rtf: elapsed / 1000 / stats.audioSeconds, warmRtf: againElapsed / 1000 / stats.audioSeconds, profile: gpu?.profile ?? null, planStats };
   }, { backend, profile: !!process.env.GPU_PROFILE, plans });
   const words = (text) => new Set(text.toLowerCase().match(/\p{L}+/gu));
   let webgpuText = null;
   for (const backend of (process.env.BACKENDS ?? (CPU_WASM ? 'webgpu,wasm' : 'webgpu')).split(',')) {
     const result = await run(backend);
     if (backend === 'webgpu') webgpuText = result.text;
-    console.log(`${backend}: ${result.model.format}, ${(result.model.weightBytes / 1e6).toFixed(0)} MB, rtf ${result.rtf.toFixed(3)}: ${result.text}`);
+    console.log(`${backend}: ${result.model.format}, ${(result.model.weightBytes / 1e6).toFixed(0)} MB, rtf ${result.rtf.toFixed(3)} (warm ${result.warmRtf.toFixed(3)}): ${result.text}`);
     for (const word of ['quick', 'brown', 'fox', 'lazy', 'dog']) assert.ok(words(result.text).has(word), `missing ${word}`);
     if (result.profile) {
       const rows = Object.entries(result.profile).sort((a, b) => b[1].ms - a[1].ms).slice(0, 15);
@@ -114,7 +116,7 @@ try {
     // The encoder through plan execution: the same transcript, guided on
     // the second request, without divergence.
     const planned = await run('webgpu', true);
-    console.log(`webgpu plan: rtf ${planned.rtf.toFixed(3)}, stats ${JSON.stringify(planned.planStats)}: ${planned.text}`);
+    console.log(`webgpu plan: rtf ${planned.rtf.toFixed(3)} (guided ${planned.warmRtf.toFixed(3)}), stats ${JSON.stringify(planned.planStats)}: ${planned.text}`);
     assert.equal(planned.text, webgpuText);
     assert.equal(planned.again, webgpuText);
     assert.ok(planned.planStats && planned.planStats.guidedForwards > 0, 'guided plan forwards ran');

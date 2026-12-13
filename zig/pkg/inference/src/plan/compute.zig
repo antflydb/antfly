@@ -235,6 +235,9 @@ pub const PlanCompute = struct {
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
+    /// False while the backend records this forward's device allocations
+    /// (`regions.plan_segment.begin_forward`): its segments run unframed.
+    frames_ready: bool = true,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
     /// What optional entries answered, by operator and plain operands, so
@@ -302,10 +305,13 @@ pub const PlanCompute = struct {
         self.epoch_base = self.next_id;
         self.segment_ordinal = 0;
         self.frame_declined = false;
+        // A backend that plans device allocations frames only forwards that
+        // replay them: an unguided forward allocates cold.
+        self.frames_ready = self.inner.vtable.regions.plan_segment.begin_forward == null;
         self.stats.forwards += 1;
         // The arena follows guided forwards only: an unguided forward runs
         // optional operators at once and allocates in a different order.
-        if (self.guide != null) if (self.options.arena) |arena| arena.begin(key);
+        if (self.guide != null) self.beginArenas(key);
         if (self.guide == null) self.lifetimes.reset();
         if (self.options.capture_listing) self.listing_text.clearRetainingCapacity();
     }
@@ -313,12 +319,12 @@ pub const PlanCompute = struct {
     /// Finish a forward: run what is pending and keep its call sequence.
     pub fn end(self: *PlanCompute) !void {
         self.flush() catch |err| {
-            if (self.options.arena) |arena| arena.end(false);
+            self.endArenas(false);
             return err;
         };
         const key = self.key orelse return;
         self.key = null;
-        if (self.options.arena) |arena| arena.end(true);
+        self.endArenas(true);
         const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
         if (complete) {
             self.stats.guided_forwards += 1;
@@ -343,14 +349,25 @@ pub const PlanCompute = struct {
         self.nodes.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
         self.deferred_error = null;
-        if (self.key != null) if (self.options.arena) |arena| arena.end(false);
+        if (self.key != null) self.endArenas(false);
         self.key = null;
+    }
+
+    fn beginArenas(self: *PlanCompute, key: u64) void {
+        if (self.options.arena) |arena| arena.begin(key);
+        if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, key);
+    }
+
+    fn endArenas(self: *PlanCompute, keep: bool) void {
+        if (self.options.arena) |arena| arena.end(keep);
+        if (self.inner.vtable.regions.plan_segment.end_forward) |end_forward| end_forward(self.inner.ptr, keep);
     }
 
     /// Forget the recorded call sequence of `key`.
     pub fn forget(self: *PlanCompute, key: u64) void {
         if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
         if (self.options.arena) |arena| arena.forget(key);
+        if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, key);
         if (self.key == key) {
             self.guide = null;
             self.guide_ok = false;
@@ -424,7 +441,7 @@ pub const PlanCompute = struct {
         defer if (self.options.executor.end_segment) |end_segment| end_segment(self.options.executor.ctx);
 
         // Only a keyed forward can be rerun if its frame fails.
-        const may_frame = self.options.frames and self.key != null and self.options.executor.begin_segment == null and !self.frameRefused(ordinal);
+        const may_frame = self.options.frames and self.key != null and self.frames_ready and self.options.executor.begin_segment == null and !self.frameRefused(ordinal);
         // Uploads read only host data, so they can run before the frame
         // opens: a device recording (a CUDA graph) cannot hold host copies.
         if (may_frame) for (nodes) |node| {
