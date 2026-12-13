@@ -530,9 +530,13 @@ process test runs Raft and QuePaxa on separate three-by-three clusters and
 checks every seeded row after an automatic split and a cold data-majority
 restart. It then commits an update and delete in each resulting range with one
 cross-shard batch and verifies the effects through both surviving voters.
-The matched case first activates the transaction protocol with all voters
-available. The QuePaxa-only case also exercises the first cross-shard write
-after the split with one voter already offline. [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
+One scenario warms the transaction path before the restart. A second reopens
+both data and catalog on cold majorities and commits its first cross-shard
+write with a voter still offline in each role. It also checks that a
+transaction using earlier document versions aborts across both ranges.
+Raft's destination checkpoint activates the split decoder floor before
+publication, while every voter can confirm support.
+[Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
 
 The hosted outage-replacement case stops a voter, allows metadata to reserve and
 activate a replacement, and reopens a cold successor quorum. The quorum recovers

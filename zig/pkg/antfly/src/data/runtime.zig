@@ -19924,6 +19924,11 @@ pub const DataServer = struct {
         // Finalize must also fence attempts started by an older proposer.
         if (req.split_transition) |transition| if (transition.kind == .prepare or transition.kind == .finalize)
             return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
+        // The destination will serve transactions as soon as the split is
+        // published. Activate the same decoder floor on its own Raft history
+        // before acknowledging completion, while all members can attest it.
+        if (req.split_checkpoint) |checkpoint| if (checkpoint.kind == .destination_complete)
+            return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
