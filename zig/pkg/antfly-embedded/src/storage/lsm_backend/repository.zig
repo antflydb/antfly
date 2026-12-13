@@ -1782,10 +1782,13 @@ fn decodeRunFooter(file_size: u64, bytes: []const u8) !lsm_table_file.Footer {
     return footer;
 }
 
-/// Pins one native run generation, including across rename and unlink. Only
-/// ciphertext is mapped. The table index and point reads decrypt on demand.
+/// Pins the ciphertext for one run generation. The table index and point
+/// reads decrypt on demand.
 pub const ProtectedRunFile = struct {
-    artifact: segments.MappedArtifact,
+    backing: union(enum) {
+        mapped: segments.MappedArtifact,
+        ranges: segments.Source,
+    },
     reader: run_cipher.Reader,
 
     pub fn open(storage: storage_io.Storage, allocator: Allocator, root: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
@@ -1795,19 +1798,29 @@ pub const ProtectedRunFile = struct {
     }
 
     pub fn openPath(storage: storage_io.Storage, allocator: Allocator, path: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
-        if (!storage.vtable.direct_immutable_mapping) return error.MappedArtifactUnsupported;
+        if (!storage.supportsProtectedRuns(false)) {
+            if (!storage.supportsProtectedRuns(true)) return error.MappedArtifactUnsupported;
+            var source = try storage.openLeasedImmutableSource(allocator, path);
+            errdefer source.close();
+            if (source.len() > max_run_file_read_bytes) return error.FileTooBig;
+            const reader = try run_cipher.Reader.open(source, protection, id);
+            return .{ .backing = .{ .ranges = source }, .reader = reader };
+        }
         // Resolve the current name even when a different process published it.
         // Existing readers retain their own inode and publication key.
         var artifact = try storage.mapFreshImmutableArtifact(allocator, path, .preserve_cached);
         errdefer artifact.deinit();
         if (artifact.bytes.len > max_run_file_read_bytes) return error.FileTooBig;
         const reader = try run_cipher.Reader.open(.{ .contiguous = artifact.bytes }, protection, id);
-        return .{ .artifact = artifact, .reader = reader };
+        return .{ .backing = .{ .mapped = artifact }, .reader = reader };
     }
 
     pub fn deinit(self: *ProtectedRunFile) void {
         self.reader.deinit();
-        self.artifact.deinit();
+        switch (self.backing) {
+            .mapped => |*artifact| artifact.deinit(),
+            .ranges => |*source| source.close(),
+        }
     }
 
     pub fn readInto(self: *const ProtectedRunFile, offset: u64, out: []u8) !void {

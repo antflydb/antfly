@@ -30,6 +30,7 @@ pub const View = struct {
     pub fn storage(self: *View) Storage {
         return .{ .ptr = self, .vtable = &.{
             .virtual_directories = true,
+            .authenticated_immutable_ranges = true,
             .private_scratch_directory = noScratch,
             .create_dir_path = readOnly,
             .read_file_alloc = readFile,
@@ -41,7 +42,9 @@ pub const View = struct {
             .delete_file_absolute = readOnly,
             .delete_tree = readOnly,
             .list_file_names_alloc = listFiles,
+            .list_directory_names_alloc = listDirectories,
             .open_immutable_source = openSource,
+            .open_leased_immutable_source = openSource,
             .now_ns = now,
         } };
     }
@@ -112,6 +115,14 @@ pub const View = struct {
     }
 
     fn listFiles(ptr: *anyopaque, a: Allocator, path: []const u8) ![][]u8 {
+        return list(ptr, a, path, false);
+    }
+
+    fn listDirectories(ptr: *anyopaque, a: Allocator, path: []const u8) ![][]u8 {
+        return list(ptr, a, path, true);
+    }
+
+    fn list(ptr: *anyopaque, a: Allocator, path: []const u8, directories: bool) ![][]u8 {
         const self = get(ptr);
         const prefix = try std.fmt.allocPrint(a, "{s}/", .{path});
         defer a.free(prefix);
@@ -124,8 +135,11 @@ pub const View = struct {
         for (self.objects[bundle.objectLowerBound(self.objects, prefix)..]) |object| {
             if (!std.mem.startsWith(u8, object.logical_path, prefix)) break;
             const relative = object.logical_path[prefix.len..];
-            if (std.mem.indexOfScalar(u8, relative, '/') != null) continue;
-            const name = try a.dupe(u8, relative);
+            const slash = std.mem.indexOfScalar(u8, relative, '/');
+            if ((slash != null) != directories) continue;
+            const member = relative[0 .. slash orelse relative.len];
+            if (names.items.len != 0 and std.mem.eql(u8, names.items[names.items.len - 1], member)) continue;
+            const name = try a.dupe(u8, member);
             errdefer a.free(name);
             try names.append(a, name);
         }

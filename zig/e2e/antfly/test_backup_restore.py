@@ -4043,7 +4043,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                                 "--keyring",
                                 transport_key,
                                 "--staging-dir",
-                                cluster.root,
+                                exported,
                                 *args,
                             ],
                             cwd=cluster.root,

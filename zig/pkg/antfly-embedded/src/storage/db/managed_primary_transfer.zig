@@ -30,6 +30,7 @@ const Dir = std.Io.Dir;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const FileStat = std.Io.File.Stat;
 const statsEqual = @import("../../api/backups.zig").localArtifactStatsEqual;
+const AuditTree = @import("native_audit_tree.zig").Tree;
 
 fn readControl(a: Allocator, io: std.Io, dir: Dir, name: []const u8, limit: usize) ![]u8 {
     const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
@@ -142,9 +143,55 @@ pub fn inspectMountedCiphers(a: Allocator, io: std.Io, path: []const u8, protect
     try cancellation.check();
     const source = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer source.close(io);
+    return inspectCiphersInDirectory(a, io, source, protection, cancellation);
+}
+
+pub fn inspectCiphersInDirectory(a: Allocator, io: std.Io, source: Dir, protection: *const wal.Protection, cancellation: Cancellation) !CipherInventory {
     try checkSourceLayout(io, source);
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
+    return inspectCipherInventory(a, .{ .allocator = a, .io = io, .root = .{ .directory = source } }, encoded, protection, cancellation);
+}
+
+pub fn inspectArchivedCiphers(tree: AuditTree, protection: *const wal.Protection, cancellation: Cancellation) !CipherInventory {
+    try cancellation.check();
+    var wire = try tree.open("manifest.bin");
+    defer wire.close();
+    if (wire.len() == 0 or wire.len() > checkpoint.max_manifest_bytes) return error.InvalidNativeCheckpoint;
+    const encoded = try tree.allocator.alloc(u8, @intCast(wire.len()));
+    defer tree.allocator.free(encoded);
+    try wire.readInto(0, encoded);
+    return inspectCipherInventory(tree.allocator, tree, encoded, protection, cancellation);
+}
+
+fn checkArchivedLayout(a: Allocator, storage: @import("../lsm_backend/storage_io.zig").Storage, root: []const u8, expected: usize) !void {
+    const files = try storage.listFileNamesAlloc(a, root);
+    defer freeNames(a, files);
+    for (files) |file| {
+        for ([_][]const u8{ keys.basename, "manifest.bin", "wal.lock", "writer.lock" }) |allowed| {
+            if (std.mem.eql(u8, file, allowed)) break;
+        } else return error.InvalidNativeCheckpoint;
+    }
+    const directories = try storage.listDirectoryNamesAlloc(a, root);
+    defer freeNames(a, directories);
+    for (directories) |directory| {
+        if (!std.mem.eql(u8, directory, "runs")) return error.InvalidNativeCheckpoint;
+    }
+    const path = try std.fs.path.join(a, &.{ root, "runs" });
+    defer a.free(path);
+    const runs = try storage.listFileNamesAlloc(a, path);
+    defer freeNames(a, runs);
+    const children = try storage.listDirectoryNamesAlloc(a, path);
+    defer freeNames(a, children);
+    if (runs.len != expected or children.len != 0) return error.InvalidNativeCheckpoint;
+}
+
+fn freeNames(a: Allocator, names: [][]u8) void {
+    for (names) |name| a.free(name);
+    a.free(names);
+}
+
+fn inspectCipherInventory(a: Allocator, tree: AuditTree, encoded: []const u8, protection: *const wal.Protection, cancellation: Cancellation) !CipherInventory {
     var parsed = try decodeManifest(a, protection, encoded);
     defer {
         std.crypto.secureZero(u8, parsed.raw);
@@ -154,8 +201,20 @@ pub fn inspectMountedCiphers(a: Allocator, io: std.Io, path: []const u8, protect
     var result: CipherInventory = .{
         .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
     };
-    const opened = (try openRunDirectory(io, source, parsed.runs.len, cancellation)) orelse return result;
-    defer opened.dir.close(io);
+    var runs = tree;
+    const prefix: []const u8 = switch (tree.root) {
+        .directory => |source| blk: {
+            const opened = (try openRunDirectory(tree.io, source, parsed.runs.len, cancellation)) orelse return result;
+            runs.root = .{ .directory = opened.dir };
+            break :blk "";
+        },
+        .archive => |archive| blk: {
+            try checkArchivedLayout(a, archive.storage, archive.path, parsed.runs.len);
+            break :blk "runs/";
+        },
+    };
+    defer if (runs.root == .directory) runs.root.directory.close(tree.io);
+    if (parsed.runs.len == 0) return result;
     const run_protection = if (protection.runs) |*key| key else return error.InvalidNativeCheckpoint;
     var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer ids.deinit(a);
@@ -164,14 +223,10 @@ pub fn inspectMountedCiphers(a: Allocator, io: std.Io, path: []const u8, protect
         if (run.id == 0 or run.id >= parsed.next_run_id or (try ids.getOrPut(a, run.id)).found_existing)
             return error.InvalidNativeCheckpoint;
         var name_buf: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "{d}.tbl", .{run.id});
-        const file = try opened.dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
-        defer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.kind != .file) return error.InvalidNativeCheckpoint;
-        try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
-        var file_reader = file.reader(io, &.{});
-        const wire = @import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size);
+        const name = try std.fmt.bufPrint(&name_buf, "{s}{d}.tbl", .{ prefix, run.id });
+        var wire = try runs.open(name);
+        defer wire.close();
+        try repository.validateManifestRunPhysicalSize(run.size_bytes, wire.len());
         var reader = try cipher.Reader.open(wire, run_protection, run.id);
         defer reader.deinit();
         switch (reader.suite) {

@@ -2137,7 +2137,7 @@ pub const Backend = struct {
         try managed_directory.mount(self);
         if (self.options.wal_protection) |scope| if (scope.runs) |*runs| {
             const physical = self.storage.?;
-            if (!physical.vtable.direct_immutable_mapping or physical.vtable.map_fresh_immutable_artifact == null)
+            if (!physical.supportsProtectedRuns(self.options.backend.read_only))
                 return error.MappedArtifactUnsupported;
             const view = self.protected_run_reads orelse try self.allocator.create(run_reads.View);
             view.* = .{ .allocator = self.allocator, .physical = physical, .protection = runs };

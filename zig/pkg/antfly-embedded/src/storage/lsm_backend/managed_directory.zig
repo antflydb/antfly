@@ -111,7 +111,7 @@ pub fn mount(backend: anytype) !void {
         }
     };
     if (backend.options.wal_protection != null) return error.LsmProtectionModeMismatch;
-    if (!storage.vtable.direct_immutable_mapping or storage.vtable.map_fresh_immutable_artifact == null)
+    if (!storage.supportsProtectedRuns(backend.options.backend.read_only))
         return error.MappedArtifactUnsupported;
 
     const existing: ?[]u8 = storage.readFileAlloc(a, path, envelope.max_envelope_bytes + 1) catch |err| switch (err) {

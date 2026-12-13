@@ -1439,33 +1439,30 @@ const ArtifactCipher = @import("../lsm_backend/run_cipher.zig");
 const DirectoryProtection = @import("../lsm_backend/wal_cipher.zig").Protection;
 const PostingScope = @import("../protected_posting_segment.zig").Scope;
 
-fn inspectArtifactRun(io: Io, root: std.Io.Dir, artifact: Artifact, key: *const ArtifactCipher.Protection, id: u64) !ArtifactCipher.Suite {
-    const file = try root.openFile(io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
-    var input = file.reader(io, &.{});
-    const source = @import("../../segment_source.zig").Source.borrowedFileReader(&input, stat.size);
+const AuditTree = @import("native_audit_tree.zig").Tree;
+
+fn inspectArtifactRun(tree: AuditTree, artifact: Artifact, key: *const ArtifactCipher.Protection, id: u64) !ArtifactCipher.Suite {
+    var source = try tree.open(artifact.path);
+    defer source.close();
+    if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
     var reader = try ArtifactCipher.Reader.open(source, key, id);
     defer reader.deinit();
     return reader.suite;
 }
 
-fn verifyPostingAuthority(io: Io, root: std.Io.Dir, artifact: Artifact, scope: PostingScope) !void {
+fn verifyPostingAuthority(tree: AuditTree, artifact: Artifact, scope: PostingScope) !void {
     const posting = @import("../posting_segment_store.zig");
     const expected = posting.authorityReceipt(scope);
     var actual: [32]u8 = undefined;
     if (expected.length != actual.len or artifact.size_bytes != actual.len) return error.BackupArtifactIntegrityMismatch;
-    const file = try root.openFile(io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.size != actual.len or
-        try file.readPositionalAll(io, &actual, 0) != actual.len or
-        !std.crypto.timing_safe.eql([32]u8, expected.data, actual))
-        return error.BackupArtifactIntegrityMismatch;
+    var source = try tree.open(artifact.path);
+    defer source.close();
+    if (source.len() != actual.len) return error.BackupArtifactIntegrityMismatch;
+    try source.readInto(0, &actual);
+    if (!std.crypto.timing_safe.eql([32]u8, expected.data, actual)) return error.BackupArtifactIntegrityMismatch;
 }
 
-fn inspectVectorBlock(io: Io, root: std.Io.Dir, artifact: Artifact, parent: *const DirectoryProtection, prefix: []const u8) !?ArtifactCipher.Suite {
+fn inspectVectorBlock(tree: AuditTree, artifact: Artifact, parent: *const DirectoryProtection, prefix: []const u8) !?ArtifactCipher.Suite {
     if (!std.mem.startsWith(u8, artifact.path, prefix)) return null;
     const name = artifact.path[prefix.len..];
     const separator = std.mem.indexOfScalar(u8, name, '-') orelse return null;
@@ -1474,26 +1471,24 @@ fn inspectVectorBlock(io: Io, root: std.Io.Dir, artifact: Artifact, parent: *con
     var scope = @import("../protected_vector_block.zig").shardScope(parent, shard_id);
     defer scope.deinit();
     const key = if (scope.runs) |*protection| protection else return error.InvalidNativeBackupManifest;
-    return try inspectArtifactRun(io, root, artifact, key, generation);
+    return try inspectArtifactRun(tree, artifact, key, generation);
 }
 
 const ArchivedWalAudit = struct {
     alloc: Allocator,
-    io: Io,
-    root: std.Io.Dir,
+    tree: AuditTree,
     snapshot: *const Manifest,
     cancellation: CancellationToken,
     result: *ProjectionCiphers,
 
     fn readControl(self: ArchivedWalAudit, artifact: Artifact, max_plain_bytes: usize) ![]u8 {
         if (artifact.size_bytes > max_plain_bytes + WalFrames.manifest_overhead) return error.InvalidNativeBackupManifest;
-        const file = try self.root.openFile(self.io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
-        defer file.close(self.io);
-        const stat = try file.stat(self.io);
-        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
-        const bytes = try self.alloc.alloc(u8, @intCast(stat.size));
+        var source = try self.tree.open(artifact.path);
+        defer source.close();
+        if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        const bytes = try self.alloc.alloc(u8, @intCast(source.len()));
         errdefer self.alloc.free(bytes);
-        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        try source.readInto(0, bytes);
         return bytes;
     }
 
@@ -1504,16 +1499,14 @@ const ArchivedWalAudit = struct {
             if (bytes == 0) return;
             return error.BackupArtifactMissing;
         };
-        const file = try self.root.openFile(self.io, path, .{ .follow_symlinks = false, .allow_directory = false });
-        defer file.close(self.io);
-        const stat = try file.stat(self.io);
-        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        var source = try self.tree.open(path);
+        defer source.close();
+        if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
         const committed = std.math.cast(usize, bytes) orelse return error.BackupInputLimitExceeded;
-        self.result.addWal(try WalFrames.inspectScopedCiphers(
+        self.result.addWal(try WalFrames.inspectSourceCiphers(
             self.alloc,
             scope,
-            file,
-            stat.size,
+            source,
             generation,
             committed,
             magic,
@@ -1566,11 +1559,16 @@ const ArchivedWalAudit = struct {
 pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u8, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
     const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
     defer directory.close(io);
+    return inspectProjectionCiphers(.{ .allocator = alloc, .io = io, .root = .{ .directory = directory } }, snapshot, parent, cancellation);
+}
+
+pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
+    const alloc = tree.allocator;
+    const io = tree.io;
     var result: ProjectionCiphers = .{};
     const wal_audit: ArchivedWalAudit = .{
         .alloc = alloc,
-        .io = io,
-        .root = directory,
+        .tree = tree,
         .snapshot = snapshot,
         .cancellation = cancellation,
         .result = &result,
@@ -1592,14 +1590,14 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
             continue;
         }
         if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_blocks)) {
-            if (try inspectVectorBlock(io, directory, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
+            if (try inspectVectorBlock(tree, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
             continue;
         }
         if (artifact.role == .primary and std.mem.startsWith(u8, artifact.path, "source-vectors/block-")) {
             if (parent.deriveSourceVectors()) |derived| {
                 var scope = derived;
                 defer scope.deinit();
-                if (try inspectVectorBlock(io, directory, artifact, &scope, "source-vectors/block-")) |suite| result.addRun(suite);
+                if (try inspectVectorBlock(tree, artifact, &scope, "source-vectors/block-")) |suite| result.addRun(suite);
             }
             continue;
         }
@@ -1609,16 +1607,23 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
             var key = try scope.deriveEnrolled(parent, path.projection.name);
             defer key.deinit();
             const relative = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
-            const absolute = try std.fs.path.join(alloc, &.{ root, relative });
-            defer alloc.free(absolute);
             try ensureActive(cancellation);
-            result.addCheckpoint(try @import("managed_primary_transfer.zig").inspectMountedCiphers(
-                alloc,
-                io,
-                absolute,
-                &key,
-                cancellation,
-            ));
+            const primary_transfer = @import("managed_primary_transfer.zig");
+            const inventory = switch (tree.root) {
+                .directory => |directory| blk: {
+                    const child = try directory.openDir(io, relative, .{ .iterate = true, .follow_symlinks = false });
+                    defer child.close(io);
+                    break :blk try primary_transfer.inspectCiphersInDirectory(alloc, io, child, &key, cancellation);
+                },
+                .archive => |archive| blk: {
+                    const path_root = try std.fs.path.join(alloc, &.{ archive.path, relative });
+                    defer alloc.free(path_root);
+                    var child = tree;
+                    child.root.archive.path = path_root;
+                    break :blk try primary_transfer.inspectArchivedCiphers(child, &key, cancellation);
+                },
+            };
+            result.addCheckpoint(inventory);
             continue;
         }
         const index_name = path.projection.name;
@@ -1629,12 +1634,12 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
             defer scope.deinit();
             var key = text.directorySegmentProtection(&scope);
             defer key.deinit();
-            result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
+            result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
             if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
                 if (parent.index_format.includes(.posting_wal)) {
                     // AUTHORITY authenticates a fixed marker with a MAC.
-                    try verifyPostingAuthority(io, directory, artifact, PostingScope.init(parent, index_name));
+                    try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
                     result.cipher_free_controls += 1;
                 }
                 continue;
@@ -1651,15 +1656,15 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
                 var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
                 // Standalone and replicated graph writers bind IDs 0 and 1.
-                result.addRun(inspectArtifactRun(io, directory, artifact, &key, 0) catch |err| switch (err) {
-                    error.AuthenticationFailed => try inspectArtifactRun(io, directory, artifact, &key, 1),
+                result.addRun(inspectArtifactRun(tree, artifact, &key, 0) catch |err| switch (err) {
+                    error.AuthenticationFailed => try inspectArtifactRun(tree, artifact, &key, 1),
                     else => return err,
                 });
             } else if (parent.index_format.includes(.posting_segments)) {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
                 var key = PostingScope.init(parent, index_name).derive();
                 defer key.deinit();
-                result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
+                result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
             }
         }
     }
@@ -1670,22 +1675,25 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
 /// the optional coordinator metadata only when it accounts for the difference
 /// between that count and the declared generation.
 pub fn inspectExportReceipt(alloc: Allocator, io: Io, root: []const u8, manifest: *const Manifest, manifest_bytes: u64, tree_bytes: u64) !bool {
-    const seal = @import("native_backup_seal.zig");
-    if (findArtifact(manifest, seal.export_receipt_name) != null) return false;
     const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
     defer dir.close(io);
-    const file = dir.openFile(io, seal.export_receipt_name, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+    return inspectTreeExportReceipt(.{ .allocator = alloc, .io = io, .root = .{ .directory = dir } }, manifest, manifest_bytes, tree_bytes);
+}
+
+pub fn inspectTreeExportReceipt(tree: AuditTree, manifest: *const Manifest, manifest_bytes: u64, tree_bytes: u64) !bool {
+    const seal = @import("native_backup_seal.zig");
+    if (findArtifact(manifest, seal.export_receipt_name) != null) return false;
+    var source = tree.open(seal.export_receipt_name) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
-    defer file.close(io);
-    const stat = try file.stat(io);
+    defer source.close();
     var buffer: [seal.max_export_receipt_bytes]u8 = undefined;
-    if (stat.kind != .file or stat.size > buffer.len) return false;
-    const encoded = buffer[0..@intCast(stat.size)];
-    if (try file.readPositionalAll(io, encoded, 0) != encoded.len) return error.SourceFileChanged;
+    if (source.len() > buffer.len) return false;
+    const encoded = buffer[0..@intCast(source.len())];
+    try source.readInto(0, encoded);
     const generation_bytes = try declaredGenerationBytes(manifest, manifest_bytes);
-    seal.validateExportEnvelope(alloc, encoded, generation_bytes, tree_bytes) catch |err| switch (err) {
+    seal.validateExportEnvelope(tree.allocator, encoded, generation_bytes, tree_bytes) catch |err| switch (err) {
         error.BackupArtifactIntegrityMismatch => return false,
         else => return err,
     };

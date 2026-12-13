@@ -90,17 +90,17 @@ Server input restore of a full native bundle inside AFE checks the shard trees
 directly from the authenticated archive and writes the files to that repository.
 Protect the repository with filesystem or object-store encryption.
 
-For full native AFE bundles, inspection validates shard trees and reads ordinary
-physical checkpoints and table definitions directly from the authenticated
-archive. It also reads legacy logical shard images directly from AFE and
+For full native AFE bundles, inspection validates shard trees and reads
+ordinary and managed physical checkpoints and table definitions directly from
+the authenticated archive. It also reads legacy logical shard images directly from AFE and
 decodes one shard at a time into a temporary database. A fresh in-memory key
 protects that database's journal, manifest, and runs. Choose a private
 `--staging-dir` for those temporary databases.
 
-Managed primary audits and plaintext native bundles still extract component
-files. Put their scratch directory on an encrypted volume. The inspector
-removes temporary files on normal completion or handled errors. After a
-crash, check the directory for leftovers.
+Inspection of plaintext native bundles extracts component files. Put their
+scratch directory on an encrypted volume. The inspector removes temporary files
+on normal completion or handled errors. After a crash, check the directory for
+leftovers.
 
 The archive keyring authenticates the enclosing AFE stream. The inspector
 reports the authenticated inner source and companion identities. A missing
@@ -116,8 +116,7 @@ keyring opens the surrounding AFE stream independently.
 ```sh
 antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json \
   --native-primary-keyring /run/keys/table-primary.json \
-  --native-primary-owners /run/recovery/native-primary-owners.json \
-  --staging-dir /secure/work
+  --native-primary-owners /run/recovery/native-primary-owners.json
 ```
 
 Supply the owner bindings from a trusted recovery catalog or the source
@@ -230,8 +229,9 @@ Pin the exact ciphertext digest in `sha256` and supply
 bindings from the catalog. Use `--archive-keyring` for the export wrapper
 and `--directory-keyring` for the primary envelopes, or select independent
 named keyrings with `recovery_profile` and `primary_recovery_profile`.
-Provide private encrypted scratch through `--staging-dir`. One authenticated
-inspection checks the archive and every recorded primary. A match on either
+One authenticated inspection checks the archive and every recorded primary
+through direct reads from AFE. Legacy logical shards use an encrypted temporary
+database in the configured `--staging-dir`. A match on either
 layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
 This entry covers wrapping keys for the archive and native primaries.
 For `--retiring-archive-cipher`, the audit also checks the archive payload,

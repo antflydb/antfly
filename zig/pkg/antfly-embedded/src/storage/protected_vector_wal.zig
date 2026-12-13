@@ -115,9 +115,17 @@ pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.
 /// The surrounding backup has already verified the file digest. Authenticate
 /// every frame and enforce the retained commit boundary without hashing twice.
 pub fn inspectScopedCiphers(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8, cancellation: Cancellation) !CipherCounts {
+    return inspectBackingCiphers(a, scope, .{ .file = file }, size, generation, committed_bytes, magic, cancellation);
+}
+
+pub fn inspectSourceCiphers(a: Allocator, scope: *const cipher.Protection, source: Source, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8, cancellation: Cancellation) !CipherCounts {
+    return inspectBackingCiphers(a, scope, .{ .ranges = source }, source.len(), generation, committed_bytes, magic, cancellation);
+}
+
+fn inspectBackingCiphers(a: Allocator, scope: *const cipher.Protection, backing: Backing, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8, cancellation: Cancellation) !CipherCounts {
     try cancellation.check();
     var audit: Audit = .{ .hash = null, .cancellation = cancellation };
-    const result = try readBacking(a, scope, .{ .file = file }, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
+    const result = try readBacking(a, scope, backing, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
     defer a.free(result.bytes);
     return audit.counts;
 }

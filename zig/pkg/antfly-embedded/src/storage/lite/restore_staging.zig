@@ -329,8 +329,8 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
         }
         if (file_bundle) {
             report.format = if (root.value.representation == .native) "native" else "portable";
-            if (root.value.representation == .native and archive.encrypted != null and native_owners == null) {
-                return inspectIndexedNativeBundle(allocator, archive, root.value, max_block_bytes, stores);
+            if (root.value.representation == .native and archive.encrypted != null) {
+                return inspectIndexedNativeBundle(allocator, archive, root.value, max_block_bytes, stores, if (native_owners) |*owners| owners else null);
             }
             const positional = root.value.representation == .portable_shards;
             if (!positional) {
@@ -423,7 +423,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
     }
 }
 
-fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, root: backup_bundle.Manifest, max_block_bytes: usize, stores: *StoreInspection) !void {
+fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, root: backup_bundle.Manifest, max_block_bytes: usize, stores: *StoreInspection, owners: ?*NativePrimaryOwners) !void {
     const metadata_path = try std.fmt.allocPrint(a, "{s}-metadata.json", .{root.backup_id});
     defer a.free(metadata_path);
     const metadata = try backup_bundle_io.readNativeObjectFromReader(a, archive, root, metadata_path, backups_api.max_backup_manifest_bytes);
@@ -431,57 +431,46 @@ fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, ro
     var manifest = try backups_api.parseTableBackupManifest(a, metadata, root.backup_id);
     defer manifest.deinit(a);
     try validateBundledTable(a, root, &manifest);
-    const Primary = struct {
-        root: []const u8,
-        kind: enum { bare, named, logical },
-    };
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const paths = arena.allocator();
-    const primaries = try paths.alloc(Primary, manifest.shards.len);
-    if (manifest.content_policy == .complete) for (manifest.shards, primaries) |shard, *primary| {
-        try stores.options.cancellation.check();
-        const path = try std.fmt.allocPrint(paths, "{s}/" ++ native_backup.manifest_file_name, .{shard.snapshot_path});
-        const bytes = backup_bundle_io.readNativeObjectFromReader(a, archive, root, path, native_backup.max_manifest_bytes) catch |err| switch (err) {
-            error.BackupArtifactMissing => {
-                const logical = try std.fmt.allocPrint(paths, "{s}/store.bin", .{shard.snapshot_path});
-                primary.* = .{
-                    .root = shard.snapshot_path,
-                    .kind = if (backup_bundle.findObject(root.objects, logical) != null) .logical else .bare,
-                };
-                continue;
-            },
-            else => return err,
-        };
-        defer a.free(bytes);
-        var checkpoint = try native_backup.parseManifestBytes(a, bytes);
-        defer checkpoint.deinit();
-        if (native_backup.isLogical(checkpoint.value())) {
-            primary.* = .{ .root = shard.snapshot_path, .kind = .logical };
-            continue;
-        }
-        if (checkpoint.value().primary.artifact_version != 1) return error.NativeCheckpointKeyRequired;
-        primary.* = .{
-            .root = try std.fmt.allocPrint(paths, "{s}/" ++ native_backup.primary_lsm_directory_name, .{shard.snapshot_path}),
-            .kind = .named,
-        };
-    };
-
     var index = try backup_bundle_io.FileBundleIndex.init(a, archive, max_block_bytes, stores.options.cancellation);
     defer index.deinit();
+    if (owners != null) stores.report.native_cipher_unclassified_artifacts = root.objects.len - 1;
     if (hasActiveMigration(&manifest)) stores.report.restore_blocker = "unsupported_schema_migration";
     var inspector: preflight.Inspector = .{ .allocator = a, .report = stores.report, .options = stores.options };
     defer inspector.deinit();
     try inspector.indexCatalogJson(manifest.indexes_json);
     try inspector.replicationSourcesJson(manifest.replication_sources_json);
-    if (manifest.content_policy == .complete) for (manifest.shards, primaries) |shard, primary| {
+    if (manifest.content_policy == .complete) for (manifest.shards) |shard| {
         const objects = try nativeBundleTree(a, &index, shard);
         try verifyIndexedNativeShard(a, &index, shard);
         var view: @import("../native_bundle_storage.zig").View = .{ .index = &index, .objects = objects };
-        const catalogs: InspectionCatalogs = .{ .indexes_json = manifest.indexes_json };
-        if (primary.kind == .logical) {
+        const storage = view.storage();
+        const owner = if (owners) |bindings|
+            if (bindings.remaining.fetchRemove(shard.group_id)) |pair| pair.value else null
+        else
+            null;
+        var catalogs: InspectionCatalogs = .{
+            .indexes_json = manifest.indexes_json,
+            .native_primary_owner = owner,
+            .native_group_id = shard.group_id,
+            .native_verified_tree_bytes = shard.artifact_size_bytes,
+        };
+        const checkpoint_path = try std.fmt.allocPrint(a, "{s}/" ++ native_backup.manifest_file_name, .{shard.snapshot_path});
+        defer a.free(checkpoint_path);
+        const checkpoint_bytes = storage.readFileAlloc(a, checkpoint_path, native_backup.max_manifest_bytes) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (checkpoint_bytes) |raw| a.free(raw);
+        var checkpoint: ?native_backup.LoadedManifest = if (checkpoint_bytes) |raw| try native_backup.parseManifestBytes(a, raw) else null;
+        defer if (checkpoint) |*loaded| loaded.deinit();
+        const logical_path = try std.fmt.allocPrint(a, "{s}/store.bin", .{shard.snapshot_path});
+        defer a.free(logical_path);
+        const logical_object = backup_bundle.findObject(objects, logical_path);
+        if (checkpoint == null) stores.report.native_cipher_unclassified_artifacts = null;
+        if (if (checkpoint) |*loaded| native_backup.isLogical(loaded.value()) else logical_object != null) {
+            if (owner != null) return error.UnexpectedNativePrimaryKeys;
             const core = @import("../db/core.zig");
-            const descriptor = try std.fmt.allocPrint(a, "{s}/" ++ core.logical_snapshot_manifest_file_name, .{primary.root});
+            const descriptor = try std.fmt.allocPrint(a, "{s}/" ++ core.logical_snapshot_manifest_file_name, .{shard.snapshot_path});
             defer a.free(descriptor);
             const definition = view.storage().readFileAlloc(a, descriptor, 4096) catch |err| switch (err) {
                 error.FileNotFound => null,
@@ -489,16 +478,20 @@ fn inspectIndexedNativeBundle(a: Allocator, archive: backup_codec.FileReader, ro
             };
             defer if (definition) |bytes| a.free(bytes);
             if (definition) |bytes| try core.validateLogicalSnapshotManifest(a, bytes);
-            const path = try std.fmt.allocPrint(a, "{s}/store.bin", .{primary.root});
-            defer a.free(path);
-            const object = backup_bundle.findObject(objects, path) orelse return error.InvalidNativeBackupManifest;
+            const object = logical_object orelse return error.InvalidNativeBackupManifest;
             var blob = try index.openBlob(object.sha256, object.size_bytes);
             defer blob.deinit();
             try stores.inspectLogicalReader(blob.reader(), catalogs);
+        } else if (checkpoint) |*loaded| {
+            const path = try std.fmt.allocPrint(a, "{s}/" ++ native_backup.primary_lsm_directory_name, .{shard.snapshot_path});
+            defer a.free(path);
+            catalogs.native_snapshot = .{ .root = shard.snapshot_path, .manifest = loaded.value(), .manifest_bytes = checkpoint_bytes.?.len };
+            try stores.inspectNativePrimary(path, loaded.value().primary.artifact_version, catalogs, storage);
         } else {
-            try stores.inspectIndexedPrimary(view.storage(), primary.root, primary.kind == .named, catalogs);
+            try stores.inspectNativePrimary(shard.snapshot_path, null, catalogs, storage);
         }
     };
+    if (owners) |bindings| if (bindings.remaining.count() != 0) return error.UnexpectedNativePrimaryKeys;
 }
 
 fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: preflight.Options, prefix: []const u8) !preflight.Digest {
@@ -572,7 +565,7 @@ pub const StoreInspection = struct {
                 // Released snapshots may have the legacy logical image or a root LSM.
                 self.report.native_cipher_unclassified_artifacts = null;
                 if (try self.inspectLogicalShard(root, catalogs)) return;
-                return self.inspectNativePrimary(root, null, catalogs);
+                return self.inspectNativePrimary(root, null, catalogs, null);
             },
             else => return err,
         };
@@ -587,19 +580,23 @@ pub const StoreInspection = struct {
         defer a.free(primary);
         var native_catalogs = catalogs;
         native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value(), .manifest_bytes = raw.len };
-        try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, native_catalogs);
+        try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, native_catalogs, null);
     }
 
-    fn inspectNativePrimary(self: *StoreInspection, path: [:0]const u8, declared_version: ?u32, catalogs: InspectionCatalogs) !void {
+    fn inspectNativePrimary(self: *StoreInspection, path: []const u8, declared_version: ?u32, catalogs: InspectionCatalogs, storage: ?@import("../lsm_backend.zig").Storage) !void {
         const a = self.allocator;
         const io = self.io;
         const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
         const manifest_path = try std.fs.path.join(a, &.{ path, "manifest.bin" });
         defer a.free(manifest_path);
-        const file = try openInputFile(io, manifest_path);
-        defer file.close(io);
         var prefix: [checkpoint.magic.len]u8 = undefined;
-        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.InvalidNativeBackupManifest;
+        if (storage) |source| {
+            try source.readFileRangeInto(a, manifest_path, 0, &prefix);
+        } else {
+            const file = try openInputFile(io, manifest_path);
+            defer file.close(io);
+            if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.InvalidNativeBackupManifest;
+        }
         const version = checkpoint.version(&prefix);
         if (declared_version) |expected| {
             if (version != expected) return error.InvalidNativeBackupManifest;
@@ -617,6 +614,7 @@ pub const StoreInspection = struct {
         const lsm = @import("../lsm_backend.zig");
         var backend = lsm.BackendHandle.open(a, path, .{
             .backend = .{ .read_only = true, .create_if_missing = false },
+            .storage = storage,
             .wal_enabled = managed,
             .directory_key = directory_key,
         }) catch |err| {
@@ -643,24 +641,27 @@ pub const StoreInspection = struct {
             const envelope = backend.backend.directory_key_envelope orelse return error.NativeCheckpointKeyInvalid;
             const view = try @import("../../common/secret_record.zig").decode(envelope);
             const protection = backend.backend.options.wal_protection orelse return error.NativeCheckpointKeyInvalid;
-            const ciphers = try @import("../db/managed_primary_transfer.zig").inspectMountedCiphers(
-                a,
-                io,
-                path,
-                protection,
-                self.options.cancellation,
-            );
-            const projection_ciphers: native_backup.ProjectionCiphers = if (catalogs.native_snapshot) |snapshot|
-                try native_backup.inspectMountedProjectionCiphers(a, io, snapshot.root, snapshot.manifest, protection, self.options.cancellation)
+            const transfer = @import("../db/managed_primary_transfer.zig");
+            const AuditTree = @import("../db/native_audit_tree.zig").Tree;
+            const cancellation = self.options.cancellation;
+            const ciphers = if (storage) |source|
+                try transfer.inspectArchivedCiphers(.{ .allocator = a, .io = io, .root = .{ .archive = .{ .storage = source, .path = path } } }, protection, cancellation)
             else
-                .{};
-            const export_receipt_verified = if (catalogs.native_snapshot) |snapshot|
-                if (catalogs.native_verified_tree_bytes) |tree_bytes|
-                    try native_backup.inspectExportReceipt(a, io, snapshot.root, snapshot.manifest, snapshot.manifest_bytes, tree_bytes)
-                else
-                    false
-            else
-                false;
+                try transfer.inspectMountedCiphers(a, io, path, protection, cancellation);
+            var projection_ciphers: native_backup.ProjectionCiphers = .{};
+            var export_receipt_verified = false;
+            if (catalogs.native_snapshot) |snapshot| {
+                if (storage) |source| {
+                    const tree: AuditTree = .{ .allocator = a, .io = io, .root = .{ .archive = .{ .storage = source, .path = snapshot.root } } };
+                    projection_ciphers = try native_backup.inspectProjectionCiphers(tree, snapshot.manifest, protection, cancellation);
+                    if (catalogs.native_verified_tree_bytes) |tree_bytes|
+                        export_receipt_verified = try native_backup.inspectTreeExportReceipt(tree, snapshot.manifest, snapshot.manifest_bytes, tree_bytes);
+                } else {
+                    projection_ciphers = try native_backup.inspectMountedProjectionCiphers(a, io, snapshot.root, snapshot.manifest, protection, cancellation);
+                    if (catalogs.native_verified_tree_bytes) |tree_bytes|
+                        export_receipt_verified = try native_backup.inspectExportReceipt(a, io, snapshot.root, snapshot.manifest, snapshot.manifest_bytes, tree_bytes);
+                }
+            }
             if (self.report.native_cipher_unclassified_artifacts) |*remaining| {
                 // The native shard manifest, envelope, and sealed LSM manifest
                 // accompany the run files just counted from the mounted cut.
@@ -683,32 +684,6 @@ pub const StoreInspection = struct {
                 .export_receipt_verified = export_receipt_verified,
             });
         }
-    }
-
-    fn inspectIndexedPrimary(self: *StoreInspection, storage: @import("../lsm_backend.zig").Storage, path: []const u8, named: bool, catalogs: InspectionCatalogs) !void {
-        const a = self.allocator;
-        const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
-        const manifest_path = try std.fs.path.join(a, &.{ path, "manifest.bin" });
-        defer a.free(manifest_path);
-        var prefix: [checkpoint.magic.len]u8 = undefined;
-        try storage.readFileRangeInto(a, manifest_path, 0, &prefix);
-        if (checkpoint.version(&prefix) != 1) {
-            if (named) return error.InvalidNativeBackupManifest;
-            return error.NativeCheckpointKeyRequired;
-        }
-        var backend = try @import("../lsm_backend.zig").BackendHandle.open(a, path, .{
-            .backend = .{ .read_only = true, .create_if_missing = false },
-            .storage = storage,
-            .wal_enabled = false,
-        });
-        defer backend.close();
-        var runtime_store = try backend.backend.runtimeStore(a, .{ .name = if (named) "docs" else null });
-        var store = @import("../docstore.zig").DocStore.openRuntime(a, runtime_store) catch |err| {
-            runtime_store.deinit();
-            return err;
-        };
-        defer store.close();
-        self.remaining_logical_bytes -= try self.inspectMountedPrimary(&store, catalogs, self.remaining_logical_bytes);
     }
 
     fn inspectLogicalShard(self: *StoreInspection, path: []const u8, catalogs: InspectionCatalogs) !bool {
@@ -2737,6 +2712,50 @@ test "backup preflight requires the trusted owner and key for a managed native p
         });
         try std.testing.expectEqual(valid, export_report.native_primary_protection.items[0].export_receipt_verified);
         try std.testing.expectEqual(@as(u64, @intFromBool(!valid)), export_report.native_cipher_unclassified_artifacts.?);
+
+        const relative = "source-db.snapshots/managed";
+        try backups_api.writeManifest(a, root, &.{
+            .format = .native,
+            .backup_id = "managed",
+            .table_name = "fixture",
+            .description = "",
+            .schema_json = "{}",
+            .read_schema_json = "",
+            .indexes_json = "{}",
+            .replication_sources_json = "[]",
+            .shards = &.{.{ .group_id = 9, .start_key = "", .snapshot_path = relative, .artifact_size_bytes = tree.size_bytes, .artifact_sha256 = tree.sha256 }},
+        });
+        defer tmp.dir.deleteFile(io, "managed-metadata.json") catch {};
+        const bundle_path = try std.fs.path.join(a, &.{ root, "managed.afb2" });
+        defer a.free(bundle_path);
+        {
+            const file = try tmp.dir.createFile(io, "managed.afb2", .{});
+            defer file.close(io);
+            var buffer: [8192]u8 = undefined;
+            var writer = file.writer(io, &buffer);
+            try backup_bundle_io.packNativePathsToWriter(a, io, root, &.{ "managed-metadata.json", relative }, &writer.interface, .{ .backup_id = "managed", .table_name = "fixture" });
+            try writer.end();
+        }
+        const encrypted = try encryptPreflightFixture(a, io, root, bundle_path);
+        defer a.free(encrypted.archive);
+        defer a.free(encrypted.key);
+        defer std.Io.Dir.cwd().deleteFile(io, encrypted.archive) catch {};
+        var extracted_report: preflight.Report = .{ .allocator = a };
+        defer extracted_report.deinit();
+        var options = export_stores.options;
+        options.staging_dir = root;
+        try inspectInput(a, bundle_path, options, &extracted_report, inspectEmbeddedLite);
+        try std.testing.expect(extracted_report.scan_complete);
+
+        var archive_report: preflight.Report = .{ .allocator = a };
+        defer archive_report.deinit();
+        options.archive_keyring = encrypted.key;
+        options.staging_dir = encrypted.archive;
+        try inspectInput(a, encrypted.archive, options, &archive_report, inspectEmbeddedLite);
+        try std.testing.expect(archive_report.scan_complete);
+        try std.testing.expectEqual(extracted_report.documents, archive_report.documents);
+        try std.testing.expectEqual(extracted_report.native_cipher_unclassified_artifacts, archive_report.native_cipher_unclassified_artifacts);
+        try std.testing.expectEqualDeep(extracted_report.native_primary_protection.items, archive_report.native_primary_protection.items);
     }
 }
 

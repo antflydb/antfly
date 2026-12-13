@@ -821,6 +821,11 @@ pub const Storage = struct {
         }
     }
 
+    pub fn supportsProtectedRuns(self: Storage, read_only: bool) bool {
+        return (self.vtable.direct_immutable_mapping and self.vtable.map_fresh_immutable_artifact != null) or
+            (read_only and self.vtable.authenticated_immutable_ranges and self.vtable.open_leased_immutable_source != null);
+    }
+
     pub fn openLeasedImmutableSource(self: Storage, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").Source {
         const open = self.vtable.open_leased_immutable_source orelse return error.ImmutableReadSourceUnsupported;
         return BoundaryAbi.call("open_leased_immutable_source", self.boundary_dispatch, open, .{ self.ptr, allocator, path });
