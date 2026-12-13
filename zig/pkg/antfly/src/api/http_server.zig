@@ -33116,6 +33116,79 @@ test "staged restore worker recovers lost acknowledgements across owner restart 
     };
 }
 
+test "staged restore records a later shard import when the first owner is unavailable" {
+    const alloc = std.testing.allocator;
+    const stages = @import("../metadata/restore_staging.zig");
+    const owners = @import("restore_owner.zig");
+    const Fixture = struct {
+        ready: bool = false,
+        recorded: [2]bool = @splat(false),
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn read(ptr: *anyopaque, a: std.mem.Allocator, _: [16]u8, phase: stages.State, group: u64, _: api_operation.RequestContext) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.importing, phase);
+            return if (self.recorded[group - 701]) try a.dupe(u8, "receipt") else null;
+        }
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, request: owners.Request, _: api_operation.RequestContext) !owners.Response {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.import_page, request.action);
+            try std.testing.expectEqual(group, request.scope.target_namespace.shard_id);
+            try std.testing.expect(!self.recorded[group - 701]);
+            if (group == 701 and !self.ready) return error.GroupLeaderUnavailable;
+            return .{ .phase = .imported, .rows = 1, .receipt = @splat(@as(u8, @truncate(group))) };
+        }
+
+        fn apply(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, _: api_operation.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = try std.json.parseFromSlice(stages.Command, a, body, .{});
+            defer parsed.deinit();
+            const receipt = parsed.value.receipt.?;
+            try std.testing.expectEqual(.imported, parsed.value.action);
+            try std.testing.expectEqual(receipt.group_id, receipt.range_id);
+            try std.testing.expect(!self.recorded[receipt.group_id - 701]);
+            try std.testing.expectEqual(@as(stages.Digest, @splat(@as(u8, @truncate(receipt.group_id)))), receipt.completion_digest);
+            self.recorded[receipt.group_id - 701] = true;
+            const complete = self.recorded[0] and self.recorded[1];
+            return std.json.Stringify.valueAlloc(a, stages.CompactApply{
+                .restore_progress = .{ .state = if (complete) .validating else .importing, .revision = parsed.value.expected_revision + 1, .completed_owners = if (complete) 0 else 1 },
+                .receipt_accepted = true,
+            }, .{});
+        }
+    };
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(alloc, .{
+        .deployment_mode = .standalone,
+        .restore_owner = .{ .ptr = &fixture, .execute_fn = Fixture.execute },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .get_restore_staging_receipt = Fixture.read, .apply_restore_staging = Fixture.apply } }, null, null);
+    defer server.deinit();
+    const target: stages.Target = .{
+        .source_table_id = 9,
+        .table = .{ .table_id = 19, .name = "docs", .schema_json = "{}" },
+        .ranges = &.{ .{ .table_id = 19, .group_id = 701, .range_id = 701, .doc_identity_shard_id = 701, .doc_identity_range_id = 701, .start_key = "", .end_key = "m" }, .{ .table_id = 19, .group_id = 702, .range_id = 702, .doc_identity_shard_id = 702, .doc_identity_range_id = 702, .start_key = "m" } },
+        .source_artifacts = &.{ .{ .target_group_id = 701, .source_namespace = .{ .table_id = 9, .shard_id = 101, .range_id = 101 }, .format = .native, .snapshot_path = "daily/101", .artifact_size_bytes = 1, .artifact_sha256 = @splat(3) }, .{ .target_group_id = 702, .source_namespace = .{ .table_id = 9, .shard_id = 102, .range_id = 102 }, .format = .native, .snapshot_path = "daily/102", .artifact_size_bytes = 1, .artifact_sha256 = @splat(4) } },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, stages.Job{ .plan = .{ .id = @splat(1), .cohort_digest = @splat(2), .source_location = "file:///restore-repository", .targets = &.{target} }, .plan_digest = @splat(3), .state = .importing }, .{});
+    defer alloc.free(encoded);
+    var job = try std.json.parseFromSlice(stages.Job, alloc, encoded, .{});
+    defer job.deinit();
+    const io = std.testing.io;
+    const context: api_operation.RequestContext = .{ .fanout_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io) };
+    var cursor: usize = 0;
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.importRestoreOwnerWindow(&job, &cursor, context));
+    try std.testing.expectEqual([2]bool{ false, true }, fixture.recorded);
+    try std.testing.expectEqual(@as(usize, 0), cursor);
+    fixture.ready = true;
+    try server.importRestoreOwnerWindow(&job, &cursor, context);
+    try std.testing.expectEqual([2]bool{ true, true }, fixture.recorded);
+    try std.testing.expectEqual(@as(usize, 2), cursor);
+    try std.testing.expectEqual(.validating, job.value.state);
+}
+
 test "staged restore published metadata wins cancellation only after every owner opens" {
     const alloc = std.testing.allocator;
     const stages = @import("../metadata/restore_staging.zig");
