@@ -4597,3 +4597,27 @@ appeared during the gap. The trace identifies contention at promotion
 but does not attribute the leases to individual readers. All runs
 converged before restart. These bounded trials do not measure the
 scheduled cold DB wave.
+
+### Repeated startup inspection with a pinned reader
+
+On a545b70ddd the replacement group had two successful configuration
+turns before the 32 batches. A repeat inspection still attempted
+exclusive promotion. The linked control exercises the real owner after
+an acknowledged vector write, catalog reconciliation and dense catch-up.
+It retains a reader and requests another ordinary startup inspection.
+Before the change the release control failed with
+`ConfiguredInspectionBlockedByReader`.
+
+The shared path reuses only the proof of a completed whole-table
+configuration. It declines publication, drops the prepared candidate
+and reads live repair state under the same pin. Group and catalog
+admission, exact owner identity, restore and child-generation fences
+still apply. A changed catalog with the old reader held must return
+busy. Unsupported kernels return busy until exclusive admission is
+available. No cached progress counters are substituted for live ones.
+
+From `zig/`, run `zig build antfly-storage-owner-source-test
+'-Dstorage-owner-source-test-filter=query joins cold owner recovery'`.
+All ten linked cases passed on each branch and the staged configuration
+case passed ten additional runs per branch. This verifies inspection
+under contention. It does not time the original 32-batch replay.
