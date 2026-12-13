@@ -102,6 +102,64 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
             assert failure.value.sqlstate == state
 
 
+def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
+    for data, hmac_key, kind in (
+        (text, key * 8, "text"),
+        (bytes(range(256)) * 32, bytes(range(255)), "bytea"),
+        (b"", b"", "bytea"),
+    ):
+        for algorithm in ("md5", "sha1", "SHA-224", "SHA-256", "sha384", "sha512"):
+            statement = (
+                f"SELECT digest(%s::{kind}, %s), hmac(%s::{kind}, %s::{kind}, %s)"
+            )
+            params = (data, algorithm, data, hmac_key, algorithm)
+            expected = reference.execute(statement, params).fetchone()
+            assert (
+                antfly.execute(statement, params, prepare=True).fetchone() == expected
+            )
+
+    for query in (
+        "SELECT digest('abc', 'sha256'), hmac('abc', 'key', 'sha256')",
+        "SELECT hmac('abc', 'key'::bytea, 'sha256')",
+        "SELECT digest(NULL, 'unsupported'), hmac('abc', NULL::text, 'sha256'), gen_random_bytes(NULL)",
+    ):
+        assert antfly.execute(query).fetchone() == reference.execute(query).fetchone()
+
+    for conn in (reference, antfly):
+        for query, size in (
+            ("SELECT gen_random_bytes(1)", 1),
+            ("SELECT gen_random_bytes('32')", 32),
+            ("SELECT gen_random_bytes(17::smallint)", 17),
+            ("SELECT gen_random_bytes(1024)", 1024),
+        ):
+            assert len(conn.execute(query).fetchone()[0]) == size
+        statement = "SELECT gen_random_bytes(%s)"
+        first = conn.execute(statement, (32,), prepare=True).fetchone()[0]
+        second = conn.execute(statement, (32,), prepare=True).fetchone()[0]
+        assert len(first) == len(second) == 32
+        assert first != second
+        for query, state in (
+            ("SELECT digest('value', 'unsupported')", "22023"),
+            ("SELECT hmac('value'::text, 'key'::bytea, 'sha256')", "42883"),
+            ("SELECT gen_random_bytes(0)", "39000"),
+            ("SELECT gen_random_bytes(-1)", "39000"),
+            ("SELECT gen_random_bytes(1025)", "39000"),
+            ("SELECT gen_random_bytes(5::bigint)", "42883"),
+        ):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(query)
+            assert failure.value.sqlstate == state
+
+    literal = psycopg.sql.SQL("SELECT hmac({}, {}, 'unsupported')").format(
+        psycopg.sql.Literal(text), psycopg.sql.Literal(key)
+    )
+    with pytest.raises(psycopg.Error) as failure:
+        antfly.execute(literal)
+    assert failure.value.sqlstate == "22023"
+    assert key not in str(failure.value)
+    assert text not in str(failure.value)
+
+
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
 def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
@@ -138,6 +196,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
+            assert_hash_and_random_interoperability(
+                antfly, reference, psycopg, text, password
+            )
             for digest, modes in (("sha1", (0, 1)), ("md5", (0, 1, 3))):
                 for mode in modes:
                     for session_key in (0, 1):

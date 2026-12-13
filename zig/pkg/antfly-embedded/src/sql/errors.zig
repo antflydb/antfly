@@ -150,6 +150,8 @@ pub fn describe(err: anyerror) Diagnostic {
             std.debug.print("SQL catalog conflict cause={s}\n", .{@errorName(err)});
     }
     return switch (err) {
+        error.InvalidPgcryptoHash => .{ .code = "22023", .message = "Unsupported digest algorithm." },
+        error.PgcryptoRandomByteCount => .{ .code = "39000", .message = "Random byte count must be between 1 and 1024." },
         error.InvalidPgpArmor => .{ .code = "39000", .message = "Corrupt OpenPGP ASCII armor." },
         error.InvalidPgpArmorHeader => .{ .code = "22023", .message = "OpenPGP armor headers must be ASCII without line feeds." },
         error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },

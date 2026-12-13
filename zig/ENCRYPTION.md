@@ -4526,6 +4526,20 @@ or damaged checksum and invalid header arrays.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py) ·
 [PostgreSQL armor functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
+`digest` and `hmac` return `bytea` for text and binary inputs. Their
+supported algorithms are MD5, SHA-1, SHA-224, SHA-256, SHA-384, and
+SHA-512. HMAC takes a key of the same SQL type as the input.
+`gen_random_bytes(integer)` returns 1 to 1,024 bytes per call from the
+execution environment's secure random source. These functions return
+SQL `NULL` when any argument is `NULL` and charge the SQL execution
+budget. Use bound parameters for application-supplied keys.
+The stripped macOS arm64 package `8acb14f61b12` matched PostgreSQL 18.7
+over prepared pgwire statements for all six algorithms, including binary
+values and HMAC keys longer than the algorithm's block size. It also
+matched the random byte count boundaries and SQL errors. This package
+passed both the fresh and migrated encrypted Lite pgwire cases on APFS.
+[PostgreSQL pgcrypto functions](https://www.postgresql.org/docs/18/pgcrypto.html)
+
 The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
 exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through
 pgwire, including SHA-512 with a separately wrapped session key. It

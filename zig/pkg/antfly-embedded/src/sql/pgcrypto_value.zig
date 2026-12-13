@@ -356,17 +356,7 @@ fn inflate(alloc: Allocator, packet: []const u8, output: *SecretWriter, work: *C
     if (algorithm == .zlib and adler.adler != std.mem.readInt(u32, data[data.len - 4 ..][0..4], .big)) return error.InvalidPgpMessage;
 }
 
-// Account compression blocks as work units and poll at bounded intervals,
-// including when a single caller-supplied passphrase spans many blocks.
-fn hashPart(sha: anytype, bytes: []const u8, work: *Context) !void {
-    var rest = bytes;
-    while (rest.len != 0) {
-        const n = @min(rest.len, 4096);
-        try work.pollCheckpoint(n);
-        sha.update(rest[0..n]);
-        rest = rest[n..];
-    }
-}
+const hashPart = @import("pgcrypto_hash.zig").update;
 
 fn mdc(bytes: []const u8, out: *[20]u8, work: *Context) !void {
     try work.charge(std.math.divCeil(usize, bytes.len, 64) catch unreachable);
