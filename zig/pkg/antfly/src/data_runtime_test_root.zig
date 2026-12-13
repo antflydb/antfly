@@ -199,6 +199,77 @@ test "QuePaxa metadata history survives a linked owner restart" {
     }
 }
 
+test "QuePaxa graph receipt decoder activation survives a linked catalog restart" {
+    const qp = @import("quepaxa");
+    const storage = @import("storage/wal_runtime.zig");
+    const metadata = @import("metadata/storage/mod.zig");
+    const catalog = @import("metadata/quepaxa_catalog.zig");
+    const protocol = @import("metadata/topology_protocol.zig");
+    const transport = @import("raft/transport/mod.zig");
+    const Log = qp.ReplicaLog(1, storage.WAL);
+    const Voter = catalog.Voter(transport.QuePaxaPeer(Log));
+    const Local = struct {
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: transport.HttpRequest) !transport.HttpResponse {
+            return error.UnexpectedRemotePeer;
+        }
+    };
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = 41;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    const cfg = Log.Config{ .node = 11, .group = group, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = catalog.application_id, .incarnation = incarnation };
+    const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/catalog-voter/wal", .{tmp.sub_path}, 0);
+    defer a.free(wal_path);
+    const projection = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-voter/metadata", .{tmp.sub_path});
+    defer a.free(projection);
+    for (0..2) |pass| {
+        var genesis = try Voter.openDirectory(io, tmp.dir, "catalog-voter", cfg, if (pass == 0) .provision else .recover);
+        defer genesis.deinit();
+        var wal = try storage.WAL.open(wal_path.ptr, storage.WalOptions{ .backend = .lsm });
+        defer wal.close();
+        var log = try genesis.openLog(a, &wal);
+        defer log.deinit();
+        var store = try metadata.ApplyStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var voter: Voter = undefined;
+        try voter.init(a, &genesis, &log, &store, .{ .ptr = &wal, .vtable = &.{ .execute = Local.unexpected } }, .{
+            .key = @splat(37),
+            .max_frame_bytes = 1 << 20,
+            .request_timeout_ms = 2000,
+            .decoder_version = protocol.graph_request_receipt_version,
+        });
+        defer voter.deinit();
+        var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
+        defer router.deinit();
+        const registration = try voter.mount(&genesis, &router);
+        defer registration.unmount() catch unreachable;
+        try voter.catalog.activate();
+
+        const required = voter.catalog.topologyActivation(protocol.graph_request_receipt_version);
+        if (pass == 0) {
+            const encoded = try std.json.Stringify.valueAlloc(a, required, .{});
+            defer a.free(encoded);
+            const command: metadata.TransitionCommand = .{ .activate_topology_protocol = encoded };
+            const cut = try voter.catalog.readCut();
+            voter.peer.config.decoder_version = protocol.quepaxa_unpublished_fk_cancel_version;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeAfter(cut, 41, command));
+            try std.testing.expectEqual(cut.index, log.committed);
+            voter.peer.config.decoder_version = protocol.graph_request_receipt_version;
+            const receipt = try voter.catalog.proposeAfter(cut, 41, command);
+            _ = try voter.catalog.waitForApplied(receipt);
+        }
+        try std.testing.expectEqualDeep(required, (try store.topologyActivation(group)).?);
+        const changed = try voter.catalog.proposeAfter(try voter.catalog.readCut(), 42 + pass, .{ .compare_and_set_job_state = .{
+            .key = if (pass == 0) "catalog-graph-receipt-first-job" else "catalog-graph-receipt-second-job",
+            .expected_hash = "",
+            .value = "{}",
+        } });
+        _ = try voter.catalog.waitForApplied(changed);
+    }
+}
+
 test "QuePaxa scoped metadata voter publishes through the linked WAL and projection after restart" {
     const qp = @import("quepaxa");
     const storage = @import("storage/wal_runtime.zig");

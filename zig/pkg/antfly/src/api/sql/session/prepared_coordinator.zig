@@ -158,6 +158,20 @@ pub const Registry = struct {
         defer a.free(bytes);
         const cut = try std.json.parseFromSliceLeaky(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         if (std.mem.allEqual(u8, &cut.incarnation, 0) or cut.active > registry.max_active or cut.outstanding_receipts > registry.max_receipts or cut.records.len > 8 or cut.receipts.len > 8) return error.InvalidSqlBackendResponse;
+        if (cut.graph_receipt) |receipt| {
+            if (lookup != .graph_request or cut.records.len != 0 or cut.receipts.len != 0 or
+                !std.mem.eql(u8, &receipt.owner.operation_id, &lookup.graph_request)) return error.InvalidSqlBackendResponse;
+            try receipt.validate();
+            if (!std.mem.eql(u8, &receipt.owner.metadata_incarnation, &std.fmt.bytesToHex(cut.incarnation, .lower))) return error.CatalogGenerationChanged;
+        }
+        if (lookup == .graph_request) {
+            if (cut.records.len > 1 or cut.receipts.len != 0) return error.InvalidSqlBackendResponse;
+            if (cut.records.len == 1) {
+                const identity = cut.records[0].identity;
+                if (identity.graph_request == null or
+                    !std.mem.eql(u8, &identity.operation_id, &lookup.graph_request)) return error.InvalidSqlBackendResponse;
+            }
+        }
         for (cut.receipts) |receipt| {
             try receipt.validate();
             try receipt.session.requireRealm(cut.standalone);

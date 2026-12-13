@@ -89546,6 +89546,17 @@ test "SQL prepared graph request snapshot requires the receipt decoder after han
     for (&rows) |*row| {
         try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, @as(*const [1]docstore.OwnedKVPair, @ptrCast(row)), &values, null));
     }
+    const upgraded = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
+        .version = topology_protocol.graph_request_receipt_version,
+        .incarnation = incarnation,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    defer a.free(upgraded);
+    try values.put(a, try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group), upgraded);
+    for (&rows) |*row| {
+        try validateSchemaReaderSnapshotCut(a, group, @as(*const [1]docstore.OwnedKVPair, @ptrCast(row)), &values, null);
+    }
 }
 
 test "SQL logical replication native catalog commits a disconnected subscription with its original journal outcome" {

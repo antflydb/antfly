@@ -34,6 +34,19 @@ pub const table_topology_version = topology_protocol.lake_index_catalog_version;
 /// catalog voter supports the resulting durable activation floor.
 pub const restore_topology_version = topology_protocol.source_restore_guard_version;
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
+pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
+
+pub fn topologyActivationDecoder(version: u16) ?u16 {
+    return if (version <= table_topology_version)
+        0
+    else if (version <= restore_topology_version)
+        restore_activation_decoder_version
+    else switch (version) {
+        graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
+        graph_receipt_topology_version => topology_protocol.graph_request_receipt_version,
+        else => null,
+    };
+}
 pub const restore_activation_decoder_version: u16 = topology_protocol.quepaxa_successor_plan_version + 1;
 pub const restore_placement_decoder_version: u16 = restore_activation_decoder_version + 1;
 pub const restore_cancel_placement_decoder_version: u16 = restore_placement_decoder_version + 1;
@@ -488,7 +501,7 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .store = self.store, .group = group };
             const cut = try self.captureReadCut(&capture);
             const current = capture.activation;
-            if (current != null and current.?.version > graph_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+            if (current != null and topologyActivationDecoder(current.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -810,15 +823,15 @@ pub fn Group(comptime Peer: type) type {
                 defer parsed.deinit();
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
-                    const decoder = if (activation.version == graph_topology_version)
-                        topology_protocol.quepaxa_graph_registry_version
-                    else if (activation.version <= restore_topology_version)
-                        restore_activation_decoder_version
-                    else
-                        return error.ApplicationDecoderUnavailable;
+                    const decoder = topologyActivationDecoder(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }
+            }
+            if (command == .apply_sql_prepared_transaction and @import("schema_reader_wire.zig").requiresGraphRequestReceipt(command.apply_sql_prepared_transaction)) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(graph_receipt_topology_version))) return error.ApplicationDecoderUnavailable;
             }
             if (command == .apply_fk_initial_create) {
                 const header = try std.json.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });
