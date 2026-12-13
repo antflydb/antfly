@@ -5202,9 +5202,8 @@ int main(int argc, const char **argv) {
         if(ocr_residency_check(r))return 121;
         if (antfly_metal_f16_encoder_mpp_shape(127,128,512) || antfly_metal_f16_encoder_mpp_shape(524289,128,512) || antfly_metal_f16_encoder_mpp_shape(128,129,512)) return 117;
         const bool f16_benchmark = argc == 2 && strcmp(argv[1],"--benchmark-f16-encoder") == 0;
-        // Florence's F16 encoder rollout remains M4 Max-only.
-        if ([r->device.name isEqualToString:@"Apple M4 Max"]) {
-            if (!r->f16_encoder_mpp_pipeline) return 116;
+        // The F16 encoder MPP pipeline needs Metal 4 TensorOps (macOS 26.1).
+        if (r->f16_encoder_mpp_pipeline) {
             for (size_t width=128;width<=1024;width*=2) {
                 if(f16_encoder_check(r,129,width,width,16,false) || f16_encoder_check(r,129,width,width*3,16,false) || f16_encoder_check(r,129,width,width*4,16,false) || f16_encoder_check(r,129,width*4,width,16,false)) return 118;
             }
@@ -5212,7 +5211,7 @@ int main(int argc, const char **argv) {
             if(f16_encoder_check(r,25088,128,512,16,f16_benchmark) || f16_encoder_check(r,578,768,3072,16,f16_benchmark) || f16_encoder_check(r,2304,512,2048,16,f16_benchmark)) return 120;
             if(f16_benchmark)return 0;
         } else {
-            fprintf(stderr, "SKIP: Florence F16 encoder MPP is not qualified on %s\n", r->device.name.UTF8String);
+            fprintf(stderr, "SKIP: Florence F16 encoder MPP is unavailable on %s\n", r->device.name.UTF8String);
             if (f16_benchmark) return 77;
         }
         if (!r->lightonocr3_four_row_segment_pipeline || !r->lightonocr3_mpp_four_row_pipeline) return 114;

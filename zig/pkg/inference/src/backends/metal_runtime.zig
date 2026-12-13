@@ -14353,7 +14353,7 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "contiguous &= start == expected;"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, ".block_count = (uint32_t)needed_blocks"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const size_t block_table_bytes = needed_blocks * sizeof(uint32_t)"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = !use_ordered_query_pair && (use_prefill_hd512 || use_prefill_sg)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(
         u8,
         source,
@@ -14435,7 +14435,7 @@ test "metal paged attention masks value rows without divergent branching" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    const masked_accumulation = "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f)";
+    const masked_accumulation = "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - scratch_begin]) * p.v_row_stride]), 0.0f, weight == 0.0f)";
     // Both entry points instantiate the one original masked accumulation body.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, masked_accumulation));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>("));
@@ -14503,7 +14503,7 @@ test "metal Q4_0 MMV portfolio is Apple SIMD-group eligible, observable, and clo
     }) |environment_name| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, environment_name));
     }
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL is_gemma4_ffn = runtime->apple_simdgroup_device"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const bool aligned_projection = runtime->apple_simdgroup_device"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q4_0_mmv_workload_variant_overrides[workload]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_ATTENTION"));
@@ -15480,6 +15480,8 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
+/// Apple MPS picks its internal contraction per GPU. Callers that reproduce
+/// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
     var name: [64]u8 = undefined;
     const len = antfly_metal_copy_device_name(&name, name.len);
