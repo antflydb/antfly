@@ -2575,7 +2575,11 @@ restores query access. The protected-volume cases use filesystem encryption
 for server state and apply the same authorization checks as the ordinary
 directory cases. All 11 targeted cases passed. The separate context-source
 case encountered a Raft write-readiness timeout in the combined run and
-passed on an isolated rerun.
+passed on an isolated rerun. Current stripped package `06fcf44cf28f`
+passed all five encrypted-volume cases for bound document, graph and
+query inputs, ranked snapshots and vector search. Its pgwire pgcrypto
+interoperability test against PostgreSQL 18.7 also passed with the Antfly
+fixture on encrypted APFS.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured

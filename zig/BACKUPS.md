@@ -685,6 +685,20 @@ For larger snapshots, `--backup-deadline-seconds` passes an explicit
 deadline to the backup CLI and server. The CLI allows the usual socket
 read window for delivery after that deadline.
 
+Use a stripped ReleaseFast package for the 768-document qualification.
+Each trial restores one AFB and one AFE archive and alternates the order.
+Source seeding and snapshot capture run once per invocation. For a
+volume-only comparison, run the same command with a separate output
+report and omit `--protect-quepaxa-replicas`.
+
+```sh
+zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
+  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted/bench \
+  --backend quepaxa --rows 768 --value-bytes 65536 --trials 2 \
+  --protect-quepaxa-replicas --backup-deadline-seconds 300 \
+  --restore-wait-seconds 600
+```
+
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
 
