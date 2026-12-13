@@ -46,7 +46,7 @@ from conftest import (
 from helpers import wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
-from process_lifecycle import quepaxa_metadata_worker
+from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
 
 MULTI_SHARD_WRITE_ROUTE_TIMEOUT_S = 120.0
 DATA_NODE_REGISTRATION_TIMEOUT_S = 180.0
@@ -1933,12 +1933,14 @@ def drain_scaling_cluster(
     yield from _replicated_scaling_cluster(request, request.param, 5)
 
 
-@pytest.fixture(params=["raft", "quepaxa", "quepaxa-cold-metadata"])
+@pytest.fixture(
+    params=["raft", "quepaxa", "raft-cold-metadata", "quepaxa-cold-metadata"]
+)
 def scale_out_scaling_cluster(
     request: pytest.FixtureRequest,
 ) -> Iterator[tuple[MultiNodeScalingCluster, bool]]:
-    cold = request.param == "quepaxa-cold-metadata"
-    backend = "quepaxa" if cold else request.param
+    backend, suffix, _ = request.param.partition("-cold-metadata")
+    cold = bool(suffix)
     for cluster in _replicated_scaling_cluster(request, backend, 3):
         yield cluster, cold
 
@@ -2702,62 +2704,110 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
         paused = []
         owner_process = None
         try:
-            paths = [
-                cluster.root / f"metadata-{node['id']}.log"
-                for node in cluster.metadata_nodes
-            ]
-            crashed_owner = wait_until(
-                lambda: quepaxa_metadata_worker(paths, cluster.metadata_procs),
-                timeout_s=15,
-                ready_when=lambda owner: owner is not None,
-            )
-            assert crashed_owner is not None, cluster.debug_logs()
-            live_metadata = tuple(
-                index for index in range(len(paths)) if index != crashed_owner
-            )
+            metadata_indices = tuple(range(len(cluster.metadata_procs)))
             for process in cluster.data_procs:
                 process.send_signal(signal.SIGSTOP)
                 paused.append(process)
-            owner_process = cluster.metadata_procs[crashed_owner]
-            owner_process.send_signal(signal.SIGSTOP)
-            _metadata_mutation_once(
-                [cluster.metadata_urls[index] for index in live_metadata],
-                "POST",
-                "/internal/v1/reallocate",
-                operation="trigger reallocation with its worker paused",
-            )
 
-            def active_request(
-                indices: tuple[int, ...] | None = None,
-            ) -> dict[str, Any] | None:
+            if cluster.backend == "quepaxa":
+                paths = [
+                    cluster.root / f"metadata-{node['id']}.log"
+                    for node in cluster.metadata_nodes
+                ]
+                crashed_owner = wait_until(
+                    lambda: quepaxa_metadata_worker(paths, cluster.metadata_procs),
+                    timeout_s=15,
+                    ready_when=lambda owner: owner is not None,
+                )
+                assert crashed_owner is not None, cluster.debug_logs()
+                live_metadata = tuple(
+                    index for index in metadata_indices if index != crashed_owner
+                )
+                owner_process = cluster.metadata_procs[crashed_owner]
+                owner_process.send_signal(signal.SIGSTOP)
+                _metadata_mutation_once(
+                    [cluster.metadata_urls[index] for index in live_metadata],
+                    "POST",
+                    "/internal/v1/reallocate",
+                    operation="trigger reallocation with its worker paused",
+                )
+            else:
+                # Raft admission probes the configured members for protocol
+                # support before ordering the request.
+                cluster.trigger_reallocate()
+
+            def reallocation_state(indices: tuple[int, ...] | None):
                 snapshots = _all_metadata_snapshots(cluster, indices)
                 if not snapshots:
                     return None
                 requests = [
                     snapshot.get("reallocation_request") for snapshot in snapshots
                 ]
-                return (
-                    requests[0]
-                    if requests[0] and all(item == requests[0] for item in requests)
-                    else None
-                )
+                if requests[0] and all(item == requests[0] for item in requests):
+                    return "request", requests[0]
+                if cluster.backend == "raft" and not any(requests):
+                    # Raft can retire the request after publishing the new
+                    # placements, even while the data voters are paused.
+                    placements = [
+                        {
+                            int(intent["record"]["group_id"]): intent["record"]
+                            for intent in snapshot["placement_intents"]
+                            if int(intent["record"]["group_id"]) in initial_groups
+                            and int(intent["record"]["local_node_id"]) == new_node["id"]
+                        }
+                        for snapshot in snapshots
+                    ]
+                    if placements[0] and all(
+                        item == placements[0] for item in placements
+                    ):
+                        return "placements", placements[0]
+                return None
 
             admitted = wait_until(
-                lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
+                lambda: reallocation_state(live_metadata), timeout_s=30, interval_s=0.25
             )
             assert admitted is not None, cluster.debug_logs()
+            if cluster.backend == "raft":
+                leader_id = wait_until(
+                    lambda: metadata_quorum_leader_id(
+                        [entry.get("status") for entry in cluster.metadata_statuses()],
+                        cluster_size=len(metadata_indices),
+                    ),
+                    timeout_s=15,
+                )
+                assert leader_id is not None, cluster.debug_logs()
+                crashed_owner = next(
+                    index
+                    for index, node in enumerate(cluster.metadata_nodes)
+                    if int(node["id"]) == leader_id
+                )
+                live_metadata = tuple(
+                    index for index in metadata_indices if index != crashed_owner
+                )
+
             for process in cluster.metadata_procs:
                 process.kill()
             for process in cluster.metadata_procs:
                 process.wait(timeout=10)
             assert live_metadata is not None
             cluster.recover_metadata_nodes(live_metadata)
-            assert (
-                wait_until(
-                    lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
-                )
-                == admitted
-            ), cluster.debug_logs()
+
+            def recovered_reallocation():
+                recovered = reallocation_state(live_metadata)
+                if recovered == admitted:
+                    return recovered
+                if (
+                    cluster.backend == "raft"
+                    and admitted[0] == "request"
+                    and recovered is not None
+                    and recovered[0] == "placements"
+                ):
+                    return recovered
+                return None
+
+            assert wait_until(recovered_reallocation, timeout_s=30, interval_s=0.25), (
+                cluster.debug_logs()
+            )
         finally:
             if owner_process is not None and owner_process.poll() is None:
                 owner_process.send_signal(signal.SIGCONT)

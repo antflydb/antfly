@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bounded shutdown of an exclusively owned server role.
+"""Metadata owner discovery and bounded shutdown of test server roles.
 
 Signal the complete role before joining so one slow server cannot keep its
 peers accepting work. The role shares one graceful deadline; kill and reap
@@ -52,6 +52,62 @@ def quepaxa_metadata_worker(
                 owner = None
             newest = generation
     return owner
+
+
+def metadata_quorum_leader_id(
+    statuses: list[dict | None], *, cluster_size: int
+) -> int | None:
+    """Return a self-confirmed leader backed by a same-term voter quorum.
+
+    Followers can legitimately lag an election by a heartbeat, so requiring
+    every reachable node to report one leader turns normal Raft convergence
+    into a false outage. A quorum in one term is the safety boundary; requiring
+    the candidate to report itself as leader avoids routing to a stale hint.
+    """
+    if cluster_size < 1:
+        return None
+
+    quorum = cluster_size // 2 + 1
+    observations: dict[tuple[int, int], int] = {}
+    by_node: dict[int, dict] = {}
+    for status in statuses:
+        if not status:
+            continue
+        try:
+            node_id = int(status["metadata_raft_local_node_id"])
+            term = int(status["metadata_raft_term"])
+            leader_id = int(status["metadata_raft_leader_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (1 <= node_id <= cluster_size and 1 <= leader_id <= cluster_size):
+            continue
+        if node_id in by_node:
+            continue
+        by_node[node_id] = status
+        if status.get("metadata_raft_local_voter", True):
+            key = (term, leader_id)
+            observations[key] = observations.get(key, 0) + 1
+
+    # A majority cannot support two different observations in one term. Sort
+    # by term so a quorum-confirmed newer election wins over stale hints.
+    for (term, leader_id), count in sorted(observations.items(), reverse=True):
+        if count < quorum:
+            continue
+        leader_status = by_node.get(leader_id)
+        if not leader_status:
+            continue
+        try:
+            leader_term = int(leader_status["metadata_raft_term"])
+            self_leader_id = int(leader_status["metadata_raft_leader_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (
+            leader_term == term
+            and self_leader_id == leader_id
+            and leader_status.get("metadata_raft_role") == "leader"
+        ):
+            return leader_id
+    return None
 
 
 def stop_processes(processes: Sequence[subprocess.Popen], *, grace_s=10.0, kill_s=5.0):

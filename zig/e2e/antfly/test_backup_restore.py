@@ -53,7 +53,7 @@ from e2e_scheduler import e2e_resource
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
-from process_lifecycle import quepaxa_metadata_worker
+from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -1092,62 +1092,6 @@ def _is_metadata_not_leader_response(response: requests.Response) -> bool:
     return response.headers.get("X-Antfly-Metadata-Not-Leader", "").lower() == "true"
 
 
-def _metadata_quorum_leader_id(
-    statuses: list[dict | None], *, cluster_size: int
-) -> int | None:
-    """Return a self-confirmed leader backed by a same-term voter quorum.
-
-    Followers can legitimately lag an election by a heartbeat, so requiring
-    every reachable node to report one leader turns normal Raft convergence
-    into a false outage. A quorum in one term is the safety boundary; requiring
-    the candidate to report itself as leader avoids routing to a stale hint.
-    """
-    if cluster_size < 1:
-        return None
-
-    quorum = cluster_size // 2 + 1
-    observations: dict[tuple[int, int], int] = {}
-    by_node: dict[int, dict] = {}
-    for status in statuses:
-        if not status:
-            continue
-        try:
-            node_id = int(status["metadata_raft_local_node_id"])
-            term = int(status["metadata_raft_term"])
-            leader_id = int(status["metadata_raft_leader_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not (1 <= node_id <= cluster_size and 1 <= leader_id <= cluster_size):
-            continue
-        if node_id in by_node:
-            continue
-        by_node[node_id] = status
-        if status.get("metadata_raft_local_voter", True):
-            key = (term, leader_id)
-            observations[key] = observations.get(key, 0) + 1
-
-    # A majority cannot support two different observations in one term. Sort
-    # by term so a quorum-confirmed newer election wins over stale hints.
-    for (term, leader_id), count in sorted(observations.items(), reverse=True):
-        if count < quorum:
-            continue
-        leader_status = by_node.get(leader_id)
-        if not leader_status:
-            continue
-        try:
-            leader_term = int(leader_status["metadata_raft_term"])
-            self_leader_id = int(leader_status["metadata_raft_leader_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if (
-            leader_term == term
-            and self_leader_id == leader_id
-            and leader_status.get("metadata_raft_role") == "leader"
-        ):
-            return leader_id
-    return None
-
-
 def _metadata_status_observations(statuses: list[dict | None]) -> list[dict | None]:
     """Keep leader-discovery failures compact and operationally useful."""
     fields = (
@@ -1188,7 +1132,7 @@ def test_metadata_quorum_leader_discovery_tolerates_one_stale_follower() -> None
         _metadata_status(2, term=8, leader_id=2, role="leader"),
         _metadata_status(3, term=7, leader_id=1),
     ]
-    assert _metadata_quorum_leader_id(statuses, cluster_size=3) == 2
+    assert metadata_quorum_leader_id(statuses, cluster_size=3) == 2
 
 
 def test_metadata_quorum_leader_discovery_keeps_node_ids_truthy() -> None:
@@ -1199,7 +1143,7 @@ def test_metadata_quorum_leader_discovery_keeps_node_ids_truthy() -> None:
     ]
     # Readiness polling treats falsey values as pending, so carry Raft's
     # one-based node ID and convert to a zero-based URL index only at the edge.
-    assert _metadata_quorum_leader_id(statuses, cluster_size=3) == 1
+    assert metadata_quorum_leader_id(statuses, cluster_size=3) == 1
 
 
 def test_wait_until_explicit_readiness_accepts_zero() -> None:
@@ -1220,7 +1164,7 @@ def test_metadata_quorum_leader_discovery_requires_a_quorum() -> None:
         _metadata_status(2, term=8, leader_id=2, role="leader", voter=False),
         None,
     ]
-    assert _metadata_quorum_leader_id(statuses, cluster_size=3) is None
+    assert metadata_quorum_leader_id(statuses, cluster_size=3) is None
 
 
 def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
@@ -1229,7 +1173,7 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
         _metadata_status(2, term=8, leader_id=2),
         _metadata_status(3, term=7, leader_id=1),
     ]
-    assert _metadata_quorum_leader_id(statuses, cluster_size=3) is None
+    assert metadata_quorum_leader_id(statuses, cluster_size=3) is None
 
 
 class ThreeByThreeBackupCluster:
@@ -2098,7 +2042,7 @@ class ThreeByThreeBackupCluster:
 
     def metadata_leader_id_once(self, *, request_timeout_s: float) -> int | None:
         statuses = self.metadata_statuses(request_timeout_s=request_timeout_s)
-        return _metadata_quorum_leader_id(
+        return metadata_quorum_leader_id(
             statuses, cluster_size=len(self.metadata_admin_urls)
         )
 
