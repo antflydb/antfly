@@ -3026,18 +3026,6 @@ pub const ComputeBackend = struct {
         splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
         requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
-        /// Optional model-scoped vision-attention routes. They have the same unmasked,
-        /// unbiased semantics as scaledDotProductAttention with an empty mask,
-        /// but lets a backend select a model-scoped kernel without changing
-        /// unrelated vision encoders that happen to share a tensor shape.
-        unmaskedF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        unmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        unmaskedTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        /// Explicit permission for a qualified reduced-storage schedule;
-        /// providers may retain full precision when the plan is ineligible.
-        unmaskedReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        /// Subsequent projected batches in a long video can amortize a wider score tile.
-        unmaskedVideoBatch: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Complete official EmbeddingGemma2 HF vision encoder. The input and
         /// output are token-major F32 `[sequence, 768]`. A backend may decline
@@ -3081,7 +3069,6 @@ pub const ComputeBackend = struct {
         /// backend-owned slot layout. Backends return null when the shape/path
         /// should use the ordinary eager attention + SwiGLU sequence.
         rotaryLayer: ?*const fn (ctx: *anyopaque, request: *const NomicBertEncoderLayerRequest) anyerror!?CT = null,
-        poolNormalize: ?*const fn (ctx: *anyopaque, request: *const MaskedMeanNormalizeRequest) anyerror!?CT = null,
     };
 
     pub const ActionScoringRegion = struct {
@@ -3526,6 +3513,24 @@ pub const ComputeBackend = struct {
         /// Copy row_count contiguous rows from src into dst. Shapes are logical
         /// [*, cols] f32 row-major tensors. Returns false when unsupported.
         copyRows2D: ?*const fn (ctx: *anyopaque, dst: CT, dst_start_row: usize, src: CT, src_start_row: usize, row_count: usize, cols: usize) anyerror!bool = null,
+        /// Optional model-scoped vision-attention routes (formerly in
+        /// `regions.vision`, top-level so a plan defers them). They have the same unmasked,
+        /// unbiased semantics as scaledDotProductAttention with an empty mask,
+        /// but lets a backend select a model-scoped kernel without changing
+        /// unrelated vision encoders that happen to share a tensor shape.
+        unmaskedAttentionF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        unmaskedAttentionRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        unmaskedAttentionTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Explicit permission for a qualified reduced-storage schedule;
+        /// providers may retain full precision when the plan is ineligible.
+        unmaskedAttentionReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Subsequent projected batches in a long video can amortize a wider score tile.
+        unmaskedAttentionVideoBatch: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Masked mean over each sequence's rows, optionally L2-normalized:
+        /// `[batch, seq_len, hidden]` to `[batch, hidden]`. A top-level
+        /// entry (formerly `regions.sequence_encoder.poolNormalize`), so a
+        /// plan defers it with the encoder. Null declines.
+        maskedMeanNormalize: ?*const fn (ctx: *anyopaque, request: *const MaskedMeanNormalizeRequest) anyerror!?CT = null,
         /// Write `values` (`rows` x `cols`) into rows `[row, row + rows)` of
         /// the long-lived `cache` in place (a KV cache, a state buffer). The
         /// plan keeps writes in order and never drops one (`plan/traits.zig`
@@ -5749,7 +5754,7 @@ pub const ComputeBackend = struct {
     /// Unmasked token-major attention with F32 inputs and probabilities.
     /// Providers select a qualified native schedule or portable attention.
     pub fn scaledDotProductAttentionUnmaskedF32(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedF32) |f| {
+        if (self.vtable.unmaskedAttentionF32) |f| {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
@@ -5758,13 +5763,13 @@ pub const ComputeBackend = struct {
     /// Allows a qualified reduced-storage schedule with F32 output. The
     /// fallback retains the full-precision attention contract.
     pub fn scaledDotProductAttentionUnmaskedReduced(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedReduced) |f|
+        if (self.vtable.unmaskedAttentionReduced) |f|
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         return self.scaledDotProductAttentionUnmaskedF32(Q, K, V, batch, seq_len, num_heads, head_dim);
     }
 
     pub fn scaledDotProductAttentionUnmaskedVideoBatch(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedVideoBatch) |f|
+        if (self.vtable.unmaskedAttentionVideoBatch) |f|
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         return self.scaledDotProductAttentionUnmaskedReduced(Q, K, V, batch, seq_len, num_heads, head_dim);
     }
@@ -5772,7 +5777,7 @@ pub const ComputeBackend = struct {
     /// EmbeddingGemma 2's Gemma4-shaped vision tower requires F32 inputs and
     /// probabilities throughout attention to preserve pretrained retrieval.
     pub fn scaledDotProductAttentionEmbeddingGemma2Vision(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedRetrieval) |f| {
+        if (self.vtable.unmaskedAttentionRetrieval) |f| {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
@@ -5798,7 +5803,7 @@ pub const ComputeBackend = struct {
     /// Unmasked token-major attention allowing the provider's qualified
     /// reduced-storage tensor-core schedule; output storage remains F32.
     pub fn scaledDotProductAttentionUnmaskedTensorCore(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedTensorCore) |f| {
+        if (self.vtable.unmaskedAttentionTensorCore) |f| {
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
@@ -7032,7 +7037,7 @@ pub const ComputeBackend = struct {
     }
 
     pub fn maskedMeanNormalize(self: *const ComputeBackend, request: *const MaskedMeanNormalizeRequest) !?CT {
-        if (self.vtable.regions.sequence_encoder.poolNormalize) |op| {
+        if (self.vtable.maskedMeanNormalize) |op| {
             return op(self.ptr, request);
         }
         return null;

@@ -7873,6 +7873,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
     .cacheAttention = &cacheAttentionOp,
+    .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -7931,7 +7932,6 @@ pub const vtable_impl: ComputeBackend.VTable = .{
 
         .vision = .{
             .splitRotaryQkv = &splitRotaryQkvOp,
-            .unmaskedRetrieval = &embeddingGemma2VisionAttentionOp,
         },
         .relative_encoder = .{
             .trainingAttention = &debertaTrainingAttentionV1Op,
