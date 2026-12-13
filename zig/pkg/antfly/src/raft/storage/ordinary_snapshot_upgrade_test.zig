@@ -16,7 +16,7 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 test "ordinary Raft checkpoint round trips through a registered package" {
-    const apply = @import("../../data/storage/raft_apply_store.zig");
+    const apply = @import("../../data/storage/apply_store.zig");
     const host_mod = @import("../host.zig");
     const routes = @import("../transport/routes.zig").Routes;
     const a = std.testing.allocator;

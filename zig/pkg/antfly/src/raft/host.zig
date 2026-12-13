@@ -3440,7 +3440,7 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
 
 test "http host negotiates managed snapshots with enrolled peer roots before live upload" {
     const peer = @import("transport/managed_snapshot_peer.zig");
-    const apply = @import("../data/storage/raft_apply_store.zig");
+    const apply = @import("../data/storage/apply_store.zig");
     const consensus = @import("storage/snapshot_payload_store.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;

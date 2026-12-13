@@ -1596,7 +1596,7 @@ test "SQL command producer native begin observation cannot erase TEMP namespace 
 }
 
 test "SQL command producer native restarted process adopts a durable connection with its open transaction" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

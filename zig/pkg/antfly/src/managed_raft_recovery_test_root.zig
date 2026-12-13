@@ -14,7 +14,7 @@
 // limitations under the License.
 
 test {
-    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/storage/apply_store.zig");
     _ = @import("metadata/service.zig");
     _ = @import("metadata/managed_table_birth.zig");
     _ = @import("api/sql/catalog/managed_create.zig");

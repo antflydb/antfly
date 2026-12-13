@@ -23454,7 +23454,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
         route.admission_cancellation = budget.token();
-        localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+        self.replicatedBatcher().batchGroupParticipant(a, route, member.table_name, .{
             .sync_level = .write,
             .transaction = .{ .acknowledge_many = .{
                 .txn_id = transaction,
@@ -23471,7 +23471,7 @@ pub const DataServer = struct {
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
         route.admission_cancellation = budget.token();
-        localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+        self.replicatedBatcher().batchGroupParticipant(a, route, member.table_name, .{
             .sync_level = .write,
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,

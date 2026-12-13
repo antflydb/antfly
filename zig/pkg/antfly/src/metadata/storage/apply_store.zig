@@ -99794,7 +99794,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         defer a.free(published_manifest);
         try std.testing.expectEqual(manifest, try checkpoint_authority.openCohortManifest(a, expected_cut, published_manifest));
         const staged_apply_root = try std.fs.path.join(scratch, &.{ generation_path, "managed-apply" });
-        const apply_store = @import("../../data/storage/raft_apply_store.zig").ApplyStore;
+        const apply_store = @import("../../data/storage/apply_store.zig").ApplyStore;
         {
             var cold_apply = try apply_store.initManagedKeyringWithSnapshot(a, .{ .root_dir = staged_apply_root, .io = io, .create_if_missing = false }, second_group, recipient_scope, recipient_projection_keys.keyring_path, transfer_keys);
             defer cold_apply.deinit();

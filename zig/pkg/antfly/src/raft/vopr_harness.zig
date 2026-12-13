@@ -3553,7 +3553,7 @@ test "managed bootstrap placement checks the local storage owner before opening 
 
 test "three voter encrypted Raft quorum commits over HTTP and cold reopens each replica" {
     const local = @import("antfly_local_sources");
-    const physical = @import("../data/storage/raft_apply_store.zig");
+    const physical = @import("../data/storage/apply_store.zig");
     const storage = @import("storage/mod.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
