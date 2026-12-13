@@ -200,16 +200,72 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
                 Forward.discard(context, result);
                 break :blk err;
             };
+            if (stats_requested()) logStats(plan);
             return result;
         };
         plan.abandon();
         if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
         switch (failure) {
             error.PlanDiverged => if (attempt != 0) return failure,
-            error.PlanUnsupportedOp => return null,
+            error.PlanUnsupportedOp => {
+                if (stats_requested()) std.log.info("plan: unsupported entry {s}; running eagerly", .{plan.unsupported orelse "?"});
+                return null;
+            },
             else => return failure,
         }
     }
+}
+
+/// `runOnce` for a forward whose result is one tensor that outlives it (a
+/// resident encoder output handed to later stages): the result comes back
+/// as `backend`'s own tensor, detached from the plan, for the caller to free
+/// on `backend`. Null when the forward needs an entry plans cannot
+/// represent.
+pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?ops.CT {
+    var options = optionsFor(&backend);
+    options.guides = guides;
+    const plan = try PlanCompute.create(allocator, backend, options);
+    defer plan.destroy();
+    var forward = plan.backend();
+    forward.execution_control = backend.execution_control;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.begin(plan_key);
+        const failure: anyerror = blk: {
+            const result = Forward.run(context, &forward) catch |err| break :blk err;
+            plan.end() catch |err| {
+                forward.free(result);
+                break :blk err;
+            };
+            const detached = plan.detach(result) catch |err| {
+                forward.free(result);
+                return err;
+            };
+            if (stats_requested()) logStats(plan);
+            return detached;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
+        switch (failure) {
+            error.PlanDiverged => if (attempt != 0) return failure,
+            error.PlanUnsupportedOp => {
+                if (stats_requested()) std.log.info("plan: unsupported entry {s}; running eagerly", .{plan.unsupported orelse "?"});
+                return null;
+            },
+            else => return failure,
+        }
+    }
+}
+
+/// `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts.
+fn stats_requested() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+fn logStats(plan: *const PlanCompute) void {
+    const stats = plan.stats;
+    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames });
 }
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {

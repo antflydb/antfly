@@ -419,6 +419,18 @@ pub const PlanCompute = struct {
         allocator.destroy(self);
     }
 
+    /// Hand a forward's result back as the wrapped backend's tensor: pending
+    /// work runs first, then the plan forgets the handle without freeing the
+    /// tensor. The caller frees it on the wrapped backend.
+    pub fn detach(self: *PlanCompute, tensor: CT) !CT {
+        const handle = try handleOf(tensor);
+        if (handle.persistent or handle.external) return error.PlanForeignTensor;
+        if (handle.pending or handle.pending_uses != 0) try self.flush();
+        const inner = handle.inner orelse return error.PlanValueUnavailable;
+        self.destroyHandle(handle);
+        return inner;
+    }
+
     /// The backend to hand to architecture code. Request-scoped fields of
     /// the wrapped backend (execution control, call context) are not
     /// forwarded; bind them on the wrapped backend.

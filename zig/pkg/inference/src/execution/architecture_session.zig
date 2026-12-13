@@ -4122,7 +4122,8 @@ fn archRunResidentWithControl(
     cb.* = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     errdefer cb.deinit();
-    const hidden = try bert_arch.forwardCtWithControl(
+    const planned_hidden = if (planEnabled(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, control) else null;
+    const hidden = planned_hidden orelse try bert_arch.forwardCtWithControl(
         cb,
         allocator,
         cfg,
@@ -4508,39 +4509,10 @@ fn archRunResidentImpl(ptr: *anyopaque, inputs: []const Tensor, allocator: std.m
         cb.call_context = active;
         try @import("../ops/native_compute.zig").NativeCompute.configurePanelPreparationPolicy(cb, true);
     }
-    const hidden = switch (self.arch_config) {
-        .bert => |cfg| try bert_arch.forwardCt(
-            cb,
-            allocator,
-            cfg,
-            bert_inputs.input_ids,
-            bert_inputs.attention_mask,
-            bert_inputs.token_type_ids,
-            bert_inputs.batch,
-            bert_inputs.seq_len,
-        ),
-        .modern_bert => |cfg| try modern_bert_arch.forwardCT(
-            cb,
-            allocator,
-            cfg,
-            bert_inputs.input_ids,
-            bert_inputs.attention_mask,
-            bert_inputs.batch,
-            bert_inputs.seq_len,
-        ),
-        .embedding_gemma2 => |cfg| try embedding_gemma2_arch.forwardCT(cb, allocator, cfg, bert_inputs.input_ids, bert_inputs.attention_mask, bert_inputs.batch, bert_inputs.seq_len),
-        .nomic_bert => |cfg| try nomic_bert_arch.forwardCT(
-            cb,
-            allocator,
-            cfg,
-            bert_inputs.input_ids,
-            bert_inputs.attention_mask,
-            bert_inputs.token_type_ids,
-            bert_inputs.batch,
-            bert_inputs.seq_len,
-        ),
-        else => unreachable,
-    };
+    // A planned encoder hands its output back on `cb`, so the resident
+    // handoff below sees the request's own backend either way.
+    const planned_hidden = if (current_context == null and planEnabled(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, null) else null;
+    const hidden = planned_hidden orelse try residentEncoderForward(self, cb, allocator, bert_inputs, null);
     errdefer cb.free(hidden);
     const outputs = try allocator.alloc(ops.CT, 1);
     errdefer allocator.free(outputs);
@@ -4553,6 +4525,64 @@ fn archRunResidentImpl(ptr: *anyopaque, inputs: []const Tensor, allocator: std.m
         .deinit_backend_owner = &deinitResidentComputeBackend,
         .backend_owner_cleanup_services = &resident_compute_cleanup_services,
     };
+}
+
+fn residentEncoderForward(self: *ArchSession, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, control: ?InferenceExecutionControl) !ops.CT {
+    return switch (self.arch_config) {
+        .bert => |cfg| bert_arch.forwardCtWithControl(
+            cb,
+            allocator,
+            cfg,
+            bert_inputs.input_ids,
+            bert_inputs.attention_mask,
+            bert_inputs.token_type_ids,
+            bert_inputs.batch,
+            bert_inputs.seq_len,
+            control,
+        ),
+        .modern_bert => |cfg| modern_bert_arch.forwardCT(
+            cb,
+            allocator,
+            cfg,
+            bert_inputs.input_ids,
+            bert_inputs.attention_mask,
+            bert_inputs.batch,
+            bert_inputs.seq_len,
+        ),
+        .embedding_gemma2 => |cfg| embedding_gemma2_arch.forwardCT(cb, allocator, cfg, bert_inputs.input_ids, bert_inputs.attention_mask, bert_inputs.batch, bert_inputs.seq_len),
+        .nomic_bert => |cfg| nomic_bert_arch.forwardCT(
+            cb,
+            allocator,
+            cfg,
+            bert_inputs.input_ids,
+            bert_inputs.attention_mask,
+            bert_inputs.token_type_ids,
+            bert_inputs.batch,
+            bert_inputs.seq_len,
+        ),
+        else => unreachable,
+    };
+}
+
+/// The resident encoder forward through a plan made for this request, its
+/// output detached back to `cb`. Null when the forward needs an entry plans
+/// cannot represent: this model's requests run eagerly from then on.
+fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, inputs: []const Tensor, control: ?InferenceExecutionControl) !?ops.CT {
+    const guides = try planGuides(self);
+    const Forward = struct {
+        session: *ArchSession,
+        allocator: std.mem.Allocator,
+        bert_inputs: BertRunInputs,
+        control: ?InferenceExecutionControl,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
+            return residentEncoderForward(f.session, backend, f.allocator, f.bert_inputs, f.control);
+        }
+    };
+    const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
+    if (try plan_mod.runDetached(allocator, cb.*, guides, planKey(self, inputs), Forward, forward)) |hidden| return hidden;
+    self.plans_unsupported.store(true, .monotonic);
+    return null;
 }
 
 fn archRunResidentTextEmbedding(
