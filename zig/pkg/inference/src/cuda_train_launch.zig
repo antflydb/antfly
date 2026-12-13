@@ -173,7 +173,7 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
             defer job.deinit();
             if (gliner and !eq(u8, job.value.execution, "resident_cuda")) return error.ExpectedResidentCuda;
             if (glide) {
-                if (!eq(u8, job.value.target, "decision")) return error.VisionTrainingRequiresSingleProcess;
+                if (!eq(u8, job.value.target, "decision") and !eq(u8, job.value.target, "vision")) return error.InvalidGlideTarget;
                 try hashFile(io, &hash, job.value.train_file orelse return error.MissingTrainFile);
                 try hashFile(io, &hash, job.value.eval_file orelse return error.MissingEvalFile);
             }
@@ -353,7 +353,7 @@ test "native preflight binds trainer, arguments, dataset, resume state and launc
     }
 }
 
-test "native launcher rejects Python vision and nonresident training before loading NCCL" {
+test "native launcher accepts vision jobs and checks their inputs before loading NCCL" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -363,10 +363,20 @@ test "native launcher rejects Python vision and nonresident training before load
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const job = try std.fs.path.join(a, &.{ root, "config" });
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "{\"target\":\"vision\"}" });
-    inline for (.{ "train-glide", "train-gliner25" }, .{ error.VisionTrainingRequiresSingleProcess, error.ExpectedResidentCuda }) |name, err| {
+    inline for (.{ "train-glide", "train-gliner25" }, .{ error.MissingTrainFile, error.ExpectedResidentCuda }) |name, err| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "trainer" });
         const binary = try std.fs.path.join(a, &.{ root, name });
         try std.testing.expectError(err, fingerprint(a, io, .{ .command = &.{ binary, job } }));
     }
+    const binary = try std.fs.path.join(a, &.{ root, "train-glide" });
+    const split = try std.fs.path.join(a, &.{ root, "rows" });
+    const bytes = try std.json.Stringify.valueAlloc(a, .{ .target = "vision", .train_file = split, .eval_file = split }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = "first" });
+    const opts = Options{ .command = &.{ binary, job } };
+    const original = try fingerprint(a, io, opts);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = "other" });
+    const changed = try fingerprint(a, io, opts);
+    try std.testing.expect(!std.mem.eql(u8, &original, &changed));
     try std.testing.expectError(error.UnsupportedCudaTrainer, fingerprint(a, io, .{ .command = &.{"unknown"} }));
 }

@@ -96,9 +96,12 @@ The launcher checks executable and argument identity, job bytes for JSON
 jobs, GLiDE train/eval data, Inkling and Qwen4 chat files and resume state
 bytes. It does not hash every base shard or external image. Run-specific
 identity checks supplement this preflight.
-The native launcher rejects `"target": "vision"` for GLiDE. This separate
-publisher training path requires Python and PyTorch and remains a direct
-single-process job. Disable trajectory capture for distributed GLiDE jobs.
+GLiDE vision LoRA uses the same native launcher as the decision trainers.
+Every worker loads the full frozen decoder and vision tower. The ranks
+agree on ordered token and patch digests, split sizes, labels and readout.
+They train on interleaved rows and reduce only LoRA factor gradients.
+A text-only shard contributes zeros to the same collective. Disable
+trajectory capture for distributed GLiDE jobs.
 Use a fresh output path and reserve checkpoint space on rank zero. Qwen4
 can use node-local paths as described below.
 
@@ -106,6 +109,7 @@ can use node-local paths as described below.
 
 | Trainer | Work assignment and reduction | Operational constraints |
 | --- | --- | --- |
+| GLiDE-27B vision LoRA | Interleave rows. Average gradients for the selected vision factors on every step. | The row count and global batch size must be divisible by world size. Keep image files available on every worker. |
 | GLiDE-27B readout, final FFN LoRA and NF4 QLoRA | Global training examples interleaved across ranks before frozen feature computation. Global option width. Average the local mean gradients. | Both training count and batch size must divide evenly by world size. All workers check train/eval overlap. Evaluation is replicated. Reports aggregate training losses and accuracy over all ranks. |
 | Inkling 2 head or all | One conversation per rank at each optimizer step, cyclically from the dataset. Grouped average of head and optional attention gradients before norm and AdamW. | At least one example per worker. Each conversation has equal weight regardless of supervised length. Steps are global optimizer steps. Token fixtures and trajectory capture are single-process only. Full-training resume binds world size. |
 | GLiNER2.5 resident CUDA | Slice the globally shuffled batch equally. Use the union of participating slots, with zeros on ranks missing an active head. Globally absent heads retain their optimizer state. Average each submission by default. Set `defer_gradient_sync` to true to synchronize before an update, checkpoint or pause. | Set execution to `resident_cuda`. Use divisible dataset and batch sizes. The objective is the mean of rank-local structured losses. Task-specific normalization and dropout can differ from a monolithic batch. World size is bound into the run fingerprint. |
@@ -339,7 +343,7 @@ They give no evidence of cluster throughput or real peer connectivity.
   global batch two and rank four completed two updates. Held-out NLL was
   1.22545583 versus 1.22545489 for the existing single-worker control.
   The six adapter tensors differed by at most 1.35e-6. This run preceded
-  the final startup identity check. GLiDE vision remains single-process only.
+  the final startup identity check. These measurements predate the native vision trainer.
 - Inkling 2 Mini trained 97 targets for two steps with one real NCCL rank
   and separately with two simulated ranks. Both exports reloaded exactly.
   The two ranks had different local losses and matching reported gradient
@@ -385,7 +389,7 @@ answer quality or establish full decoder parity.
 
 The ReleaseFast build completed all 32 steps. The GB10 runs below used
 native CUDA kernels. One-rank runs loaded real NCCL. Two-process runs used
-the socket test transport on that same GPU. The native launcher covers the GLiDE decision trainers only.
+the socket test transport on that same GPU. These measurements cover the GLiDE decision trainers.
 
 | Check | Local result |
 | --- | --- |

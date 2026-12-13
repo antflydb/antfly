@@ -7,6 +7,7 @@
 const std = @import("std");
 const train = @import("glide_training.zig");
 const ops = @import("../ops/ops.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
 const kernels = @import("../ops/cuda/bidirectional_delta_training.zig");
 const Frame = kernels.Frame;
 const CT = ops.CT;
@@ -527,7 +528,7 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
     return m.nll;
 }
 
-pub fn run(a: A, io: std.Io, cfg: train.Config, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
+pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
     const c = factory.getGptConfig(session) orelse return error.UnsupportedGlideBackbone;
     if (!head.config.midloop or !c.hasQwen35VisionArchitectureContract() or c.num_hidden_layers != 64 or
         c.qwen35_linear_key_head_dim != 128 or c.qwen35_linear_value_head_dim != 128 or c.qwen35_linear_conv_kernel_dim != 4 or
@@ -542,32 +543,57 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, session: Session, cb: *ops.Compu
     const first = if (std.mem.startsWith(u8, adapters[0].name, "model.visual.merger.")) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
     const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first };
     var ids = train.Digests.init(tmp);
-    const training = try j.load(tmp, cfg.train_file, &ids, true);
+    const global = try j.load(tmp, cfg.train_file, &ids, true);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, false);
+    // Validate the complete ordered input before any rank starts its local
+    // forward. A shard may contain only text, even when the global job
+    // contains images. It must still submit every zero factor gradient.
+    const world: parallel.World = if (collective) |group| group.world else .{};
+    if (global.rows.len % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update(std.mem.sliceAsBytes(head.readout));
+    for ([_]Split{ global, evaluation }) |split| {
+        digest.update(std.mem.asBytes(&split.rows.len));
+        for (split.rows) |r| {
+            digest.update(&r.digest);
+            digest.update(std.mem.asBytes(&r.record.target));
+        }
+    }
+    const identity = digest.finalResult();
+    if (collective) |group| try group.agree(&d.compute.ctx, identity);
+    const local = try tmp.alloc(Row, global.rows.len / world.size);
+    for (local, 0..) |*r, i| r.* = global.rows[world.rank + i * world.size];
+    const training = Split{ .file = global.file, .rows = local };
     var t = try initTrainer(a, cb, adapters, cfg);
+    t.collective = collective;
     defer t.deinit();
     bind(j, &t);
     var stage = try Staging.create(a, io, cfg.output_dir, "training");
     defer stage.deinit();
     if (cfg.capture_trajectory) try snapshot(j, &t, stage.path, "initial.safetensors", &.{});
-    const initial_train = try j.metrics(training, false);
+    const initial_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const initial_eval = try j.metrics(evaluation, false);
     var losses: std.ArrayList(f64) = .empty;
     for (0..cfg.epochs) |_| {
         var start: usize = 0;
         while (start < training.rows.len) : (start += cfg.batch_size) {
             const batch = Split{ .file = training.file, .rows = training.rows[start..@min(start + cfg.batch_size, training.rows.len)] };
-            try losses.append(tmp, try update(j, &t, batch, if (cfg.capture_trajectory) stage.path else null));
+            const loss = try update(j, &t, batch, if (cfg.capture_trajectory) stage.path else null);
+            try losses.append(tmp, if (collective) |group| try group.meanLoss(&d.compute.ctx, loss) else loss);
         }
     }
-    const final_train = try j.metrics(training, false);
+    if (collective) |group| try group.agree(&d.compute.ctx, try t.stateFingerprint(identity, null));
+    const final_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const final_eval = try j.metrics(evaluation, false);
+    if (world.rank != 0) return;
     try snapshot(j, &t, stage.path, "adapter_model.safetensors", &.{});
     const names = try tmp.alloc([]const u8, adapters.len);
     for (adapters, names) |item, *name| name.* = item.name;
     const report = try std.json.Stringify.valueAlloc(tmp, .{
         .backend = "cuda",
         .trainer = "zig",
+        .world_size = world.size,
+        .training_metrics = "global",
         .method = "lora",
         .target = "vision",
         .backbone = "decoder",

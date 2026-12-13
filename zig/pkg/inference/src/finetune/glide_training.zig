@@ -334,7 +334,6 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     try cfg.validate();
     const world = try parallel.World.load();
     if (world.size > 1 and cfg.capture_trajectory) return error.DistributedTrajectoryUnsupported;
-    if (cfg.target == .vision and world.size > 1) return error.VisionTrainingRequiresSingleProcess;
     if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     var local = cfg;
     local.batch_size = @intCast(cfg.batch_size / world.size);
@@ -357,7 +356,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const tokenizer = try hf.HfTokenizer.loadFromBytes(a, tokenizer_bytes);
     const tok = tokenizer.tokenizer();
     defer tok.deinitTokenizer();
-    if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, cfg, session, &cb, tok, head);
+    if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head);
     const trace_timing = platform.env.getenvBoolDefault("ANTFLY_GLIDE_TRAIN_TIMING", false);
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
