@@ -866,7 +866,8 @@ example at a time. Two optional settings select the adapted projections.
 
 The merger projections sit after the last block and ignore `vision_layers`.
 All six modules on all blocks give 110 adapted matrices. The native Zig trainer uses
-CUDA and cuBLAS. It never imports publisher code or starts a Python process. The optimizer holds the adapter factors in FP32.
+CUDA and cuBLAS. It never imports publisher code or starts a Python process.
+The optimizer holds the adapter factors in FP32.
 Each forward rounds the effective projection to BF16, the precision of the
 merged serving checkpoint, and scores the final hidden state with the stored
 readout in FP32 as native serving does. Text-only rows contribute to the mean
@@ -918,6 +919,43 @@ score storage. The frozen decoder uses the serving FP16 projection weights.
 The optional `vision_reference.py` and `check_vision_training.py replay`
 exercise the publisher's BF16 model offline. Its internal precision differs,
 so exact replay of publisher gradients applies only to publisher captures.
+
+#### Native vision gradient checks on GB10
+
+Run the focused suite with a CUDA build and the cuDNN library available.
+The GPU tests compare directional differences with the recurrent and
+grouped attention gradients. They also exercise the resident optimizer
+boundary with real CUDA factor tensors.
+
+```sh
+cd zig/pkg/inference
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+# Optional independent check in a CUDA PyTorch environment
+python3 scripts/glide/check_cuda_delta_training.py
+```
+
+The independent check compares the shipped PTX to FP32 autograd. On GB10 the
+maximum absolute difference across the gated delta output and gradients for
+the mixed projection, gate and two scalar projections was 3.58e-7 at 131
+tokens, 16 key heads and 48 value heads. The check also covers one token,
+a partial final stripe, both rotary layouts, layer normalization, both GELU
+variants and scaled softmax. The largest absolute difference across all
+these checks was 1.91e-6 in the transpose of repeated rotary heads.
+
+A GLiDE-27B smoke run with Python excluded from `PATH` trained all six
+last-block and merger projections with rank 4, alpha 8, learning rate 0.001
+and batch size 2. The first batch contained a single-image row and an
+ordered pair of images. Each dense gradient was nonzero. The final
+text-only row produced zero gradients while Adam moments advanced. The
+offline CPU replay of both steps had maximum absolute errors of 4.33e-7
+for the factor gradients and 2.68e-9 for weights. Mean training NLL went
+from 1.15746 to 0.97152. The single evaluation row stayed incorrect, so
+these tiny local inputs establish execution and update behavior only.
+
+A second smoke run used all 110 projections for two steps on a single
+image with one held-out image. All 220 exported factors were finite
+and nonzero. Training NLL went from 0.78573 to 0.56881 and evaluation
+NLL from 0.86423 to 0.63530.
 
 #### Historical image training results on GB10
 
