@@ -1,0 +1,477 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Authenticated, binary-safe streaming over one protected shard cursor.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const birth = @import("../metadata/managed_table_birth.zig");
+const Binding = local.common_config.primary_key_policy.SnapshotBinding;
+const Context = local.api_operation.RequestContext;
+const ColumnTable = local.storage_lite_protected_documents.ColumnTable;
+pub const Sink = local.api_table_read_source.ScanStreamSink;
+
+pub const path = @import("../internal/routes.zig").managed_range_read;
+pub const content_type = "application/vnd.antfly.managed-range-v1";
+pub const max_request_bytes = 2 * 1024 * 1024;
+pub const timeout_ms = 25 * 1000;
+const magic = "AFRNGE01";
+const field_limit = @import("managed_point_operations.zig").max_response_bytes;
+const key_limit = birth.PointRouteRequest.max_key_bytes;
+const absent = std.math.maxInt(u32);
+const lengths_size = 2 + 4 + 4;
+const max_record_size = lengths_size + key_limit + 2 * field_limit;
+
+pub const Request = struct {
+    lookup: birth.PointRouteRequest,
+    expected: Binding,
+    publication: birth.Publication,
+    cohort_digest: [32]u8,
+    grant: []u8,
+    minimum_index: u64 = 0,
+    lower: ?birth.RangePlanRequest.Bound = null,
+    upper: ?birth.RangePlanRequest.Bound = null,
+    private_columns: []const []const u8 = &.{},
+    conditions: []const Condition = &.{},
+
+    pub const Condition = struct {
+        column: []const u8,
+        op: @FieldType(ColumnTable.RangeOptions.Condition, "op"),
+        value: std.json.Value = .null,
+        collation: ?[]const u8 = null,
+    };
+
+    pub fn validate(self: Request) !void {
+        try self.lookup.target.validate();
+        if (!self.lookup.require_serving or self.lookup.sql_principal != null or self.lookup.include_data_urls or self.lookup.include_grant_authority)
+            return error.InvalidCatalogMutation;
+        if (self.grant.len == 0 or self.grant.len > local.storage_lite_protected_documents.principal_authority.maximum_token_bytes)
+            return error.Forbidden;
+        self.expected.validate() catch return error.InvalidCatalogMutation;
+        if (!local.common_group_ids.isDataGroupId(self.expected.group_id) or self.publication.table_id != self.expected.namespace.table_id or
+            self.publication.grant_revision == 0 or std.mem.allEqual(u8, &self.cohort_digest, 0) or
+            self.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or self.conditions.len > 256)
+            return error.InvalidCatalogMutation;
+        var key: [key_limit]u8 = undefined;
+        _ = try self.lookup.key(&key);
+        if (self.lower) |bound| _ = try bound.key(&key);
+        if (self.upper) |bound| _ = try bound.key(&key);
+        for (self.conditions) |condition| switch (condition.value) {
+            .null, .integer, .bool, .string => {},
+            else => return error.InvalidCatalogMutation,
+        };
+    }
+
+    pub fn matches(self: Request, route: birth.PointRoute) bool {
+        return std.meta.eql(self.expected, route.range) and std.meta.eql(self.publication, route.publication) and
+            std.mem.eql(u8, &self.cohort_digest, &route.cohort_digest);
+    }
+
+    pub fn options(self: Request, a: std.mem.Allocator, lower: *[key_limit]u8, upper: *[key_limit]u8) !ColumnTable.RangeOptions {
+        const conditions = try a.alloc(ColumnTable.RangeOptions.Condition, self.conditions.len);
+        errdefer a.free(conditions);
+        for (conditions, self.conditions) |*out, condition| out.* = .{
+            .column = condition.column,
+            .op = condition.op,
+            .collation = condition.collation,
+            .value = switch (condition.value) {
+                .null => .null,
+                .integer => |v| .{ .integer = v },
+                .bool => |v| .{ .boolean = v },
+                .string => |v| .{ .string = v },
+                else => return error.InvalidCatalogMutation,
+            },
+        };
+        return .{
+            .lower = if (self.lower) |bound| .{ .key = try bound.key(lower), .inclusive = bound.inclusive } else null,
+            .upper = if (self.upper) |bound| .{ .key = try bound.key(upper), .inclusive = bound.inclusive } else null,
+            .conditions = conditions,
+            .private_columns = self.private_columns,
+        };
+    }
+};
+
+pub const Port = struct {
+    ptr: *anyopaque,
+    read_fn: *const fn (*anyopaque, std.mem.Allocator, Request, Context, Sink) anyerror!void,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = local.runtime_callback_abi.Boundary(struct { read: @FieldType(Port, "read_fn") });
+
+    fn read(self: Port, a: std.mem.Allocator, request: Request, context: Context, sink: Sink) !void {
+        return Boundary.call("read", self.boundary_dispatch, self.read_fn, .{ self.ptr, a, request, context, sink });
+    }
+};
+
+pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Context, sink: Sink) !void {
+    if (body.len == 0 or body.len > max_request_bytes) return error.InvalidCatalogMutation;
+    var parsed = std.json.parseFromSlice(Request, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidCatalogMutation,
+    };
+    defer parsed.deinit();
+    defer std.crypto.secureZero(u8, parsed.value.grant);
+    try parsed.value.validate();
+    try context.ensureActive();
+    const owner = port orelse return error.ReadUnavailable;
+    try owner.read(a, parsed.value, context, sink);
+}
+
+pub const Prefix = struct {
+    group: u64,
+    term: u64,
+    applied_index: u64,
+    const wire_len = magic.len + 24;
+
+    pub fn write(self: Prefix, writer: *std.Io.Writer) !void {
+        try writer.writeAll(magic);
+        try writer.writeInt(u64, self.group, .little);
+        try writer.writeInt(u64, self.term, .little);
+        try writer.writeInt(u64, self.applied_index, .little);
+    }
+
+    fn decode(bytes: *const [wire_len]u8) !Prefix {
+        if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidManagedReadResult;
+        return .{
+            .group = std.mem.readInt(u64, bytes[8..16], .little),
+            .term = std.mem.readInt(u64, bytes[16..24], .little),
+            .applied_index = std.mem.readInt(u64, bytes[24..32], .little),
+        };
+    }
+};
+
+pub const Row = struct {
+    key: []const u8,
+    json: []const u8,
+    private_value: ?[]const u8,
+
+    pub fn write(self: Row, writer: *std.Io.Writer) !void {
+        if (self.key.len == 0 or self.key.len > key_limit or self.json.len == 0 or self.json.len > field_limit)
+            return error.InvalidManagedReadResult;
+        const private = self.private_value orelse "";
+        if (private.len > field_limit) return error.InvalidManagedReadResult;
+        try writer.writeInt(u32, @intCast(lengths_size + self.key.len + self.json.len + private.len), .little);
+        try writer.writeInt(u16, @intCast(self.key.len), .little);
+        try writer.writeInt(u32, @intCast(self.json.len), .little);
+        try writer.writeInt(u32, if (self.private_value != null) @intCast(private.len) else absent, .little);
+        try writer.writeAll(self.key);
+        try writer.writeAll(self.json);
+        try writer.writeAll(private);
+    }
+
+    fn decode(bytes: []const u8) !Row {
+        if (bytes.len < lengths_size) return error.InvalidManagedReadResult;
+        const key = std.mem.readInt(u16, bytes[0..2], .little);
+        const json = std.mem.readInt(u32, bytes[2..6], .little);
+        const private = std.mem.readInt(u32, bytes[6..10], .little);
+        if (key == 0 or key > key_limit or json == 0 or json > field_limit or (private != absent and private > field_limit))
+            return error.InvalidManagedReadResult;
+        const values = bytes[lengths_size..];
+        if (values.len != @as(usize, key) + json + (if (private == absent) @as(usize, 0) else private))
+            return error.InvalidManagedReadResult;
+        return .{
+            .key = values[0..key],
+            .json = values[key..][0..json],
+            .private_value = if (private == absent) null else values[key..][json..],
+        };
+    }
+};
+
+pub fn finish(writer: *std.Io.Writer) !void {
+    try writer.writeInt(u32, 0, .little);
+}
+
+/// Rows may be retained only by copying them to statement-owned storage.
+/// A statement accepts the rows only after the stream's terminal frame.
+pub const Consumer = struct {
+    ptr: *anyopaque,
+    row: *const fn (*anyopaque, Row) anyerror!void,
+};
+
+fn outside(key: []const u8, lower: []const u8, lower_inclusive: bool, upper: ?[]const u8, upper_inclusive: bool) bool {
+    const lo = std.mem.order(u8, key, lower);
+    if (lo == .lt or (lo == .eq and !lower_inclusive)) return true;
+    if (upper) |end| {
+        const hi = std.mem.order(u8, key, end);
+        if (hi == .gt or (hi == .eq and !upper_inclusive)) return true;
+    }
+    return false;
+}
+
+pub const Decoder = struct {
+    alloc: std.mem.Allocator,
+    consumer: Consumer,
+    group: u64,
+    minimum_index: u64,
+    wants_private: bool,
+    lower: []const u8 = "",
+    lower_inclusive: bool = true,
+    upper: ?[]const u8 = null,
+    upper_inclusive: bool = false,
+    shard_start: []const u8 = "",
+    shard_end: ?[]const u8 = null,
+    prefix: ?Prefix = null,
+    complete: bool = false,
+    failed: bool = false,
+    fixed: [Prefix.wire_len]u8 = undefined,
+    fixed_used: usize = 0,
+    record_size: usize = 0,
+    record: std.ArrayList(u8) = .empty,
+    last_key: [key_limit]u8 = undefined,
+    last_len: usize = 0,
+
+    pub fn deinit(self: *Decoder) void {
+        std.crypto.secureZero(u8, self.record.items);
+        self.record.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    pub fn write(self: *Decoder, input: []const u8) !void {
+        if (self.failed) return error.InvalidManagedReadResult;
+        errdefer self.failed = true;
+        var bytes = input;
+        while (bytes.len > 0) {
+            if (self.complete) return error.InvalidManagedReadResult;
+            if (self.record_size != 0) {
+                const step = @min(bytes.len, self.record_size - self.record.items.len);
+                if (self.record.items.len == 0 and step == self.record_size) {
+                    try self.emit(bytes[0..step]);
+                    self.record_size = 0;
+                } else {
+                    // Grow only before copying plaintext into this record.
+                    if (self.record.items.len == 0) try self.record.ensureTotalCapacityPrecise(self.alloc, self.record_size);
+                    self.record.appendSliceAssumeCapacity(bytes[0..step]);
+                    if (self.record.items.len == self.record_size) {
+                        try self.emit(self.record.items);
+                        std.crypto.secureZero(u8, self.record.items);
+                        self.record.clearRetainingCapacity();
+                        self.record_size = 0;
+                    }
+                }
+                bytes = bytes[step..];
+                continue;
+            }
+            const len = if (self.prefix == null) Prefix.wire_len else 4;
+            const n = @min(bytes.len, len - self.fixed_used);
+            @memcpy(self.fixed[self.fixed_used..][0..n], bytes[0..n]);
+            bytes = bytes[n..];
+            self.fixed_used += n;
+            if (self.fixed_used != len) continue;
+            self.fixed_used = 0;
+            if (self.prefix == null) {
+                const prefix = try Prefix.decode(&self.fixed);
+                if (prefix.group != self.group or prefix.term == 0 or prefix.applied_index < @max(self.minimum_index, 1))
+                    return error.InvalidManagedReadResult;
+                self.prefix = prefix;
+            } else {
+                const size = std.mem.readInt(u32, self.fixed[0..4], .little);
+                if (size == 0) {
+                    self.complete = true;
+                } else {
+                    if (size < lengths_size or size > max_record_size) return error.InvalidManagedReadResult;
+                    self.record_size = size;
+                }
+            }
+        }
+    }
+
+    fn emit(self: *Decoder, bytes: []const u8) !void {
+        const row = try Row.decode(bytes);
+        if (row.key[0] == 0 or (row.private_value != null) != self.wants_private or
+            (self.last_len != 0 and std.mem.order(u8, row.key, self.last_key[0..self.last_len]) != .gt) or
+            outside(row.key, self.lower, self.lower_inclusive, self.upper, self.upper_inclusive) or
+            outside(row.key, self.shard_start, true, self.shard_end, false)) return error.InvalidManagedReadResult;
+        try self.consumer.row(self.consumer.ptr, row);
+        self.last_len = row.key.len;
+        @memcpy(self.last_key[0..self.last_len], row.key);
+    }
+
+    pub fn result(self: *const Decoder) !Prefix {
+        if (self.failed) return error.InvalidManagedReadResult;
+        if (!self.complete) return error.UpstreamResponseTruncated;
+        return self.prefix orelse error.InvalidManagedReadResult;
+    }
+};
+
+const http = @import("../raft/transport/http_common.zig");
+const auth = @import("internal_service_auth.zig");
+const time = @import("antfly_platform").time;
+
+pub const Client = struct {
+    executor: http.RequestExecutor,
+    secret: []const u8,
+    issuer: []const u8,
+
+    /// The consumer owns provisional rows until fetch returns a complete proof.
+    pub fn fetch(self: Client, a: std.mem.Allocator, plan: birth.RangePlan, shard_index: usize, request: Request, max_bytes: usize, consumer: Consumer, context: Context) !Prefix {
+        try request.validate();
+        if (shard_index >= plan.shards.len or max_bytes < Prefix.wire_len + 4) return error.InvalidCatalogMutation;
+        const shard = plan.shards[shard_index];
+        if (!std.meta.eql(request.expected, shard.range) or
+            !std.meta.eql(request.publication, plan.publication) or
+            !std.mem.eql(u8, &request.cohort_digest, &shard.cohort_digest)) return error.CatalogGenerationChanged;
+        for (shard.replicas) |index| {
+            if (index >= plan.endpoints.len) return error.InvalidCatalogMutation;
+        }
+        var lower: [key_limit]u8 = undefined;
+        var upper: [key_limit]u8 = undefined;
+        const body = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer {
+            std.crypto.secureZero(u8, body);
+            a.free(body);
+        }
+        if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        for (shard.replicas) |index| {
+            try context.ensureActive();
+            const endpoint = plan.endpoints[index].data_url orelse continue;
+            if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint)) return error.InvalidCatalogMutation;
+            const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, endpoint, "/"), path });
+            defer a.free(uri);
+            const now = self.executor.realtimeNs() orelse time.realtimeNs();
+            const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, @intCast(@divFloor(now, std.time.ns_per_s)));
+            defer {
+                std.crypto.secureZero(u8, token);
+                a.free(token);
+            }
+            var receiver: Receiver = .{
+                .context = context,
+                .remaining = max_bytes,
+                .decoder = .{
+                    .alloc = a,
+                    .consumer = consumer,
+                    .group = shard.range.group_id,
+                    .minimum_index = request.minimum_index,
+                    .wants_private = request.private_columns.len != 0,
+                    .lower = if (request.lower) |bound| try bound.key(&lower) else "",
+                    .lower_inclusive = if (request.lower) |bound| bound.inclusive else true,
+                    .upper = if (request.upper) |bound| try bound.key(&upper) else null,
+                    .upper_inclusive = if (request.upper) |bound| bound.inclusive else false,
+                    .shard_start = shard.start,
+                    .shard_end = shard.end,
+                },
+            };
+            defer receiver.decoder.deinit();
+            const streamed = self.executor.executeStream(a, .{
+                .method = .POST,
+                .uri = uri,
+                .content_type = "application/json",
+                .headers = &.{.{ .name = auth.header_name, .value = token }},
+                .body = body,
+                .timeout_ms = @min(timeout_ms, (try context.remainingTimeoutMs()) orelse timeout_ms),
+                .max_response_bytes = max_bytes,
+                .cancellation = &cancellation,
+            }, .{ .ptr = &receiver, .vtable = &.{ .start = Receiver.start, .write_all = Receiver.write, .flush = Receiver.flush } });
+            try context.ensureActive();
+            if (receiver.failure) |err| {
+                if (receiver.status == 503 and err == error.ReadUnavailable) continue;
+                return err;
+            }
+            const consumed = streamed catch |err| switch (err) {
+                error.ConnectionRefused, error.ConnectionResetByPeer, error.ConnectionTimedOut, error.UpstreamResponseTruncated => {
+                    if (receiver.status == null) continue;
+                    return err;
+                },
+                else => return err,
+            };
+            if (consumed != true) return error.UnsupportedOperation;
+            return receiver.decoder.result();
+        }
+        return error.ReadUnavailable;
+    }
+};
+
+const Receiver = struct {
+    context: Context,
+    remaining: usize,
+    decoder: Decoder,
+    status: ?u16 = null,
+    failure: ?anyerror = null,
+
+    fn start(ptr: *anyopaque, _: std.mem.Allocator, response: http.StreamingResponse) !void {
+        const self: *Receiver = @ptrCast(@alignCast(ptr));
+        if (self.status != null) return self.fail(error.InvalidManagedReadResult);
+        self.status = response.status;
+        switch (response.status) {
+            200 => if (!std.mem.eql(u8, response.content_type orelse "", content_type))
+                return self.fail(error.InvalidManagedReadResult),
+            401, 403 => return self.fail(error.Forbidden),
+            409 => return self.fail(error.CatalogGenerationChanged),
+            503 => return self.fail(error.ReadUnavailable),
+            504 => return self.fail(error.Timeout),
+            else => return self.fail(error.InvalidManagedReadResult),
+        }
+    }
+
+    fn write(ptr: *anyopaque, bytes: []const u8) !void {
+        const self: *Receiver = @ptrCast(@alignCast(ptr));
+        if (self.failure) |err| return err;
+        if (self.status != 200) return self.fail(error.InvalidManagedReadResult);
+        self.context.ensureActive() catch |err| return self.fail(err);
+        if (bytes.len > self.remaining) return self.fail(error.InvalidManagedReadResult);
+        self.remaining -= bytes.len;
+        self.decoder.write(bytes) catch |err| return self.fail(err);
+    }
+
+    fn flush(_: *anyopaque) !void {}
+
+    fn fail(self: *Receiver, err: anyerror) anyerror {
+        self.failure = err;
+        return err;
+    }
+};
+
+test "managed relational range stream requires an ordered complete binary response" {
+    const a = std.testing.allocator;
+    const Observe = struct {
+        count: usize = 0,
+
+        fn row(ptr: *anyopaque, value: Row) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings(if (self.count == 0) "k" else "y", value.key);
+            try std.testing.expectEqualStrings("{}", value.json);
+            try std.testing.expectEqualSlices(u8, if (self.count == 0) "\x00\xff" else "", value.private_value.?);
+            self.count += 1;
+        }
+    };
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const proof: Prefix = .{ .group = 10, .term = 2, .applied_index = 12 };
+    try proof.write(&output.writer);
+    try (Row{ .key = "k", .json = "{}", .private_value = "\x00\xff" }).write(&output.writer);
+    try (Row{ .key = "y", .json = "{}", .private_value = "" }).write(&output.writer);
+    const before_terminal = output.written().len;
+    try finish(&output.writer);
+    var observed: Observe = .{};
+    var decoder: Decoder = .{
+        .alloc = a,
+        .consumer = .{ .ptr = &observed, .row = Observe.row },
+        .group = proof.group,
+        .minimum_index = proof.applied_index,
+        .wants_private = true,
+        .shard_start = "j",
+        .shard_end = "z",
+        .lower = "k",
+        .upper = "y",
+        .upper_inclusive = true,
+    };
+    defer decoder.deinit();
+    for (output.written()[0..before_terminal]) |byte| try decoder.write(&.{byte});
+    try std.testing.expectEqual(@as(usize, 2), observed.count);
+    try std.testing.expectError(error.UpstreamResponseTruncated, decoder.result());
+    try decoder.write(output.written()[before_terminal..]);
+    try std.testing.expectEqual(proof, try decoder.result());
+    try std.testing.expectError(error.InvalidManagedReadResult, decoder.write("unexpected trailing bytes"));
+    try std.testing.expectError(error.InvalidManagedReadResult, decoder.result());
+}

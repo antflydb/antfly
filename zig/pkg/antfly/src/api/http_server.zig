@@ -1829,6 +1829,7 @@ pub const ApiHttpServerConfig = struct {
     managed_file_offer: ?@import("../metadata/managed_table_file.zig").OfferPort = null,
     managed_cohort_attest: ?@import("../metadata/managed_replica_cohort.zig").AttestationPort = null,
     managed_point_read: ?@import("managed_point_operations.zig").Port = null,
+    managed_range_read: ?@import("managed_range_operations.zig").Port = null,
     native_point_read: ?@import("native_point_operations.zig").Port = null,
     native_point_write: ?@import("native_point_operations.zig").WritePort = null,
     native_restore_replay: ?@import("native_restore_replay.zig").Port = null,

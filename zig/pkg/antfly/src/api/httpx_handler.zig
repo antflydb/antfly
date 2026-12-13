@@ -2098,6 +2098,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(point_read.write_path, point_read.max_write_request_bytes, httpx.Handler.bind(self, internalManagedPointWrite))
         else
             try server.post(point_read.write_path, httpx.Handler.bind(self, internalManagedPointWrite));
+        const range_read = @import("managed_range_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(range_read.path, range_read.max_request_bytes, httpx.Handler.bind(self, internalManagedRangeRead))
+        else
+            try server.post(range_read.path, httpx.Handler.bind(self, internalManagedRangeRead));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
             try server.postWithBodyLimit(table_prefix ++ routes.history_control_suffix, @import("history_control_operations.zig").wire.max_bytes, httpx.Handler.bind(self, internalHistoryControl));
         } else try server.post(table_prefix ++ routes.history_control_suffix, httpx.Handler.bind(self, internalHistoryControl));
@@ -5690,6 +5695,47 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Content-Type", "application/octet-stream");
         _ = ctx.response.bodyOwned(ctx.allocator, encoded);
         return ctx.response.build();
+    }
+
+    fn internalManagedRangeRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const operations = @import("managed_range_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        @import("../request_deadline.zig").tighten(ctx, operations.timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed range request required");
+        if (body.len > operations.max_request_bytes) return textResponse(ctx, 413, "managed range request exceeds byte limit");
+        const Output = struct {
+            ctx: *httpx.Context,
+            writer: ?httpx.Context.StreamWriter = null,
+
+            fn start(raw: ?*anyopaque) !void {
+                const destination: *@This() = @ptrCast(@alignCast(raw.?));
+                destination.writer = try destination.ctx.streamResponseWithContentType(200, operations.content_type);
+            }
+
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const destination: *@This() = @ptrCast(@alignCast(raw.?));
+                const writer = if (destination.writer) |*out| out else return error.InvalidManagedReadResult;
+                try writer.write(bytes);
+            }
+        };
+        var output: Output = .{ .ctx = ctx };
+        operations.execute(self.api_server.cfg.managed_range_read, ctx.allocator, body, operationContext(ctx, null), .{
+            .context = &output,
+            .start_fn = Output.start,
+            .write_fn = Output.write,
+        }) catch |err| {
+            if (output.writer != null) return err;
+            return managedPointFailure(ctx, err);
+        };
+        if (output.writer) |*writer| {
+            try writer.close();
+            return ctx.response.build();
+        }
+        return error.InvalidManagedReadResult;
     }
 
     fn managedPointFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -32009,6 +32055,18 @@ test "managed point read requires a service credential and forwards the scoped g
     };
     try std.testing.expect(requiresInternalServicePrincipal(operations.read_path));
     try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.read_path).?.disposition);
+    const range = @import("managed_range_operations.zig");
+    try std.testing.expect(requiresInternalServicePrincipal(range.path));
+    try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, range.path).?.disposition);
+    {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ range.path);
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedRangeRead(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 401), response.status.code);
+    }
     for ([_]u16{ 401, 403, 200, 200, 400, 503 }, 0..) |status, i| {
         input.grant = @constCast(switch (i) {
             1 => "wrong",

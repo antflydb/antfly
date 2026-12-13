@@ -4042,6 +4042,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",
             "managed cohort activation requires a valid response from every voter",
             "managed rotation readiness requires a fresh authenticated quorum",

@@ -33,6 +33,7 @@ pub const native_primary_backup = base ++ "/native-primary/backup-shard-v1";
 pub const managed_file_offer = base ++ "/managed/file-offer-v1";
 pub const managed_cohort_attest = base ++ "/managed/cohort-attest-v1";
 pub const managed_point_read = base ++ "/managed/point-read-v1";
+pub const managed_range_read = base ++ "/managed/range-read-v1";
 pub const managed_point_write = base ++ "/managed/point-write-v1";
 pub const standby = base ++ "/standby";
 pub const standby_replication = standby ++ "/replication";

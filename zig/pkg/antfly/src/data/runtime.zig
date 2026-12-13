@@ -13114,6 +13114,81 @@ pub const DataServer = struct {
         return try reply.encode(a);
     }
 
+    const managed_range = @import("../api/managed_range_operations.zig");
+
+    fn managedRangeReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        try streamManagedRange(ranges, self.status_source, a, request, context, sink);
+    }
+
+    pub fn streamManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+        try request.validate();
+        var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
+        defer selected.deinit();
+        const route = selected.value.?;
+        if (!request.matches(route)) return error.CatalogGenerationChanged;
+        var lower: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
+        var upper: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
+        const options = try request.options(a, &lower, &upper);
+        defer a.free(options.conditions);
+
+        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };
+        const wait_ms = @min((try context.remainingTimeoutMs()) orelse 1000, 1000);
+        const deadline = std.Io.Clock.awake.now(ranges.io).nanoseconds + @as(i96, wait_ms) * std.time.ns_per_ms;
+        var pending = try ranges.beginRelationalRangeRead(route, request.minimum_index);
+        defer ranges.cancelRead(pending);
+        var cursor = cut: {
+            while (std.Io.Clock.awake.now(ranges.io).nanoseconds < deadline) {
+                try context.ensureActive();
+                if (try ranges.pollRelationalRangeRead(a, &pending, request.grant, options, controls)) |owned| break :cut owned;
+                try ranges.io.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.ReadUnavailable;
+        };
+        defer cursor.close();
+
+        // Qualify and decode the first page before committing HTTP success.
+        var page = try cursor.next(a, request.grant, .{}, controls);
+        defer page.deinit(a);
+        try context.ensureActive();
+        try sink.start();
+        var output: managed_range.Sink.Writer = undefined;
+        output.init(sink);
+        defer std.crypto.secureZero(u8, &output.buffer);
+        const proof: managed_range.Prefix = .{
+            .group = request.expected.group_id,
+            .term = cursor.prefix.term,
+            .applied_index = cursor.retained.applied_index,
+        };
+        proof.write(&output.writer) catch |err| return output.failure orelse err;
+        while (true) {
+            for (page.rows) |entry| {
+                try context.ensureActive();
+                const row: managed_range.Row = .{
+                    .key = entry.key,
+                    .json = entry.row.public_json,
+                    .private_value = if (entry.row.private_value) |value| value.bytes else null,
+                };
+                row.write(&output.writer) catch |err| return output.failure orelse err;
+            }
+            if (!page.more) break;
+            // Keep one decoded page, even if the consumer is slow.
+            page.deinit(a);
+            page = .{ .rows = &.{}, .more = false };
+            page = try cursor.next(a, request.grant, .{}, controls);
+        }
+        // A replacement publication or grant revision cannot certify a stream
+        // that began under the old authority. Incomplete streams are discarded.
+        var current = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
+        defer current.deinit();
+        if (!request.matches(current.value.?)) return error.CatalogGenerationChanged;
+        try context.ensureActive();
+        try cursor.check(controls);
+        managed_range.finish(&output.writer) catch |err| return output.failure orelse err;
+        try output.finish();
+    }
+
     fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
@@ -14103,6 +14178,7 @@ pub const DataServer = struct {
                 api_server_cfg.backup_staging_root = self.write_source.replica_root_dir;
         }
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
+        api_server_cfg.managed_range_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedRangeReadOperation } else null;
         api_server_cfg.managed_point_write = if (self.data_raft != null) .{ .ptr = self, .write_fn = managedPointWriteOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;
         api_server_cfg.native_history_resolution = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyResolutionOperation } else null;

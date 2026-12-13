@@ -98072,6 +98072,110 @@ fn verifyManagedRangePlanForTest(
     try txn.put(cohort_key, stored_cohort);
 }
 
+fn verifyManagedRangeStreamForTest(
+    ranges: *@import("../../data/runtime.zig").ManagedRaftRanges,
+    source: @import("../../api/http_server.zig").StatusSource,
+    a: std.mem.Allocator,
+    request: @import("../../api/managed_range_operations.zig").Request,
+    expected_private: []const u8,
+) !void {
+    const range = @import("../../api/managed_range_operations.zig");
+    const Runtime = @import("../../data/runtime.zig");
+    const http = @import("../../raft/transport/http_common.zig");
+    const Mock = struct {
+        ranges: *@import("../../data/runtime.zig").ManagedRaftRanges,
+        source: @import("../../api/http_server.zig").StatusSource,
+        expected_private: []const u8,
+        attempts: usize = 0,
+        truncate: bool = false,
+        rows: usize = 0,
+
+        const Transfer = struct {
+            writer: http.StreamWriter,
+            alloc: std.mem.Allocator,
+
+            fn start(raw: ?*anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                try self.writer.start(self.alloc, .{ .status = 200, .content_type = range.content_type });
+            }
+
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                try self.writer.writeAll(bytes);
+            }
+        };
+
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+            return error.TestUnexpectedResult;
+        }
+
+        fn executeStream(raw: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.attempts += 1;
+            if (self.truncate) {
+                try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });
+                return error.UpstreamResponseTruncated;
+            }
+            if (self.attempts == 1) {
+                try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://follower/"));
+                try writer.start(alloc, .{ .status = 503 });
+                return true;
+            }
+            try std.testing.expectEqualStrings("http://leader" ++ range.path, req.uri);
+            try std.testing.expectEqualStrings(@import("../../api/internal_service_auth.zig").header_name, req.headers[0].name);
+            var transfer: Transfer = .{ .writer = writer, .alloc = alloc };
+            try range.execute(.{ .ptr = self, .read_fn = read }, alloc, req.body, .{}, .{
+                .context = &transfer,
+                .start_fn = Transfer.start,
+                .write_fn = Transfer.write,
+            });
+            try writer.flush();
+            return true;
+        }
+
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, req: range.Request, ctx: @import("antfly_local_sources").api_operation.RequestContext, sink: range.Sink) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try Runtime.DataServer.streamManagedRange(self.ranges, self.source, alloc, req, ctx, sink);
+        }
+
+        fn observe(raw: *anyopaque, row: range.Row) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("replicated-row", row.key);
+            try std.testing.expectEqualStrings(self.expected_private, row.private_value.?);
+            self.rows += 1;
+        }
+    };
+    var mock: Mock = .{ .ranges = ranges, .source = source, .expected_private = expected_private };
+    const client: range.Client = .{
+        .executor = .{ .ptr = &mock, .vtable = &.{ .execute = Mock.execute, .execute_stream = Mock.executeStream } },
+        .secret = "internal-test-secret-with-32-bytes",
+        .issuer = "test-internal",
+    };
+    var plan: managed_birth.RangePlan = undefined;
+    plan.publication = request.publication;
+    plan.shards = &.{.{
+        .ordinal = 1,
+        .range = request.expected,
+        .cohort_digest = request.cohort_digest,
+        .start = "8",
+        .end = null,
+        .replicas = &.{ 0, 1 },
+    }};
+    plan.endpoints = &.{
+        .{ .identity = undefined, .data_url = "http://follower" },
+        .{ .identity = undefined, .data_url = "http://leader" },
+    };
+    const proof = try client.fetch(a, plan, 0, request, 4096, .{ .ptr = &mock, .row = Mock.observe }, .{});
+    try std.testing.expectEqual(request.expected.group_id, proof.group);
+    try std.testing.expect(proof.applied_index >= request.minimum_index);
+    try std.testing.expectEqual(@as(usize, 2), mock.attempts);
+    try std.testing.expectEqual(@as(usize, 1), mock.rows);
+    mock.truncate = true;
+    mock.attempts = 0;
+    try std.testing.expectError(error.UpstreamResponseTruncated, client.fetch(a, plan, 0, request, 4096, .{ .ptr = &mock, .row = Mock.observe }, .{}));
+    try std.testing.expectEqual(@as(usize, 1), mock.attempts);
+}
+
 test "managed hidden table staging rolls back with live occupancy and rebuilds from its source" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -100757,6 +100861,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             a.free(live_read);
         }
         try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(live_read)).private_value.?);
+        try verifyManagedRangeStreamForTest(&mounted_ranges[0], source, a, .{
+            .lookup = serving_point,
+            .expected = fresh_route.range,
+            .publication = fresh_route.publication,
+            .cohort_digest = fresh_route.cohort_digest,
+            .grant = serving_read.grant,
+            .minimum_index = serving_read.minimum_index,
+            .lower = .{ .key_hex = &route_key },
+            .upper = .{ .key_hex = &route_key },
+            .private_columns = def.policy.paths(),
+            .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 4 } }},
+        }, private_value);
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
     const rotation_ticket_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, requests[0]);

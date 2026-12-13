@@ -20,6 +20,7 @@ test {
     _ = @import("api/sql/catalog/managed_create.zig");
     _ = @import("api/httpx_handler.zig");
     _ = @import("api/managed_point_client.zig");
+    _ = @import("api/managed_range_operations.zig");
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");

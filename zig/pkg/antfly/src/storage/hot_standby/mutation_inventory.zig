@@ -208,6 +208,7 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
             std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_file_offer) or
             std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_cohort_attest) or
             std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_point_read) or
+            std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_range_read) or
             routes.Routes.matchTableArtifactRepair(path) != null or
             std.mem.eql(u8, path, routes.Routes.eval) or
             std.mem.eql(u8, path, routes.Routes.agents_query_builder) or
