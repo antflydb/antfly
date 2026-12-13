@@ -656,6 +656,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const Registration = mounted.TableHost.ReplicaRegistration(Router);
         var first_registration: ?Registration = try table_host.mountReplica(&peer_routes, &mount);
         defer if (first_registration) |reg| reg.unmount() catch unreachable;
+        // The first two checks admit the wrapper and mounted proof. Expire
+        // on the caller's first checkpoint after launching the proof task.
+        const ReadExpiry = struct {
+            checks: usize = 0,
+            fn check(ptr: *const anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                self.checks += 1;
+                if (self.checks == 3) return error.DeadlineExceeded;
+            }
+        };
+        var expiry: ReadExpiry = .{};
+        try std.testing.expectError(error.DeadlineExceeded, mount.readSafetyBarrier().waitReadSafeControlled(cfg.group, "scoped-expiry", .{
+            .cancellation = .{ .ptr = &expiry, .check_fn = ReadExpiry.check },
+        }));
         const Replica = @import("data/quepaxa_replica.zig").Replica(1);
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         const seed: [32]u8 = @splat(71);

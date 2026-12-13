@@ -14520,9 +14520,10 @@ pub const DataServer = struct {
         };
         const timeout_ns = @as(u64, @min(timeout_ms orelse 5_000, 5_000)) * std.time.ns_per_ms;
         const deadline_ns = self.dataRaftMonotonicNs() +| timeout_ns;
-        if (cancellation.isCancelled()) return zig017_failure: {
-            zig017_return_error = error.Cancelled;
-            break :zig017_failure error.Cancelled;
+        cancellation.check() catch |err| {
+            const failure = if (err == error.Canceled) error.Cancelled else err;
+            zig017_return_error = failure;
+            return failure;
         };
         _ = request_ctx;
         var context_buffer: [160]u8 = undefined;
@@ -14551,9 +14552,10 @@ pub const DataServer = struct {
         // a managed writer or its workers. An unbounded lock wait here defeats
         // cancellation and can keep both sides of that cycle alive forever.
         while (true) {
-            if (cancellation.isCancelled()) return zig017_failure: {
-                zig017_return_error = error.Cancelled;
-                break :zig017_failure error.Cancelled;
+            cancellation.check() catch |err| {
+                const failure = if (err == error.Canceled) error.Cancelled else err;
+                zig017_return_error = failure;
+                return failure;
             };
             if (self.dataRaftMonotonicNs() >= deadline_ns) return zig017_failure: {
                 zig017_return_error = error.ReadIndexTimeout;
@@ -14567,7 +14569,9 @@ pub const DataServer = struct {
         }
         {
             defer self.data_raft_mutex.unlock();
-            if (cancellation.isCancelled()) return zig017_failure: {
+            // A scoped checkpoint can renew a lease. Only a nonblocking
+            // cancellation probe may run with the Raft owner lock held.
+            if (cancellation.is_cancelled_fn != null and cancellation.isCancelled()) return zig017_failure: {
                 zig017_return_error = error.Cancelled;
                 break :zig017_failure error.Cancelled;
             };
@@ -14592,9 +14596,10 @@ pub const DataServer = struct {
         var retry_delay_ns: u64 = 100 * std.time.ns_per_ms;
         var next_request_ns = self.dataRaftMonotonicNs() +| retry_delay_ns;
         while (self.dataRaftMonotonicNs() < deadline_ns) {
-            if (cancellation.isCancelled()) return zig017_failure: {
-                zig017_return_error = error.Cancelled;
-                break :zig017_failure error.Cancelled;
+            cancellation.check() catch |err| {
+                const failure = if (err == error.Canceled) error.Cancelled else err;
+                zig017_return_error = failure;
+                return failure;
             };
             if (apply_sm.read_barriers.takeCompleted(registration.token)) {
                 waiter_live = false;
@@ -14604,7 +14609,7 @@ pub const DataServer = struct {
                 apply_sm.read_barriers.needsReadIndex(registration.token) and self.data_raft_mutex.tryLock())
             {
                 defer self.data_raft_mutex.unlock();
-                if (cancellation.isCancelled()) return zig017_failure: {
+                if (cancellation.is_cancelled_fn != null and cancellation.isCancelled()) return zig017_failure: {
                     zig017_return_error = error.Cancelled;
                     break :zig017_failure error.Cancelled;
                 };
@@ -51532,24 +51537,34 @@ fn consumerTests() type {
             const Reader = struct {
                 server: *DataServer,
                 timeout_ms: u32,
-                cancelled: std.atomic.Value(bool) = .init(false),
+                stop: std.atomic.Value(bool) = .init(false),
+                stop_error: anyerror,
                 done: std.atomic.Value(bool) = .init(false),
                 failure: ?anyerror = null,
+
+                fn check(ptr: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(ptr));
+                    if (self.stop.load(.acquire)) return self.stop_error;
+                }
 
                 fn run(self: *@This()) void {
                     self.server.waitDataReadSafeWithCancellation(
                         7001,
                         "owner-admission",
                         self.timeout_ms,
-                        antfly.db.types.CancellationToken.fromAtomic(&self.cancelled),
+                        .{ .ptr = self, .check_fn = check },
                     ) catch |err| {
                         self.failure = err;
                     };
                     self.done.store(true, .release);
                 }
             };
-            for ([_]bool{ false, true }) |cancel| {
-                var reader = Reader{ .server = &server, .timeout_ms = if (cancel) 5_000 else 10 };
+            for ([_]anyerror{ error.ReadIndexTimeout, error.Cancelled, error.DeadlineExceeded }) |expected| {
+                var reader = Reader{
+                    .server = &server,
+                    .timeout_ms = if (expected == error.ReadIndexTimeout) 10 else 5_000,
+                    .stop_error = if (expected == error.Cancelled) error.Canceled else expected,
+                };
                 lockAtomic(&server.data_raft_mutex);
                 var locked = true;
                 defer if (locked) server.data_raft_mutex.unlock();
@@ -51562,7 +51577,7 @@ fn consumerTests() type {
                 {
                     std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
                 }
-                if (cancel) reader.cancelled.store(true, .release);
+                if (expected != error.ReadIndexTimeout) reader.stop.store(true, .release);
                 while (!reader.done.load(.acquire) and platform_time.monotonicNs() < watchdog) {
                     std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
                 }
@@ -51571,7 +51586,7 @@ fn consumerTests() type {
                 locked = false;
                 task.await(std.testing.io);
                 try std.testing.expect(completed_while_locked);
-                try std.testing.expectEqual(@as(?anyerror, if (cancel) error.Cancelled else error.ReadIndexTimeout), reader.failure);
+                try std.testing.expectEqual(@as(?anyerror, expected), reader.failure);
                 try std.testing.expectEqual(@as(usize, 0), server.data_raft_apply.?.read_barriers.pendingCount());
             }
             // Expired/cancelled reads must not submit even when the owner is free.

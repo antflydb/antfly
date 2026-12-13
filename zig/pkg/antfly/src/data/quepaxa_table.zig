@@ -1256,7 +1256,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return error.StorageReadTemporarilyUnavailable;
             defer task.cancel(io) catch {};
             while (true) {
-                if (controls.cancellation.isCancelled()) return error.Canceled;
+                try controls.cancellation.check();
                 if (deadline) |end| if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) return error.Timeout;
                 if (done.isSet()) return task.await(io);
                 // The completion event wakes ordinary reads immediately. Poll
