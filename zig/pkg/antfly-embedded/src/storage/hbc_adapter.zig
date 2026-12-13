@@ -3003,10 +3003,10 @@ const ExperimentalPostingReadState = struct {
     // Only the winning immutable directory can discharge acceleration debt.
     // Resolve WAL and delta shadows exactly as a search would. This does not
     // expose scores or members and never marks payloads as verified.
-    fn hasCurrentProjectedScan(self: *ExperimentalPostingReadState, id: u64) !bool {
+    fn hasCurrentScan(self: *ExperimentalPostingReadState, id: u64, require_projection: bool) !bool {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
         const directory = try self.resolveLeafScanDirectory(id, &reason) orelse return false;
-        return directory.hasProjectedMembers(id);
+        return directory.hasScanMembers(id, require_projection);
     }
 
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
@@ -12482,13 +12482,8 @@ pub const HBCIndex = struct {
                 pending_checked += 1;
                 const id = leaf.key_ptr.*;
                 if (changed.contains(id)) continue;
-                if (try generation.leafScanEntryUnmodified(id)) {
-                    if (try root.hasCurrentProjectedScan(id)) continue;
-                    // Without a mandatory projection, a plain member row is
-                    // sufficient. Its membership requires opening the entry.
-                    if ((projection_source == null or !projection_source.?.required) and
-                        (try root.leafScanViewIfUnmodified(id)) != null) continue;
-                }
+                const required = projection_source != null and projection_source.?.required;
+                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScan(id, required)) continue;
                 try changed.put(alloc, id, {});
             }
         }
@@ -13810,7 +13805,7 @@ pub const HBCIndex = struct {
                 while (pending.next()) |leaf| {
                     if (leaf.value_ptr.unfiltered == 0) continue;
                     if ((generation.leafScanEntryUnmodified(leaf.key_ptr.*) catch return true) and
-                        (root.hasCurrentProjectedScan(leaf.key_ptr.*) catch return true)) continue;
+                        (root.hasCurrentScan(leaf.key_ptr.*, self.external_vector_projection_build_required) catch return true)) continue;
                     if ((generation.rowView(leaf.key_ptr.*) catch return true) != null) continue;
                     var value = (root.resolveValueAlloc(self.alloc, leaf.key_ptr.*, .base) catch return true) orelse continue;
                     defer value.deinit(self.alloc);

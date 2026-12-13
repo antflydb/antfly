@@ -1297,6 +1297,42 @@ pub const VerifiedReader = struct {
         return true;
     }
 
+    /// AFQD v3 omits the member flag from its compact index. A memberless
+    /// row has no subgroups or projections, so its only possible nonzero
+    /// scan charge is the extended codes and their two f32 factors. Rule
+    /// out that layout conservatively. Fall back to a verified payload for
+    /// ambiguous entries, including small leaves with significant padding.
+    fn couldBeMemberless(self: *const VerifiedReader, index: usize, charge: u64) !bool {
+        const len = (try self.reader.entryBytes(index)).len;
+        const dims: u64 = self.reader.dims;
+        const prefix = std.mem.alignForward(u64, entry_header_size + dims * @sizeOf(f32), @alignOf(u64));
+        if (charge > len -| prefix) return error.InvalidQuantizedDirectory;
+        const remaining = len - prefix - charge;
+        for (1..9) |bits| {
+            const words = (dims * bits + 63) / 64;
+            const stride = words * @sizeOf(u64) + 2 * @sizeOf(f32);
+            if (charge % stride != 0) continue;
+            const count = charge / stride;
+            // Four f32-sized scalar columns, at least one code word
+            // per row, then less than one alignment unit of padding.
+            const scalars = count * 4 * @sizeOf(f32);
+            const column = count * @sizeOf(u64);
+            if (remaining >= scalars + column and (remaining - scalars) % column < entry_alignment) return true;
+        }
+        return false;
+    }
+
+    pub fn hasScanMembers(self: *VerifiedReader, posting_id: u64, require_projection: bool) !bool {
+        if (try self.hasProjectedMembers(posting_id)) return true;
+        if (require_projection) return false;
+        const index = self.resolveIndex(posting_id) orelse return false;
+        const charge = self.scanBytesAt(index, false);
+        if (charge == 0) return false;
+        if (!try self.couldBeMemberless(index, charge)) return true;
+        const view = try self.getAt(index, posting_id);
+        return view.member_ids.len == view.count;
+    }
+
     /// Only authenticated compact-index bytes are consulted; no payload pages
     /// are faulted while reconstructing optional acceleration debt on restart.
     pub fn missingProjectionLeafAt(self: *const VerifiedReader, index: usize) ?u64 {
@@ -2228,6 +2264,39 @@ test "L2 append after directory materialization publishes a valid larger checkpo
     const reader = try Reader.init(encoded);
     const view = (try reader.get(7)).?;
     try std.testing.expectEqual(@as(usize, 3), view.centroid_distances.len);
+}
+
+test "quantized directory distinguishes memberless extended codes without warming ordinary serving rows" {
+    const alloc = std.testing.allocator;
+    const dims = 768;
+    const n = 168;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rand = prng.random();
+    const vectors = try alloc.alloc(f32, n * dims);
+    defer alloc.free(vectors);
+    for (vectors) |*v| v.* = rand.floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    var ids: [n]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    for ([_]u32{ 0, 4, 8 }) |bits| {
+        q.ex_bits = @intCast(bits);
+        var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors, n);
+        defer set.deinit(alloc);
+        var writer = try Writer.init(alloc, dims, 2);
+        defer writer.deinit();
+        try writer.append(1, &set);
+        try writer.appendWithMemberBytes(2, &set, std.mem.sliceAsBytes(&ids));
+        const bytes = try writer.build();
+        defer alloc.free(bytes);
+        var reader = try VerifiedReader.init(alloc, bytes);
+        defer reader.deinit();
+        try std.testing.expect(!try reader.hasScanMembers(1, false));
+        try std.testing.expect(!try reader.hasScanMembers(2, true));
+        try std.testing.expect(try reader.hasScanMembers(2, false));
+        if (bits == 0) try std.testing.expect(reader.needsVerificationAt(1));
+        try std.testing.expectEqualSlices(u64, &ids, (try reader.get(2)).?.member_ids);
+    }
 }
 
 test "adjacent posting hints pair selected 4-bit leaves within the page budget" {
