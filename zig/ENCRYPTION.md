@@ -309,6 +309,25 @@ native staging and older plaintext staging generations still need upgrade
 and migration qualification.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
+## Hosted deployment responsibilities
+
+| Owner | Responsibility |
+| --- | --- |
+| Colony | Provision encrypted volumes, snapshots and backup storage. Configure KMS, workload identities, retention, and separate writer and recovery permissions. Verify replacement volumes and retained object versions against provider records. Run hosted recovery with the deployed recovery identity and record the TLS evidence for proxies, object storage and KMS. |
+| Kubernetes operator | Apply the storage class, key references and transport policy. Schedule backups and recovery drills. Coordinate migrations, rekeys and version changes one voter at a time where supported. Require quorum health, supported formats and successful Antfly verification before advancing. |
+| Antfly | Encrypt and authenticate durable bytes, enforce access grants on values and derivatives, and own peer security and format compatibility. Provide resumable migration and rotation, fail-closed recovery, and machine-readable evidence about live stores and retained artifacts. |
+
+Before retiring a key, use Antfly's live-store and retained-artifact
+audits to identify dependencies. The operator confirms that each voter can
+reopen and catch up with the replacement configuration. Colony reconciles
+the inventory with retained provider snapshots and object versions and
+verifies recovery access to the copies that must survive. A dependency or
+incomplete evidence blocks retirement. Apply the same evidence split to
+post-quantum rollout. Antfly enforces its configured minimums, the operator
+verifies the rolling change, and Colony qualifies the hosted connection
+path with its deployed clients and identities.
+[Retention audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key) · [Provider verification](../docs/reference/s3-storage.md) · [Post-quantum migration](#post-quantum-migration)
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |
