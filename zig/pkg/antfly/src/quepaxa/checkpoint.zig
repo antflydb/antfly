@@ -242,9 +242,15 @@ pub const CheckpointedApply = struct {
         return self.snapshot_state == .none and self.index == self.base_index and try results.file.length(self.io) == 0;
     }
 
-    /// Pin the physical image and outcomes under the same fresh quorum read.
-    /// Materializing the pinned artifact runs outside the peer mutex.
     pub fn captureNativeSnapshot(self: *CheckpointedApply, alloc: std.mem.Allocator, peer: anytype, random: std.Random, max_entries: usize, max_rounds: usize, limit: usize) ![]u8 {
+        const pinned = try self.captureNativeSnapshotPin(alloc, peer, random, max_entries, max_rounds, limit);
+        defer pinned.deinit();
+        return pinned.materialize(peer.config.key, limit);
+    }
+
+    /// Pin the physical image and outcomes under the same fresh quorum read.
+    /// The caller owns the pin and materializes it outside the peer mutex.
+    pub fn captureNativeSnapshotPin(self: *CheckpointedApply, alloc: std.mem.Allocator, peer: anytype, random: std.Random, max_entries: usize, max_rounds: usize, limit: usize) !NativeSnapshotPin {
         const Capture = struct {
             checkpoint: *const CheckpointedApply,
             log: @TypeOf(peer.log),
@@ -257,10 +263,9 @@ pub const CheckpointedApply = struct {
             }
         };
         var capture: Capture = .{ .checkpoint = self, .log = peer.log, .alloc = alloc, .limit = limit };
-        defer if (capture.pinned) |pinned| pinned.deinit();
+        errdefer if (capture.pinned) |pinned| pinned.deinit();
         _ = try peer.readSnapshot(self, random, max_entries, max_rounds, &capture);
-        const pinned = capture.pinned orelse return error.ApplicationSnapshotUnavailable;
-        return pinned.materialize(peer.config.key, limit);
+        return capture.pinned orelse error.ApplicationSnapshotUnavailable;
     }
 
     /// Offline installation into a provisioned index-zero checkpoint. The
@@ -308,9 +313,13 @@ pub const CheckpointedApply = struct {
     }
 
     pub fn verifyNativeSnapshotCut(log: anytype, snapshot: Snapshot, max_index: u64) !void {
-        if (snapshot.images.native_manifest == null or snapshot.cut.index > max_index)
-            return error.InvalidApplicationSnapshot;
-        try validateRestoreCut(log, snapshot.cut);
+        if (snapshot.images.native_manifest == null) return error.InvalidApplicationSnapshot;
+        try verifySnapshotCut(log, snapshot.cut, max_index);
+    }
+
+    pub fn verifySnapshotCut(log: anytype, cut: Snapshot.Cut, max_index: u64) !void {
+        if (cut.index > max_index) return error.InvalidApplicationSnapshot;
+        try validateRestoreCut(log, cut);
     }
 
     fn validateRestoreCut(log: anytype, cut: Snapshot.Cut) !void {

@@ -203,8 +203,12 @@ admission, marks the candidate, and obtains a fresh quorum from other voters
 with no drain pending. The candidate keeps serving while it probes. If the
 probe falls short, it clears its mark. An automatic compaction releases the
 staging slot and retries after a per-shard backoff. An explicit request can
-retain its staged WAL. Snapshot creation still uses the 256 MiB application
-image limit. The server logs the time from drain to reopen as `cutover_ms`.
+retain its staged WAL. Live compaction writes the pinned native image
+directly to the staging file. Stage verification and local reopen
+authenticate the complete file in 64 KiB chunks and check its cut against
+the WAL. The receipt prefix stays buffered while the snapshot is pinned.
+The application snapshot package is capped at 256 MiB. The server logs
+the time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

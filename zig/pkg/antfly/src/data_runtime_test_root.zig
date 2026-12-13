@@ -2623,6 +2623,21 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(staged_cut, compacted.cut.index);
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
+        {
+            // Reopen must authenticate the full file even though local
+            // compaction reuses the already installed application image.
+            const file = try compacted_dir.openFile(io, voter_wal.snapshot_name, .{ .mode = .read_write });
+            defer file.close(io);
+            const midpoint = (try file.length(io)) / 2;
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(byte.len, try file.readPositionalAll(io, &byte, midpoint));
+            try file.writePositionalAll(io, &.{byte[0] ^ 1}, midpoint);
+            try file.sync(io);
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, reopened_options));
+            try replica_dir.access(io, &restored.name(), .{});
+            try file.writePositionalAll(io, &byte, midpoint);
+            try file.sync(io);
+        }
         const cursor = "quepaxa-applied.v1";
         const parked = "parked-cursor";
         try std.Io.Dir.renamePreserve(compacted_dir, cursor, compacted_dir, parked, io);

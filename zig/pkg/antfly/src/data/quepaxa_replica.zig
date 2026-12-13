@@ -32,6 +32,7 @@ const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
 const Checkpoint = quepaxa.CheckpointedApply;
 const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
 const voter_wal = @import("../quepaxa/voter_wal.zig");
+const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const linked_storage = @import("storage_source_options").control_only;
 
 pub const Router = quepaxa.Router(qp.wire);
@@ -296,7 +297,7 @@ pub fn Replica(comptime voters: usize) type {
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
-                a.free(try readVoterSnapshot(a, io, dir, &log, generation, key));
+                try verifyVoterSnapshot(io, dir, &log, generation, key);
                 try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
             publishing = true;
@@ -362,15 +363,30 @@ pub fn Replica(comptime voters: usize) type {
             return applied -| @max(base, compacted) >= slots;
         }
 
+        const CompactionImage = union(enum) {
+            pinned: *const Checkpoint.NativeSnapshotPin,
+            encoded: []const u8,
+        };
+
         pub fn captureMountedCompaction(self: *Self) !*MountedCompaction {
-            const image = try self.captureApplicationSnapshot(self.alloc, staged_snapshot_limit);
-            defer self.alloc.free(image);
-            return self.prepareMountedCompaction(image);
+            try self.beginMountedCompaction();
+            errdefer self.compaction_active.store(false, .release);
+            try self.follower.check();
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
+            defer pin.deinit();
+            return self.stageMountedCompaction(pin.cut, .{ .pinned = &pin });
         }
 
-        /// Keep the source mount and its root lock alive until the stage is
-        /// discarded or published. Normal traffic can append during staging.
         pub fn prepareMountedCompaction(self: *Self, image: []const u8) !*MountedCompaction {
+            try self.beginMountedCompaction();
+            errdefer self.compaction_active.store(false, .release);
+            const snapshot = try Snapshot.open(image, self.peer.config.key, self.log.config.incarnation, staged_snapshot_limit);
+            if (snapshot.images.native_manifest == null) return error.InvalidApplicationSnapshot;
+            return self.stageMountedCompaction(snapshot.cut, .{ .encoded = image });
+        }
+
+        fn beginMountedCompaction(self: *Self) !void {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
             if (self.registration == null or self.application_quiesced or !self.mount.publicServing())
                 return error.ReplicaNotServing;
@@ -378,19 +394,21 @@ pub fn Replica(comptime voters: usize) type {
             if (projection.no_sync or !projection.native_source_delegate)
                 return error.DurableCompactionRequired;
             if (self.compaction_active.swap(true, .acq_rel)) return error.CompactionInProgress;
-            errdefer self.compaction_active.store(false, .release);
+        }
+
+        /// Keep the source mount and its root lock alive until the stage is
+        /// discarded or published. Normal traffic can append during staging.
+        fn stageMountedCompaction(self: *Self, cut: Snapshot.Cut, image: CompactionImage) !*MountedCompaction {
             const a = self.alloc;
             const io = self.genesis.io;
             const root = self.genesis.dir;
             const key = self.peer.config.key;
-            const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
-            const snapshot = try Snapshot.open(image, key, self.log.config.incarnation, staged_snapshot_limit);
-            const anchor: qp.membership.Anchor = .{ .index = snapshot.cut.index, .hash = snapshot.cut.prefix };
+            const anchor: qp.membership.Anchor = .{ .index = cut.index, .hash = cut.prefix };
             const pinned = pinned: {
                 try self.peer.mutex.lock(io);
                 defer self.peer.mutex.unlock(io);
                 const applied = try self.checkpoint.appliedIndex(self.log.config.group);
-                try Checkpoint.verifyNativeSnapshotCut(&self.log, snapshot, applied);
+                try Checkpoint.verifySnapshotCut(&self.log, cut, applied);
                 const prior = if (self.log.compacted_snapshot) |previous| Peer.archiveCompaction(previous, key) else null;
                 break :pinned try self.log.pinVoterRewrite(prior);
             };
@@ -403,9 +421,12 @@ pub fn Replica(comptime voters: usize) type {
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
                 defer file.close(io);
-                try file.writeStreamingAll(io, image);
+                switch (image) {
+                    .pinned => |pin| try pin.writeFile(io, file, key, staged_snapshot_limit),
+                    .encoded => |bytes| try file.writeStreamingAll(io, bytes),
+                }
                 try file.sync(io);
             }
             const path = try generation.walPath(a, self.root_path);
@@ -421,7 +442,7 @@ pub fn Replica(comptime voters: usize) type {
             errdefer stage.journal.close();
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
-            a.free(try readVoterSnapshot(a, io, dir, &stage.rewrite.log, generation, key));
+            try verifyVoterSnapshot(io, dir, &stage.rewrite.log, generation, key);
             return stage;
         }
 
@@ -761,10 +782,13 @@ pub fn Replica(comptime voters: usize) type {
                 };
             }
             errdefer self.log.deinit();
-            const voter_snapshot = if (generation) |selected|
-                try readVoterSnapshot(a, io, generation_dir.?, &self.log, selected, peer_config.key)
-            else
-                null;
+            const voter_snapshot = if (generation) |selected| snapshot: {
+                const dir = generation_dir.?;
+                if (selected.checkpoint == .install_snapshot)
+                    break :snapshot try readVoterSnapshot(a, io, dir, &self.log, selected, peer_config.key);
+                try verifyVoterSnapshot(io, dir, &self.log, selected, peer_config.key);
+                break :snapshot null;
+            } else null;
             defer if (voter_snapshot) |bytes| a.free(bytes);
             if (ready_cut) |ready| try self.log.requirePredecessorPlan(a, ready.plan_digest);
             if (generation == null) if (successor) |input| if (input.retained) |prior| {
@@ -889,6 +913,15 @@ pub fn Replica(comptime voters: usize) type {
             return self;
         }
 
+        fn verifyVoterSnapshot(io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            const cut = try Snapshot.verifyNativeFile(io, file, key, log.config.incarnation, staged_snapshot_limit);
+            try Checkpoint.verifySnapshotCut(log, cut, generation.cut.index);
+            const anchor: qp.membership.Anchor = .{ .index = cut.index, .hash = cut.prefix };
+            if (!std.meta.eql(anchor, generation.snapshot)) return error.WrongApplicationHistory;
+        }
+
         fn readVoterSnapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) ![]u8 {
             const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
             defer file.close(io);
@@ -964,7 +997,6 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn snapshotAnchor(bytes: []const u8, config: Log.Config, seal: qp.membership.Anchor, key: [32]u8) !qp.membership.Anchor {
-            const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
             const image = try Snapshot.open(bytes, key, config.incarnation, staged_snapshot_limit);
             if (image.images.native_manifest == null or image.cut.index == 0 or image.cut.index > seal.index or
                 image.cut.group != config.group or image.cut.application != config.application) return error.InvalidApplicationSnapshot;

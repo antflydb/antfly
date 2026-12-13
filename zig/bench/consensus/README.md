@@ -933,6 +933,14 @@ and 32 subsequent increments. The eight-client workloads recorded longest
 acknowledgment gaps of 213 and 121 ms during the first cutover observation
 window. Both trials completed the follow-up compaction automatically.
 
+A larger trial used 128 documents with 256 KiB of generated payload each.
+With two clients, both the buffered and streaming builds compacted roughly
+43 MiB snapshots twice and recovered exact receipts. Peak sampled resident
+memory on the compacting voter was 967 MiB with buffering and 981 MiB
+with streaming. Their starting samples were 500 and 643 MiB, respectively.
+This pair did not establish a process-memory reduction. An eight-client
+streaming trial timed out waiting for cutover after a quorum deferral.
+
 Use `--concurrent-mounted-compaction` to request compaction on both the
 original target and the returning peer. Clients use the third voter during
 both cutovers. The two compacted voters then form a cold majority and must

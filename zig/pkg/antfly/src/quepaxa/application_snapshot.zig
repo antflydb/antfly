@@ -97,15 +97,8 @@ pub const Snapshot = struct {
             !@import("../replication/native_snapshot_delegate.zig").isNative(&native_header))
             return error.InvalidApplicationSnapshot;
 
-        var mac = snapshotMac(key, incarnation);
-        var offset: usize = 0;
-        while (offset < payload_size) {
-            const slice = buffer[0..@min(buffer.len, payload_size - offset)];
-            if (try file.readPositionalAll(io, slice, offset) != slice.len) return error.InvalidApplicationSnapshot;
-            mac.update(slice);
-            offset += slice.len;
-        }
-        try file.writePositionalAll(io, &mac.finalResult(), payload_size);
+        const tag = try authenticateFile(io, file, &buffer, payload_size, key, incarnation);
+        try file.writePositionalAll(io, &tag, payload_size);
     }
 
     const Parts = struct {
@@ -146,10 +139,15 @@ pub const Snapshot = struct {
         return header;
     }
 
-    pub fn open(bytes: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) !Snapshot {
-        if (bytes.len > limit) return error.SnapshotTooLarge;
-        if (bytes.len <= header_len + tag_len) return error.InvalidApplicationSnapshot;
-        const header = bytes[0..header_len];
+    const Layout = struct {
+        cut: Cut,
+        combined: bool,
+        native_at: usize,
+        results_at: usize,
+        tag_at: usize,
+    };
+
+    fn decodeHeader(header: *const [header_len]u8, length: usize) !Layout {
         const combined = std.mem.eql(u8, header[0..8], native_magic);
         if (!combined and !std.mem.eql(u8, header[0..8], magic)) return error.InvalidApplicationSnapshot;
         const index = std.mem.readInt(u64, header[24..32], .big);
@@ -159,16 +157,9 @@ pub const Snapshot = struct {
         const native_len = try sizeFrom(header[72..80]);
         const results_len = try sizeFrom(header[80..88]);
         const total = encodedSize(first_len, native_len, results_len) catch return error.InvalidApplicationSnapshot;
-        if (index == 0 or (!combined and first_len == 0) or native_len == 0 or results_len == 0 or bytes.len != total)
-            return error.InvalidApplicationSnapshot;
-        const tag_at = total - tag_len;
-        const tag = bytes[tag_at..][0..tag_len].*;
-        if (!std.crypto.timing_safe.eql([tag_len]u8, tag, authenticate(key, incarnation, bytes[0..tag_at])))
+        if (index == 0 or (!combined and first_len == 0) or native_len == 0 or results_len == 0 or length != total)
             return error.InvalidApplicationSnapshot;
         const native_at = header_len + first_len;
-        const results_at = native_at + native_len;
-        if (combined and !@import("../replication/native_snapshot_delegate.zig").isNative(bytes[native_at..results_at]))
-            return error.InvalidApplicationSnapshot;
         return .{
             .cut = .{
                 .group = std.mem.readInt(u64, header[8..16], .big),
@@ -176,15 +167,69 @@ pub const Snapshot = struct {
                 .index = index,
                 .prefix = header[32..64].*,
             },
+            .combined = combined,
+            .native_at = native_at,
+            .results_at = native_at + native_len,
+            .tag_at = total - tag_len,
+        };
+    }
+
+    pub fn open(bytes: []const u8, key: [32]u8, incarnation: ?[32]u8, limit: usize) !Snapshot {
+        if (bytes.len > limit) return error.SnapshotTooLarge;
+        if (bytes.len <= header_len + tag_len) return error.InvalidApplicationSnapshot;
+        const layout = try decodeHeader(bytes[0..header_len], bytes.len);
+        const tag = bytes[layout.tag_at..][0..tag_len].*;
+        if (!std.crypto.timing_safe.eql([tag_len]u8, tag, authenticate(key, incarnation, bytes[0..layout.tag_at])))
+            return error.InvalidApplicationSnapshot;
+        const native = bytes[layout.native_at..layout.results_at];
+        if (layout.combined and !@import("../replication/native_snapshot_delegate.zig").isNative(native))
+            return error.InvalidApplicationSnapshot;
+        return .{
+            .cut = layout.cut,
             .images = .{
-                .index = index,
-                .projection = if (combined) "" else bytes[header_len..native_at],
-                .native = bytes[native_at..results_at],
-                .native_manifest = if (combined) bytes[header_len..native_at] else null,
+                .index = layout.cut.index,
+                .projection = if (layout.combined) "" else bytes[header_len..layout.native_at],
+                .native = native,
+                .native_manifest = if (layout.combined) bytes[header_len..layout.native_at] else null,
             },
-            .results = bytes[results_at..tag_at],
+            .results = bytes[layout.results_at..layout.tag_at],
             .tag = tag,
         };
+    }
+
+    /// Authenticate an immutable native package without loading its image.
+    /// The caller independently verifies the returned cut against the WAL.
+    pub fn verifyNativeFile(io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !Cut {
+        const length = try file.length(io);
+        if (length > limit) return error.SnapshotTooLarge;
+        if (length <= header_len + tag_len) return error.InvalidApplicationSnapshot;
+        var header: [header_len]u8 = undefined;
+        if (try file.readPositionalAll(io, &header, 0) != header.len) return error.InvalidApplicationSnapshot;
+        const layout = try decodeHeader(&header, @intCast(length));
+        var native_header: [5]u8 = undefined;
+        if (!layout.combined or layout.results_at - layout.native_at < native_header.len or
+            try file.readPositionalAll(io, &native_header, layout.native_at) != native_header.len or
+            !@import("../replication/native_snapshot_delegate.zig").isNative(&native_header))
+            return error.InvalidApplicationSnapshot;
+
+        var tag: [tag_len]u8 = undefined;
+        if (try file.readPositionalAll(io, &tag, layout.tag_at) != tag.len) return error.InvalidApplicationSnapshot;
+        var buffer: [64 * 1024]u8 = undefined;
+        const expected = try authenticateFile(io, file, &buffer, layout.tag_at, key, incarnation);
+        if (!std.crypto.timing_safe.eql([tag_len]u8, tag, expected)) return error.InvalidApplicationSnapshot;
+        return layout.cut;
+    }
+
+    fn authenticateFile(io: std.Io, file: std.Io.File, buffer: []u8, payload_size: usize, key: [32]u8, incarnation: ?[32]u8) ![tag_len]u8 {
+        var mac = snapshotMac(key, incarnation);
+        var offset: usize = 0;
+        while (offset < payload_size) {
+            const chunk = buffer[0..@min(buffer.len, payload_size - offset)];
+            if (try file.readPositionalAll(io, chunk, offset) != chunk.len) return error.InvalidApplicationSnapshot;
+            mac.update(chunk);
+            offset += chunk.len;
+        }
+        return mac.finalResult();
     }
 
     fn sizeFrom(bytes: *const [8]u8) !usize {
