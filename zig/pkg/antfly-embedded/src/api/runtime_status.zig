@@ -137,12 +137,7 @@ pub const LocalTableRuntimeStatus = struct {
     }
 };
 
-pub const LsmStorageStats = struct {
-    maintenance: lsm_backend.Backend.MaintenanceStats = .{},
-    write: lsm_backend.Backend.WriteStats = .{},
-    maintenance_score: u64 = 0,
-    maintenance_debt_hint: u64 = 0,
-};
+pub const LsmStorageStats = lsm_backend.Backend.Status;
 
 pub fn statusHasRuntimeFacts(status: LocalTableRuntimeStatus) bool {
     return switch (status.metadata.source) {

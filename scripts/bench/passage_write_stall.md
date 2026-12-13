@@ -3940,3 +3940,66 @@ decline a busy publisher and check writer demand during collection.
 An individual in-flight storage call may still block. The same series
 also recorded a 308 ms merge commit and a 947 ms WAL sync on separate
 requests. Remeasure those effects independently on the changed binary.
+
+### Optional status reads under write pressure
+
+The matched four-trial diagnostic on v0.3.x `793a102c60` used a
+ReleaseFast binary with SHA-256
+`33dfbbcc4244e8e83ff0c2a2b778c94290dadc1df057f36213fe1e0e85b56080`.
+Each trial acknowledged 1,024 writes, caught up to sequence 9,110 and
+returned the final vector at rank one. All 1,032 restart probes passed.
+
+| Trial | Write p95 (ms) | Write max (ms) | First document after restart (s) | Bounded gate |
+| --- | ---: | ---: | ---: | --- |
+| 0 control | 261 | 340 | 1.979 | Pass |
+| 1 shared | 256 | 1,660 | 1.564 | Pass |
+| 2 shared | 423 | 526 | 1.877 | One scheduled read skipped |
+| 3 control | 550 | 803 | 1.932 | Write p95 above 500 ms |
+
+Of 59 scheduled reads, 58 completed successfully. The client was
+67.64 ms late dispatching the skipped arrival. Only the last trial
+matched the frozen matrix counts, so these timings cannot establish a
+payload-sharing benefit.
+
+On `d0dedccee3`, 20 storage fingerprint observations overlapped a waiting
+writer for more than 5 ms. On `793a102c60`, none did. A separate writer
+still waited 404 ms behind LSM maintenance statistics. The stalled-WAL
+regression holds a text backend mutex and exercises the readiness
+snapshot followed by optional storage diagnostics. The readiness
+snapshot must succeed, the contended counters must be absent and a
+writer must gain admission before the mutex is released.
+
+A separate overlay copy-up diagnostic on `030a7b2aae` measured first WAL
+open times of 11.336 and 18.705 ms in controls and 0.024 and 0.023 ms
+after prestaging the two WAL files. Sync still reached 1,373.732 ms.
+This isolates an opening cost in that fixture. It does not explain the
+entire historical 784 ms sample or establish a reduction in sync cost.
+
+### Isolating WAL barriers on Linux
+
+Build with `zig build-exe zig/bench/passage_wal_sync.zig -O ReleaseFast -target aarch64-linux-musl`.
+Run the binary from an empty scratch directory on the test filesystem.
+It creates one exclusive file per trial, verifies every batch after
+reopening and removes its own file. Each trial writes 64 synthetic
+384 KiB batches. Every acknowledgement follows fsync. Grouping assumes
+four queued batches and excludes waiting for a group to fill.
+
+On the idle four-vCPU Wolfspider VM in a fresh Alpine container, two
+passes in reverse order gave the following batch p95 values. The
+baseline uses open and seek-to-end. It does not model the server's
+separate stat or first copy-up of an existing lower-layer WAL.
+
+| File handling | Sync calls | First p95 (ms) | Reverse p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Reopen | 64 | 36.0 | 29.7 |
+| Reopen with 4 MiB reservations | 64 | 126.5 | 25.1 |
+| Retained descriptor | 64 | 23.9 | 25.1 |
+| Retained with full 24 MiB reservation | 64 | 18.2 | 24.3 |
+| Retained with four queued writes per barrier | 16 | 31.1 | 119.8 |
+
+A baseline batch reached 984 ms. Open and seek together took under
+0.21 ms cumulatively per baseline trial. Grouping reduced total time
+to 345–594 ms from 1,344–2,320 ms. These data justify testing larger
+reservations under a disk budget. They cannot establish the cost of
+reserving space for many mostly idle WALs. Reopening verifies bytes
+and logical length, without simulating a power failure.

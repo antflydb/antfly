@@ -1404,6 +1404,10 @@ fn trySnapshotLsmOwnerStatsAlloc(self: *DB, alloc: std.mem.Allocator) engine.Out
     return .{ .value = self.trySnapshotLsmOwnerStatsAlloc(alloc) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn trySnapshotLsmStatus(self: *DB) engine.Outcome(?@import("lsm_backend/mod.zig").Backend.Status) {
+    return .{ .value = self.trySnapshotLsmStatus() };
+}
+
 fn trySnapshotLsmMaintenanceStats(self: *DB) engine.Outcome(?@import("lsm_backend/mod.zig").Backend.MaintenanceStats) {
     return .{ .value = self.trySnapshotLsmMaintenanceStats() };
 }

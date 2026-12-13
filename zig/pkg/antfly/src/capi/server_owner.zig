@@ -6567,12 +6567,7 @@ pub fn storageOwnerRuntimeStatusJson(
         // exclusive lease to advance the exact work holding that writer.
         .stats = (handle.db.runtimeStatusStatsConsistentIfAvailable(handle.alloc) catch |err|
             return storageOwnerStatusFromError(err)) orelse return .busy,
-        .lsm_storage_stats = .{
-            .maintenance = handle.db.snapshotLsmMaintenanceStats(),
-            .write = handle.db.snapshotLsmWriteStats(),
-            .maintenance_score = handle.db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = handle.db.lsmMaintenanceDebtHint(),
-        },
+        .lsm_storage_stats = handle.db.trySnapshotLsmStatus(),
     };
     defer status.deinit(handle.alloc);
     status.replaceMetadata(.{

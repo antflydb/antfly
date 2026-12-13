@@ -7093,9 +7093,7 @@ pub const DB = struct {
 
     pub fn trySnapshotLsmMaintenanceStats(self: *DB) ?lsm_backend_mod.Backend.MaintenanceStats {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotLsmMaintenanceStats", .{self}) catch @panic("incompatible storage owner");
-        if (!self.core.tryLockApplyShared()) return null;
-        defer self.core.unlockApplyShared();
-        return self.snapshotLsmMaintenanceStatsLocked();
+        return (self.tryLsmStatus(.maintenance) orelse return null).maintenance;
     }
 
     fn snapshotLsmMaintenanceStatsLocked(self: *DB) lsm_backend_mod.Backend.MaintenanceStats {
@@ -7116,9 +7114,7 @@ pub const DB = struct {
 
     pub fn trySnapshotLsmWriteStats(self: *DB) ?lsm_backend_mod.Backend.WriteStats {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotLsmWriteStats", .{self}) catch @panic("incompatible storage owner");
-        if (!self.core.tryLockApplyShared()) return null;
-        defer self.core.unlockApplyShared();
-        return self.snapshotLsmWriteStatsLocked();
+        return (self.tryLsmStatus(.write) orelse return null).write;
     }
 
     fn snapshotLsmWriteStatsLocked(self: *DB) lsm_backend_mod.Backend.WriteStats {
@@ -7130,10 +7126,50 @@ pub const DB = struct {
         return write_stats;
     }
 
-    fn storageChangeTokenLocked(self: *DB) u64 {
-        // Apply admission pins backend lifetimes. This fingerprint only
-        // invalidates directory-byte estimates, never readiness or replay.
-        var sample: lsm_backend_mod.Backend.DiskUsageSample = .{};
+    const StatusPins = struct {
+        items: []*lsm_backend_mod.Backend,
+        len: usize = 0,
+
+        fn add(self: *@This(), backend: *lsm_backend_mod.Backend) void {
+            backend.pinStatus();
+            self.items[self.len] = backend;
+            self.len += 1;
+        }
+
+        fn release(self: *@This()) void {
+            for (self.items[0..self.len]) |backend| backend.unpinStatus();
+        }
+    };
+
+    // WAL retention may need a directory scan. Pin just the current
+    // owners, then drop apply admission before touching any backend mutex.
+    // A busy backend invalidates the whole optional observation.
+    fn tryLsmStatus(self: *DB, comptime mode: lsm_backend_mod.Backend.StatusMode) ?lsm_backend_mod.Backend.Status {
+        var local: [16]*lsm_backend_mod.Backend = undefined;
+        var pins = StatusPins{ .items = &local };
+        defer if (pins.items.ptr != local[0..].ptr) std.heap.page_allocator.free(pins.items);
+        defer pins.release();
+        {
+            if (!self.core.tryLockApplyShared()) return null;
+            defer self.core.unlockApplyShared();
+            const capacity = 1 + self.core.index_manager.text_indexes.items.len + self.core.index_manager.dense_indexes.items.len;
+            if (capacity > local.len) pins.items = std.heap.page_allocator.alloc(*lsm_backend_mod.Backend, capacity) catch return null;
+            self.sampleLsmOwnersLocked(&pins);
+        }
+        const cleanup: u64 = @intFromBool(self.source_pin_cleanup.epoch.load(.acquire) != 0);
+        var aggregate = lsm_backend_mod.Backend.Status{ .maintenance_score = cleanup, .maintenance_debt_hint = cleanup };
+        for (pins.items[0..pins.len]) |backend| {
+            if (!backend.tryAccumulateStatus(&aggregate, mode)) return null;
+        }
+        return aggregate;
+    }
+
+    pub fn trySnapshotLsmStatus(self: *DB) ?lsm_backend_mod.Backend.Status {
+        if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotLsmStatus", .{self}) catch @panic("incompatible storage owner");
+        return self.tryLsmStatus(.all);
+    }
+
+    fn sampleLsmOwnersLocked(self: *DB, sample: anytype) void {
         switch (self.core.primary_store_owner) {
             .lsm => |owner| sample.add(owner.handle.backend),
             else => {},
@@ -7150,6 +7186,13 @@ pub const DB = struct {
                 else => {},
             }
         }
+    }
+
+    fn storageChangeTokenLocked(self: *DB) u64 {
+        // Apply admission pins backend lifetimes. This fingerprint only
+        // invalidates directory-byte estimates, never readiness or replay.
+        var sample: lsm_backend_mod.Backend.DiskUsageSample = .{};
+        self.sampleLsmOwnersLocked(&sample);
         return storageChangeFingerprint(sample);
     }
 
@@ -147708,8 +147751,10 @@ test "independent maintenance status and foreground admission survive a stalled 
     const Probe = struct {
         done: std.Io.Event = .unset,
         result: anyerror!?types.DBStats = undefined,
+        skipped: bool = false,
         fn run(self: *@This(), owner: *DB) void {
             self.result = owner.runtimeStatusStatsConsistentIfAvailable(std.testing.allocator);
+            self.skipped = owner.trySnapshotLsmStatus() == null and owner.trySnapshotLsmMaintenanceStats() == null and owner.trySnapshotLsmWriteStats() == null;
             self.done.set(std.testing.io);
         }
     };
@@ -147727,6 +147772,11 @@ test "independent maintenance status and foreground admission survive a stalled 
     const stats = (try probe.result) orelse return error.MissingStatus;
     defer types.freeDBStats(a, stats);
     try completed;
+    try std.testing.expect(probe.skipped);
+    try std.testing.expectEqual(0, backend.status_pins.load(.acquire));
+    const idle = db.trySnapshotLsmStatus() orelse return error.MissingStats;
+    try std.testing.expectEqual(expected, DB.storageChangeFingerprint(idle.write));
+    try std.testing.expectEqual(db.snapshotLsmMaintenanceStats().total_runs, idle.maintenance.total_runs);
     try std.testing.expect(admitted);
     try std.testing.expectEqual(expected, stats.storage_change_token);
 }

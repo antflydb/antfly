@@ -1838,6 +1838,7 @@ pub const Backend = struct {
     bulk_snapshot_accounts: std.AutoHashMapUnmanaged(*state_mod.memory_account.Account, usize) = .empty,
     bulk_snapshot_unshared_bytes: u64 = 0,
     closing: std.atomic.Value(bool) = .init(false),
+    status_pins: std.atomic.Value(usize) = .init(0),
     recovery_replaying_wal: bool = false,
     runs: RunStore = .{ .destroy_run = destroyOwnedRun },
     read_version: ?*runtime_mod.ReadVersion = null,
@@ -1994,7 +1995,45 @@ pub const Backend = struct {
         try recovery_mod.openInto(Backend, self, allocator, root_dir, normalized_options.backend, normalized_options);
     }
 
+    // Only pin under DB apply admission, before removal can detach the
+    // owner. A pin protects lifetime only. Never reacquire DB admission
+    // while pinned, since retirement may already own exclusive admission.
+    pub fn pinStatus(self: *Backend) void {
+        _ = self.status_pins.fetchAdd(1, .monotonic);
+    }
+
+    pub fn unpinStatus(self: *Backend) void {
+        const prev = self.status_pins.fetchSub(1, .release);
+        std.debug.assert(prev != 0);
+    }
+
+    fn drainStatus(self: *Backend) void {
+        while (self.status_pins.load(.acquire) != 0) platform.time.yieldBriefly();
+    }
+
+    pub const Status = struct {
+        maintenance: MaintenanceStats = .{},
+        write: WriteStats = .{},
+        maintenance_score: u64 = 0,
+        maintenance_debt_hint: u64 = 0,
+    };
+
+    pub const StatusMode = enum { maintenance, write, all };
+
+    pub fn tryAccumulateStatus(self: *Backend, out: *Status, comptime mode: StatusMode) bool {
+        if (!self.mu.tryLock()) return false;
+        defer self.mu.unlock();
+        if (mode != .write) accumulateMaintenanceStats(&out.maintenance, self.snapshotMaintenanceStatsLocked());
+        if (mode != .maintenance) accumulateWriteStats(&out.write, self.write_stats);
+        if (mode == .all) {
+            out.maintenance_score = @max(out.maintenance_score, self.maintenanceScoreLocked());
+            out.maintenance_debt_hint = @max(out.maintenance_debt_hint, self.maintenanceDebtHint());
+        }
+        return true;
+    }
+
     pub fn close(self: *Backend) void {
+        self.drainStatus();
         self.closing.store(true, .release);
         self.detachLocalBlockCacheReclaimer();
         self.background_executor.drain();
@@ -2004,6 +2043,7 @@ pub const Backend = struct {
     }
 
     pub fn abandonAfterCrash(self: *Backend) void {
+        self.drainStatus();
         self.closing.store(true, .release);
         self.detachLocalBlockCacheReclaimer();
         self.background_executor.drain();
@@ -9508,6 +9548,7 @@ pub const BackendHandle = struct {
     }
 
     pub fn close(self: *BackendHandle) void {
+        self.backend.drainStatus();
         if (self.internal_flush_worker) |worker| {
             worker.stopAndJoin(true);
             self.backend.options.maintenance_waker = null;
@@ -9522,6 +9563,7 @@ pub const BackendHandle = struct {
     }
 
     pub fn abandonAfterCrash(self: *BackendHandle) void {
+        self.backend.drainStatus();
         if (self.internal_flush_worker) |worker| {
             worker.stopAndJoin(false);
             self.backend.options.maintenance_waker = null;
