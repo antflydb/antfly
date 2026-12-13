@@ -1063,6 +1063,7 @@ test "parakeet plan accelerated backends match native eager" {
             const plan = model.session.active() orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
             try std.testing.expect(plan.stats.guided_forwards >= 1);
+            std.debug.print("parakeet {s} plan: {d} segments, {d} as one submission, {d} declined\n", .{ @tagName(backend), plan.stats.segments, plan.stats.frames, plan.stats.declined_frames });
             checked += 1;
         } else |err| {
             if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;

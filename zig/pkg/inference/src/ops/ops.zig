@@ -2650,6 +2650,7 @@ pub const ComputeBackend = struct {
     /// ComputeBackend methods below are compatibility adapters into these tables.
     pub const Regions = struct {
         commands: CommandSubmissionRegion = .{},
+        plan_segment: PlanSegmentRegion = .{},
         window_attention: WindowAttentionRegion = .{},
         action_scoring: ActionScoringRegion = .{},
         sequence_encoder: SequenceEncoderRegion = .{},
@@ -2667,6 +2668,16 @@ pub const ComputeBackend = struct {
 
     /// Device command batching is shared by encoders, pooling, projections and
     /// decoders. Model-specific preparation/checkpoints remain in their region.
+    /// One segment of a planned forward as one device submission (a CUDA
+    /// graph). Only the plan executor (`plan/compute.zig`) calls these: unlike
+    /// `commands` frames, model code never opens one. `submit` failing means
+    /// nothing of the segment ran, so it can run again without a frame.
+    pub const PlanSegmentRegion = struct {
+        begin: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
+        submit: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        cancel: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    };
+
     pub const CommandSubmissionRegion = struct {
         setPipelinedFrames: ?*const fn (ctx: *anyopaque, enabled: bool) bool = null,
         detachActivationViews: ?*const fn (ctx: *anyopaque) anyerror!void = null,

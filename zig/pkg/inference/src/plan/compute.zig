@@ -113,6 +113,8 @@ pub const Stats = struct {
     fused_nodes: u64 = 0,
     /// Segments submitted as one backend command frame.
     frames: u64 = 0,
+    /// Segments whose frame failed to record or submit; they run unframed.
+    declined_frames: u64 = 0,
     /// Forwards that started from an imported plan.
     imported_plans: u64 = 0,
     /// Tensors freed before the segment's last node ran.
@@ -224,6 +226,17 @@ pub const PlanCompute = struct {
     guide: ?[]const CallRecord = null,
     guide_ok: bool = false,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
+    /// The forward's next segment, counted from `begin`.
+    segment_ordinal: u32 = 0,
+    /// Failed frame attempts per segment (forward key and ordinal). A first
+    /// recording can fail where a later one would not (a cold allocation
+    /// cache under CUDA capture); after `max_frame_attempts` the segment
+    /// runs without a frame for good.
+    no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    /// A frame was declined since `takeFrameDeclined` last asked.
+    frame_declined: bool = false,
+    /// The open frame is the backend's `regions.plan_segment`.
+    segment_submission: bool = false,
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
@@ -258,6 +271,7 @@ pub const PlanCompute = struct {
         var it = self.plans.valueIterator();
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
+        self.no_frame.deinit(allocator);
         self.outcomes.deinit(allocator);
         var weight_it = self.weights.valueIterator();
         while (weight_it.next()) |handle| self.destroyHandle(handle.*);
@@ -286,6 +300,8 @@ pub const PlanCompute = struct {
         self.guide = self.plans.get(key);
         self.guide_ok = self.guide != null;
         self.epoch_base = self.next_id;
+        self.segment_ordinal = 0;
+        self.frame_declined = false;
         self.stats.forwards += 1;
         // The arena follows guided forwards only: an unguided forward runs
         // optional operators at once and allocates in a different order.
@@ -375,6 +391,8 @@ pub const PlanCompute = struct {
             _ = self.arena.reset(.retain_capacity);
         }
         self.stats.segments += 1;
+        const ordinal = self.segment_ordinal;
+        self.segment_ordinal +%= 1;
 
         // Dead nodes: result freed unread, operator pure. Reverse order so a
         // chain feeding only dead nodes dies with them.
@@ -405,8 +423,21 @@ pub const PlanCompute = struct {
         }
         defer if (self.options.executor.end_segment) |end_segment| end_segment(self.options.executor.ctx);
 
-        const framed = self.options.frames and self.options.executor.begin_segment == null and self.beginFrame(nodes);
-        errdefer if (framed) self.inner.decoderRuntimeCancelFrame() catch {};
+        // Only a keyed forward can be rerun if its frame fails.
+        const may_frame = self.options.frames and self.key != null and self.options.executor.begin_segment == null and !self.frameRefused(ordinal);
+        // Uploads read only host data, so they can run before the frame
+        // opens: a device recording (a CUDA graph) cannot hold host copies.
+        if (may_frame) for (nodes) |node| {
+            if (node.dead or node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
+            self.runNode(node) catch |err| {
+                for (nodes) |other| if (!other.done) self.discard(other);
+                return err;
+            };
+            node.done = true;
+            self.produced(node.out, true);
+        };
+        const framed = may_frame and self.beginFrame(nodes);
+        errdefer if (framed) self.cancelFrame();
 
         var failure: ?anyerror = null;
         for (nodes, 0..) |node, index| {
@@ -446,20 +477,91 @@ pub const PlanCompute = struct {
         }
         if (failure) |err| {
             if (err == error.PlanDiverged) if (self.key) |key| self.forget(key);
+            // A node can fail because the frame cannot record it (a CUDA
+            // stream capture refuses host copies). Rerun the forward with
+            // this segment unframed; a genuine failure recurs there.
+            if (framed and self.declineFrame(ordinal)) return error.PlanDiverged;
             return err;
         }
         if (framed) {
-            try self.inner.decoderRuntimeSubmitAndWaitFrame();
+            self.submitFrame() catch |err| {
+                // Nothing of the segment ran; rerun the forward without it.
+                if (self.declineFrame(ordinal)) return error.PlanDiverged;
+                return err;
+            };
             self.stats.frames += 1;
         }
     }
 
+    /// Entries that make a tensor from host data alone: they read no tensor.
+    fn isUpload(op: Op) bool {
+        return switch (op) {
+            .fromFloat32Shape, .fromInt32Shape, .fromFloat32 => true,
+            else => false,
+        };
+    }
+
+    fn frameKey(key: u64, ordinal: u32) u64 {
+        return key ^ (@as(u64, ordinal) +% 1) *% 0x9e3779b97f4a7c15;
+    }
+
+    const max_frame_attempts = 3;
+
+    fn frameRefused(self: *const PlanCompute, ordinal: u32) bool {
+        const key = self.key orelse return false;
+        const failures = self.no_frame.get(frameKey(key, ordinal)) orelse return false;
+        return failures >= max_frame_attempts;
+    }
+
+    /// Count a failed frame for this forward's segment `ordinal`; the
+    /// forward reruns. False outside a keyed forward, which cannot be rerun.
+    fn declineFrame(self: *PlanCompute, ordinal: u32) bool {
+        const key = self.key orelse return false;
+        const entry = self.no_frame.getOrPut(self.allocator, frameKey(key, ordinal)) catch return false;
+        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* +| 1 else 1;
+        self.frame_declined = true;
+        self.stats.declined_frames += 1;
+        return true;
+    }
+
+    /// Whether a frame was declined since the last call: a forward that
+    /// diverged for that reason is worth rerunning.
+    pub fn takeFrameDeclined(self: *PlanCompute) bool {
+        defer self.frame_declined = false;
+        return self.frame_declined;
+    }
+
     /// Open a command frame for a segment worth batching.
+    /// A backend's own segment submission (`regions.plan_segment`, a CUDA
+    /// graph) is preferred to a command frame.
     fn beginFrame(self: *PlanCompute, nodes: []*Node) bool {
         var live: usize = 0;
         for (nodes) |node| live += @intFromBool(!node.dead);
-        if (live < 2 or self.inner.decoderRuntimeHasActiveFrame()) return false;
+        if (live < 2) return false;
+        if (self.inner.vtable.regions.plan_segment.begin) |begin_segment| {
+            self.segment_submission = begin_segment(self.inner.ptr) catch false;
+            return self.segment_submission;
+        }
+        if (self.inner.decoderRuntimeHasActiveFrame()) return false;
         return self.inner.decoderRuntimeBeginFrame() catch false;
+    }
+
+    fn submitFrame(self: *PlanCompute) !void {
+        if (self.segment_submission) {
+            self.segment_submission = false;
+            if (self.inner.vtable.regions.plan_segment.submit) |submit| return submit(self.inner.ptr);
+            return;
+        }
+        return self.inner.decoderRuntimeSubmitAndWaitFrame();
+    }
+
+    fn cancelFrame(self: *PlanCompute) void {
+        if (self.segment_submission) {
+            self.segment_submission = false;
+            if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};
+            return;
+        }
+        self.inner.decoderRuntimeCancelFrame() catch {};
     }
 
     fn runNode(self: *PlanCompute, node: *Node) anyerror!void {

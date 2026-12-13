@@ -880,6 +880,7 @@ test "nemotron3 diarization accelerated backends match native" {
                     const plan = model.session.plan orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
                     try std.testing.expect(plan.stats.forwards > 0);
+                    std.debug.print("{s} plan: {d} segments, {d} as one submission, {d} declined\n", .{ @tagName(backend), plan.stats.segments, plan.stats.frames, plan.stats.declined_frames });
                 }
                 checked += 1;
             } else |err| {
@@ -888,6 +889,45 @@ test "nemotron3 diarization accelerated backends match native" {
                     std.debug.print("{s} {s}: load failed: {s}\n", .{ @tagName(backend), if (planned) "plan" else "eager", @errorName(err) });
                     return err;
                 }
+            }
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
+test "diarization plan speed on accelerated backends" {
+    // Opt-in timing: ANTFLY_PLAN_BENCH=1 with the model directory set.
+    if (platform.env.getenv("ANTFLY_PLAN_BENCH") == null) return error.SkipZigTest;
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    const frames: usize = 800;
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        for ([_]bool{ false, true }) |planned| {
+            plan_mod.test_override = planned;
+            if (Model.load(a, null, model_dir, backend)) |loaded| {
+                var model = loaded;
+                defer model.deinit();
+                const features = try a.alloc(f32, frames * model.config.num_mel_bins);
+                defer a.free(features);
+                for (features, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 977)) * 0.37) * 2 - 3;
+                const rows = arch.embedFrames(model.config, frames);
+                var best_ns: u64 = std.math.maxInt(u64);
+                for (0..12) |iteration| {
+                    const start = platform.time.monotonicNs();
+                    const embeds = try model.embed(a, features, frames);
+                    defer a.free(embeds);
+                    const logits = try model.stepLogits(a, embeds, rows);
+                    a.free(logits);
+                    // The first runs warm caches and record the plan.
+                    if (iteration >= 4) best_ns = @min(best_ns, platform.time.monotonicNs() -| start);
+                }
+                const stats = if (model.session.plan) |plan| plan.stats else plan_mod.Stats{};
+                std.debug.print("{s} {s}: embed+step over {d} frames best {d:.2} ms ({d} segments, {d} as one submission, {d} declined)\n", .{ @tagName(backend), if (planned) "plan" else "eager", frames, @as(f64, @floatFromInt(best_ns)) / 1e6, stats.segments, stats.frames, stats.declined_frames });
+                checked += 1;
+            } else |err| {
+                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
             }
         }
     }

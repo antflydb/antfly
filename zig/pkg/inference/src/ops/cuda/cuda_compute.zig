@@ -5165,6 +5165,9 @@ pub const CudaCompute = struct {
     physical_execution_cleanup: ?*const CacheCleanup = null,
     capturing_physical_storage: ops.physical_storage.CapturedLeases = .{},
     debug_cuda_graph_capture_active: bool = false,
+    /// A plan segment is being recorded as a CUDA graph
+    /// (`regions.plan_segment`, `plan_frame.zig`).
+    plan_frame: @import("plan_frame.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
     debug_cuda_graph_capture_inhibit_once: bool = false,
     debug_cuda_graph_slots: [max_cuda_graph_replay_slots]CudaGraphReplaySlot = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{})),
@@ -7330,6 +7333,7 @@ pub const CudaCompute = struct {
         self.deinitUsing(current, true);
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
+        @import("plan_frame.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
         while (packed_weights.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -35821,6 +35825,11 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .trainingAttentionBackward = &resident_structured.debertaTrainingAttentionBackwardV1,
         },
 
+        .plan_segment = .{
+            .begin = &@import("plan_frame.zig").beginFrame,
+            .submit = &@import("plan_frame.zig").submitFrame,
+            .cancel = &@import("plan_frame.zig").cancelFrame,
+        },
         .replay = .{
             .requested = &debugCudaGraphReplayRequested,
             .captureBegin = &debugCudaGraphCaptureBegin,

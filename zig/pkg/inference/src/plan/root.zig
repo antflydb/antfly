@@ -56,14 +56,20 @@ pub fn requested() bool {
 }
 
 pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
-    return .{ .frames = switch (backend.kind()) {
-        .webgpu, .wasm => true,
-        else => false,
-    } };
+    // A segment is one submission where the backend records it as one (a CUDA
+    // graph) or batches command frames (WebGPU). Metal frames restrict which
+    // entries may run inside them, so a model opts in itself.
+    const segments = backend.vtable.regions.plan_segment.begin != null;
+    const backend_traits = backend.traits();
+    return .{ .frames = segments or (backend_traits.command_frames and !backend_traits.frames_hold_buffers) };
 }
 
 /// A model's plan: the backend its forwards run on and the retry rules.
 /// Without a plan, forwards run on the wrapped backend unchanged.
+/// Reruns a forward allows for segments that decline their frame (each
+/// segment tries a frame up to three times).
+const max_frame_retries = 192;
+
 pub const Session = struct {
     plan: ?*PlanCompute = null,
     eager: ops.ComputeBackend,
@@ -132,6 +138,11 @@ pub const Session = struct {
                 return result;
             };
             plan.abandon();
+            // A frame declined during this forward reruns it, whatever error
+            // the forward ended with: model code that falls back on an error
+            // can turn the declined segment's divergence into another one.
+            // A genuine failure recurs on the rerun without a decline.
+            if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
             switch (failure) {
                 error.PlanDiverged => if (attempt != 0) return failure,
                 // Tensors a model cached through the plan stay valid until
@@ -310,9 +321,17 @@ const Capable = struct {
         return frame_open;
     }
 
+    /// Submits to fail before the next one succeeds, like a stream capture
+    /// that recorded something it cannot replay.
+    var failing_submits: usize = 0;
+
     fn submitAndWaitFrame(_: *anyopaque) anyerror!void {
-        frames_submitted += 1;
         frame_open = false;
+        if (failing_submits > 0) {
+            failing_submits -= 1;
+            return error.TestFrameRejected;
+        }
+        frames_submitted += 1;
     }
 
     fn cancelFrame(_: *anyopaque) anyerror!void {
@@ -455,6 +474,55 @@ test "plan compute submits each segment as one backend command frame" {
     try std.testing.expectEqual(Capable.frames_begun, Capable.frames_submitted);
     try std.testing.expectEqual(@as(usize, 0), Capable.frames_cancelled);
     try std.testing.expect(!Capable.frame_open);
+}
+
+test "plan compute reruns a forward unframed where its frame failed" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    var session = Session{ .plan = plan, .eager = capable, .forward = plan.backend() };
+    defer session.deinit();
+    const Forward = struct {
+        input: []const f32,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    Capable.frames_begun = 0;
+    Capable.frames_submitted = 0;
+    Capable.frames_cancelled = 0;
+    defer Capable.failing_submits = 0;
+    // One failed submit: the rerun frames the segment again and succeeds.
+    Capable.failing_submits = 1;
+    const first = try session.run(7, Forward, Forward{ .input = &input });
+    defer a.free(first);
+    try std.testing.expectEqualSlices(f32, expected, first);
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.declined_frames);
+    try std.testing.expectEqual(@as(usize, 1), Capable.frames_submitted);
+    // Three failures in a row: the segment runs without a frame for good.
+    Capable.failing_submits = 3;
+    const second = try session.run(8, Forward, Forward{ .input = &input });
+    defer a.free(second);
+    try std.testing.expectEqualSlices(f32, expected, second);
+    try std.testing.expect(session.active() != null);
+    try std.testing.expectEqual(@as(u64, 4), plan.stats.declined_frames);
+    try std.testing.expectEqual(@as(usize, 0), Capable.failing_submits);
+    const begun = Capable.frames_begun;
+    const again = try session.run(8, Forward, Forward{ .input = &input });
+    defer a.free(again);
+    try std.testing.expectEqualSlices(f32, expected, again);
+    try std.testing.expectEqual(begun, Capable.frames_begun);
+    try std.testing.expect(!Capable.frame_open);
+    std.debug.print("frame retry: {d} segments per forward, {d} framed on the guided rerun\n", .{ plan.stats.segments / plan.stats.forwards, Capable.frames_begun - begun });
 }
 
 test "plan compute defers request structs and outlives the caller's copy" {
