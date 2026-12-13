@@ -33798,6 +33798,12 @@ pub const DataServer = struct {
     fn handleStoreStatusReportError(self: *DataServer, err: anyerror) !void {
         switch (err) {
             error.StoreReportBaselinePending, error.StoreReportRepairRequired => {},
+            // A report whose metadata deadline expired cannot establish
+            // inventory authority. Retry from a fresh observation after backoff.
+            error.DeadlineExceeded => {
+                self.markStoreStatusDirtyImmediate();
+                self.deferMetadataBootstrapRetry();
+            },
             // A completed future can wake its waiter before Threaded releases
             // the reserved worker slot. Retain the queued report and retry on
             // the next control round instead of terminating the data process.
@@ -72563,6 +72569,19 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 2), metadata_transport.reports);
             try std.testing.expect(!server.store_status_dirty.load(.acquire));
             try std.testing.expectEqual(server.backgroundMonotonicMs(), server.last_store_status_report_at_ms.load(.acquire));
+
+            // The publisher reports its own deadline through this latch when
+            // it could not publish an inventory baseline.
+            server.store_report_failure.store(@intFromError(error.DeadlineExceeded), .release);
+            const requests_before_deadline = metadata_transport.requests;
+            const deadline_at_ms = server.backgroundMonotonicMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() >= deadline_at_ms + metadata_bootstrap_retry_base_ms);
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(requests_before_deadline, metadata_transport.requests);
+            server.clearMetadataBootstrapRetry();
 
             // Registration uses the same backoff before the status collector runs.
             server.store_registration_confirmed = false;
