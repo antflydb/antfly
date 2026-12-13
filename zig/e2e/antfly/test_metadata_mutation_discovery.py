@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A stalled metadata discovery endpoint must not hide a reachable leader."""
+"""Exercise metadata routing and mutation recovery under transport failures."""
 
+import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,26 +23,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import requests
 import test_backup_restore as backups
+from helpers import wait_until
+from test_graph import _add_taxonomy_to_hosted_table
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 @pytest.fixture
-def stalled_metadata_discovery(monkeypatch, request):
+def metadata_transport_fault(monkeypatch, request):
     stopped = threading.Event()
     observed = threading.Event()
     enabled = threading.Event()
     fault_lock = threading.Lock()
     proxies = []
     threads = []
-    stall_all = getattr(request, "param", None) == "all"
+    mode = getattr(request, "param", None)
+    stall_all = mode == "all"
+    drop_handoff = mode == "prepared_handoff_reply"
+    dropped = None
+    exact_outcome = threading.Event()
     fault_path = "/metadata/v1/status" if stall_all else "/metadata/v1/runtime-topology"
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
+            nonlocal dropped
             with fault_lock:
                 stall = (
                     enabled.is_set()
+                    and not drop_handoff
                     and (stall_all or not observed.is_set())
                     and self.command == "GET"
                     and self.path == fault_path
@@ -71,6 +80,31 @@ def stalled_metadata_discovery(monkeypatch, request):
                 },
                 timeout=10,
             ) as response:
+                if (
+                    drop_handoff
+                    and enabled.is_set()
+                    and self.path == "/internal/v1/system-catalog"
+                    and response.ok
+                ):
+                    call = json.loads(body)
+                    with fault_lock:
+                        mutation = call.get("sql_prepared_mutate", {})
+                        advance = mutation.get("operation", {}).get("advance", {})
+                        if (
+                            dropped is None
+                            and "handoff" in advance.get("action", {})
+                            and "success" in (response.json() or {})
+                        ):
+                            dropped = mutation
+                            observed.set()
+                            self.close_connection = True
+                            return
+                        if (
+                            dropped is not None
+                            and call.get("sql_prepared_outcome") == dropped
+                            and "success" in (response.json() or {})
+                        ):
+                            exact_outcome.set()
                 self.send_response(response.status_code)
                 for key, value in response.headers.items():
                     if key.lower() not in {
@@ -102,14 +136,14 @@ def stalled_metadata_discovery(monkeypatch, request):
 
     original_command = backups.ThreeByThreeBackupCluster._data_command
 
-    def command_with_stalled_discovery(cluster, index):
+    def command_with_metadata_proxy(cluster, index):
         command = original_command(cluster, index)
         if index != 0:
             return command
         # Wrap every configured route so leader affinity cannot bypass the
         # fault. By default stall the first topology request after activation;
         # the all variant stalls every diagnostic status request.
-        endpoints = []
+        endpoints = {}
         for upstream in cluster.metadata_admin_urls:
             proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
             proxy.upstream = upstream
@@ -118,19 +152,19 @@ def stalled_metadata_discovery(monkeypatch, request):
             thread.start()
             proxies.append(proxy)
             threads.append(thread)
-            endpoints.append(f"http://127.0.0.1:{proxy.server_port}")
-        command = command[: command.index("--metadata-api")]
-        for url in endpoints:
-            command.extend(["--metadata-api", url])
+            endpoints[upstream] = f"http://127.0.0.1:{proxy.server_port}"
+        for i, arg in enumerate(command[:-1]):
+            if arg == "--metadata-api":
+                command[i + 1] = endpoints[command[i + 1]]
         return command
 
     monkeypatch.setattr(
         backups.ThreeByThreeBackupCluster,
         "_data_command",
-        command_with_stalled_discovery,
+        command_with_metadata_proxy,
     )
     try:
-        yield enabled, observed
+        yield enabled, observed, exact_outcome
     finally:
         stopped.set()
         for proxy in proxies:
@@ -142,23 +176,23 @@ def stalled_metadata_discovery(monkeypatch, request):
 
 @pytest.fixture
 def stalled_discovery_backup_cluster(
-    stalled_metadata_discovery, three_by_three_backup_cluster
+    metadata_transport_fault, three_by_three_backup_cluster
 ):
     # Isolate mutation discovery from the fixture's initial bootstrap reads.
-    stalled_metadata_discovery[0].set()
+    metadata_transport_fault[0].set()
     return three_by_three_backup_cluster
 
 
 def test_backup_restore_discovers_leader_past_stalled_topology(
-    stalled_discovery_backup_cluster, stalled_metadata_discovery
+    stalled_discovery_backup_cluster, metadata_transport_fault
 ):
     backups.test_three_by_three_cluster_backup_restore_through_metadata_public_api(
         stalled_discovery_backup_cluster
     )
-    assert stalled_metadata_discovery[1].is_set()
+    assert metadata_transport_fault[1].is_set()
 
 
-@pytest.mark.parametrize("stalled_metadata_discovery", ["all"], indirect=True)
+@pytest.mark.parametrize("metadata_transport_fault", ["all"], indirect=True)
 def test_catalog_mutations_do_not_wait_for_diagnostic_status(
     stalled_discovery_backup_cluster,
 ):
@@ -172,3 +206,53 @@ def test_catalog_mutations_do_not_wait_for_diagnostic_status(
             timeout=15,
         )
         assert response.ok, (response.status_code, response.text)
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "metadata_transport_fault", ["prepared_handoff_reply"], indirect=True
+)
+def test_dag_commit_recovers_lost_metadata_handoff_reply(
+    metadata_transport_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    enabled, dropped, exact_outcome = metadata_transport_fault
+    table = "dag_catalog_handoff_reply"
+    url = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"source": {"parents": ["target"]}, "target": {}}
+        )
+        _add_taxonomy_to_hosted_table(cluster, session, url, table)
+        enabled.set()
+        response = session.post(
+            f"{url}/tables/{table}/batch",
+            json={"inserts": {"source": {"parents": ["target", "leaf"]}, "leaf": {}}},
+            timeout=30,
+        )
+        assert dropped.is_set(), (
+            response.status_code,
+            response.text,
+            cluster.debug_logs(),
+        )
+        assert (
+            response.status_code == 201 and response.json()["status"] == "committed"
+        ), (response.status_code, response.text, cluster.debug_logs())
+        assert exact_outcome.is_set(), (
+            "the coordinator must read the exact handoff outcome"
+        )
+        row = session.get(
+            f"{url}/tables/{table}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert row.status_code == 200 and row.json() == {
+            "parents": ["target", "leaf"]
+        }, row.text

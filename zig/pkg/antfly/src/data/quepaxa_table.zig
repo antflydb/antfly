@@ -2062,6 +2062,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer admission.deinit();
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
+                    if (work.identity) |identity| {
+                        if (try self.peer.committedRequest(a, identity.id)) |original| {
+                            if (original.index > prefix) continue;
+                            // Validate the receipt's routing scope without
+                            // applying admission rules for a new mutation.
+                            try checkRouteScope(fence, &routing);
+                            try checkRowKeys(&routing, fence, req);
+                            try original.requireFingerprint(identity.digest);
+                            // The quorum read has already applied the original
+                            // command through the same durable result sink.
+                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
+                                return error.RaftBatchWriteOutcomeUnknown;
+                            _ = try result.requireSuccess();
+                            return;
+                        }
+                    }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     try self.checkRouting(a, table, fence, &routing, req, shared, online_merge, work.history_control != null);
                     if (work.control) |private| switch (private.*) {
@@ -2078,18 +2094,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                     var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, work.history_control == null);
                     defer if (owner) |*value| value.deinit(a);
-                    if (work.identity) |identity| {
-                        if (try self.peer.committedRequest(a, identity.id)) |original| {
-                            if (original.index > prefix) continue;
-                            try original.requireFingerprint(identity.digest);
-                            // The quorum read has already applied the original
-                            // command through the same durable result sink.
-                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
-                                return error.RaftBatchWriteOutcomeUnknown;
-                            _ = try result.requireSuccess();
-                            return;
-                        }
-                    }
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
                         // Every voter in this application understands this exact row
@@ -2804,9 +2808,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (grouped) return error.IncompatibleQueuedRows;
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
             }
-            const current = routing.fenceForRoute(fence.route);
-            if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
-                !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+            try checkRouteScope(fence, routing);
             if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
@@ -2814,6 +2816,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             // Cleanup keys address the shard's guarded internal retirement queue.
             if (online_merge or req.graph_endpoint_cleanup) return;
+            try checkRowKeys(routing, fence, req);
+        }
+
+        fn checkRouteScope(fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot) !void {
+            const current = routing.fenceForRoute(fence.route);
+            if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
+                !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+        }
+
+        fn checkRowKeys(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: metadata.CatalogRouteFence, req: types.BatchRequest) !void {
             for (req.writes) |row| try checkKey(routing, fence, row.key);
             for (req.transforms) |row| try checkKey(routing, fence, row.key);
             for (req.deletes) |key| try checkKey(routing, fence, key);

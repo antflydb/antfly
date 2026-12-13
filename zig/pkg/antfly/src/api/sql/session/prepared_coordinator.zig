@@ -188,7 +188,14 @@ pub const Registry = struct {
             private.sql_command_fence = null;
         }
         try private.ensureActive();
-        const bytes = try self.server.source.systemCatalog(a, private, .{ .sql_prepared_mutate = request });
+        const bytes = self.server.source.systemCatalog(a, private, .{ .sql_prepared_mutate = request }) catch |err| observe: {
+            if (err != error.MetadataMutationOutcomeUnknown) return err;
+            // The operation row can already be gone after a successful
+            // handoff. Read the journal for this exact nonce and command
+            // while the caller still has budget to observe it.
+            private.ensureActive() catch return err;
+            break :observe self.server.source.systemCatalog(a, private, .{ .sql_prepared_outcome = request }) catch return err;
+        };
         defer a.free(bytes);
         const outcome = (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try outcome.result();
