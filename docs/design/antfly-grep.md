@@ -394,8 +394,8 @@ against the run budget, preserving the charge across retries. S3 canonical URIs
 escape each key path component while acquisition/ownership use the raw key;
 literal `%`, `?` and `#` characters never alter URI identity.
 
-`antfly-grep --source-endpoint URL --source NAME` reads the catalog through normal
-table queries with bounded snapshot pagination. `--source-table` selects a custom
+`antfly-grep --url URL --source NAME` reads the catalog through normal
+table queries with bounded snapshot pagination. `--catalog-table` selects a custom
 catalog table. Provider secrets are not needed by grep. Cloud applies current policy on these same table queries. PostgreSQL remains
 operational configuration/jobs, not a substitute for searchable catalog publication. File catalogs remain explicit exports/configuration.
 

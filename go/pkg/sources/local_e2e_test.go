@@ -147,7 +147,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	require.Equal(t, initial.cleanup+cleanupPerRun, unchanged.cleanup)
 	t.Logf("unchanged synchronization issued no content merges and %d required primary reconciliations", cleanupPerRun)
 	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" {
-		for _, selector := range [][]string{{"--source-catalog", catalog}, {"--source-endpoint", profile.Endpoint}} {
+		for _, selector := range [][]string{{"--catalog", catalog}, {"--url", profile.Endpoint}} {
 			args := append(append([]string{}, selector...), "--source", alias, "native_e2e_budget")
 			command := exec.CommandContext(ctx, grep, args...)
 			command.Env = cliEnv
@@ -304,7 +304,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 			view.Endpoint = gateway.URL + target.Path
 			pageCatalog := filepath.Join(t.TempDir(), "catalog.json")
 			require.NoError(t, writeJSON(pageCatalog, view, 1<<20))
-			cmd := exec.CommandContext(ctx, grep, "--source-catalog", pageCatalog, "--source", alias, "native_e2e_budget")
+			cmd := exec.CommandContext(ctx, grep, "--catalog", pageCatalog, "--source", alias, "native_e2e_budget")
 			cmd.Env = cliEnv
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output

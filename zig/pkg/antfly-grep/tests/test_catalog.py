@@ -73,10 +73,26 @@ class CatalogTests(unittest.TestCase):
             def reply(self, status, value):
                 raw = json.dumps(value).encode()
                 self.send_response(status)
+                if test.mode == "changed_protocol" and len(test.pages) == 2:
+                    self.send_header("X-Antfly-Subject", "reader")
+                    self.send_header("X-Antfly-Catalog-Access", "proof")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path != "/db/v1/tables/documents/indexes/full_text_index_v0":
+                    return self.reply(404, {})
+                self.reply(
+                    200,
+                    {
+                        "status": {
+                            "replay_applied_sequence": 3,
+                            "replay_target_sequence": 9,
+                        }
+                    },
+                )
 
             def do_POST(self):
                 if self.headers.get("Authorization") != "Bearer table-token":
@@ -117,6 +133,11 @@ class CatalogTests(unittest.TestCase):
                 if self.path != "/db/v1/tables/documents/query":
                     self.reply(404, {})
                     return
+                if (
+                    test.mode == "direct_helper"
+                    and self.headers.get("X-Antfly-Source-Access") != "local-proof"
+                ):
+                    return self.reply(409, {})
                 test.content_requests.append(body)
                 test.content_source_ids.append(self.headers.get("X-Antfly-Source-ID"))
                 if not body.get("remote_snapshot"):
@@ -191,9 +212,9 @@ class CatalogTests(unittest.TestCase):
             [
                 BINARY,
                 *(
-                    ["--source-catalog", str(self.file_catalog)]
+                    ["--catalog", str(self.file_catalog)]
                     if self.file_catalog
-                    else ["--source-endpoint", self.endpoint]
+                    else ["--url", self.endpoint]
                 ),
                 "--source",
                 "manuals",
@@ -204,6 +225,83 @@ class CatalogTests(unittest.TestCase):
             capture_output=True,
             timeout=15,
         )
+
+    def test_doctor_checks_every_page_and_reports_lag(self):
+        env = {
+            "HOME": self.temp.name,
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        for status, code in (("searchable", 0), ("syncing", 2)):
+            self.records[-1]["_source"]["source"]["status"] = status
+            result = subprocess.run(
+                [BINARY, "doctor"], env=env, capture_output=True, timeout=15
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code:
+                self.assertIn(b"SourceNotSearchable", result.stderr)
+                self.assertIn(b"full-text replay behind at 3/9", result.stderr)
+            else:
+                self.assertIn(b"70 searchable sources", result.stderr)
+        self.assertFalse(self.content_requests)
+
+    def test_direct_snapshot_cannot_switch_to_managed_discovery(self):
+        self.mode = "changed_protocol"
+        result = subprocess.run(
+            [BINARY, "sources"],
+            env={
+                "HOME": self.temp.name,
+                "ANTFLY_URL": self.endpoint,
+                "ANTFLY_TOKEN": "table-token",
+            },
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"DiscoveryChanged", result.stderr)
+        self.assertFalse(result.stdout)
+
+    def test_standard_connection_and_current_profile(self):
+        home = Path(self.temp.name)
+        env = {
+            "HOME": str(home),
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        result = subprocess.run(
+            [BINARY, "sources", "--json"], env=env, capture_output=True, timeout=15
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)), len(self.records))
+        root = home / ".config" / "antfly"
+        (root / "profiles").mkdir(parents=True)
+        (root / "sources").mkdir()
+        (root / "sources" / "sources.json").write_text(
+            json.dumps({"endpoint": self.endpoint, "principals": ["local:reader"]})
+        )
+        self.mode = "direct_helper"
+        self.records[0]["_source"]["source"]["access_id"] = "local-proof"
+        (root / "current").write_text("demo\n")
+        (root / "profiles" / "demo.json").write_text(
+            json.dumps(
+                {
+                    "url": self.endpoint,
+                    "credential_command": [
+                        sys.executable,
+                        "-c",
+                        'print(\'{"token":"table-token"}\')',
+                    ],
+                }
+            )
+        )
+        result = subprocess.run(
+            [BINARY, "--source", "manuals", "retry budget"],
+            env={"HOME": str(home)},
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"retry budget", result.stdout)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()

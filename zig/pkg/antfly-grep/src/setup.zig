@@ -159,7 +159,7 @@ pub fn auth(parent_a: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     };
     file.close(io);
     try std.Io.Dir.cwd().rename(temp, .cwd(), path, io);
-    try std.Io.File.stdout().writeStreamingAll(io, "Saved antfly-grep provider configuration. Run antfly-grep doctor to verify access.\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "Saved antfly-grep provider configuration. Run antfly-grep decision-doctor to verify access.\n");
 }
 const skill =
     \\---
@@ -176,7 +176,7 @@ const skill =
     \\Run `antfly-grep files PATH` before remote searches to inspect eligible paths.
     \\Configure explicitly with `auth --provider antfly --base-url URL --model MODEL`
     \\or use `--backend local --models-dir PATH --library PATH --model MODEL`.
-    \\Never print or save credentials in repository files. Run `doctor` to verify setup.
+    \\Never print or save credentials in repository files. Run `decision-doctor` to verify setup.
     \\
 ;
 pub fn installSkill(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
