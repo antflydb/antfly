@@ -213,6 +213,7 @@ class OwnerLinkFault:
         self.raft_seen = threading.Event()
         self.drop_next_reply = False
         self.reply_dropped = threading.Event()
+        self.blocked_merge_writes = {}
         self.held_dag_group = None
         self.dag_resolution_blocked = threading.Event()
         self.accepted_request = None
@@ -510,6 +511,18 @@ class OwnerLinkFault:
     def clear_observed(self):
         with self.lock:
             self.hits.clear()
+            self.blocked_merge_writes.clear()
+
+    def blocked_merge_write(self, indexes=None):
+        with self.lock:
+            return next(
+                (
+                    request
+                    for index, request in self.blocked_merge_writes.items()
+                    if indexes is None or index in indexes
+                ),
+                None,
+            )
 
     def heal(self):
         with self.lock:
@@ -1261,6 +1274,13 @@ def owner_link_fault(request, monkeypatch):
                     self.end_headers()
                     return
                 if raft_blocked or (is_owner and fault.block(index, control)):
+                    if fault.window == "release" and self.path.endswith(
+                        "/quepaxa/online-merge-write"
+                    ):
+                        with fault.lock:
+                            fault.blocked_merge_writes.setdefault(
+                                index, (index, json.loads(body)["owner"]["token"])
+                            )
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
@@ -1788,6 +1808,20 @@ def test_online_merge_recovers_cold_donor_after_cutover(
         online = wait_until(published_cutover, timeout_s=30, interval_s=0.25)
         assert online is not None, cluster.debug_logs()
 
+        old_release = None
+        cold_nodes = tuple(range(restarted))
+        if cluster.backend == "quepaxa" and data_voters == 5:
+            # Leave the worker that held the original release token offline
+            # while a different worker publishes release with three voters.
+            old_release = wait_until(
+                fault.blocked_merge_write, timeout_s=15, interval_s=0.1
+            )
+            assert old_release is not None, cluster.debug_logs()
+            old_node = old_release[0]
+            cold_nodes = tuple(i for i in range(data_voters) if i != old_node)[
+                :restarted
+            ]
+
         # A cold restart forces release to find the physical donor after its
         # public route has gone, even when no data process kept it mounted.
         for process in cluster.data_procs:
@@ -1796,11 +1830,23 @@ def test_online_merge_recovers_cold_donor_after_cutover(
             process.wait(timeout=10)
         fault.clear_observed()
         try:
-            for index in range(restarted):
+            for index in cold_nodes:
                 cluster.restart_crashed_node(metadata=False, index=index)
             assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
                 f"cold donor never resumed release\n{cluster.debug_logs()}"
             )
+            if old_release is not None:
+                new_release = wait_until(
+                    lambda: fault.blocked_merge_write(cold_nodes),
+                    timeout_s=30,
+                    interval_s=0.1,
+                )
+                assert new_release is not None, cluster.debug_logs()
+                new_node, new_token = new_release
+                old_node, old_token = old_release
+                assert new_node in cold_nodes and new_node != old_node
+                assert new_token != old_token
+                assert cluster.data_procs[old_node].poll() is not None
             # The restarted donor must make release durable. Withhold its
             # successful reply so the controller has to recover that outcome
             # before retiring the donor and completing the merge.
@@ -1809,6 +1855,15 @@ def test_online_merge_recovers_cold_donor_after_cutover(
                 f"cold donor release never returned success: {fault.failed_responses()}\n"
                 f"{cluster.debug_logs()}"
             )
+            if old_release is not None:
+                assert cluster.data_procs[old_node].poll() is not None
+                if old_node not in offline_data:
+                    cluster.restart_crashed_node(metadata=False, index=old_node)
+                for index in offline_data:
+                    process = cluster.data_procs[index]
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=10)
         finally:
             fault.heal()
         return online

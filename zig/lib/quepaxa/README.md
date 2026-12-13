@@ -583,8 +583,10 @@ reads the recovered rows, and submits the first cross-shard update and delete.
 Five-voter online merges use the same fenced donor and receiver workflow.
 Upgraded owners check the five-voter merge capability across their group
 before admission. The merge process test cold-starts three of five data voters
-after cutover, drops the first successful donor-release reply, and verifies
-that the donor is retired and the merged rows remain readable.
+after cutover, leaving the worker that held the original donor-release token
+offline. A different worker takes over with a fresh token and durably releases
+the donor. The test drops that successful reply and verifies that the donor
+is retired and the merged rows remain readable.
 With upgraded metadata, worker discovery asks for the five-voter merge
 capability. The rolling data test verifies that a pending merge remains in
 prepare while one previous data executable is still serving. After all voters
