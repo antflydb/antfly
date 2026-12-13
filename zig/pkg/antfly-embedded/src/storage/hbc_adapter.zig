@@ -4935,6 +4935,10 @@ const ExperimentalPostingCheckpointBuildResult = struct {
 /// containing only an empty centroid directory must not be mistaken for a
 /// rebuilt scan plane when its inputs are still dirty or unavailable.
 const ExperimentalPostingScanBuildStats = struct {
+    discovery_ns: u64 = 0,
+    source_begin_ns: u64 = 0,
+    rebuild_ns: u64 = 0,
+    pending_checked: u64 = 0,
     changed_leaves: u64 = 0,
     written_rows: u64 = 0,
     deferred_dirty: u64 = 0,
@@ -5248,6 +5252,15 @@ const ExperimentalPostingCheckpointBuild = struct {
             .{ .generation = self.segment_generation },
         );
         self.delta_append_ns = elapsedSince(append_start);
+        // Report completed scan work even when no rows can be published.
+        // Keep logging outside the measured append and finish intervals.
+        const scan = result.scan_build;
+        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={}", .{
+            self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
+            scan.pending_checked,    scan.changed_leaves,          scan.written_rows,        scan.deferred_dirty,
+            scan.deferred_quantized, scan.deferred_projection,     scan.discovery_ns,        scan.source_begin_ns,
+            scan.rebuild_ns,
+        });
         if (self.kind == .delta and self.flattened_wal_bytes == 0 and result.source_value_count == 0 and result.scan_build.written_rows == 0) {
             // Abort the temporary writer before fsync/rename. Neither a new
             // immutable filename nor CURRENT/chain depth changes on no-op.
@@ -12131,6 +12144,8 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         reuse_delta_rows: bool,
     ) !ExperimentalPostingScanBuildStats {
+        const discovery_start = nowNs();
+        var pending_checked: u64 = 0;
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
         defer changed.deinit(alloc);
         var scan: PostingCheckpointScan = .{ .manager = manager, .pacing = pacing };
@@ -12157,20 +12172,27 @@ pub const HBCIndex = struct {
             while (pending.next()) |leaf| {
                 try scan.visit();
                 if (leaf.value_ptr.unfiltered == 0) continue;
+                pending_checked += 1;
                 const view = try generation.leafScanViewIfUnmodified(leaf.key_ptr.*);
                 if (view == null or (projection_source != null and projection_source.?.required and view.?.projections == null))
                     try changed.put(alloc, leaf.key_ptr.*, {});
             }
         }
-        var scan_stats: ExperimentalPostingScanBuildStats = .{ .changed_leaves = changed.count() };
+        var scan_stats: ExperimentalPostingScanBuildStats = .{
+            .changed_leaves = changed.count(),
+            .pending_checked = pending_checked,
+            .discovery_ns = elapsedSince(discovery_start),
+        };
         if (changed.count() == 0) return scan_stats;
         var source = projection_source;
         var source_started = false;
         if (source) |value| if (value.begin) |begin| {
+            const begin_start = nowNs();
             begin(value.ctx, sequence) catch |err| switch (err) {
                 error.Unsupported => source = null,
                 else => return err,
             };
+            scan_stats.source_begin_ns = elapsedSince(begin_start);
             source_started = source != null;
         };
         defer if (source_started) if (source.?.end) |end| end(source.?.ctx);
@@ -12182,6 +12204,7 @@ pub const HBCIndex = struct {
         defer projections.deinit(alloc);
         var payload = std.ArrayListUnmanaged(u8).empty;
         defer payload.deinit(alloc);
+        const rebuild_start = nowNs();
         var ids = changed.keyIterator();
         while (ids.next()) |id| {
             try yieldExperimentalCheckpointForForeground(manager, pacing);
@@ -12279,6 +12302,7 @@ pub const HBCIndex = struct {
                 scan_stats.written_rows += 1;
             }
         }
+        scan_stats.rebuild_ns = elapsedSince(rebuild_start);
         return scan_stats;
     }
 

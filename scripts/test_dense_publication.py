@@ -19,6 +19,21 @@ from summarize_dense_publication import summarize_lines
 
 
 class PublicationTest(unittest.TestCase):
+    def test_deferred_scan_is_visible_without_double_counting_append(self):
+        groups = summarize_lines(
+            [
+                "dense checkpoint delta scan generation=69 sequence=9078 "
+                "written_rows=0 discovery_ns=7000000 source_begin_ns=0 rebuild_ns=1000000",
+                "dense checkpoint worker generation=69 sequence=9078 delta_append_ns=9000000",
+            ]
+        )["groups"]
+        scan = groups["delta_scan"]["timings"]
+        self.assertEqual(scan["discovery_ns"]["max_ms"], 7)
+        self.assertEqual(scan["rebuild_ns"]["sum_ms"], 1)
+        self.assertEqual(scan["source_begin_ns"]["measured_count"], 1)
+        self.assertEqual(groups["worker"]["timings"]["delta_append_ns"]["sum_ms"], 9)
+        self.assertNotIn("discovery_ns", groups["worker"]["timings"])
+
     def test_collection_and_capture_finish_remain_separate(self):
         result = summarize_lines(
             [
