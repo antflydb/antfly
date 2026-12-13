@@ -4000,3 +4000,17 @@ budget until the last reader releases them.
 This measures reuse. It cannot make the first request hit an image
 built in advance. The earlier read-only fixture precomputed every key
 and also tested presence proofs. Report its results separately.
+
+With `ANTFLY_EXPERIMENT_WAL_EXTENTS=1` on native threaded Linux storage,
+a source checkpoint can reserve the newly rotated WAL after releasing
+the source mutex. Reservations require known available space and
+capacity admission. The request is bounded by the previous extent,
+the WAL admission limit and 24 MiB. It skips amounts below 8 MiB and
+leaves at least 1 GiB available at the time of the check. The storage
+manager also applies its normal floor. KEEP_SIZE preserves logical EOF.
+A missed reservation leaves ordinary WAL appends in place.
+
+With `ANTFLY_EXPERIMENT_SYNC_PRIORITY=1`, a checkpoint builder finishes
+a new shard sync inline while a foreground append sync is active.
+Existing workers still drain. This limits new fan-out per builder and
+does not preempt a device operation or remove a durability barrier.
