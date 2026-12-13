@@ -23,7 +23,7 @@ import torch
 from torch.nn import functional as F
 from safetensors.torch import load_file
 
-from glide_vision_adapter import (
+from vision_reference import (
     CheckpointedLayer,
     Readout,
     VisionAdapter,

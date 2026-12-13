@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fine-tune GLiDE vision encoder projections on end-to-end decision loss."""
+"""Offline publisher reference for GLiDE vision LoRA qualification."""
 
 import argparse
 from contextlib import contextmanager

@@ -865,13 +865,12 @@ example at a time. Two optional settings select the adapted projections.
 | `vision_modules` | Any of `attn.qkv`, `attn.proj`, `mlp.linear_fc1`, `mlp.linear_fc2`, `merger.linear_fc1`, `merger.linear_fc2` | `["mlp.linear_fc2"]` |
 
 The merger projections sit after the last block and ignore `vision_layers`.
-All six modules on all blocks give 110 adapted matrices. This target runs in
-PyTorch. The active Python environment must provide CUDA PyTorch and the
-publisher's `glide` package. The optimizer holds the adapter factors in FP32.
+All six modules on all blocks give 110 adapted matrices. The native Zig trainer uses
+CUDA and cuBLAS. It never imports publisher code or starts a Python process. The optimizer holds the adapter factors in FP32.
 Each forward rounds the effective projection to BF16, the precision of the
 merged serving checkpoint, and scores the final hidden state with the stored
 readout in FP32 as native serving does. Text-only rows contribute to the mean
-loss and leave the vision adapters unchanged.
+loss with zero vision gradient. Adam moments advance on every batch.
 
 `merge_adapter.py` writes a standalone checkpoint for either LoRA target.
 A merged vision checkpoint is a valid `model_dir` for a later native readout
@@ -901,29 +900,29 @@ implementations move a small batch gradient by more than the elementwise
 tolerance after about 15 updates at learning rate `0.001`.
 
 A captured vision run saves the factor gradients, updated factors and each
-effective projection's dense gradient per step. The replay checks the
-low-rank chain rule against the captured dense gradient, replays AdamW on the
-CPU, and recomputes every step with autograd on the dense projections.
+effective projection's dense gradient per step. Use the offline CPU oracle
+to check the low-rank chain rule and replay AdamW from those gradients.
 
 ```sh
 antfly inference finetune train glide vision-job.json
-python3 zig/pkg/inference/scripts/glide/check_vision_training.py replay vision-job.json reference.json --pread
+python3 zig/pkg/inference/scripts/glide/check_vision_training.py updates vision-job.json
 python3 zig/pkg/inference/scripts/glide/merge_adapter.py models/GLiDE-27B runs/vision models/GLiDE-27B-tuned
-# With the merged checkpoint running in the native CUDA inference server:
-python3 zig/pkg/inference/scripts/glide/check_vision_training.py serve reference.json --stage final \
-  --url http://127.0.0.1:8090/ai/v1 --model GLiDE-27B-tuned --max-dprob 0.03
 ```
 
-PyTorch's memory-efficient attention backward is not reproducible. Two
-backward passes over the same image row differed by 1.2% to 1.9% in relative
-L2 for last-block and merger gradients and by 2.6% to 4.2% for the first
-block. A captured vision run therefore selects the math attention kernel,
-whose backward repeated bit for bit. Its memory grows with the square of the
-prompt length, so ordinary runs keep the default kernel. The replay uses the
-trainer's loss expression, because a one-ulp change in the BF16 hidden
-cotangent changes rounding throughout the backward pass.
+The trainer checkpoints the inputs to each of the 88 decoder visits and
+recomputes one layer at a time during backward. It differentiates both
+paths of each middle-block interpolation. The recurrent adjoint processes
+groups of value heads, then reconstructs the state to differentiate the
+keys and queries. Full attention uses FP32 batched products with quadratic
+score storage. The frozen decoder uses the serving FP16 projection weights.
+The optional `vision_reference.py` and `check_vision_training.py replay`
+exercise the publisher's BF16 model offline. Its internal precision differs,
+so exact replay of publisher gradients applies only to publisher captures.
 
-#### Image training results on GB10
+#### Historical image training results on GB10
+
+The vision results below used the earlier publisher-based trainer. They
+are not measurements of the native vision backward pass.
 
 Two public MIT-licensed datasets give a few hundred real images per job: bean
 leaf photos (`AI-Lab-Makerere/beans`, 3 conditions) and 64×64 EuroSAT RGB

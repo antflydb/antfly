@@ -878,6 +878,36 @@
     "bf16": false
   },
   {
+    "family": "bidirectional_delta_training",
+    "file": "bidirectional_delta_training.ptx",
+    "entry": "row_norm_f32_vjp",
+    "producer": "bidirectional_delta_training.cu",
+    "exports": [
+      "row_norm_f32_vjp",
+      "activation_product_f32_vjp",
+      "add_low_rank_bf16",
+      "rotary_grouped_heads_f32",
+      "softmax_rows_scaled_f32_vjp",
+      "causal_depthwise4_l2_f32_vjp",
+      "causal_depthwise4_f32_adjoint",
+      "delta_gates_f32",
+      "delta128_innovation_f32",
+      "delta128_value_adjoint_f32",
+      "delta128_key_adjoint_f32",
+      "delta128_gate_adjoint_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "relative_score_softmax_f32",
     "file": "relative_score_softmax_f32.ptx",
     "entry": "antfly_attention_relative_score_softmax_f32_warp32",

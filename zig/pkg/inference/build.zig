@@ -1793,7 +1793,7 @@ pub fn build(b: *std.Build) void {
     glide_bench_step.dependOn(&run_glide_bench.step);
     const glide_cuda_tests = b.addTest(.{
         .name = "glide-cuda-tests",
-        .max_rss = 6 * 1024 * 1024 * 1024,
+        .max_rss = 8 * 1024 * 1024 * 1024,
         .filters = &.{"GLiDE CUDA"},
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide_cuda.zig"),

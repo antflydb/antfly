@@ -52,11 +52,12 @@ pub const Config = struct {
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
         if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.target == .vision) try @import("glide_vision.zig").validateModules(self.vision_modules);
         if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0)) return error.VisionSettingsRequireVisionTarget;
     }
 };
 
-const Record = struct {
+pub const Record = struct {
     text: []const u8 = "",
     image_paths: []const []const u8 = &.{},
     instruction: []const u8,
@@ -81,7 +82,7 @@ pub const Dataset = struct {
         self.batch_ends.deinit(a);
     }
 };
-const Digests = std.AutoHashMap([32]u8, void);
+pub const Digests = std.AutoHashMap([32]u8, void);
 
 // Bound the padded backbone work independently of the optimizer batch. Keep
 // dataset order so every gradient sees the same examples as the serial path.
@@ -122,7 +123,7 @@ const FeatureBatch = struct {
     }
 };
 
-const PreparedExample = struct {
+pub const PreparedExample = struct {
     tokens: []i32,
     media: glide_images.Media,
     digest: [32]u8,
@@ -151,7 +152,7 @@ fn exampleDigest(tokens: []const i32, images: []const Tensor) [32]u8 {
 
 /// The arena owns request metadata. The caller releases tokens and patch
 /// tensors through deinit before resetting the arena.
-fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, head: *const glide.Head, r: Record) !PreparedExample {
+pub fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, head: *const glide.Head, r: Record) !PreparedExample {
     if ((r.text.len == 0 and r.image_paths.len == 0) or r.instruction.len == 0 or r.options.len < 2 or r.options.len > glide.max_options or r.target >= r.options.len) return error.InvalidGlideTrainingExample;
     for (r.options, 0..) |option, index| {
         if (option.key.len == 0) return error.InvalidGlideTrainingExample;
@@ -308,28 +309,6 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
     try cfg.validate();
-    if (cfg.target == .vision) {
-        // The decision loss reaches the vision encoder through the entire
-        // decoder. Use the publisher's differentiable CUDA forward for this
-        // target before allocating a native copy of the checkpoint.
-        const job = try std.json.Stringify.valueAlloc(a, cfg, .{});
-        defer a.free(job);
-        var child = std.process.spawn(io, .{
-            .argv = &.{ "python3", "-P", "-u", "-c", @embedFile("train/glide_vision_adapter.py"), "--job-json", job },
-            .stdin = .ignore,
-            .stdout = .inherit,
-            .stderr = .inherit,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return error.VisionTrainingRequiresPython3,
-            else => return err,
-        };
-        defer child.kill(io);
-        switch (try child.wait(io)) {
-            .exited => |code| if (code != 0) return error.GlideVisionTrainingFailed,
-            else => return error.GlideVisionTrainingFailed,
-        }
-        return;
-    }
     var session = if (cfg.method == .qlora) try factory.createGlideNf4TrainingSession(a, cfg.model_dir) else try factory.createCudaSession(a, cfg.model_dir);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
@@ -344,6 +323,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const tokenizer = try hf.HfTokenizer.loadFromBytes(a, tokenizer_bytes);
     const tok = tokenizer.tokenizer();
     defer tok.deinitTokenizer();
+    if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, cfg, session, &cb, tok, head);
     const trace_timing = platform.env.getenvBoolDefault("ANTFLY_GLIDE_TRAIN_TIMING", false);
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);

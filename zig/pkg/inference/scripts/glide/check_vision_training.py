@@ -16,7 +16,8 @@
 
 """Check a GLiDE vision LoRA trajectory against dense-weight gradients, then verify serving.
 
-Run replay in the pinned publisher's CUDA environment. It enables autograd only on
+Use updates for native captures. This checks the factor chain rule and optimizer
+independently of the frozen decoder's precision. Run replay in the pinned publisher's CUDA environment. It enables autograd only on
 the adapted vision projections and compares their implied low-rank gradients. A
 second check derives both low-rank gradients from the trainer's captured dL/dW
 from the same backward pass and replays the captured factor gradients in CPU
@@ -394,6 +395,8 @@ def serve(fixture, url, model, stage, tolerance):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
+    updates = modes.add_parser("updates")
+    updates.add_argument("job", type=Path)
     check = modes.add_parser("replay")
     check.add_argument("job", type=Path)
     check.add_argument("fixture", type=Path)
@@ -405,7 +408,14 @@ if __name__ == "__main__":
     http.add_argument("--stage", choices=["initial", "final"], required=True)
     http.add_argument("--max-dprob", type=float, default=0.01)
     args = parser.parse_args()
-    if args.mode == "replay":
+    if args.mode == "updates":
+        job = json.loads(args.job.read_text())
+        run = Path(job["output_dir"])
+        report = json.loads((run / "report.json").read_text())
+        if report["target"] != "vision" or not report["updates"]:
+            raise ValueError("a completed vision trajectory is required")
+        result = check_local_updates(job, report, run, report["alpha"] / report["rank"])
+    elif args.mode == "replay":
         result = replay(json.loads(args.job.read_text()), args.fixture, args.pread)
     else:
         result = serve(args.fixture, args.url, args.model, args.stage, args.max_dprob)

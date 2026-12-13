@@ -333,7 +333,7 @@ const LayerStep = struct { layer: usize, save_input: bool = false, interpolate: 
 
 /// Logical visits to the physical layers. Each Euler pass captures its own
 /// input and blends it with the result of the entire inclusive block.
-fn layerStep(visit: usize, midloop: bool) LayerStep {
+pub fn layerStep(visit: usize, midloop: bool) LayerStep {
     var layer = visit;
     if (midloop) for (glide.midloop_blocks) |block| {
         const start, const end = block;

@@ -119,7 +119,7 @@ the first option as correct for a photo of a damaged parcel.
 | --- | --- | --- |
 | `"method": "readout"` | Decision readout | Native |
 | `"method": "lora"` or `"qlora"` | Adapters on the final decoder block’s gate, up and down projections | Native |
-| `"method": "lora", "target": "vision"` | Adapters on vision encoder projections, by default the final block’s MLP output projection | PyTorch |
+| `"method": "lora", "target": "vision"` | Adapters on vision encoder projections, by default the final block’s MLP output projection | Native |
 
 For example, save this job as `job.json` with absolute paths to the
 checkpoint, training and evaluation JSONL files, and a new output directory.
@@ -155,21 +155,14 @@ adapt in those blocks and in the merger that feeds the decoder.
 | `mlp.linear_fc1`, `mlp.linear_fc2` | MLP input and output in each selected block (`mlp.linear_fc2` is the default) |
 | `merger.linear_fc1`, `merger.linear_fc2` | The two merger layers that map image features into the decoder |
 
-Activate a Python 3.12 environment
-with CUDA PyTorch and the pinned checkpoint’s Python requirements. Make the
-publisher’s `glide` package available to that environment. If it lives in a
-trusted local publisher checkout, run the same command with that checkout on
-`PYTHONPATH`.
-
-```sh
-PYTHONPATH="/path/to/trusted/GLiDE-27B${PYTHONPATH:+:$PYTHONPATH}" \
-  antfly inference finetune train glide job.json
-```
+Run the same training command for either target. Training uses Zig and CUDA
+and requires neither Python nor the publisher’s model code. The optional
+offline merge and reference scripts use Python and PyTorch.
 
 The vision job backpropagates the decision loss through the frozen decoder
 to the selected vision adapters. It runs one example at a time, so GPU memory
-does not grow with `batch_size`. Text-only rows are allowed and leave the
-vision adapters unchanged. Both LoRA targets write `adapter_model.safetensors`
+does not grow with `batch_size`. Text-only rows contribute to the mean loss and have zero vision gradient.
+Optimizer momentum still advances on a text-only batch. Both LoRA targets write `adapter_model.safetensors`
 and `report.json`. From the repository root, merge the adapter into a fresh
 checkpoint for native CUDA serving.
 

@@ -41,11 +41,10 @@ fn help() void {
         \\usage: antfly inference finetune train glide <job.json>
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
         \\GLiDE-27B examples can include image_paths alongside text.
-        \\Set target=vision and method=lora to train vision encoder adapters with PyTorch CUDA.
+        \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
         \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
-        \\merger.linear_fc1 and merger.linear_fc2. The active python3 environment must contain
-        \\the publisher's glide package.
+        \\merger.linear_fc1 and merger.linear_fc2.
         \\Requires model_dir, train_file, eval_file and a fresh output_dir.
         \\
     , .{});

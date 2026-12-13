@@ -2403,20 +2403,7 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
     const count = geometry.patchCount();
-    const area = cfg.patch_size * cfg.patch_size;
-    const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
-    defer cb.free(shaped);
-    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
-    defer cb.free(temporal);
-    const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
-    const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
-    defer cb.free(matrix);
-    const bias = try weights.weight("v.patch_embd.bias");
-    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
-    defer cb.free(embedded);
-    const offsets = try interpolatedPositionTensor(cb, a, &weights, cfg, geometry);
-    defer cb.free(offsets);
-    var hidden = try cb.add(embedded, offsets);
+    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
     defer cb.free(hidden);
     const positions = try visionPositions(a, geometry, cfg.spatial_merge);
     defer a.free(positions);
@@ -2428,6 +2415,32 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
     return mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+}
+
+/// Share the frozen patch stem and interpolated offsets with vision training.
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    const cfg = try configFromResidentModel(config);
+    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    defer weights.deinit();
+    return embedPatches(cb, a, &weights, cfg, patches, geometry);
+}
+
+fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry) !CT {
+    const count = geometry.patchCount();
+    const area = cfg.patch_size * cfg.patch_size;
+    const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
+    defer cb.free(shaped);
+    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
+    defer cb.free(temporal);
+    const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
+    const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
+    defer cb.free(matrix);
+    const bias = try weights.weight("v.patch_embd.bias");
+    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
+    defer cb.free(embedded);
+    const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
+    defer cb.free(offsets);
+    return cb.add(embedded, offsets);
 }
 
 fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, geometry: Geometry) !CT {
@@ -3314,7 +3327,7 @@ fn expandStillImageTemporalPatches(cb: *const ComputeBackend, spatial: CT, count
     return cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
 }
 
-fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
+pub fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
     const count = geometry.patchCount();
     const position_count = std.math.mul(usize, count, 2) catch return error.InvalidPositionEmbeddingShape;
     const positions = try allocator.alloc(u32, position_count);
