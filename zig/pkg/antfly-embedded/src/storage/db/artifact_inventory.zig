@@ -219,21 +219,41 @@ pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
     return generation;
 }
 
-/// The cleanup tombstone reserves the physical name. Ordered publication
-/// must also have withdrawn that name before old bytes can be reclaimed.
-pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8) !void {
+/// The cleanup tombstone reserves the physical name. Reclamation requires
+/// an installed withdrawal or its exact ordered reconciliation intent.
+pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8, generation: u64) !?@import("artifact_reconcile_intent.zig").Context {
+    if (try findIndex(try get(txn, index_key), name) != null) return error.IndexArtifactCleanupPending;
     const catalog = (try load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
     defer catalog.deinit();
     const command = catalog.value.command;
     if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
         !std.meta.eql(command.binding.digest, active.catalog_digest)) return error.IndexArtifactCleanupPending;
-    for ([_][]const u8{ try get(txn, index_key), command.catalogs.indexes }) |indexes| {
-        if (indexes.len == 0) continue;
-        var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
-        while (try entries.next()) |entry| {
-            if (std.mem.eql(u8, entry.name, name)) return error.IndexArtifactCleanupPending;
-        }
+    const previous = (try findIndex(command.catalogs.indexes, name)) orelse return null;
+
+    // Compound admissions publish the catalog only after local materialization.
+    // Their durable intent fences writes and producer publication during that
+    // interval. A replacement can reserve the same name at a new generation.
+    const intent = (try @import("artifact_reconcile_intent.zig").load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
+    defer intent.deinit();
+    const next = intent.value.command;
+    if (!std.meta.eql(next.namespace, active.namespace) or !std.meta.eql(next.previous, @as(?Binding, command.binding)))
+        return error.IndexArtifactCleanupPending;
+    if (try findIndex(next.catalogs.indexes, name)) |replacement| {
+        // Replica-local generations can differ from the ordered catalog.
+        // A same-name graph successor must differ from both identities.
+        if (replacement.kind == 3 and (replacement.generation == generation or
+            (previous.kind == 3 and replacement.generation == previous.generation))) return error.IndexArtifactCleanupPending;
     }
+    return .{ .token = intent.value.token };
+}
+
+fn findIndex(indexes: []const u8, name: []const u8) !?@import("artifact_catalog_view.zig").Entry {
+    if (indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
+    while (try entries.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
 }
 
 /// Missing generations have no ordered contributors. The fenced scan still

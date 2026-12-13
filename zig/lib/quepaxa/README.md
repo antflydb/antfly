@@ -724,11 +724,11 @@ conflicts, and the retired donor's shard-scoped key fails on the new route.
 [Foreign-key and cold donor tests](../../e2e/antfly/test_online_merge_recovery.py)
 
 The graph-index retirement case reaches the final tail after reclaiming the
-retired artifacts and copying the donor's catalog. The receiver still needs
-to finish adopting transferred producer provenance before the merge can
-publish cutover. The driver checks the receiver receipt before proposing final
-tail completion. Recovery of the original DAG write receipt after donor
-retirement remains open.
+retired artifacts and copying the donor's catalog. Successful adoption of an
+individual producer proof now records a receipt bound to the merge attempt,
+source pin and receiver catalog. The hosted driver still needs to complete
+and certify adoption for the full cut before proposing final tail completion.
+Recovery of the original DAG write receipt after donor retirement remains open.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

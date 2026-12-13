@@ -15544,7 +15544,7 @@ pub const IndexManager = struct {
         defer if (upper_owned) |upper| self.alloc.free(upper);
         const graph_index_name = if (cleanup_graph) try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key) else null;
         defer if (graph_index_name) |name| self.alloc.free(name);
-        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name) else null;
+        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name, key) else null;
 
         const ScanState = struct {
             manager: *IndexManager,
@@ -15627,7 +15627,7 @@ pub const IndexManager = struct {
         const authority_before_scan = if (graph_tombstone != null) authority: {
             const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
             defer self.alloc.free(name);
-            break :authority try store.graphReclamationAuthorityBeforeScan(name);
+            break :authority try store.graphReclamationAuthorityBeforeScan(name, key);
         } else null;
         const rows = try store.scanPrefixPage(
             self.alloc,

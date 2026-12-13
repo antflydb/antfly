@@ -3243,21 +3243,27 @@ pub const DocStore = struct {
         try self.putBatchWithReplay(null, writes, deletes, null);
     }
 
-    pub const GraphReclamationAuthority = ?@import("db/artifact_publication.zig").Authority;
+    pub const GraphReclamationAuthority = ?struct {
+        publication: @import("db/artifact_publication.zig").Authority,
+        intent: ?@import("db/artifact_reconcile_intent.zig").Context,
+    };
 
-    fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8) !GraphReclamationAuthority {
+    fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
         const source = (try @import("source_authority.zig").load(txn)) orelse return null;
         if (source.kind != .raft) return null;
         const active = (try @import("db/artifact_publication.zig").authority(txn)) orelse return null;
         if (!std.meta.eql(source.namespace, active.namespace)) return error.IndexArtifactCleanupPending;
-        try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name);
-        return active;
+        const generation = try internal_keys.indexArtifactCleanupCoverageGeneration(tombstone);
+        return .{
+            .publication = active,
+            .intent = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
+        };
     }
 
-    pub fn graphReclamationAuthorityBeforeScan(self: *DocStore, name: []const u8) !GraphReclamationAuthority {
+    pub fn graphReclamationAuthorityBeforeScan(self: *DocStore, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
         var txn = try self.beginReadTxn();
         defer txn.abort();
-        return graphReclamationAuthority(&txn, self.alloc, name);
+        return graphReclamationAuthority(&txn, self.alloc, name, tombstone);
     }
 
     /// Reclaim one bounded page under the existing retired index reservation.
@@ -3280,7 +3286,7 @@ pub const DocStore = struct {
             else => return err,
         };
         if (!std.mem.eql(u8, current, expected)) return error.IndexArtifactCleanupPending;
-        const current_authority = try graphReclamationAuthority(&batch, self.alloc, name);
+        const current_authority = try graphReclamationAuthority(&batch, self.alloc, name, tombstone);
         if (!std.meta.eql(authority_before_scan, current_authority)) return error.IndexArtifactCleanupPending;
         if (current_authority != null) batch.artifact_inputs.retired_graph_index = name;
         for (deletes) |key| {
