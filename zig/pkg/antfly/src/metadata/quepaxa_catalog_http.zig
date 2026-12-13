@@ -319,8 +319,9 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (ready > Catalog.restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
-                if (self.restore_control) return;
+                if (ready > Catalog.restore_topology_version and ready != Catalog.graph_topology_version)
+                    return error.TableTopologyProtocolUpgradeRequired;
+                if (self.restore_control and ready <= Catalog.restore_topology_version) return;
                 // Some ordinary operations inherit the stored decoder floor.
                 // They may retain it without enabling new catalog commands.
                 const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
@@ -441,11 +442,14 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
-                _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
+                // Graph registry admission may activate its own decoder.
+                // The voter rechecks the live membership before publishing it.
+                if (required_version != Catalog.graph_topology_version)
+                    _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
                 const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
-                if (required.version > Catalog.restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (required.version > Catalog.graph_topology_version) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
@@ -471,7 +475,7 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     Catalog.table_topology_version;
                 if (required > limit or
-                    (activation != null and activation.?.version > Catalog.restore_topology_version)) return error.TableTopologyProtocolUpgradeRequired;
+                    (activation != null and activation.?.version > Catalog.graph_topology_version)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
                 const proposed = if (self.changefeed_worker) |owner|

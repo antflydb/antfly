@@ -666,7 +666,7 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             "limit": 10,
         }
 
-        def published(voter):
+        def published(voter, expected):
             response = session.post(
                 f"{cluster.data_api_urls[voter]}/tables/{table}/query",
                 json=query,
@@ -676,16 +676,63 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
                 return False
             assert response.status_code == 200, (response.text, cluster.debug_logs())
             graph = _graph_result(response.json(), "parents")
-            return graph is not None and {
-                node["key"] for node in graph.get("nodes", [])
-            } == {"target"}
+            return (
+                graph is not None
+                and {node["key"] for node in graph.get("nodes", [])} == expected
+            )
 
-        assert wait_until(lambda: published(0), timeout_s=90), cluster.debug_logs()
+        assert wait_until(lambda: published(0, {"target"}), timeout_s=90), (
+            cluster.debug_logs()
+        )
+
+        def mutate(voter, documents, expected_status):
+            def attempt():
+                response = session.post(
+                    f"{cluster.data_api_urls[voter]}/tables/{table}/batch",
+                    json={"inserts": documents},
+                    timeout=30,
+                )
+                if (
+                    response.status_code == 503
+                    and response.json().get("code") == "graph_constraint_not_ready"
+                ):
+                    return None
+                assert response.status_code == expected_status, (
+                    f"{response.text}\n{cluster.debug_logs()}"
+                )
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            )
+            assert result is not None, cluster.debug_logs()
+            if expected_status == 409:
+                assert result.json()["code"] == "graph_cycle", result.text
+
+        mutate(0, {"source": {"parents": ["target", "leaf"]}, "leaf": {}}, 201)
+        reverse = {"target": {"parents": ["source"]}}
+        mutate(0, reverse, 409)
+        explicit = {"_edges": {"links": {"parent": [{"target": "source"}]}}}
+        mutate(0, {"target": explicit}, 409)
+        assert wait_until(lambda: published(0, {"target", "leaf"}), timeout_s=60), (
+            cluster.debug_logs()
+        )
+
+        cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         for voter in (1, 2):
-            assert wait_until(lambda: published(voter), timeout_s=60), (
-                cluster.debug_logs()
+            assert wait_until(
+                lambda: published(voter, {"target", "leaf"}), timeout_s=60
+            ), cluster.debug_logs()
+        mutate(1, reverse, 409)
+        for voter in (1, 2):
+            target = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/documents/target",
+                params={"consistency": "read_index"},
+                timeout=10,
             )
+            assert target.status_code == 200, (target.text, cluster.debug_logs())
+            assert "parents" not in target.json(), target.text
 
 
 @both_replication_backends

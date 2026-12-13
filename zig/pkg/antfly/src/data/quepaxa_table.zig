@@ -2103,7 +2103,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or local.api_internal_batch.requiresCompletionProtocol(req))
+                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2759,7 +2759,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool, online_merge: bool, history_control: bool) !void {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-            if ((routing.has_dag and !isDagActivationCommand(req)) or record.sql_persistence != null or record.sql_materialized_view_id != null or
+            if (routing.has_dag and !isDagActivationCommand(req)) {
+                // Admit the shared DAG transaction workflow for a single
+                // complete shard, where source and authority are co-located.
+                if (req.transaction == null or routing.ranges.len != 1 or !routing.coversKeyspace())
+                    return error.UnsupportedTableCommand;
+            }
+            if (record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             const custom_schema = record.schema_json.len != 0 and
                 (self.binding.native_first or !std.mem.eql(u8, record.schema_json, local.api_local_tables.default_schema_json));
@@ -3258,8 +3264,8 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     if (req.relational_topology != null) return retirement_protocol;
     if (local.api_internal_batch.requiresCompletionProtocol(req))
         return @max(transaction_protocol, forwarding.externalTransactionProtocol(req) orelse 0, minimum);
-    if (forwarding.externalTransactionProtocol(req)) |floor| return floor;
-    if (req.transaction != null) return transaction_protocol;
+    if (forwarding.externalTransactionProtocol(req)) |floor| return @max(floor, minimum);
+    if (req.transaction != null) return @max(transaction_protocol, minimum);
     return row_protocol;
 }
 

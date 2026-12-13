@@ -729,9 +729,15 @@ and that both survivors report it after a cold data restart. An active
 field-backed DAG also rebuilds its local graph index from committed rows on
 each voter. The shared acyclic case finds the existing edge before restart
 and on both cold survivors. The replica-local rebuild rejects source
-artifacts that need an ordered generation binding. Generated graph
-publication, ordinary DAG mutations, and cross-shard enforcement remain
-release gates.
+artifacts that need an ordered generation binding. Single-shard public
+DAG batches share the existing transaction coordinator. QuePaxa activates
+the graph registry after its metadata voters report decoder support, and
+data proposals enforce the shared DAG command floor. Both engines commit
+an acyclic field update and reject cycles submitted through field and
+explicit-edge writes. After cold metadata and data restarts, another
+reversal is rejected and both surviving data voters return the original
+target row. Identified DAG writes, generated graph publication, and
+cross-shard enforcement remain release gates.
 
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.

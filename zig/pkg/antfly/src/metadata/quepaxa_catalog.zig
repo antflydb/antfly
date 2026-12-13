@@ -33,6 +33,7 @@ pub const table_topology_version = topology_protocol.lake_index_catalog_version;
 /// Restore controls may install the shared source-restore guard after every
 /// catalog voter supports the resulting durable activation floor.
 pub const restore_topology_version = topology_protocol.source_restore_guard_version;
+pub const graph_topology_version = topology_protocol.graph_external_commit_version;
 pub const restore_activation_decoder_version: u16 = topology_protocol.quepaxa_successor_plan_version + 1;
 pub const restore_placement_decoder_version: u16 = restore_activation_decoder_version + 1;
 pub const restore_cancel_placement_decoder_version: u16 = restore_placement_decoder_version + 1;
@@ -483,7 +484,7 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .store = self.store, .group = group };
             const cut = try self.captureReadCut(&capture);
             const current = capture.activation;
-            if (current != null and current.?.version > restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+            if (current != null and current.?.version > graph_topology_version) return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -799,9 +800,14 @@ pub fn Group(comptime Peer: type) type {
                 defer parsed.deinit();
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
-                    if (activation.version > restore_topology_version) return error.ApplicationDecoderUnavailable;
+                    const decoder = if (activation.version == graph_topology_version)
+                        topology_protocol.quepaxa_graph_registry_version
+                    else if (activation.version <= restore_topology_version)
+                        restore_activation_decoder_version
+                    else
+                        return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(restore_activation_decoder_version);
+                    try self.peer.requireDecoderVersion(decoder);
                 }
             }
             if (command == .apply_initial_placements) {
