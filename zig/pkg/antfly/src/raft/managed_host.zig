@@ -84,7 +84,7 @@ pub const ManagedHttpHostDeps = struct {
 };
 
 pub const DataApplyProtection = struct {
-    keyring_path: []const u8,
+    keyring_path: ?[]const u8,
     transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
 };
 
@@ -1223,7 +1223,7 @@ fn prepareHostDeps(
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
                 };
                 if (data_apply_protection) |keys|
-                    break :blk try DataApplyStore.initNodeKeyringWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                    break :blk try DataApplyStore.initNodeWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
                 break :blk try DataApplyStore.init(alloc, options);
             } else blk: {
                 const options: data_storage.RaftApplyStoreConfig = .{
@@ -1234,7 +1234,7 @@ fn prepareHostDeps(
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
                 };
                 if (data_apply_protection) |keys|
-                    break :blk try DataApplyStore.initNodeKeyringWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                    break :blk try DataApplyStore.initNodeWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
                 break :blk try DataApplyStore.init(alloc, options);
             };
             prepared.owned_data_store = owned_store;

@@ -491,7 +491,8 @@ pub const NativePrimaryResumeRequest = extern struct {
 /// a projected store while silently discarding its transfer authority.
 pub const ScopedDataApplyOpenRequest = extern struct {
     /// Group zero requests the node-wide store, with the local scope derived
-    /// inside the storage owner from the replica root's durable identity.
+    /// inside the storage owner from the replica root's durable identity. An
+    /// empty local keyring for that group selects snapshot protection only.
     managed: ManagedDataApplyOpenRequest,
     snapshot_scope: [16]u8,
     snapshot_keyring_path: BorrowedBytes,

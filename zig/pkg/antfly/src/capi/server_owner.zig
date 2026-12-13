@@ -4839,7 +4839,7 @@ fn openDataApplyStore(
             .keyring_path = keys.snapshot_keyring_path.slice(),
         };
         if (keys.managed.group_id == 0)
-            break :blk data_raft_apply.RaftApplyStore.initNodeKeyringWithSnapshot(alloc, cfg, keys.managed.keyring_path.slice(), transfer);
+            break :blk data_raft_apply.RaftApplyStore.initNodeWithSnapshot(alloc, cfg, if (keys.managed.keyring_path.len == 0) null else keys.managed.keyring_path.slice(), transfer);
         break :blk data_raft_apply.RaftApplyStore.initManagedKeyringWithSnapshot(alloc, cfg, keys.managed.group_id, keys.managed.node_scope, keys.managed.keyring_path.slice(), transfer);
     } else if (managed) |keys|
         data_raft_apply.RaftApplyStore.initManagedKeyring(alloc, cfg, keys.group_id, keys.node_scope, keys.keyring_path.slice())
@@ -9653,8 +9653,10 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     else
         null;
     defer if (input) |*verified| verified.deinit(alloc);
-    // An encrypted projection must never stage a plaintext physical primary.
-    if (input) |verified| if (verified.protected != null and managed == null) return error.LsmDirectoryKeyRequired;
+    // An enrolled projection must also stage its primary under a local key.
+    // Transfer-only authority on a legacy voter does not enroll local files.
+    if (input) |verified| if (verified.protected != null and verified.owner.managed_keys != null and managed == null)
+        return error.LsmDirectoryKeyRequired;
     const state = try shard_state_store.GroupStateSnapshotStream.init(if (input) |verified| verified.bytes else request.encoded_snapshot.slice());
     try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
     if (managed) |trusted| {
@@ -9760,10 +9762,11 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
     const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
     var input = try projection.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice());
     defer input.deinit(alloc);
-    if (input.protected != null) return error.LsmDirectoryKeyRequired;
+    if (input.protected != null and projection.store.managed_keys != null) return error.LsmDirectoryKeyRequired;
     const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
     if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
     try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
+    if (input.protected) |verified| try verified.requireNativeIdentity(state);
     return prepareNativeStorageSnapshotWithContext(request, state, &input, null, origin);
 }
 

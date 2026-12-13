@@ -3670,9 +3670,9 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const destination_path = try std.fs.path.join(a, &.{ dir2, "projection" });
     defer a.free(destination_path);
     var destination_ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = other };
-    var source = try apply.RaftApplyStore.init(a, .{ .root_dir = source_path, .managed_keys = .{ .node_scope = @splat(1), .provider = keyring.provider(), .io = io, .snapshot_authority = transfer } });
+    var source = try apply.RaftApplyStore.init(a, .{ .root_dir = source_path, .snapshot_authority = transfer, .managed_keys = .{ .node_scope = @splat(1), .provider = keyring.provider(), .io = io } });
     defer source.deinit();
-    authority.destination = .{ .root_dir = destination_path, .managed_keys = .{ .node_scope = @splat(2), .provider = destination_ring.provider(), .io = io, .snapshot_authority = transfer } };
+    authority.destination = .{ .root_dir = destination_path, .snapshot_authority = transfer, .managed_keys = .{ .node_scope = @splat(2), .provider = destination_ring.provider(), .io = io } };
     const marker = "private-state-through-enrolled-raft-voters";
     const entry = try @import("state_machine/mod.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = @constCast("put:doc=" ++ marker) }});
     defer a.free(entry);

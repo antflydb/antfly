@@ -383,6 +383,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store reconciles an inherited document root at an exact watermark",
         "data raft apply store transition reads fail fast during generation staging",
         "data raft apply store installs snapshot watermark atomically",
+        "data raft apply store migrates a plaintext projection with encrypted snapshots",
+        "data raft apply store managed snapshot seals spool and logical export",
         "data raft apply store bounds and retires resource-managed group owners",
         "data raft apply placement transition retains union on abort and retires without allocation",
         "data raft apply placement transition retires high cardinality summaries in one pass",

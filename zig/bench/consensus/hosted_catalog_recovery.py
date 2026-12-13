@@ -2724,6 +2724,7 @@ def assert_initial_placement(
     voter_rejoin=False,
     voter_replacement=None,
     verify_encrypted_replacement=None,
+    plaintext_predecessors=False,
     relational_replacement=False,
     data_voters=3,
     previous_replacement_data_binary=None,
@@ -3035,6 +3036,9 @@ def assert_initial_placement(
 
     replacement_keyrings = {}
 
+    def protected_voter(voter):
+        return not plaintext_predecessors or voter not in ids
+
     def voter_keyrings(voter):
         if voter in ids:
             return {
@@ -3111,12 +3115,18 @@ def assert_initial_placement(
             args.extend(("--config", str(data_config)))
         environment = {**os.environ, **cluster.credentials}
         if verify_encrypted_replacement:
-            environment.update(
-                {
-                    f"ANTFLY_QUEPAXA_{kind}_KEYRING": str(path)
-                    for kind, path in voter_keyrings(node_id).items()
-                }
-            )
+            if protected_voter(node_id):
+                environment.update(
+                    {
+                        f"ANTFLY_QUEPAXA_{kind}_KEYRING": str(path)
+                        for kind, path in voter_keyrings(node_id).items()
+                    }
+                )
+            else:
+                # Existing projections keep their physical format. The
+                # shared transfer key seals state for the incoming voter.
+                for kind in ("WAL", "DATA", "PRIMARY"):
+                    environment.pop(f"ANTFLY_QUEPAXA_{kind}_KEYRING", None)
         if worker_probe is not None:
             environment.update(worker_probe.environment(node_id))
         with logs[node_id].open("ab") as log:
@@ -4043,6 +4053,13 @@ def assert_initial_placement(
         incarnation = snapshot["status"]["metadata_incarnation"]
 
         def verify_voter(voter, epoch, *, excluded_keyrings=None):
+            if not protected_voter(voter):
+                replicas = cluster.root / f"data-{voter}" / "data" / "replicas"
+                group_root = replicas / f"group-{group}"
+                assert (group_root / "table-db").is_dir(), group_root
+                assert not (group_root / "table-directory-key.enrolled").exists()
+                assert not list(replicas.rglob("directory.key")), replicas
+                return {}
             return verify_protected_voter(
                 verify_encrypted_replacement,
                 cluster.root,
@@ -4054,6 +4071,10 @@ def assert_initial_placement(
                 voter_keyrings(voter),
                 excluded_keyrings=excluded_keyrings,
             )
+
+        if plaintext_predecessors:
+            for voter in predecessor:
+                verify_voter(voter, 1)
 
         def require_relational_index_rows(endpoint, expected):
             status, body = json_request(endpoint + "/db/v1/tables/placed", "GET")
@@ -4677,7 +4698,11 @@ def assert_initial_placement(
         if verify_encrypted_replacement:
             donor_envelopes = verify_voter(donor, 2)
             replacement_envelopes = verify_voter(
-                replacement, 2, excluded_keyrings=voter_keyrings(retired)
+                replacement,
+                2,
+                excluded_keyrings=voter_keyrings(retired)
+                if protected_voter(retired)
+                else None,
             )
             assert {
                 record["wrapping_key_id"] for record in donor_envelopes.values()
@@ -4686,7 +4711,11 @@ def assert_initial_placement(
             )
             recovered_envelopes = donor_envelopes | replacement_envelopes
             store_ids = {record["store_id"] for record in recovered_envelopes.values()}
-            assert len(store_ids) == len(recovered_envelopes) == 10
+            assert (
+                len(store_ids)
+                == len(recovered_envelopes)
+                == (5 if plaintext_predecessors else 10)
+            )
             assert store_ids.isdisjoint(
                 record["store_id"] for record in predecessor_envelopes.values()
             )
@@ -4880,7 +4909,9 @@ def assert_initial_placement(
                 segments = list((index_root / "segments").glob("*.seg"))
                 assert segments, index_root
                 assert all(
-                    path.read_bytes()[-84:-79] == b"AFSR\x01" for path in segments
+                    (path.read_bytes()[-84:-79] == b"AFSR\x01")
+                    == protected_voter(voter)
+                    for path in segments
                 ), index_root
             markers = (marker.encode(), after["label"].encode())
             markers += tuple(base64.b64encode(value) for value in markers)
@@ -4896,9 +4927,8 @@ def assert_initial_placement(
                 "relational secondary" if relational_replacement else "full-text"
             )
             print(
-                f"Authenticated ten successor envelopes, queried protected {index_kind} indexes, "
-                "and checked the local stores for both plaintext markers. "
-                "The predecessor keyrings could not open the replacement's envelopes.",
+                f"Authenticated {len(reopened_envelopes)} successor envelopes, queried {index_kind} indexes, "
+                "and checked enrolled stores for both plaintext markers.",
                 flush=True,
             )
 
@@ -5462,6 +5492,26 @@ def assert_initial_placement(
                 "A second replacement survived cold recovery and a stale activation retry",
                 flush=True,
             )
+            if plaintext_predecessors:
+                enrolled_quorum = (replacement, second_replacement)
+                start_data(replacement)
+                warmed = await_data_restarts(latest, (replacement,), read_path)
+                enrolled = cold_open_data_majority(warmed, enrolled_quorum, read_path)
+                for voter in enrolled_quorum:
+                    assert len(verify_voter(voter, 3)) == 5
+                    endpoint = enrolled[voter]["api_url"]
+                    assert_original_receipt(endpoint)
+                    status, body = json_request(
+                        endpoint + read_path.replace("/first?", "/second?"), "GET"
+                    )
+                    assert status == 200 and json.loads(body)["count"] == 4, (
+                        status,
+                        body,
+                    )
+                print(
+                    "The two enrolled voters cold-recovered without any original voter",
+                    flush=True,
+                )
             return
 
         # A newly admitted voter may have voted. Moving its data directory
@@ -7552,6 +7602,11 @@ if __name__ == "__main__":
         help="Authenticate local successor envelopes and verify encrypted index recovery with configured keyrings",
     )
     parser.add_argument(
+        "--plaintext-predecessors",
+        action="store_true",
+        help="Start the original data voters without at-rest enrollment and enroll only the incoming voter",
+    )
+    parser.add_argument(
         "--relational-replacement",
         action="store_true",
         help="Use a relational table with an indexed column in the encrypted voter replacement drill",
@@ -7923,6 +7978,13 @@ if __name__ == "__main__":
         parser.error(
             "--verify-encrypted-replacement requires a voter replacement scenario"
         )
+    if args.plaintext_predecessors and (
+        not args.verify_encrypted_replacement
+        or args.voter_replacement not in ("single", "automatic", "repeated")
+    ):
+        parser.error(
+            "--plaintext-predecessors requires encrypted verification and a full-history replacement scenario"
+        )
     if args.verify_encrypted_replacement:
         for kind in ("WAL", "DATA", "PRIMARY", "DATA_SNAPSHOT"):
             if not os.environ.get(f"ANTFLY_QUEPAXA_{kind}_KEYRING"):
@@ -8174,6 +8236,7 @@ if __name__ == "__main__":
                 verify_encrypted_replacement=args.verify_encrypted_replacement.resolve()
                 if args.verify_encrypted_replacement
                 else None,
+                plaintext_predecessors=args.plaintext_predecessors,
                 relational_replacement=args.relational_replacement,
             )
             if args.voter_replacement == "mounted-compaction":

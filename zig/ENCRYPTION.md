@@ -4622,6 +4622,15 @@ data-root identity and group ID. Supply
 scope and corresponding wrapping keys on members of the snapshot recovery
 cohort. Local projection wrapping keyrings can differ by node.
 
+During a rollout from plaintext QuePaxa data replicas, configure the
+snapshot keyring and shared scope on the existing voters before adding
+an enrolled voter. These settings encrypt and authenticate transfers
+independently of the local projection directory. A plaintext voter can
+mount the transfer key while its local projection remains plaintext.
+Keep those stores on encrypted volumes while replacing the
+voters. A receiver configured with a snapshot keyring requires the
+authenticated transfer format.
+
 Set `ANTFLY_QUEPAXA_PRIMARY_KEYRING` on a fresh QuePaxa data node to
 enroll its filesystem-managed group table primaries. The storage owner
 uses the node's durable root incarnation and the group ID to scope a
@@ -4678,9 +4687,30 @@ rows through the qualified index. The verifier opened each of the fresh
 voter's five envelopes with its own keyrings and checked that the
 predecessor keyrings could open none of them.
 
+The stripped macOS arm64 CLI `ca9ca4d1002a` passed automatic replacement
+on encrypted APFS for both table types with plaintext at-rest formats on
+the original data voters. The original voters and the replacement shared
+the snapshot transfer authority. After a cold restart, the mixed quorum
+recovered every acknowledged increment, served the document full-text or
+relational secondary index on both voters, and committed a new write. The
+verifier authenticated the replacement's five storage envelopes and checked
+its enrolled stores for the raw and base64 plaintext markers.
+The consecutive replacement drill then verified a second enrollment for
+each table type. The resulting quorum cold-recovered the original receipt
+and the write between replacements, accepted a new write, and rejected
+stale work from the previous epoch. It then restarted with only the two
+enrolled voters online, authenticated both sets of storage envelopes, and
+recovered the original receipt and latest write on each voter. The same
+package also passed automatic replacement for both table types with all
+voters enrolled from the start.
+
 Run the drill with the keyring settings above and the packaged role
 executables. The verifier creates per-node wrapping keys for fresh voters.
 Add `--relational-replacement` to use the indexed relational table.
+Add `--plaintext-predecessors` to run a full-history replacement with the
+snapshot key configured on every voter and local encryption enabled only on
+the incoming voter. The drill checks the incoming voter's key envelopes and
+queries the index on both members of the cold mixed quorum.
 Use `--resume-voter-replacement` for coordinator takeover after sealing.
 The replacement options also exercise manual, repeated, and split scenarios.
 
@@ -6196,9 +6226,12 @@ from plaintext QuePaxa to a fresh protected QuePaxa cluster.
 [Encrypted voter replacement](#replacing-an-encrypted-quepaxa-data-voter) ·
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
 
-Antfly still owns migration of existing plaintext replicas and earlier
-directory enrollments, general SQL over protected values, and inherited
-authorization across graph, search, snippet, and embedding paths. Engine
+The stripped CLI qualified the first two encrypted data voter replacements
+in a plaintext QuePaxa group with full retained history. Remaining migration
+work includes the complete voter roster, compacted predecessors, metadata
+replicas, and earlier directory enrollments. Antfly also owns general SQL
+over protected values and inherited authorization across graph, search,
+snippet, and embedding paths. Engine
 acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The stripped ReleaseFast package `8f292bb2cca3` passed the

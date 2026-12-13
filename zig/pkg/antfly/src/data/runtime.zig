@@ -41301,7 +41301,7 @@ pub const DataServer = struct {
             if (encoded.len != scope.len * 2) return error.InvalidConfiguration;
             _ = std.fmt.hexToBytes(&scope, encoded) catch return error.InvalidConfiguration;
             break :blk .{
-                .keyring_path = keyring orelse return error.InvalidConfiguration,
+                .keyring_path = keyring,
                 .transfer = .{ .scope = scope, .keyring_path = transfer_keyring orelse return error.InvalidConfiguration },
             };
         } else null;
