@@ -1072,7 +1072,10 @@ unique pair of documents. The fixture requires committed requests during
 the drain and a committed request after both shards activate their new
 rosters. It reconciles ambiguous responses through strong reads on both
 cold survivors and checks that every pair is either fully present or
-fully absent.
+fully absent. The cold successor also accepts a new transaction using
+versions read before replacement. After that transaction changes a row on
+one shard, reusing its old version aborts a second transaction and leaves
+both of its writes absent.
 
 Three runs with stripped production binaries on December 11, 2026 verified
 183 acknowledged commits and three explicit aborts across both shards. The

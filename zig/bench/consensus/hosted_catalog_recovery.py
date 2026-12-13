@@ -536,7 +536,7 @@ def exercise_cross_shard_relocation(writer, reader, tables, relocate):
         ),
         flush=True,
     )
-    return active, attempts
+    return active, attempts, read_set
 
 
 def verify_relocated_transactions(api_url, tables, attempts):
@@ -4173,6 +4173,7 @@ def assert_initial_placement(
         shutdown = retired_node + "/shutdown"
         relocation_counts = {}
         relocation_transactions = []
+        relocation_read_set = []
         if live_drain:
             status, body = request(cluster, node, "DELETE", retired_node)
             assert status == 409 and body == b"node is not ready to finalize", (
@@ -4191,11 +4192,13 @@ def assert_initial_placement(
                 return first
 
             if cross_shard:
-                ready, relocation_transactions = exercise_cross_shard_relocation(
-                    stores[donor]["api_url"],
-                    stores[witness]["api_url"],
-                    tables,
-                    request_live_drain,
+                ready, relocation_transactions, relocation_read_set = (
+                    exercise_cross_shard_relocation(
+                        stores[donor]["api_url"],
+                        stores[witness]["api_url"],
+                        tables,
+                        request_live_drain,
+                    )
                 )
             else:
                 ready, relocation_counts = exercise_public_cutover_traffic(
@@ -4431,6 +4434,75 @@ def assert_initial_placement(
             assert visible[0] == visible[1], visible
             print(
                 "Both cold voters verified atomic outcomes across the relocated shards",
+                flush=True,
+            )
+            # The read versions were captured on the original placement.
+            # The cold successor must validate both and commit a new mutation.
+            # Advance only the companion's version to isolate its stale check.
+            commit_uri = fresh + "/db/v1/transactions/commit"
+            status, body = json_request(
+                commit_uri,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "read_set": relocation_read_set,
+                    "tables": {
+                        tables[0]: {"inserts": {"after-cold-cutover": {"count": 2}}},
+                        tables[1]: {"inserts": {"first": {"count": 2}}},
+                    },
+                },
+                timeout=35,
+            )
+            assert status == 200 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            stale_key = "after-cold-cutover-stale"
+            rejected = {"count": 3}
+            status, body = json_request(
+                commit_uri,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "read_set": relocation_read_set,
+                    "tables": {
+                        table: {"inserts": {stale_key: rejected}} for table in tables
+                    },
+                },
+                timeout=35,
+            )
+            assert status == 409 and json.loads(body)["status"] == "aborted", (
+                status,
+                body,
+            )
+            conflict = json.loads(body)["conflict"]
+            assert (conflict["kind"], conflict["table"], conflict["key"]) == (
+                "version_conflict",
+                tables[1],
+                "first",
+            ), conflict
+            for voter in quorum:
+                api = restarted[voter]["api_url"]
+                for table, key in zip(
+                    tables, ("after-cold-cutover", "first"), strict=True
+                ):
+                    status, body = json_request(
+                        api
+                        + f"/db/v1/tables/{table}/documents/{key}?consistency=read_index",
+                        "GET",
+                    )
+                    assert status == 200 and json.loads(body) == {"count": 2}, (
+                        voter,
+                        table,
+                        status,
+                        body,
+                    )
+                verify_relocated_transactions(
+                    api, tables, [(stale_key, rejected, "aborted", None)]
+                )
+            print(
+                "The cold successor accepted pre-cutover versions and rejected "
+                "a stale companion version without publishing either write",
                 flush=True,
             )
         batch_path = "/db/v1/tables/placed/batch"
