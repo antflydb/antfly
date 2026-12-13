@@ -50156,6 +50156,11 @@ pub const DB = struct {
             if (!std.mem.allEqual(u8, &version, 0)) return "privacy_policy_version";
             remaining.privacy_policy_version = null;
         }
+        // Public query transport attaches response and graph labels even
+        // to plain dense requests. Keep the originals for encoding. Actual
+        // graph operations and graph coverage claims remain unsupported.
+        remaining.response_table_name = null;
+        if (req.graph_queries.len == 0) remaining.graph_owning_table = "";
         if (req.include_stored) remaining.fields = &.{};
         const defaults: types.SearchRequest = .{};
         inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
@@ -147878,6 +147883,12 @@ test "query snapshot eligibility declines residual and future request features" 
     decoded.filter_prefix = empty_prefix[0..0];
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
     decoded.privacy_policy_version = @splat(0);
+    decoded.response_table_name = "docs";
+    decoded.graph_owning_table = "docs";
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.graph_index_complete_snapshot = true;
+    try std.testing.expectEqualStrings("graph_index_complete_snapshot", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.graph_index_complete_snapshot = false;
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
     decoded.privacy_policy_version = @splat('0');
     try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);

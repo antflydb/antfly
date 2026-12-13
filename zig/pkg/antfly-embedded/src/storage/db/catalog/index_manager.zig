@@ -54475,7 +54475,11 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
             scoped.include_stored = true;
             scoped.include_all_fields = false;
             scoped.defer_stored_projection = mode == .deferred;
-            if (mode == .deferred) scoped.privacy_policy_version = @splat(0);
+            if (mode == .deferred) {
+                scoped.privacy_policy_version = @splat(0);
+                scoped.response_table_name = "docs";
+                scoped.graph_owning_table = "docs";
+            }
             scoped.fields = &.{"tenant"};
         }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
