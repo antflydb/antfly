@@ -16441,13 +16441,8 @@ pub const ProvisionedTableWriteSource = struct {
         markRuntimeStatusFromDb(status, .idle);
     }
 
-    fn lsmStorageStatsFromDb(db: *db_mod.DB) runtime_status.LsmStorageStats {
-        return .{
-            .maintenance = db.snapshotLsmMaintenanceStats(),
-            .write = db.snapshotLsmWriteStats(),
-            .maintenance_score = db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = db.lsmMaintenanceDebtHint(),
-        };
+    fn lsmStorageStatsFromDb(db: *db_mod.DB) ?runtime_status.LsmStorageStats {
+        return db.trySnapshotLsmStatus();
     }
 
     pub fn hasGroupActivityBestEffort(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {

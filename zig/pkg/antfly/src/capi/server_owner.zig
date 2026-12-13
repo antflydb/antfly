@@ -9642,12 +9642,7 @@ pub fn storageOwnerRuntimeStatusJson(
         // waiting for an apply writer: structural reconciliation may need its
         // exclusive lease to advance the exact work holding that writer.
         .stats = observation.stats,
-        .lsm_storage_stats = .{
-            .maintenance = handle.db.snapshotLsmMaintenanceStats(),
-            .write = handle.db.snapshotLsmWriteStats(),
-            .maintenance_score = handle.db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = handle.db.lsmMaintenanceDebtHint(),
-        },
+        .lsm_storage_stats = handle.db.trySnapshotLsmStatus(),
     };
     observation_owned = false;
     defer status.deinit(handle.alloc);

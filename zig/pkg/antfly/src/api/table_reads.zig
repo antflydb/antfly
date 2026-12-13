@@ -2565,12 +2565,7 @@ pub const BoundTableReadSource = struct {
         _ = alloc;
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, table_name, self.table_name)) return null;
-        return .{
-            .maintenance = self.db.snapshotLsmMaintenanceStats(),
-            .write = self.db.snapshotLsmWriteStats(),
-            .maintenance_score = self.db.lsmMaintenanceScore(),
-            .maintenance_debt_hint = self.db.lsmMaintenanceDebtHint(),
-        };
+        return self.db.trySnapshotLsmStatus();
     }
 
     fn observedDynamicFieldCapabilitySets(
