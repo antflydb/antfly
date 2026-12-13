@@ -644,6 +644,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
     samples = []
     receipts = []
     outcomes = Counter()
+    admission_reasons = Counter()
     endpoint = api + "/db/v1/sql"
     fault = None
     ready.wait()
@@ -666,12 +667,14 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
                 continue
             reply = json.loads(body)
-            if not ddl_not_admitted(status, reply):
+            reason = ddl_nonadmission_reason(status, reply)
+            if reason is None:
                 break
             outcomes["admission_retries"] += 1
-            if reply["code"] == "55P03":
+            admission_reasons[reason] += 1
+            if reason == "superseded":
                 outcomes["not_applied_retries"] += 1
-            if reply.get("message", "").startswith(SQL_EXECUTION_NOT_ADMITTED):
+            if reason == "execution_capacity":
                 outcomes["execution_capacity_retries"] += 1
             retry_after = headers.get("Retry-After", "")
             delay = int(retry_after) if retry_after.isdecimal() else 0.5
@@ -691,7 +694,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
         samples.append((begin, time.monotonic_ns()))
         assert receipt["name"] == name, receipt
         receipts.append(receipt)
-    return samples, outcomes, receipts, fault
+    return samples, outcomes, admission_reasons, receipts, fault
 
 
 def assert_exact_sql_catalog_receipt(api, receipt):
@@ -903,6 +906,7 @@ def measure_public_mixed_rows(
     read_concurrency=None,
     row_lifecycle=False,
     catalog_creates=0,
+    catalog_concurrency=1,
     catalog_crash=None,
 ):
     table_path = "/db/v1/tables/placed"
@@ -954,7 +958,7 @@ def measure_public_mixed_rows(
         assert_mixed_document(readers[voter], key, 0, indexed)
 
     catalog_names = mixed_catalog_sequences(catalog_creates)
-    catalog_workers = int(bool(catalog_names))
+    catalog_workers = min(catalog_concurrency, len(catalog_names))
     ready = Barrier(clients + catalog_workers + 1)
     lifecycle_operations = (
         "inserts",
@@ -1040,29 +1044,35 @@ def measure_public_mixed_rows(
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
     with ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool:
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
-        catalog_future = (
+        catalog_futures = [
             pool.submit(
                 create_mixed_catalog_sequences,
                 writer,
                 readers[0],
-                catalog_names,
+                catalog_names[worker::catalog_workers],
                 ready,
                 catalog_crash,
             )
-            if catalog_names
-            else None
-        )
+            for worker in range(catalog_workers)
+        ]
         begin = time.monotonic_ns()
         ready.wait()
         results = [future.result() for future in futures]
         data_finished = time.monotonic_ns()
-        catalog_samples, catalog_outcomes, catalog_receipts, catalog_fault = (
-            catalog_future.result()
-            if catalog_future is not None
-            else ([], Counter(), [], None)
-        )
-    if catalog_receipts:
-        assert_exact_sql_catalog_receipt(readers[0], catalog_receipts[-1])
+        catalog_results = [future.result() for future in catalog_futures]
+    catalog_samples = []
+    catalog_outcomes = Counter()
+    catalog_admission_reasons = Counter()
+    catalog_receipts = []
+    catalog_fault = None
+    for samples, outcomes, admission_reasons, receipts, fault in catalog_results:
+        assert_exact_sql_catalog_receipt(readers[0], receipts[-1])
+        catalog_samples.extend(samples)
+        catalog_outcomes.update(outcomes)
+        catalog_admission_reasons.update(admission_reasons)
+        catalog_receipts.extend(receipts)
+        if fault is not None:
+            catalog_fault = fault
     elapsed = data_finished - begin
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
@@ -1120,9 +1130,20 @@ def measure_public_mixed_rows(
         assert completed > 0, "no catalog mutations completed during the data workload"
         latencies["catalog_creates"] = {
             **summarize_latency_ns(finish - start for start, finish in catalog_samples),
+            "concurrency": catalog_workers,
+            "operations_per_s": round(
+                len(catalog_samples)
+                * 1e9
+                / (
+                    max(finish for _, finish in catalog_samples)
+                    - min(start for start, _ in catalog_samples)
+                ),
+                2,
+            ),
             "started_during_data": overlap,
             "committed_during_data": completed,
             "admission_retries": catalog_outcomes["admission_retries"],
+            "admission_retry_reasons": dict(sorted(catalog_admission_reasons.items())),
             "not_applied_retries": catalog_outcomes["not_applied_retries"],
             "execution_capacity_retries": catalog_outcomes[
                 "execution_capacity_retries"
@@ -1431,21 +1452,12 @@ def restart_catalog_majority(
 
 
 def ddl_not_admitted(status, reply):
-    message = reply.get("message", "")
-    before_catalog_submission = reply.get("code") == "53300" and message.startswith(
-        (
-            "A consistent SQL statement read is temporarily unavailable.",
-            SQL_EXECUTION_NOT_ADMITTED,
-            "The relation catalog publication is not ready to authorize this DDL. No schema change was admitted.",
-            "The metadata cluster is not yet ready for coordinated catalog publication. No schema change was admitted.",
-        )
-    )
-    superseded = reply.get("code") == "55P03" and message.startswith(
-        "The database was busy with competing work; the statement was not applied."
-    )
-    return (
+    return ddl_nonadmission_reason(status, reply) is not None
+
+
+def ddl_nonadmission_reason(status, reply):
+    if not (
         status == 503
-        and (before_catalog_submission or superseded)
         and reply.get("retryable") is True
         and reply.get("transaction_status") == "idle"
         and all(
@@ -1459,7 +1471,33 @@ def ddl_not_admitted(status, reply):
                 "catalog_receipt",
             )
         )
-    )
+    ):
+        return None
+    message = reply.get("message", "")
+    code = reply.get("code")
+    if code == "55P03" and message.startswith(
+        "The database was busy with competing work; the statement was not applied."
+    ):
+        return "superseded"
+    if code == "53300":
+        for reason, prefix in (
+            (
+                "statement_read",
+                "A consistent SQL statement read is temporarily unavailable.",
+            ),
+            ("execution_capacity", SQL_EXECUTION_NOT_ADMITTED),
+            (
+                "relation_publication",
+                "The relation catalog publication is not ready to authorize this DDL. No schema change was admitted.",
+            ),
+            (
+                "metadata_publication",
+                "The metadata cluster is not yet ready for coordinated catalog publication. No schema change was admitted.",
+            ),
+        ):
+            if message.startswith(prefix):
+                return reason
+    return None
 
 
 def assert_public_sql_sequence_recovery(cluster, apis):
@@ -2635,6 +2673,7 @@ def assert_initial_placement(
     wal_disk_full=False,
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
+    mixed_catalog_concurrency=1,
     mixed_catalog_crash=None,
     follower_data_binary=None,
     write_admission_limit=None,
@@ -5776,6 +5815,7 @@ def assert_initial_placement(
                                 profile=mixed_profile,
                                 row_lifecycle=mixed_row_lifecycle,
                                 catalog_creates=mixed_catalog_creates,
+                                catalog_concurrency=mixed_catalog_concurrency,
                                 catalog_crash=mixed_catalog_crash,
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
@@ -5953,6 +5993,7 @@ def assert_initial_placement(
                             profile=mixed_profile,
                             row_lifecycle=mixed_row_lifecycle,
                             catalog_creates=mixed_catalog_creates,
+                            catalog_concurrency=mixed_catalog_concurrency,
                             catalog_crash=mixed_catalog_crash,
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
@@ -7513,6 +7554,13 @@ if __name__ == "__main__":
         help="Time public CREATE SEQUENCE while the data workload runs and verify the cold metadata majority",
     )
     parser.add_argument(
+        "--mixed-catalog-concurrency",
+        type=int,
+        default=1,
+        metavar="CLIENTS",
+        help="Run this many concurrent CREATE SEQUENCE clients on the same writer",
+    )
+    parser.add_argument(
         "--mixed-metadata-crash",
         action="store_true",
         help="Kill the metadata leader or worker between catalog creates while the data workload runs",
@@ -7693,6 +7741,10 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-catalog-creates requires --mixed-rows and a count from 0 to 64"
         )
+    if not 1 <= args.mixed_catalog_concurrency <= max(1, args.mixed_catalog_creates):
+        parser.error(
+            "--mixed-catalog-concurrency must be between 1 and the number of creates"
+        )
     if args.mixed_voter_crash and (
         not args.mixed_rows
         or args.mixed_rows[0] < 2
@@ -7709,10 +7761,11 @@ if __name__ == "__main__":
         )
     if args.mixed_metadata_crash and (
         args.mixed_catalog_creates < 2
+        or args.mixed_catalog_concurrency != 1
         or (args.metadata_backend == "quepaxa") != args.quepaxa_data
     ):
         parser.error(
-            "--mixed-metadata-crash requires matching backends and at least two catalog creates"
+            "--mixed-metadata-crash requires matching backends and at least two catalog creates from one catalog client"
         )
     if args.mixed_row_lifecycle and not args.mixed_rows:
         parser.error("--mixed-row-lifecycle requires --mixed-rows")
@@ -7813,6 +7866,7 @@ if __name__ == "__main__":
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
                 mixed_catalog_creates=args.mixed_catalog_creates,
+                mixed_catalog_concurrency=args.mixed_catalog_concurrency,
                 mixed_metadata_crash=args.mixed_metadata_crash,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary

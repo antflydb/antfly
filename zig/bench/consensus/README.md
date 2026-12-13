@@ -363,6 +363,41 @@ resolves and that a fresh nonce for the same statement remains unknown.
 After the cold data check, it stops all metadata voters, reopens two and
 checks each sequence's catalog identity on the cold majority.
 
+Use `--mixed-catalog-concurrency 4` to split those distinct sequence creates
+across four clients targeting the same writer gateway. All four join the data
+workload's start barrier. The report includes catalog throughput measured from
+the first submission to the last confirmed outcome. Each catalog client verifies
+an exact receipt before the shared cold recovery check verifies all sequences.
+The metadata-crash workload uses one catalog client so the crash falls between
+its middle two creates.
+
+Three matched pairs on stripped macOS arm64 server builds ran 16 data clients
+with 24 named-full-text row lifecycle cycles each and four catalog clients. Run
+the same command for `engine=raft` and `engine=quepaxa` from `zig/`.
+
+```sh
+mkdir -p .zig-cache/tmp
+TMPDIR="$PWD/.zig-cache/tmp" python3 -u bench/consensus/hosted_catalog_recovery.py \
+  zig-out/bin/antfly-metadata --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" \
+  --mixed-rows 16 24 --mixed-named-full-text --mixed-row-lifecycle \
+  --mixed-catalog-creates 32 --mixed-catalog-concurrency 4 \
+  --mixed-read-voters 2 --mixed-read-concurrency 8 --mixed-write-admission-limit 32
+```
+
+| Stack | Median data ops/s | Median creates/s | Median create p99 | Median time to first cold read |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 175.18 | 55.78 | 112 ms | 5.21 s |
+| QuePaxa | 234.98 | 19.84 | 1,129 ms | 2.44 s |
+
+All 32 creates completed during the timed data interval in each trial. Cold
+quorums verified all 192 catalog receipts across the six trials, along with
+16 counters and 16 deletions per trial. QuePaxa had five and two retryable DDL
+admission responses in its first two trials. In the third pair both stacks
+completed without admission retries. QuePaxa reached 35.23 creates/s and Raft
+reached 55.78 creates/s in that pair.
+[Per-trial results and executable digests](results/hosted-concurrent-catalog-2026-12-13-macos-arm64.jsonl)
+
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
 to 32 and up to eight concurrent reads per reader across two voters. The
