@@ -512,8 +512,8 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
             item.dense = f.take(try upload(&f, zeros, item.output, item.input));
         }
         const dw = item.dense.?;
-        const da = try f.scale(try f.dot(item.right, dw, item.rank, item.output, item.input, true, false), item.scale);
-        const db = try f.scale(try f.dot(dw, item.left, item.output, item.input, item.rank, false, true), item.scale);
+        const da = try f.factorGradient(try f.dot(item.right, dw, item.rank, item.output, item.input, true, false), item.scale);
+        const db = try f.factorGradient(try f.dot(dw, item.left, item.output, item.input, item.rank, false, true), item.scale);
         gradients[2 * i] = .{ .name = slots[2 * i].name, .value = .{ .tensor = da } };
         gradients[2 * i + 1] = .{ .name = slots[2 * i + 1].name, .value = .{ .tensor = db } };
     }
@@ -680,4 +680,33 @@ test "GLiDE CUDA hybrid adjoints match directional differences for repeated head
         }
         try std.testing.expectApproxEqAbs((pair[0] - pair[1]) / (2 * eps), try inner(&f, g, t), 0.001);
     }
+}
+
+test "GLiDE CUDA vision factor gradients cross the resident optimizer boundary" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    try d.compute.enableResidentTrainingMath();
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const cfg = train.Config{ .model_dir = "base", .output_dir = "out", .train_file = "train", .eval_file = "eval", .method = .lora, .target = .vision, .rank = 2, .alpha = 4, .learning_rate = 0.001 };
+    var adapters = [_]Adapter{.{ .name = "model.visual.merger.linear_fc2.weight", .input = 8, .output = 4, .rank = cfg.rank, .scale = 2 }};
+    var t = try initTrainer(a, &cb, &adapters, cfg);
+    defer t.deinit();
+    const slots = t.owner.regular_params.items;
+    const left = slots[0].device.?.weight;
+    const right = slots[1].device.?.weight;
+    const step = try f.reshape(try testData(&f, 32, 17), 4, 8);
+    const da = try f.factorGradient(try f.dot(right, step, 2, 4, 8, true, false), 2);
+    const db = try f.factorGradient(try f.dot(step, left, 4, 8, 2, false, true), 2);
+    const result = try t.submitResident(t.identity(), 0.5, &.{
+        .{ .name = slots[0].name, .value = .{ .tensor = da } },
+        .{ .name = slots[1].name, .value = .{ .tensor = db } },
+    }, null);
+    try std.testing.expect(result.optimizer_stepped);
+    try t.ensureHostState(null);
+    for (t.owner.regular_params.items[1].weights) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.001), @abs(value), 1e-6);
 }

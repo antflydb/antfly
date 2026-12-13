@@ -173,6 +173,12 @@ fn allocate(self: *Compute, shape: []const i64, dtype: @import("../../backends/t
     return result;
 }
 
+/// Allocate a private optimizer input for a CUDA gradient producer. The
+/// caller must initialize the entire buffer on the owning stream before use.
+pub fn allocGradientF32(self: *Compute, shape: []const i64) !CT {
+    return allocate(self, shape, .f32, .{});
+}
+
 /// Bind a frozen checkpoint operand to the resident trainer. Acquiring by name
 /// establishes the CUDA context. Converted buffers belong to the same trainer.
 pub fn frozenWeightF32(self: *Compute, name: []const u8, dims: []const i32, add_one: bool) !CT {

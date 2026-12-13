@@ -88,6 +88,17 @@ pub const Frame = struct {
     pub fn scale(f: *Frame, x: CT, s: f32) !CT {
         return f.own((try f.d.cb.multiplyScalar(x, s)) orelse return error.UnsupportedOperation);
     }
+    // The optimizer verifies ownership even on the same CUDA context. Write
+    // the scaled factor gradient directly into its resident allocation.
+    pub fn factorGradient(f: *Frame, x: CT, factor: f32) !CT {
+        const c = f.d.compute;
+        const input = tensor(x);
+        try check(x, input.elem_count);
+        const out = try f.own(try @import("resident_structured.zig").allocGradientF32(c, input.shape));
+        try c.kernels.launchScaleF32(&c.ctx, tensor(out).buffer, input.buffer, input.elem_count, factor);
+        return out;
+    }
+
     pub fn dot(f: *Frame, x: CT, w: CT, m: usize, k: usize, n: usize, tx: bool, tw: bool) !CT {
         return f.batched(x, w, 1, m, k, n, tx, tw);
     }
