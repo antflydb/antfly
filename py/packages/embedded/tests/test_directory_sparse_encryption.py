@@ -268,6 +268,25 @@ with af.open(source, storage=af.Storage.DIRECTORY, directory_keyring=source_ring
         ), "historical sparse tree must contain the cleartext test row ID"
     assert row_id.encode() not in archive.read_bytes()
 
+    migrations = [(archive, target)]
+    if historical:
+        exported = tmp_path / "cli-export.afe"
+        source_envelope = (source / "directory.key").read_bytes()
+        assert cli(
+            "storage",
+            "export-encrypted-directory",
+            source,
+            exported,
+            archive_ring,
+            "--source-keyring",
+            "historical",
+            source_ring,
+        ) == {"format": "afe", "path": str(exported)}
+        sealed = exported.read_bytes()
+        assert row_id.encode() not in sealed and text.encode() not in sealed
+        assert (source / "directory.key").read_bytes() == source_envelope
+        migrations.append((exported, tmp_path / "exported-destination"))
+
     source_ring.unlink()
     rejected = subprocess.run(
         [
@@ -286,35 +305,45 @@ with af.open(source, storage=af.Storage.DIRECTORY, directory_keyring=source_ring
     )
     assert rejected.returncode != 0
     assert not target.exists()
-    cli("storage", "restore-encrypted-directory", archive, target, archive_ring, "recipient", destination_ring)
-    archive.unlink()
+    for input_archive, destination in migrations:
+        cli(
+            "storage",
+            "restore-encrypted-directory",
+            input_archive,
+            destination,
+            archive_ring,
+            "recipient",
+            destination_ring,
+        )
+        input_archive.unlink()
     archive_ring.unlink()
 
-    receipt = cli("storage", "verify-directory-key", target / "directory.key", "recipient", destination_ring)
-    assert receipt["index_format"] == "paged_vector_metadata"
-    assert all(protected_segment(contents) for contents in text_segments(target).values())
     assert text_segments(source) == source_text_segments
-    with (
-        af.open(
-            target,
-            storage=af.Storage.DIRECTORY,
-            mode=af.OpenMode.READONLY,
-            directory_keyring=destination_ring,
-            directory_owner="recipient",
-        ) as root,
-        root.open_table("reports") as table,
-    ):
-        sparse = table.search(
-            {"embeddings": {"terms": {"indices": [7], "values": [1.0]}}, "indexes": ["terms"], "limit": 2}
-        )
-        assert [hit["_id"] for hit in sparse["responses"][0]["hits"]["hits"]] == [row_id, "runner-up"]
-        full_text = table.search({"full_text_search": {"match": {"field": "body", "text": text}}, "limit": 2})
-        assert {hit["_id"] for hit in full_text["responses"][0]["hits"]["hits"]} == {row_id, "runner-up"}
-    exposed = []
     markers = (row_id.encode(), text.encode())
-    for path in target.rglob("*"):
-        if path.is_file():
-            contents = path.read_bytes()
-            if any(marker in contents for marker in markers):
-                exposed.append(str(path.relative_to(target)))
-    assert not exposed, exposed
+    for _, destination in migrations:
+        receipt = cli("storage", "verify-directory-key", destination / "directory.key", "recipient", destination_ring)
+        assert receipt["index_format"] == "paged_vector_metadata"
+        assert all(protected_segment(contents) for contents in text_segments(destination).values())
+        with (
+            af.open(
+                destination,
+                storage=af.Storage.DIRECTORY,
+                mode=af.OpenMode.READONLY,
+                directory_keyring=destination_ring,
+                directory_owner="recipient",
+            ) as root,
+            root.open_table("reports") as table,
+        ):
+            sparse = table.search(
+                {"embeddings": {"terms": {"indices": [7], "values": [1.0]}}, "indexes": ["terms"], "limit": 2}
+            )
+            assert [hit["_id"] for hit in sparse["responses"][0]["hits"]["hits"]] == [row_id, "runner-up"]
+            full_text = table.search({"full_text_search": {"match": {"field": "body", "text": text}}, "limit": 2})
+            assert {hit["_id"] for hit in full_text["responses"][0]["hits"]["hits"]} == {row_id, "runner-up"}
+        exposed = []
+        for path in destination.rglob("*"):
+            if path.is_file():
+                contents = path.read_bytes()
+                if any(marker in contents for marker in markers):
+                    exposed.append(str(path.relative_to(destination)))
+        assert not exposed, exposed

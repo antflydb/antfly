@@ -5131,6 +5131,15 @@ It rejected a mismatched source owner and preserved the existing archive
 on a duplicate export. Both destinations returned the named table's row
 after cold reopen with the source and archive keys removed.
 
+The same ReleaseFast package exported directories written by the pinned
+primary-only and full-text-only writers directly on encrypted APFS.
+For each source, the archive made by the original writer and the archive
+made by the current CLI both restored into fresh protected directories.
+The source key envelope and full-text segments stayed byte-for-byte
+identical. The restored databases returned both sparse and full-text
+matches after cold reopen with the source and archive keys removed.
+[Historical directory migration tests](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
+
 For policy-managed tables, create the archive with the SDK's
 `backup_to_file` under the source authority and supply the destination
 authority at restore.
