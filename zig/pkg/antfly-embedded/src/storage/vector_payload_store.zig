@@ -2669,7 +2669,9 @@ pub const Store = struct {
         // capacity checks and physical allocation outside source admission,
         // after accounting for competing base output on this filesystem.
         if (rotated) self.reserveSuccessorWal(&input.store, wal_limit);
-        var sharing = native.CheckpointSharing.init(self.alloc);
+        // The optional mapped sidecar cannot use protected samples, and its
+        // deduplication table would retain additional copies of plaintext.
+        var sharing = if (input.store.directoryScope() == null) native.CheckpointSharing.init(self.alloc) else null;
         defer if (sharing) |*c| c.deinit();
         const capture = if (sharing) |*c| c else null;
         var base_build: ?native.StagedBaseBuild = null;
