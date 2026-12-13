@@ -986,6 +986,16 @@ rebuilt the queue after the original worker regained the same generation
 and completed the same job on a later attempt. It also passed both Raft and
 QuePaxa coordinator crash cases and the encrypted five-voter restore case.
 
+On `06fcf44cf28f`, a fresh 768-document protected source verified all
+2,304 replica reads in 13.46 seconds and passed the stopped-store audit.
+Seeding took 701.79 seconds and the harness confirmed 42 uncertain batch
+outcomes by reading the expected rows. Snapshot capture took 35.89 seconds.
+The 67,309,562-byte AFB archive restored in 274.29 seconds, and the
+67,315,353-byte AES-256-GCM AFE archive restored in 288.09 seconds. Both
+destination clusters passed the stopped-store audit and all 2,304
+replica reads after cold restart with the recovery inputs removed. These
+are single stripped Debug measurements on encrypted APFS.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
