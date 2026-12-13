@@ -1659,9 +1659,9 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
 
         last_receipt = None
 
-        def retired(token):
+        def retired(token, origins):
             nonlocal last_receipt
-            for base in cluster.data_api_urls:
+            for base in origins:
                 try:
                     response = session.post(
                         base + "/sql/operations/status",
@@ -1686,7 +1686,11 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         def retire(statement, target_database):
             result = post("/sql", {"database": target_database, "statement": statement})
             token = result["catalog_receipt"]["recovery_token"]
-            assert wait_until(lambda: retired(token), timeout_s=90, interval_s=0.5), (
+            assert wait_until(
+                lambda: retired(token, cluster.data_api_urls),
+                timeout_s=90,
+                interval_s=0.5,
+            ), (
                 f"{statement} did not commit, last observation {last_receipt}\n"
                 f"{cluster.debug_logs()}"
             )
@@ -1739,10 +1743,24 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         database_receipt = retire(f"DROP DATABASE {database} WITH (FORCE)", "default")
         replacement = post(db_path, {})
         assert replacement["database_id"] != original["database_id"]
-        assert retired(schema_receipt) and retired(database_receipt)
-        fresh = session.get(reader + db_path, timeout=5)
-        fresh.raise_for_status()
-        assert fresh.json()["database_id"] == replacement["database_id"]
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        survivors = cluster.data_api_urls[1:]
+        for base in survivors:
+            for token in (schema_receipt, database_receipt):
+                assert wait_until(
+                    lambda: retired(token, (base,)), timeout_s=30, interval_s=0.25
+                ), cluster.debug_logs()
+
+            fresh = session.get(base + db_path, timeout=5)
+            fresh.raise_for_status()
+            assert fresh.json()["database_id"] == replacement["database_id"]
+            for table in (retired_table, preserved_table):
+                missing = session.get(base + table, timeout=5)
+                assert missing.status_code == 404, missing.text
+
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
 
 
 def test_catalog_rename_restart_and_placement(stateful_api):
