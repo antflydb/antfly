@@ -148061,20 +148061,23 @@ test "idle artifact metadata maintenance admits new readers" {
             t.done.set(std.testing.io);
         }
     };
-    for (0..3) |scenario| {
+    for (0..4) |scenario| {
         const scheduled = scenario != 0;
-        const blocked_gc = scenario == 2;
+        const blocked_gc = scenario >= 2;
         if (blocked_gc) {
-            try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
-            try db.runArtifactRepairMetadataMaintenanceUntilIdle();
+            if (scenario == 2) try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+            if (scenario == 2) try db.runArtifactRepairMetadataMaintenanceUntilIdle();
             const src = db.local_execution.source_vectors.load(.acquire).?;
             src.background_gc = true;
             src.cost_based_gc = true;
             src.garbage_deadline_seconds = 1;
-            src.checkpoint_running = true;
+            src.checkpoint_running = scenario == 2;
+            if (scenario == 3) src.interface().retain();
         }
         defer if (blocked_gc) {
-            db.local_execution.source_vectors.load(.acquire).?.checkpoint_running = false;
+            const src = db.local_execution.source_vectors.load(.acquire).?;
+            if (scenario == 3) src.interface().release();
+            src.checkpoint_running = false;
         };
         var turn: Turn = .{ .db = &db, .scheduled = scheduled };
         db.core.lockApplyShared();

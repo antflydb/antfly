@@ -4501,3 +4501,41 @@ Otherwise an ordinary serving row can stay cold during discovery.
 The directory doesn't replace a query's checksums, policy or document
 presence checks. The 768-dimensional control compares memberless and
 ordinary rows with no extended bits and with four or eight extra bits.
+
+### Checkpoint and cleanup observations on 66612ce105
+
+Use the same 32 × 32 supplied-vector schedule, independent overlays
+and legacy persisted codec as on d390747a59. ReleaseFast server SHA-256
+`a0c076a98b5f90a6f741b60a4f54fca7aaebc8340b5a8a684393dc3798647d81`.
+
+| HTTP trial | Rows/s | Write p95 / max ms | Scheduled successes / arrivals | Targeted / equality / rank one s | Restart s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trace 0 | 233 | 278 / 498 | 141 / 141 | 65.65 / 65.91 / 66.20 | 1.092 |
+| Defaults 1 | 272 | 228 / 499 | 15 / 15 | 2.59 / 3.77 / 3.43 | 0.986 |
+| Defaults 2 | 212 | 552 / 835 | 13 / 13 | 1.45 / 1.88 / 1.51 | 0.872 |
+| Trace 3 | 210 | 430 / 636 | 15 / 15 | 1.96 / 2.69 / 2.07 | 0.866 |
+
+All 184 scheduled requests succeeded with zero skips or scope errors.
+All four processes reached 9110 and returned the last vector first.
+Trace 0 and defaults 1 missed targeted freshness. Defaults 2 missed
+write p95. Restart measurements here follow writes on a retained overlay.
+
+In trace 0, discovery at 9078 checked 10,016 entries in 1.529 s and
+deferred 14 dirty leaves. It completed before the last acknowledgement.
+One replacement query entered kernel execution 0.01 s after the last
+acknowledgement and returned at 35.33 s. Scheduled source cleanup
+queued at 0.02 s, waited 35.314 s and held admission under 1 ms.
+A second query entered kernel execution at 1.48 s and returned at
+35.33 s. Of 65 other-owner lease refusals during the first 66 s after
+acknowledgement, 45 overlapped replacement requests. These timings
+cannot establish which session held the lease or assign the entire
+freshness delay to cleanup.
+
+The subsequent admission regression holds a source payload session
+and shared DB access with collection due. The old scheduler requested
+exclusive access despite the collector's precondition for a new mark.
+Scheduled cleanup now waits for a gap while another session prevents
+mark setup. Active marks, collection in progress, explicit drains and
+the existing maximum deferral budget preserve progress. Verify both
+`antfly-cold-storage-test` and `antfly-cold-split-test` for the transition
+back to required admission and the second reader's ability to enter.
