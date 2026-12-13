@@ -27410,7 +27410,7 @@ test "public execution query routes distinguish ingress expiry from client cance
             defer request.deinit();
             request.body = switch (route) {
                 .global => "{\"table\":\"docs\"}",
-                .composed => "{\"source\":{\"union\":[{\"table\":\"docs\"},{\"table\":\"docs\"}]},\"source_ranking\":\"rrf\"}",
+                .composed => "{\"source\":{\"union\":[{\"table\":\"docs\"},{\"table\":\"archive\"}]},\"source_ranking\":\"rrf\"}",
                 else => "{}",
             };
             if (route == .ndjson) try request.setHeader("content-type", "application/x-ndjson");
@@ -27423,7 +27423,11 @@ test "public execution query routes distinguish ingress expiry from client cance
             if (!disconnected) ctx.application_deadline_ns = 0;
             var response = if (route == .global or route == .composed) try handler.globalQuery(&ctx) else try handler.queryTable(&ctx, "docs");
             defer response.deinit();
-            try std.testing.expectEqual(@as(u16, if (disconnected) 499 else 504), response.status.code);
+            const expected_status: u16 = if (disconnected) 499 else 504;
+            if (response.status.code != expected_status) {
+                std.debug.print("{s} query with disconnected={}: {s}\n", .{ @tagName(route), disconnected, response.body orelse "" });
+            }
+            try std.testing.expectEqual(expected_status, response.status.code);
             if (!disconnected) {
                 var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
                 defer parsed.deinit();
