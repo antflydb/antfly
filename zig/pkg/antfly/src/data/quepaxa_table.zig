@@ -1363,7 +1363,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const change = mutation orelse return self.restoreConsensusWait(context).run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
+            var quorum = self.workWait(context.cancellation);
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
+            const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
             const command = change.command;
             switch (command.action) {
                 .provision_initial_child, .release_initial_child, .cancel_initial_child => {},
@@ -1382,10 +1384,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, owner.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
-            try context.ensureActive();
-            // Local encoding consumes the caller's deadline. Start the peer
-            // budget when the command is ready for consensus.
-            var quorum = self.restoreConsensusWait(context);
 
             var predecessor = change.predecessor;
             if (predecessor == 0) {
@@ -1546,9 +1544,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return error.RestoreStagingScopeChanged;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            var quorum = self.workWait(context.cancellation);
-            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
-            const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
+            const change = mutation orelse {
+                const read = self.restoreConsensusWait(context);
+                while (true) {
+                    return read.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                            _ = try read.nextWait();
+                            try self.peer.io.sleep(.fromMilliseconds(1), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                }
+            };
             const admitted = try binding.requireBatch(change.batch);
             const required = @max(restore_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted));
             if (required > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
@@ -1557,6 +1565,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, required, now, owner);
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
+            try context.ensureActive();
+            // Keep encoding within the caller's deadline and start the peer
+            // budget when the restore page is ready for consensus.
+            var quorum = self.restoreConsensusWait(context);
 
             var predecessor = change.predecessor;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -1585,11 +1597,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             // A competing worker can move the cursor between preparation
             // and submission. Re-prepare from the current owner on retry.
+            const request_id = random.int(u128) | 1;
             quorum.write_position = .{ .group = binding.target.shard_id, .slot = predecessor +| 1 };
-            return quorum.run(.row, Peer.submitResultAfter, .{ self.peer, predecessor, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
-                error.PrefixChanged => error.RestoreStagingProgressChanged,
-                else => err,
+            const index = quorum.run(.row, Peer.submitAfter, .{ self.peer, predecessor, request_id, encoded, random, self.max_rounds }) catch |err| switch (err) {
+                error.PrefixChanged => return error.RestoreStagingProgressChanged,
+                else => return err,
             };
+            // The page is committed. A busy writer can retry the same slot
+            // locally while the caller's deadline still permits it.
+            var applying = self.restoreConsensusWait(context);
+            applying.write_position = .{ .group = binding.target.shard_id, .slot = index };
+            return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, request_id, encoded, self.max_entries });
         }
 
         fn restoreConsensusWait(self: *@This(), context: operation.RequestContext) ConsensusWait {
@@ -3175,6 +3193,52 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
         }
     }.check;
     try std.testing.expect(follower.work.singleKey() == null);
+}
+
+fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, max_entries: usize) anyerror!u64 {
+    while (true) {
+        peer.applyThrough(index, sink, max_entries) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                try peer.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+    const result = try peer.commandResult(index, request_id, encoded, sink);
+    _ = try result.requireSuccess();
+    return index;
+}
+
+test "QuePaxa resumes committed restore pages after writer contention" {
+    const Fixture = struct {
+        io: std.Io = std.testing.io,
+        attempts: usize = 0,
+        rejection: ?anyerror = null,
+
+        fn applyThrough(self: *@This(), index: u64, _: void, max_entries: usize) !void {
+            try std.testing.expectEqual(@as(u64, 17), index);
+            try std.testing.expectEqual(@as(usize, 64), max_entries);
+            self.attempts += 1;
+            switch (self.attempts) {
+                1 => return error.RaftApplyWriterUnavailable,
+                2 => return error.StorageOwnerAdmissionPending,
+                else => {},
+            }
+        }
+
+        fn commandResult(self: *@This(), index: u64, request_id: u128, encoded: []const u8, _: void) !@import("../common/replicated_write.zig").CommandResult {
+            try std.testing.expectEqual(@as(usize, 3), self.attempts);
+            try std.testing.expectEqual(@as(u128, 42), request_id);
+            try std.testing.expectEqualStrings("committed page", encoded);
+            return .{ .applied_index = index, .rejection = self.rejection };
+        }
+    };
+    var fixture: Fixture = .{};
+    try std.testing.expectEqual(@as(u64, 17), try finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
+    fixture = .{ .rejection = error.RestoreStagingProgressChanged };
+    try std.testing.expectError(error.RestoreStagingProgressChanged, finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
 }
 
 const UnknownWritePhase = enum { wait, submit, apply, result };
