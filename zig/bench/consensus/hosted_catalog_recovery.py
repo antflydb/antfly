@@ -3010,7 +3010,8 @@ def assert_initial_placement(
                         restarted[survivors[0]]["api_url"] + read_path, "GET"
                     )
                     if status == 200:
-                        assert json.loads(body)["count"] == expected_count, body
+                        if expected_count is not None:
+                            assert json.loads(body)["count"] == expected_count, body
                         return restarted
                     assert status in (404, 503), (status, body)
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
@@ -3308,6 +3309,44 @@ def assert_initial_placement(
         processes[cold[0]].wait(timeout=15)
         status, body = json_request(survivor + read_path, "GET", timeout=25)
         assert status == 503, (status, body)
+        minority_headers = {"Idempotency-Key": f"{shard}:five-voter-minority"}
+        increment = increment_cutover_counter("first")
+        status, body = json_request(
+            survivor + batch_path,
+            "POST",
+            increment,
+            headers=minority_headers,
+            timeout=35,
+        )
+        assert status == 503, (status, body)
+
+        # Change quorums again. An unacknowledged attempt may have left a
+        # durable vote, so retry its identity and check one applied increment.
+        next_cold = (*first[:2], cold[-1])
+        recovered = cold_open_data_majority(
+            restarted, next_cold, read_path, expected_count=None
+        )
+        for voter in next_cold[:2]:
+            status, body = json_request(
+                recovered[voter]["api_url"] + batch_path,
+                "POST",
+                increment,
+                headers=minority_headers,
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+        for voter in next_cold:
+            assert_mixed_document(
+                recovered[voter]["api_url"], "first", 3, False, cold=True
+            )
+        print(
+            "A two-voter minority refused the write; a different cold majority "
+            "applied its exact retry once.",
+            flush=True,
+        )
 
     def assert_five_voter_replacement(stores, placed):
         live_drain = voter_replacement == "automatic"

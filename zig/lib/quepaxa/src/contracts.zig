@@ -758,15 +758,24 @@ test "a cold backup preserves an unannounced slow decision across a later round"
 }
 
 test "competing proposers agree after reordered traffic and repeated cold restarts" {
-    const Core = qp.Slot(u64, 3);
-    const Replica = qp.WalStore(u64, 3, TestWal);
+    try exerciseReorderedRestarts(3, 96, 1200);
+}
+
+test "five competing proposers preserve decisions on every cold majority" {
+    try exerciseReorderedRestarts(5, 256, 4800);
+}
+
+fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: usize) !void {
+    const Core = qp.Slot(u64, voters);
+    const Replica = qp.WalStore(u64, voters, TestWal);
+    const quorum = voters / 2 + 1;
     const Delivery = union(enum) {
         request: struct { from: u8, to: u8, value: Core.Request },
         reply: struct { from: u8, to: u8, value: Core.Reply },
     };
     const Transport = struct {
         fn broadcast(pending: *std.ArrayListUnmanaged(Delivery), proposer: *Core.Proposer, node: u8, random: std.Random) !void {
-            for (0..3) |index| {
+            for (0..voters) |index| {
                 const to: u8 = @intCast(index);
                 const request = try proposer.request(to, random);
                 try pending.append(std.testing.allocator, .{ .request = .{ .from = node, .to = to, .value = request } });
@@ -774,37 +783,43 @@ test "competing proposers agree after reordered traffic and repeated cold restar
         }
     };
     const a = std.testing.allocator;
-    var latest_step: u64 = 0;
     var histories_with_a_decision: usize = 0;
+    var latest_decision_step: u64 = 0;
 
-    for (0..96) |seed| {
-        errdefer std.debug.print("QuePaxa reordered restart schedule seed={d}\n", .{seed});
+    for (0..schedules) |seed| {
+        errdefer std.debug.print("QuePaxa reordered restart schedule voters={d} seed={d}\n", .{ voters, seed });
         var draws = std.Random.DefaultPrng.init(seed);
         const random = draws.random();
-        var wals: [3]TestWal = @splat(.{ .allocator = a });
+        const recovery_value = ticks + voters + 1;
+        var submitted = try std.DynamicBitSetUnmanaged.initEmpty(a, recovery_value + 1);
+        defer submitted.deinit(a);
+        var wals: [voters]TestWal = @splat(.{ .allocator = a });
         defer for (&wals) |*wal| wal.deinit();
-        var replicas: [3]Replica = undefined;
+        var replicas: [voters]Replica = undefined;
         var opened: usize = 0;
         defer for (replicas[0..opened]) |*replica| replica.deinit();
-        var proposers: [3]Core.Proposer = undefined;
+        var proposers: [voters]Core.Proposer = undefined;
         var pending: std.ArrayListUnmanaged(Delivery) = .empty;
         defer pending.deinit(a);
         for (&replicas, &wals, &proposers, 0..) |*replica, *wal, *proposer, node| {
             replica.* = try Replica.open(a, wal, node + 1);
             opened += 1;
+            submitted.set(node + 1);
             proposer.* = try Core.Proposer.init(id, @intCast(node), node + 1, replica);
             try Transport.broadcast(&pending, proposer, @intCast(node), random);
         }
         var chosen: ?u64 = null;
 
-        for (0..1200) |tick| {
+        for (0..ticks) |tick| {
             const node = random.uintLessThan(u8, replicas.len);
             switch (random.uintLessThan(u8, 32)) {
                 0 => {
                     const reopened = try Replica.open(a, &wals[node], @as(u64, node) + 1);
                     replicas[node].deinit();
                     replicas[node] = reopened;
-                    proposers[node] = try Core.Proposer.init(id, node, tick + 4, &replicas[node]);
+                    const value = tick + voters + 1;
+                    submitted.set(value);
+                    proposers[node] = try Core.Proposer.init(id, node, value, &replicas[node]);
                     // Requests and replies already in flight survive the restart.
                     try Transport.broadcast(&pending, &proposers[node], node, random);
                 },
@@ -818,13 +833,14 @@ test "competing proposers agree after reordered traffic and repeated cold restar
                     switch (pending.swapRemove(random.uintLessThan(usize, pending.items.len))) {
                         .request => |delivery| {
                             const reply = try Core.Recorder.record(id, delivery.value, &replicas[delivery.to]);
-                            latest_step = @max(latest_step, reply.step);
                             try pending.append(a, .{ .reply = .{ .from = delivery.to, .to = delivery.from, .value = reply } });
                         },
                         .reply => |delivery| switch (try proposers[delivery.to].receive(delivery.from, delivery.value)) {
                             .decide => |value| {
+                                try std.testing.expect(value < recovery_value and submitted.isSet(@intCast(value)));
                                 try std.testing.expectEqual(chosen orelse value, value);
                                 chosen = value;
+                                latest_decision_step = @max(latest_decision_step, proposers[delivery.to].step);
                             },
                             .broadcast => {
                                 const proposer = &proposers[delivery.to];
@@ -843,35 +859,52 @@ test "competing proposers agree after reordered traffic and repeated cold restar
         }
         histories_with_a_decision += @intFromBool(chosen != null);
 
-        // Stop the competing proposers and discard their undelivered traffic.
-        // A cold surviving majority must recover the prior decision, if any.
-        const missing = seed % replicas.len;
-        const first = (missing + 1) % replicas.len;
-        const second = (missing + 2) % replicas.len;
-        for ([_]usize{ first, second }) |voter| {
-            const reopened = try Replica.open(a, &wals[voter], voter + 1);
-            replicas[voter].deinit();
-            replicas[voter] = reopened;
-        }
-        var recovery = try Core.Proposer.init(id, @intCast(first), 2000, &replicas[first]);
-        for (0..64) |_| {
-            const request = try recovery.request(first, random);
-            const reply = try Core.Recorder.record(id, request, &replicas[first]);
-            try std.testing.expectEqual(.wait, try recovery.receive(first, reply));
-            const other_request = try recovery.request(second, random);
-            const other_reply = try Core.Recorder.record(id, other_request, &replicas[second]);
-            switch (try recovery.receive(second, other_reply)) {
-                .decide => |value| {
-                    try std.testing.expectEqual(chosen orelse value, value);
-                    break;
-                },
-                .broadcast => {},
-                .wait => return error.MajorityDidNotRespond,
+        // Each surviving quorum starts from copies of the same durable
+        // history. A recovery in one branch cannot teach another its value.
+        for (1..@as(usize, 1) << voters) |mask| {
+            if (@popCount(mask) != quorum) continue;
+            errdefer std.debug.print("Cold majority mask={b}\n", .{mask});
+            var cold_wals: [quorum]TestWal = @splat(.{ .allocator = a });
+            defer for (&cold_wals) |*wal| wal.deinit();
+            var cold: [quorum]Replica = undefined;
+            var cold_opened: usize = 0;
+            defer for (cold[0..cold_opened]) |*replica| replica.deinit();
+            var members: [quorum]usize = undefined;
+            for (0..voters) |offset| {
+                const voter = (offset + seed) % voters;
+                if (mask & (@as(usize, 1) << @intCast(voter)) == 0) continue;
+                const branch = &cold_wals[cold_opened];
+                for (wals[voter].rows.items) |frame| _ = try branch.append(frame);
+                cold[cold_opened] = try Replica.open(a, branch, voter + 1);
+                members[cold_opened] = voter;
+                cold_opened += 1;
             }
-        } else return error.MajorityDidNotDecide;
+            var recovery = try Core.Proposer.init(id, @intCast(members[0]), recovery_value, &cold[0]);
+            for (0..64) |_| {
+                var action: Core.Action = .wait;
+                for (members, &cold) |voter, *replica| {
+                    try std.testing.expectEqual(.wait, action);
+                    const request = try recovery.request(voter, random);
+                    const reply = try Core.Recorder.record(id, request, replica);
+                    action = try recovery.receive(voter, reply);
+                }
+                switch (action) {
+                    .decide => |value| {
+                        try std.testing.expect(value == recovery_value or
+                            (value < recovery_value and submitted.isSet(@intCast(value))));
+                        if (chosen) |selected| try std.testing.expectEqual(selected, value);
+                        break;
+                    },
+                    .broadcast => {},
+                    .wait => return error.MajorityDidNotRespond,
+                }
+            } else return error.MajorityDidNotDecide;
+        }
     }
-    try std.testing.expect(histories_with_a_decision > 0);
-    try std.testing.expect(latest_step >= 12);
+    // Ensure the schedules actually constrain agreement beyond the first
+    // two rounds and usually observe a decision before recovery branches.
+    try std.testing.expect(histories_with_a_decision > schedules * 9 / 10);
+    try std.testing.expect(latest_decision_step >= 14);
 }
 
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {

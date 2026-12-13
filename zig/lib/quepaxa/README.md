@@ -18,11 +18,16 @@ The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two 
 
 The repeated-recovery test interrupts the first recovery proposer at each step from 6 through 10. One recorder saves its request before it stops. Another request arrives after a fresh proposer starts with a different client value. Across three choices of the original quorum intersection and all six ordered surviving pairs per step, each of the 90 schedules decides the original value. The test copies recorder state from the recovered history at each interruption. [Single-slot recovery tests](src/contracts.zig)
 
-A separate single-slot test runs 96 fixed-seed schedules with three competing
-proposers. It drops and reorders requests and replies, reopens each replica's
-WAL during the schedule, and requires every observed decision to agree with
-the decision recovered by a surviving majority. The schedules persist
-recorder updates through at least step 12. [Single-slot recovery tests](src/contracts.zig)
+The packet-order tests run 96 fixed-seed schedules with three proposers and
+256 with five. They drop and reorder requests and replies and reopen each
+voter's WAL during the schedule. The runs observe decisions up to step 14.
+For each resulting history, every surviving majority gets an independent
+copy of its voters' WAL records and must recover a submitted value. If any
+proposer already decided, every recovery must return that value. This
+exercises all ten five-voter majorities, for 2,560 cold recovery branches.
+Disabling the previous-value carry after phase three produced conflicting
+decisions in the five-voter schedule at seed 8.
+[Single-slot recovery tests](src/contracts.zig)
 
 The [slow-decision recovery model](../../specs/tla/QuePaxaSlowRecovery.tla)
 starts with a durable step-six decision that has yet to be announced. It
@@ -551,8 +556,14 @@ The mixed-version case keeps the predecessor writable until every catalog
 voter supports reservation and a majority of retained data voters supports
 replacement. After upgrade, cold majorities recover the writes accepted while
 both checks were pending, along with the original receipt.
-The hosted scenario uses the stripped metadata and data
-binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
+The hosted fixed-roster scenario uses stripped metadata and data binaries
+with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
+It writes with only three voters online, recovers the original receipt on a
+cold quorum that shares one voter with the writer's quorum, and requires
+strong reads and writes to fail after another voter stops. A second cold
+quorum shares one voter with the first. Retrying the minority increment
+through two of its voters applies it once, as verified by strong reads
+on all three.
 
 The native WAL device model discards all unsynced state immediately after a vote reply and again after an injected sync error on the next vote. It checks the durable preferred binding, the acknowledged recorder state, refusal to serve after the error and recovery of the next vote on retry. It exercises synchronous commits and an asynchronous WAL that requires an explicit barrier. The replica starts in a newly created nested directory. Recovery checks that the entire path to its WAL survives the crash.
 
