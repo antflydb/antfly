@@ -14,9 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Merge a native GLiDE adapter into a fresh, standalone CUDA serving checkpoint."""
+"""Offline PyTorch oracle for checking native GLiDE checkpoint merges."""
 
-import argparse
 import ctypes
 import json
 import os
@@ -234,13 +233,3 @@ def merge(base, run, output):
         ):
             raise RuntimeError("source checkpoint or adapter changed during the merge")
         publish(stage, output)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", type=Path)
-    parser.add_argument("adapter_dir", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    torch.set_num_threads(min(8, torch.get_num_threads()))
-    merge(args.base, args.adapter_dir, args.output)

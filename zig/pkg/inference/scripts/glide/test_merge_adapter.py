@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import json
+import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,7 +25,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from merge_adapter import merge, nf4_base, publish
+from merge_reference import merge, nf4_base, publish
 
 
 class AdapterMergeTest(unittest.TestCase):
@@ -174,7 +176,7 @@ class AdapterMergeTest(unittest.TestCase):
                 src.write_text('{"changed":true}')
             return result
 
-        with patch("merge_adapter.shutil.copyfile", side_effect=replace_after_copy):
+        with patch("merge_reference.shutil.copyfile", side_effect=replace_after_copy):
             with self.assertRaisesRegex(RuntimeError, "changed during the merge"):
                 self.merge()
         self.assertFalse(self.output.exists())
@@ -201,3 +203,50 @@ class AdapterMergeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nonfinite merged weight"):
             self.merge()
         self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(
+        os.environ.get("ANTFLY_GLIDE_MERGE"), "set path to merge-glide"
+    )
+    def test_native_merge_matches_reference_across_chunk_and_block_boundaries(self):
+        generator = torch.Generator().manual_seed(17)
+        rows, cols, rank = 7, 3457, 4
+
+        def matrix(m, n):
+            return torch.randint(-32, 33, (m, n), generator=generator).float() / 64
+
+        frozen = "model.language_model.layers.0.attn.proj.weight"
+        save_file(
+            {
+                self.name: matrix(rows, cols),
+                frozen: matrix(rows, cols).bfloat16(),
+                "mask": torch.tensor([False, True]),
+            },
+            self.base / "model.safetensors",
+            metadata={"format": "pt"},
+        )
+        self.adapter = {
+            self.name + ".lora_A": matrix(rank, cols),
+            self.name + ".lora_B": matrix(rows, rank),
+        }
+        self.report.update(rank=rank, alpha=2)
+        for dtype, method in (("f32", "lora"), ("bf16", "lora"), ("f16", "qlora")):
+            with self.subTest(dtype=dtype, method=method):
+                self.report.update(
+                    method=method,
+                    projection_dtype=dtype,
+                    quantization="none" if method == "lora" else "nf4-block64",
+                )
+                self.output = self.base.parent / f"reference-{dtype}"
+                self.merge()
+                native = self.base.parent / f"native-{dtype}"
+                subprocess.run(
+                    [os.environ["ANTFLY_GLIDE_MERGE"], self.base, self.run, native],
+                    check=True,
+                    env={"PATH": ""},
+                )
+                torch.testing.assert_close(
+                    load_file(native / "model.safetensors"),
+                    load_file(self.output / "model.safetensors"),
+                    atol=0,
+                    rtol=0,
+                )

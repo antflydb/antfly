@@ -155,19 +155,19 @@ adapt in those blocks and in the merger that feeds the decoder.
 | `mlp.linear_fc1`, `mlp.linear_fc2` | MLP input and output in each selected block (`mlp.linear_fc2` is the default) |
 | `merger.linear_fc1`, `merger.linear_fc2` | The two merger layers that map image features into the decoder |
 
-Run the same training command for either target. Training uses Zig and CUDA
-and requires neither Python nor the publisher’s model code. The optional
-offline merge and reference scripts use Python and PyTorch.
+Run the same training command for either target. Training uses Zig and CUDA.
+Checkpoint merging runs on the CPU in Zig. Only optional reference checks
+use Python and PyTorch.
 
 The vision job backpropagates the decision loss through the frozen decoder
 to the selected vision adapters. It runs one example at a time, so GPU memory
 does not grow with `batch_size`. Text-only rows contribute to the mean loss and have zero vision gradient.
 Optimizer momentum still advances on a text-only batch. Both LoRA targets write `adapter_model.safetensors`
-and `report.json`. From the repository root, merge the adapter into a fresh
-checkpoint for native CUDA serving.
+and `report.json`. Pass the original model, run directory and a fresh output
+directory to create a standalone checkpoint for native CUDA serving.
 
 ```sh
-python3 zig/pkg/inference/scripts/glide/merge_adapter.py /models/GLiDE-27B /runs/glide-27b-routing /models/GLiDE-27B-tuned
+antfly inference finetune adapter merge glide /models/GLiDE-27B /runs/glide-27b-routing /models/GLiDE-27B-tuned
 ```
 
 The merged checkpoint is an ordinary GLiDE-27B checkpoint. To also teach the

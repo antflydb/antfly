@@ -110,7 +110,7 @@ antfly inference finetune workflow gliner2-entity-cleanup-smoke /models/gliner2 
 Inkling 2 Mini has a standalone Zig/Metal LoRA trainer for Apple Silicon.
 The trainer uses full-sequence PyTorch for training qualification and matched cached PyTorch input chunks for deployed scoring. [Trainer commands and hardware qualification](../METAL.md#inkling-2-mini-adapter-training)
 
-The CUDA text decision trainer is available as `antfly inference finetune train glide job.json`. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
+Train GLiDE with `antfly inference finetune train glide job.json` on CUDA. Export a standalone checkpoint with `antfly inference finetune adapter merge glide <base> <adapter-dir> <output>` on CPU. Both commands run in Zig. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
 
 ## Production Support Matrix
 

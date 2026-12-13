@@ -819,12 +819,34 @@ revision, fixture row hashes, optimizer settings, losses, and export hashes.
 The native job exports `adapter_model.safetensors` and `report.json`. Pass the
 original checkpoint, adapter output and a fresh destination to the merge tool
 to create a standalone serving checkpoint. For QLoRA it reconstructs the same
-NF4 base before merging the adapters. The merge and reference tools require
-PyTorch and safetensors. The native training job runs in Zig and CUDA.
+NF4 base for every decoder projection, including frozen projections. The
+Zig merge runs on CPU without Python, PyTorch or a CUDA device. It maps
+one shard at a time, streams changed weights, and copies unchanged shards
+and sidecars into a staging directory. Allow disk space for a full checkpoint.
+The destination appears only after validation and must not already exist.
 
 ```sh
-python zig/pkg/inference/scripts/glide/merge_adapter.py /models/GLiDE-2B /runs/my-adapter /models/adapted-2B
+antfly inference finetune adapter merge glide /models/GLiDE-2B /runs/my-adapter /models/adapted-2B
 ```
+
+For a standalone CPU build, run the following from `zig/pkg/inference`.
+
+```sh
+zig build merge-glide -Dcuda=false -Dmetal=false -Doptimize=ReleaseFast -- /models/GLiDE-2B /runs/my-adapter /models/adapted-2B
+```
+
+For an optional comparison against the PyTorch implementation in
+`scripts/glide/merge_reference.py`, set `ANTFLY_GLIDE_MERGE` to the absolute
+path of a standalone `merge-glide` executable and run
+`python3 -m unittest discover -s scripts/glide -p test_merge_adapter.py`.
+The comparison exercises F32, BF16 and FP16 across row, chunk and NF4 block
+boundaries. The native tests run with `zig build test-glide`.
+
+On GLiDE-27B, the CPU-only command exported all six shards and preserved
+the decision head and tokenizer. PyTorch matched every adapted value for
+vision LoRA (110 matrices), decoder LoRA (three matrices), and decoder
+QLoRA (three matrices). All five frozen decoder shards in the vision export
+were byte-identical to the originals and had independent inodes.
 
 For numerical replay, set `"capture_trajectory": true`. The checker reads the
 original checkpoint, independently reconstructs the active block, and checks
@@ -873,7 +895,7 @@ merged serving checkpoint, and scores the final hidden state with the stored
 readout in FP32 as native serving does. Text-only rows contribute to the mean
 loss with zero vision gradient. Adam moments advance on every batch.
 
-`merge_adapter.py` writes a standalone checkpoint for either LoRA target.
+`antfly inference finetune adapter merge glide` writes a standalone checkpoint for either LoRA target.
 A merged vision checkpoint is a valid `model_dir` for a later native readout
 or decoder adapter job.
 
@@ -906,8 +928,9 @@ to check the low-rank chain rule and replay AdamW from those gradients.
 
 ```sh
 antfly inference finetune train glide vision-job.json
+antfly inference finetune adapter merge glide models/GLiDE-27B runs/vision models/GLiDE-27B-tuned
+# Optional reference check
 python3 zig/pkg/inference/scripts/glide/check_vision_training.py updates vision-job.json
-python3 zig/pkg/inference/scripts/glide/merge_adapter.py models/GLiDE-27B runs/vision models/GLiDE-27B-tuned
 ```
 
 The trainer checkpoints the inputs to each of the 88 decoder visits and
