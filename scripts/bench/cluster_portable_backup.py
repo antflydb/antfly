@@ -96,6 +96,44 @@ def measure_cli(binary, *args, stdout=subprocess.DEVNULL):
     )
 
 
+def add_restore_failure_evidence(exc, binary, url, receipt, sample_root):
+    receipt.seek(0)
+    try:
+        admitted = json.load(receipt)
+    except json.JSONDecodeError:
+        return
+    job_id = admitted.get("job_id") if isinstance(admitted, dict) else None
+    if not isinstance(job_id, str) or not job_id:
+        return
+    exc.add_note(f"Restore admitted as job {job_id}")
+    with tempfile.TemporaryFile(dir=sample_root) as observation:
+        try:
+            measure_cli(
+                binary, "restore", "--job-id", job_id, "--url", url, stdout=observation
+            )
+            observation.seek(0)
+            job = json.load(observation)
+        except (
+            subprocess.CalledProcessError,
+            json.JSONDecodeError,
+        ) as observation_error:
+            exc.add_note(f"Restore job observation failed: {observation_error}")
+            return
+    if not isinstance(job, dict) or job.get("job_id") != job_id:
+        exc.add_note("Restore observation did not return the admitted job")
+        return
+    status = {
+        key: job.get(key)
+        for key in (
+            "phase",
+            "published_table_count",
+            "completed_table_count",
+            "durability_pending_table_count",
+        )
+    }
+    exc.add_note(f"Restore job observed at end of wait: {json.dumps(status)}")
+
+
 @contextmanager
 def sample_server_rss(cluster):
     pids = ",".join(
@@ -216,8 +254,9 @@ def run(args, root):
         )
 
     samples = {"afb": [], "afe": []}
+    first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
     for trial in range(args.trials):
-        modes = ("afb", "afe") if trial % 2 == 0 else ("afe", "afb")
+        modes = first_pair if trial % 2 == 0 else first_pair[::-1]
         for mode in modes:
             print(
                 f"Trial {trial + 1}/{args.trials}: {mode}", file=sys.stderr, flush=True
@@ -259,27 +298,34 @@ def run(args, root):
                         tempfile.TemporaryFile(dir=sample_root) as receipt,
                         sample_server_rss(cluster) as server_rss,
                     ):
-                        restore = measure_cli(
-                            args.binary,
-                            "restore",
-                            "--input",
-                            archive,
-                            "--staging-dir",
-                            scratch,
-                            "--connection",
-                            BACKUP_CONNECTION,
-                            "--location",
-                            restore_repository.as_uri(),
-                            "--table",
-                            restored,
-                            "--url",
-                            url,
-                            "--wait",
-                            "--wait-timeout",
-                            "300",
-                            *key_args,
-                            stdout=receipt,
-                        )
+                        try:
+                            restore = measure_cli(
+                                args.binary,
+                                "restore",
+                                "--input",
+                                archive,
+                                "--staging-dir",
+                                scratch,
+                                "--connection",
+                                BACKUP_CONNECTION,
+                                "--location",
+                                restore_repository.as_uri(),
+                                "--table",
+                                restored,
+                                "--url",
+                                url,
+                                "--wait",
+                                "--wait-timeout",
+                                args.restore_wait_seconds,
+                                *key_args,
+                                stdout=receipt,
+                            )
+                        except subprocess.CalledProcessError as exc:
+                            exc.add_note(f"{mode.upper()} archive size: {size} bytes")
+                            add_restore_failure_evidence(
+                                exc, args.binary, url, receipt, sample_root
+                            )
+                            raise
                         receipt.seek(0)
                         job = json.load(receipt)
                     assert job["phase"] == "succeeded", job
@@ -339,14 +385,21 @@ def main():
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=32768)
     parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--first-archive", choices=("afb", "afe"), default="afb")
+    parser.add_argument("--restore-wait-seconds", type=int, default=300)
     parser.add_argument(
         "--scratchless-plaintext",
         action="store_true",
         help="Require the CLI to restore plaintext bundles without scratch as well",
     )
     args = parser.parse_args()
-    if args.rows < 3 or min(args.value_bytes, args.trials) < 1:
-        parser.error("provide at least three rows and positive value bytes and trials")
+    if (
+        args.rows < 3
+        or min(args.value_bytes, args.trials, args.restore_wait_seconds) < 1
+    ):
+        parser.error(
+            "provide at least three rows and positive value bytes, trials, and restore wait"
+        )
     args.binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(
         dir=args.work_dir.resolve(strict=True)

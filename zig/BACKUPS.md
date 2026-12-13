@@ -666,6 +666,11 @@ restore uses an empty scratch directory.
 The AFE restore receives a regular file as its scratch path so the run verifies
 that the portable reader can restore without a scratch directory. Pass
 `--scratchless-plaintext` to enforce the same condition for plaintext.
+Use `--first-archive afe` to start the first pair with encrypted restore.
+`--restore-wait-seconds` sets the restore observation deadline and defaults
+to 300 seconds. If the CLI exits after admission, the benchmark fetches the
+existing job once and records its latest phase and recovery counts before
+stopping the fixture. A timed-out sample still fails qualification.
 
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
