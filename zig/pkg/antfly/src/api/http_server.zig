@@ -27092,6 +27092,9 @@ pub const ApiHttpServer = struct {
             // after the rewrite driver has handed off. Their durable owner
             // progress is still resumable within this same attempt.
             error.GroupLeaderUnavailable => error.RestoreStagingWait,
+            // A lost metadata prefix race is known to have no effect. Re-read
+            // progress in the same attempt without another job-state write.
+            error.MetadataMutationNotApplied => error.RestoreStagingWait,
             // Owner transitions can report StorageBusy while the pinned plan
             // is progressing. Retry the next cooperative slice on the same
             // durable attempt; a readiness fence uses the longer wait below.
@@ -33476,6 +33479,8 @@ test "busy staged restore owner retains its pinned attempt" {
     const routed_wait = ApiHttpServer.stagedRestoreError(error.GroupLeaderUnavailable);
     try std.testing.expectEqual(error.RestoreStagingWait, routed_wait);
     try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(routed_wait, 42, 8));
+    try std.testing.expectEqual(error.RestoreStagingWait, ApiHttpServer.stagedRestoreError(error.MetadataMutationNotApplied));
+    try std.testing.expectEqual(error.NotLeader, ApiHttpServer.stagedRestoreError(error.MetadataMutationOutcomeUnknown));
     // Ambiguous owner writes retain the receipt-reconciliation retry path.
     try std.testing.expectEqual(error.RestoreValidationPending, ApiHttpServer.stagedRestoreError(error.RaftBatchWriteOutcomeUnknown));
     try std.testing.expectEqual(

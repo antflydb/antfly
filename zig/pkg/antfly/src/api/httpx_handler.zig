@@ -3840,6 +3840,7 @@ pub const AntflyApiHandler = struct {
                 error.RestoreStagingScopeChanged, error.BackupArtifactIntegrityMismatch, error.BackupSealMismatch => textResponse(ctx, 409, "restore owner or artifact changed"),
                 error.Canceled, error.Cancelled => textResponse(ctx, 408, "restore operation canceled"),
                 error.NativeBackupRestoreKeyringUnavailable => jsonResponse(ctx, 503, source_errors.owner_key_unavailable_response),
+                error.GroupLeaderUnavailable => jsonResponse(ctx, 503, source_errors.owner_group_unavailable_response),
                 else => textResponse(ctx, 503, "restore owner operation must be retried"),
             };
         };
@@ -26321,6 +26322,11 @@ test "httpx restore owner accepts bounded rewrite source chunks above legacy con
     defer invalid_row.deinit();
     try std.testing.expectEqual(@as(u16, 422), invalid_row.status.code);
     try std.testing.expectEqual(@as(u32, 2), fixture.calls.load(.monotonic));
+    fixture.failure = error.GroupLeaderUnavailable;
+    var unavailable = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer unavailable.deinit();
+    try std.testing.expectEqual(@as(u16, 503), unavailable.status.code);
+    try std.testing.expectEqualStrings(@import("restore_source_errors.zig").owner_group_unavailable_response, unavailable.body.?);
 
     // Count the actual wire format at both independent maximum payload sizes,
     // without allocating or parsing a corpus-sized JSON tree. 0xff exercises

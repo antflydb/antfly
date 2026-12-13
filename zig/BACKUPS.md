@@ -1056,6 +1056,13 @@ interruptions occurred with volume-only protection as well. These local
 runs measure recovery under two storage configurations. Estimating the
 overhead of engine encryption requires complete repeated pairs.
 
+The restore coordinator preserves its current attempt when a data owner
+cannot complete the QuePaxa read barrier before an import page, or when
+metadata confirms that a staging command did not apply. It reads durable
+progress again after a bounded delay. A submitted page with an uncertain
+outcome still goes through receipt reconciliation. The linked data and
+authenticated HTTP tests cover these retry classifications.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed

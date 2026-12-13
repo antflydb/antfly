@@ -1549,11 +1549,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 while (true) {
                     return read.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
                         error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                            _ = try read.nextWait();
+                            _ = read.nextWait() catch |wait_err| return restoreReadError(wait_err);
                             try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                             continue;
                         },
-                        else => return err,
+                        else => return restoreReadError(err),
                     };
                 }
             };
@@ -3193,6 +3193,26 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
         }
     }.check;
     try std.testing.expect(follower.work.singleKey() == null);
+}
+
+fn restoreReadError(err: anyerror) anyerror {
+    return switch (err) {
+        error.QuorumUnavailable,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted,
+        error.CatalogRoutingSnapshotTimeout,
+        => error.GroupLeaderUnavailable,
+        else => err,
+    };
+}
+
+test "QuePaxa orders scoped restore controls after retryable read barrier failures" {
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, restoreReadError(error.QuorumUnavailable));
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, restoreReadError(error.CatalogRoutingSnapshotTimeout));
+    try std.testing.expectEqual(error.Canceled, restoreReadError(error.Canceled));
+    try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, restoreReadError(error.RaftBatchWriteOutcomeUnknown));
 }
 
 fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, max_entries: usize) anyerror!u64 {

@@ -1178,10 +1178,12 @@ pub const ApiHttpClient = struct {
             422 => return @import("restore_source_errors.zig").decodeOwnerFailure(self.alloc, response.body),
             413 => return error.InvalidBackupRequest,
             408, 504 => return error.Timeout,
-            503 => return if (std.mem.eql(u8, response.body, @import("restore_source_errors.zig").owner_key_unavailable_response))
-                error.NativeBackupRestoreKeyringUnavailable
-            else
-                error.RestoreValidationPending,
+            503 => {
+                const source_errors = @import("restore_source_errors.zig");
+                if (std.mem.eql(u8, response.body, source_errors.owner_key_unavailable_response)) return error.NativeBackupRestoreKeyringUnavailable;
+                if (std.mem.eql(u8, response.body, source_errors.owner_group_unavailable_response)) return error.GroupLeaderUnavailable;
+                return error.RestoreValidationPending;
+            },
             404 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
@@ -6621,6 +6623,8 @@ fn consumerTests() type {
             try std.testing.expectError(error.RestoreValidationPending, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.body = @import("restore_source_errors.zig").owner_key_unavailable_response;
             try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
+            executor.body = @import("restore_source_errors.zig").owner_group_unavailable_response;
+            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 408;
             try std.testing.expectError(error.Timeout, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 409;
