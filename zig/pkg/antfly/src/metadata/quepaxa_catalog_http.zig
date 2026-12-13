@@ -734,7 +734,32 @@ fn AdapterFor(comptime Group: type) type {
                     if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
                     continue;
                 };
-                return operations.mutateFkInitialCreate(session, a, request, command) catch |err| {
+                var effective = command;
+                if (command.action == .begin or command.action == .cancel) {
+                    const ready = ready: {
+                        runRequest(void, session.group, request, Group.ensureUnpublishedFkCancelReady, .{session.group}) catch |err| switch (err) {
+                            error.ApplicationDecoderUnavailable => break :ready false,
+                            error.PrefixChanged => {
+                                if (attempt + 1 < max_attempts) continue;
+                                break :ready false;
+                            },
+                            else => return err,
+                        };
+                        break :ready true;
+                    };
+                    // Capability enrollment may advance the catalog prefix.
+                    session.cut = null;
+                    if (ready and command.action == .cancel) {
+                        try session.ensureCatalogMutationReadWithContext(request);
+                        const publication = @import("fk_generation_publication.zig");
+                        const state = try session.group.store.fkInitialCreateStatusJson(a, session.metadata_group_id, command.child_table_id);
+                        defer a.free(state);
+                        const observed = try std.json.parseFromSlice(publication.InitialPublication, a, state, .{});
+                        defer observed.deinit();
+                        if (observed.value.canCancelUnpublished()) effective.action = .cancel_unpublished;
+                    }
+                }
+                return operations.mutateFkInitialCreate(session, a, request, effective, true) catch |err| {
                     if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
                     if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
                     continue;
@@ -1061,7 +1086,7 @@ fn AdapterFor(comptime Group: type) type {
                     .plan = plan,
                 }),
                 .fk_initial_create_mutate => |command| {
-                    if (command.action == .begin) return error.UnsupportedOperation;
+                    if (command.action == .begin or command.action == .cancel_unpublished) return error.UnsupportedOperation;
                     return mutateFkInitialCreate(&session, a, request, command);
                 },
                 .fk_generation_publication_begin => |plan| {

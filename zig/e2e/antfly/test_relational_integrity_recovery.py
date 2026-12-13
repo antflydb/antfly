@@ -604,6 +604,9 @@ def _schema(parent=None):
         pytest.param(
             "initial_fk_child_provision", "missing_decoder", id="decoder-offline"
         ),
+        pytest.param(
+            "initial_fk_child_receipt", "hidden_child", id="hidden-child-receipt"
+        ),
     ],
     indirect=["owner_link_fault"],
 )
@@ -664,9 +667,9 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             return publication if publication["phase"] == phase else None
 
         phase = (
-            "provisioning_child"
-            if owner_link_fault.window == "initial_fk_child_provision"
-            else "staging_parents"
+            "staging_parents"
+            if owner_link_fault.window == "initial_fk_parent_receipt"
+            else "provisioning_child"
         )
         staged = wait_until(lambda: publication_at(phase), timeout_s=30)
         assert staged, cluster.debug_logs()
@@ -695,6 +698,12 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         else:
             cluster.data_procs[offline].kill()
             cluster.data_procs[offline].wait(timeout=10)
+        offline_metadata = len(cluster.metadata_procs) - 1
+        if offline_mode == "missing_decoder":
+            # Enrollment preceded child admission. A surviving catalog quorum
+            # can now certify the cancellation while the parent voter is down.
+            cluster.metadata_procs[offline_metadata].kill()
+            cluster.metadata_procs[offline_metadata].wait(timeout=10)
         canceled = catalog_call(
             {
                 "fk_initial_create_mutate": {
@@ -708,51 +717,35 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             admin=True,
         )
         backups._check_response(canceled)
-        if offline_mode == "missing_decoder":
-            assert wait_until(lambda: publication_at("canceling"), timeout_s=15), (
-                cluster.debug_logs()
-            )
-            (parent,) = staged["plan"]["parents"]
-            (parent_range,) = parent["ranges"]
-            parent_group = parent_range["group_id"]
-            parent_name = parent["table"]["name"]
-            unavailable = session.post(
-                f"{cluster.data_urls[0]}/internal/v1/groups/{parent_group}/tables/{parent_name}/fk-generation-parent",
-                headers=internal_service_headers(),
-                json={
-                    "plan_id": staged["plan"]["id"],
-                    "parent_table_id": parent["table"]["table_id"],
-                    "parent_group_id": parent_group,
-                    "child_table_id": child,
-                    "child_table_name": staged["plan"]["child"]["name"],
-                    "action": "cancel",
-                },
-                timeout=25,
-            )
-            assert unavailable.status_code == 503, unavailable.text
-            assert unavailable.text == "FK generation parent decoder unavailable"
-            assert wait_until(lambda: publication_at("canceling"), timeout_s=15), (
-                cluster.debug_logs()
-            )
-            cluster.restart_crashed_node(metadata=False, index=offline)
-
-        assert wait_until(lambda: publication_at("canceled"), timeout_s=60), (
-            cluster.debug_logs()
+        terminal = wait_until(lambda: publication_at("canceled"), timeout_s=60)
+        assert terminal, cluster.debug_logs()
+        assert terminal.get("unpublished_cancellation", False) == (
+            phase == "provisioning_child"
         )
+        if phase == "provisioning_child":
+            assert terminal["parent_canceled"] == terminal["child_canceled"] == []
+        # The catalog may become terminal while physical cleanup still owes
+        # exact acknowledgements from individual store roots.
+        if offline_mode in ("missing_decoder", "hidden_child"):
+            assert cluster.data_procs[offline].poll() is not None
+            assert not any(
+                (roots[offline] / ".antfly-initial-fk-retired").glob(
+                    f"group-{group}-*.done"
+                )
+            )
         if offline_mode in ("lagging", "missing_root"):
-            assert owner_link_fault.initial_fk_peer_blocked.is_set()
             cluster.data_procs[offline].kill()
             cluster.data_procs[offline].wait(timeout=10)
-        if offline_mode != "missing_decoder":
-            assert group_dirs[offline].is_dir()
+        assert group_dirs[offline].is_dir()
         if offline_mode == "missing_root":
             # Preserve the exact cold image outside the registered store.
             # This exercises absent local storage after terminal cancellation
             # without fabricating a decoder response for an unopened voter.
             isolated_path = cluster.root / "isolated-child-image"
             group_dirs[offline].rename(isolated_path)
-        if offline_mode != "missing_decoder":
-            cluster.restart_crashed_node(metadata=False, index=offline)
+        if offline_mode == "missing_decoder":
+            cluster.restart_crashed_node(metadata=True, index=offline_metadata)
+        cluster.restart_crashed_node(metadata=False, index=offline)
         owner_link_fault.resume_initial_fk_retirement()
 
         def retirement_acknowledged():

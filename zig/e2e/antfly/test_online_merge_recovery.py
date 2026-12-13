@@ -466,11 +466,15 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
-        if self.window == "initial_fk_parent_receipt":
+        if self.window in ("initial_fk_parent_receipt", "initial_fk_child_receipt"):
+            action = (
+                "parent_staged"
+                if self.window == "initial_fk_parent_receipt"
+                else "child_provisioned"
+            )
             return (
                 body.get("_fault_path", "").endswith("/system-catalog")
-                and body.get("fk_initial_create_mutate", {}).get("action")
-                == "parent_staged"
+                and body.get("fk_initial_create_mutate", {}).get("action") == action
             )
         if self.window == "initial_fk_child_provision":
             page = body.get("fk_initial_retirement_signed_page", {})
@@ -1309,6 +1313,7 @@ def owner_link_fault(request, monkeypatch):
     proxy_catalog = request.param in (
         "initial_fk_parent_receipt",
         "initial_fk_child_provision",
+        "initial_fk_child_receipt",
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3

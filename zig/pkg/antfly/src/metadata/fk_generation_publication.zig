@@ -1184,7 +1184,7 @@ pub const InitialCommand = struct {
     plan_id: Id,
     child_table_id: u64,
     expected_revision: u64,
-    action: enum { begin, seal_support, child_provisioned, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, child_canceled, parent_canceled },
+    action: enum { begin, seal_support, child_provisioned, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, child_canceled, parent_canceled },
     plan: ?InitialCreatePlan = null,
     child_receipt: ?@import("../api/relational_fk_generation_publication.zig").InitialChildReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
@@ -1203,7 +1203,7 @@ pub const InitialCommand = struct {
                 !std.mem.eql(u8, &self.plan_id, &self.plan.?.id) or self.child_table_id != self.plan.?.child.table_id) return error.InvalidGenerationPublication,
             .child_provisioned, .child_released, .child_canceled => if (self.expected_revision == 0 or self.plan != null or self.child_receipt == null or self.parent_receipt != null) return error.InvalidGenerationPublication,
             .parent_staged, .parent_activated, .parent_acknowledged, .parent_canceled => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt == null) return error.InvalidGenerationPublication,
-            .publish_child, .partition_reconcile, .cancel => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
+            .publish_child, .partition_reconcile, .cancel, .cancel_unpublished => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
         }
     }
 };
@@ -1224,11 +1224,12 @@ pub const InitialPublication = struct {
 
     partition_journal: ?@import("schema_validation/read.zig").Lookup = null,
     partition_ready: bool = false,
+    unpublished_cancellation: bool = false,
 
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else true;
+            const include = if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1290,6 +1291,21 @@ pub const InitialPublication = struct {
         next.phase = .canceling;
         try next.validateState(alloc);
         return next;
+    }
+
+    pub fn canCancelUnpublished(self: InitialPublication) bool {
+        // Parent stage decisions are only available in .staging_parents.
+        // Until then, hidden child images can be fenced and retired by the
+        // signed per-store cleanup lane without another shard command.
+        return self.phase == .provisioning_child and self.canRetireUnpublished();
+    }
+
+    fn canRetireUnpublished(self: InitialPublication) bool {
+        return self.plan.retirement_scope == .hosted_store and
+            self.plan.partition_birth == null and self.partition_journal == null and
+            self.parent_staged.len == 0 and self.parent_activated.len == 0 and
+            self.parent_acknowledged.len == 0 and self.parent_canceled.len == 0 and
+            self.child_released.len == 0 and self.child_canceled.len == 0;
     }
 
     pub fn apply(self: InitialPublication, alloc: std.mem.Allocator, command: InitialCommand) !InitialPublication {
@@ -1417,6 +1433,11 @@ pub const InitialPublication = struct {
                 if (self.phase != .publishing_child or (self.plan.partition_birth != null and !self.partition_ready)) return error.GenerationPublicationChanged;
                 next.phase = .published;
             },
+            .cancel_unpublished => {
+                if (!self.canCancelUnpublished()) return error.GenerationPublicationChanged;
+                next.phase = .canceled;
+                next.unpublished_cancellation = true;
+            },
             .cancel => {
                 if (self.partition_journal != null) return error.GenerationPublicationChanged;
                 if ((self.phase != .preparing_support and self.phase != .provisioning_child and self.phase != .staging_parents and self.phase != .activating_parents) or self.parent_activated.len != 0)
@@ -1481,7 +1502,9 @@ pub const InitialPublication = struct {
             .published => if (self.child_released.len != self.plan.child_ranges.len) return error.InvalidGenerationPublication,
             .canceling, .canceled => if (self.parent_activated.len != 0 or self.parent_acknowledged.len != 0 or self.child_released.len != 0) return error.InvalidGenerationPublication,
         }
-        if (self.phase == .canceled) {
+        if (self.unpublished_cancellation and (self.phase != .canceled or !self.canRetireUnpublished()))
+            return error.InvalidGenerationPublication;
+        if (self.phase == .canceled and !self.unpublished_cancellation) {
             if (self.plan.support_pending) {
                 if (self.child_provisioned.len != 0 or self.parent_staged.len != 0 or
                     self.child_canceled.len != 0 or self.parent_canceled.len != 0)

@@ -2658,7 +2658,8 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
     return reads.project(store, a, svc.metadata_group_id, null, context, input);
 }
 
-pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) ![]u8 {
+pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand, allow_unpublished_cancel: bool) ![]u8 {
+    if (command.action == .cancel_unpublished and !allow_unpublished_cancel) return error.UnsupportedOperation;
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
     try context.ensureActive();
@@ -3325,8 +3326,8 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try store.checkConstraintNamesWithContext(alloc, svc.metadata_group_id, request, context);
             break :blk std.json.Stringify.valueAlloc(alloc, true, .{});
         },
-        .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
-        .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command),
+        .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }, false),
+        .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command, false),
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to
         // a future store-bound transport, but never serve it through this

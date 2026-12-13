@@ -47,6 +47,7 @@ const restore_cancel_placement_key = "quepaxa/catalog-restore-cancel-placement-v
 const raft_restore_placement_key = "quepaxa/catalog-raft-restore-placement-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
+const unpublished_fk_cancel_decoder_key = "quepaxa/catalog-unpublished-fk-cancel-v1";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
 
 const split_five_voter_decoder_key = "quepaxa/catalog-split-cutover-five-voters-v1";
@@ -62,7 +63,8 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
-        std.mem.eql(u8, key, online_merge_work_decoder_key);
+        std.mem.eql(u8, key, online_merge_work_decoder_key) or
+        std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key);
 }
 
 /// Selects a worker from the existing catalog membership. An unreachable
@@ -745,6 +747,12 @@ pub fn Group(comptime Peer: type) type {
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), key, version);
         }
 
+        pub fn ensureUnpublishedFkCancelReady(self: *Self) !void {
+            const version = topology_protocol.quepaxa_unpublished_fk_cancel_version;
+            if (try self.decoderCapabilityReady(unpublished_fk_cancel_decoder_key, version)) return;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), unpublished_fk_cancel_decoder_key, version);
+        }
+
         fn enrollDecoderCapabilityAt(self: *Self, cut: ReadCut, key: []const u8, version: u16) !bool {
             const cfg = self.peer.log.config;
             const a = self.peer.alloc;
@@ -808,6 +816,16 @@ pub fn Group(comptime Peer: type) type {
                         return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
+                }
+            }
+            if (command == .apply_fk_initial_create) {
+                const header = try std.json.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });
+                defer header.deinit();
+                if (std.mem.eql(u8, header.value.action, "cancel_unpublished")) {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    const version = topology_protocol.quepaxa_unpublished_fk_cancel_version;
+                    if (!try self.decoderCapabilityReady(unpublished_fk_cancel_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderQuorum(version);
                 }
             }
             if (command == .apply_initial_placements) {
