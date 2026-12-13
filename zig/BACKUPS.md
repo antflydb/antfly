@@ -722,6 +722,13 @@ cold-restarted Raft data voters returned the sampled documents after the
 archive and its recovery key were removed. Enable this case with
 `ANTFLY_S3_MULTIPART_E2E=1` and the existing S3 integration settings.
 
+With a loopback HTTP S3 endpoint, the test also injects a failure after
+MinIO accepts part one. A proxy rejects part two with `InvalidPart` and
+observes Antfly abort the upload. The repository has no completed objects
+or active uploads under the restore prefix, and the table remains hidden.
+A retry from the same archive completes and passes digest and cold-restart
+verification.
+
 ### Durable Restore Jobs
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal

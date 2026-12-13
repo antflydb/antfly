@@ -32,8 +32,10 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import requests
@@ -5698,6 +5700,62 @@ def _cross_backend_table_recovery(
             target.stop()
 
 
+@contextmanager
+def _reject_second_upload_part(endpoint):
+    """Forward signed loopback S3 requests and reject part two before MinIO sees it."""
+    upstream = urlsplit(endpoint)
+    assert upstream.scheme == "http" and upstream.hostname == "127.0.0.1"
+    events = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def forward(self):
+            params = parse_qs(urlsplit(self.path).query)
+            part = params.get("partNumber", [None])[0]
+            size = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(size) if size else None
+            if self.command == "PUT" and part == "2":
+                payload = b"<Error><Code>InvalidPart</Code><Message>Test rejection</Message></Error>"
+                self.send_response_only(400)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                events.append(("part", "2", 400))
+                self.wfile.write(payload)
+                return
+
+            connection = HTTPConnection(upstream.hostname, upstream.port, timeout=60)
+            try:
+                # Preserve Host and the request target covered by the S3 signature.
+                connection.request(self.command, self.path, body, dict(self.headers))
+                response = connection.getresponse()
+                self.send_response_only(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in {"connection", "transfer-encoding"}:
+                        self.send_header(name, value)
+                self.end_headers()
+                if self.command == "PUT" and part is not None:
+                    events.append(("part", part, response.status))
+                if self.command == "DELETE" and "uploadId" in params:
+                    events.append(("abort", None, response.status))
+                shutil.copyfileobj(response, self.wfile, length=64 * 1024)
+            finally:
+                connection.close()
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = forward
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}", events
+        finally:
+            proxy.shutdown()
+            worker.join()
+
+
 @pytest.mark.objectstore_integration
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
@@ -5708,7 +5766,9 @@ def _cross_backend_table_recovery(
         pytest.param("afe", True, id="afe-multipart"),
     ],
 )
-def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format, multipart):
+def test_scratchless_portable_bundle_restore_to_s3(
+    tmp_path, monkeypatch, archive_format, multipart
+):
     from test_encrypted_volume_recovery import keyring, lite_cli, recovery_cli
 
     if multipart and not _integration_enabled("ANTFLY_S3_MULTIPART_E2E"):
@@ -5719,6 +5779,7 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format, mul
     if not aws:
         pytest.skip("requires AWS CLI to verify staged objects")
     endpoint = os.environ.get("AWS_ENDPOINT_URL")
+    s3_endpoint = urlsplit(endpoint or "")
     aws_prefix = [aws, "--endpoint-url", endpoint] if endpoint else [aws]
 
     def s3(*args):
@@ -5859,6 +5920,44 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format, mul
         assert objects() == []
         for url in target.data_api_urls:
             assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
+        if (
+            multipart
+            and s3_endpoint.hostname == "127.0.0.1"
+            and s3_endpoint.scheme == "http"
+        ):
+            with _reject_second_upload_part(endpoint) as (proxy, events):
+                with monkeypatch.context() as failure_env:
+                    failure_env.setenv("AWS_ENDPOINT_URL", proxy)
+                    rejected = recovery_cli(binary)(
+                        tmp_path,
+                        *restore,
+                        "--input",
+                        archive,
+                        check=False,
+                        timeout=timeout,
+                    )
+            assert rejected.returncode != 0, rejected.stdout
+            assert events == [
+                ("part", "1", 200),
+                ("part", "2", 400),
+                ("abort", None, 204),
+            ], (events, rejected.stderr)
+            assert objects() == []
+            uploads = json.loads(
+                s3(
+                    "list-multipart-uploads",
+                    "--bucket",
+                    bucket,
+                    "--prefix",
+                    prefix + "/",
+                )
+            )
+            assert not uploads.get("Uploads"), uploads
+            for url in target.data_api_urls:
+                assert (
+                    requests.get(f"{url}/tables/recovered", timeout=5).status_code
+                    == 404
+                )
         cli(tmp_path, *restore, "--input", archive, timeout=timeout)
         manifest = json.loads(download_object("retained-metadata.json").read_bytes())
         assert len(manifest["shards"]) == shard_count
