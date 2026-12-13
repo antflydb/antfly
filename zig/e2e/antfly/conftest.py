@@ -1314,6 +1314,7 @@ class StatefulAntflyServer:
         data_config: dict | None = None,
         metadata_config: dict | None = None,
         metadata_binary: str | None = None,
+        root_parent: Path | None = None,
     ):
         self.binary = binary
         self.metadata_binary = metadata_binary
@@ -1330,7 +1331,7 @@ class StatefulAntflyServer:
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url, binary=binary)
             self.tempdir = tempfile.TemporaryDirectory(
-                prefix="antfly-zig-stateful-e2e-"
+                prefix="antfly-zig-stateful-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)

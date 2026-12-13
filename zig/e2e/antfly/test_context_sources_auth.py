@@ -25,14 +25,18 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import internal_service_headers
+from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers, resolve_binary_path
+from encrypted_volumes import encrypted_image
 from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
     AuthApi,
+    SplitAuthServer,
     _basic_auth,
     _wait_until,
     stateful_auth_api,
@@ -44,6 +48,25 @@ from test_context_sources import (  # noqa: F401 - pytest fixtures
 )
 
 NUM_SHARDS = 3
+
+
+@pytest.fixture(params=("directory", "encrypted-volume"))
+def derived_artifact_auth_api(request, monkeypatch):
+    if request.param == "directory":
+        yield request.getfixturevalue("stateful_auth_api")
+        return
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or Path(binary).name != "antfly":
+        pytest.skip("requires the packaged antfly CLI")
+    with encrypted_image("derived-artifacts") as volume, monkeypatch.context() as env:
+        env.setenv("TMPDIR", str(volume))
+        server = SplitAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
+        try:
+            assert server._server.root.stat().st_dev == volume.stat().st_dev
+            yield AuthApi(server.api_url, server)
+        finally:
+            server.stop()
 
 
 def _as(api: AuthApi, user: str, password: str) -> None:
@@ -590,9 +613,9 @@ def test_context_asset_point_projection_requires_source_access(
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("source_kind", ["document", "graph", "query"])
 def test_artifact_row_filter_checks_bound_source_image(
-    stateful_auth_api: AuthApi, echo_generator, source_kind
+    derived_artifact_auth_api: AuthApi, echo_generator, source_kind
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("row_sources", {"num_shards": 1})
     api.create_table("row_outputs", {"num_shards": 1})
@@ -1007,7 +1030,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     missing_grant = api.request_raw("GET", descendant_report_path)
     assert missing_grant.status_code in (403, 404), missing_grant.text
 
-    if source_kind == "query":
+    if source_kind in ("graph", "query"):
         api._server.restart()
         _as(api, "row_downstream_reader", "row_downstream_reader")
 
@@ -1049,9 +1072,9 @@ def test_artifact_row_filter_checks_bound_source_image(
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
-    stateful_auth_api: AuthApi, echo_generator
+    derived_artifact_auth_api: AuthApi, echo_generator
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table(
         "ranked_inputs",
@@ -1156,6 +1179,19 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         result = response.json()
         return result if result["responses"][0]["hits"]["hits"] else None
 
+    def assert_ranked_denied():
+        for query in (search, {**search, "count": True, "limit": 0}):
+            response = api.request_raw("POST", query_path, json=query)
+            assert response.status_code == 403, response.text
+            assert "_highlights" not in response.text
+            assert "public descendant" not in response.text.lower()
+
+    def assert_ranked_allowed():
+        ranked = _wait_until(ranked_index_ready, timeout=30)
+        assert ranked is not None, api._server.debug_logs()
+        _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
+
+    warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/ranked_inputs"
     for restart in (False, True):
         if restart:
             api._server.restart()
@@ -1169,15 +1205,14 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         ), api._server.debug_logs()
         assert api.get(base + "/artifacts/digest/dependencies")["versions"]
         _as(api, unfiltered, unfiltered)
-        ranked = _wait_until(ranked_index_ready, timeout=30)
-        assert ranked is not None, api._server.debug_logs()
-        _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
+        if not restart:
+            assert_ranked_allowed()
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.put(warmed_reader_filter, {"term": {"org": "one"}})
+            _as(api, unfiltered, unfiltered)
+        assert_ranked_denied()
         _as(api, reader, reader)
-        for query in (search, {**search, "count": True, "limit": 0}):
-            response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, response.text
-            assert "_highlights" not in response.text
-            assert "public descendant" not in response.text.lower()
+        assert_ranked_denied()
         assert (
             api.get("/tables/ranked_inputs/documents/visible")["title"]
             == "horizon visible member"
@@ -1194,12 +1229,18 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             == 404
         )
 
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    removed = api.request_raw("DELETE", warmed_reader_filter)
+    assert removed.status_code in (200, 204), removed.text
+    _as(api, unfiltered, unfiltered)
+    assert_ranked_allowed()
+
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_artifact_vector_search_requires_source_access(
-    stateful_auth_api: AuthApi, echo_generator, openai_embedder
+    derived_artifact_auth_api: AuthApi, echo_generator, openai_embedder
 ):
-    api = stateful_auth_api
+    api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("vector_inputs", "vector_outputs"):
         api.create_table(table, {"num_shards": 1})
@@ -1297,10 +1338,17 @@ def test_artifact_vector_search_requires_source_access(
             return hits
         return None
 
-    for restarted in (False, True):
-        if restarted:
-            api._server.restart()
-        _as(api, "vector_reader", "vector_reader")
+    def assert_search_denied():
+        public = api.get("/tables/vector_outputs/documents/generated?fields=body")
+        assert public["body"] == "public owner", public
+        for query in (search, semantic, count):
+            response = api.request_raw("POST", query_path, json=query)
+            assert response.status_code == 403, (query, response.text)
+            assert '"generated"' not in response.text
+            assert "Protected vector input" not in response.text
+            assert '"hits"' not in response.text
+
+    def assert_search_allowed():
         vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
         assert vector_hits, (
             api.get("/tables/vector_outputs/indexes/semantic"),
@@ -1315,13 +1363,36 @@ def test_artifact_vector_search_requires_source_access(
         count_hits = counted["responses"][0]["hits"]
         assert count_hits["total"] == vector_hits["total"], counted
         assert count_hits["hits"] == [], counted
-        for reader in ("vector_filtered", "vector_output_only"):
-            _as(api, reader, reader)
-            public = api.get("/tables/vector_outputs/documents/generated?fields=body")
-            assert public["body"] == "public owner", public
-            for query in (search, semantic, count):
-                response = api.request_raw("POST", query_path, json=query)
-                assert response.status_code == 403, (query, response.text)
+
+    _as(api, "vector_reader", "vector_reader")
+    assert_search_allowed()
+    for reader in ("vector_filtered", "vector_output_only"):
+        _as(api, reader, reader)
+        assert_search_denied()
+
+    # A source filter that still admits the input row permits point projection
+    # but must deny index-wide queries, including counts, on the warm index.
+    filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(filter_path, {"term": {"org": "private"}})
+    for restart in (False, True):
+        if restart:
+            api._server.restart()
+        _as(api, "vector_reader", "vector_reader")
+        assert _wait_until(
+            lambda: (
+                "Protected vector input"
+                in (_statement(api, "vector_outputs", "generated", "brief") or "")
+            ),
+            timeout=30,
+        ), api._server.debug_logs()
+        assert_search_denied()
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    removed = api.request_raw("DELETE", filter_path)
+    assert removed.status_code in (200, 204), removed.text
+    _as(api, "vector_reader", "vector_reader")
+    assert_search_allowed()
 
 
 def test_context_sources_honor_auth_and_row_policies(

@@ -2530,6 +2530,20 @@ determined its ranking. The stripped macOS arm64 CLI `3a8d76f1fbb7`
 passed the five projection, row-image and ranked cases in one run.
 The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
+The stripped macOS arm64 CLI `689aea8fdf26` also exercised these
+authorization paths with both server roots on encrypted APFS. The bound
+row-image cases covered document, graph and filter-query inputs. The graph
+and query descendants also reopened under their source policies after a
+cold restart. The vector and ranked-search drills warm an index as an unrestricted reader, then
+apply a source-row filter to the same reader. Ranked hits and highlights,
+semantic and direct vector queries, and count-only requests stay restricted
+across a cold server restart. The vector drill still permits a point
+projection whose bound source row passes the filter. Removing the filter
+restores query access. The protected-volume cases use filesystem encryption
+for server state and apply the same authorization checks as the ordinary
+directory cases. All 11 targeted cases passed. The separate context-source
+case encountered a Raft write-readiness timeout in the combined run and
+passed on an isolated rerun.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
