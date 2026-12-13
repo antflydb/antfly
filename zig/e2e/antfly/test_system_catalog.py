@@ -41,6 +41,7 @@ from test_backup_restore import (
     both_replication_backends,
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_online_merge_recovery import wait_for_constraint_activation
 
 three_by_three_backup_cluster = _cluster_fixture
 
@@ -64,11 +65,27 @@ def _committed_sql_catalog_receipt(cluster, session, origin, token):
     return result
 
 
-def _execute_distributed_sql(cluster, session, origin, statement):
+def _execute_distributed_sql(
+    cluster, session, origin, statement, *, restart_read_snapshot=False
+):
     def submit_once():
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
+        if restart_read_snapshot and response.status_code == 409:
+            # These recovery reads are whole autocommit statements without
+            # effects. Follow the API's explicit snapshot restart result.
+            assert statement.startswith("SELECT ")
+            diagnostic = response.json()
+            if (
+                diagnostic.get("code") == "40001"
+                and diagnostic.get("retryable") is True
+                and diagnostic.get("transaction_status") == "idle"
+                and diagnostic.get("message", "").startswith(
+                    "The retained read snapshot is no longer available."
+                )
+            ):
+                return None
         if response.status_code == 503:
             diagnostic = response.json()
             message = diagnostic.get("message", "")
@@ -362,6 +379,8 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             if cluster.backend == "raft":
                 for group in sorted(topology[1]):
                     cluster.wait_for_group_leader(group)
+            if foreign_key and name == "retirement_child":
+                wait_for_constraint_activation(cluster, session, name)
             sql(
                 writer,
                 f"INSERT INTO {name}(id,phase,payload) VALUES (1,'queued','retained')",
@@ -406,11 +425,23 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             ("retirement_parent", ["id", "payload", "seq"], ["1", "retained", "1"]),
             ("retirement_child", ["id", "payload"], ["1", "retained"]),
         ):
-            rows = sql(observer, f"SELECT * FROM {name}")
+            rows = _execute_distributed_sql(
+                cluster,
+                session,
+                observer,
+                f"SELECT * FROM {name}",
+                restart_read_snapshot=True,
+            )
             assert [column["name"] for column in rows["columns"]] == columns, rows
             assert rows["rows"] == [row], rows
         sql(observer, "INSERT INTO retirement_parent(id,payload) VALUES (2,'new')")
-        rows = sql(observer, "SELECT seq FROM retirement_parent ORDER BY seq")
+        rows = _execute_distributed_sql(
+            cluster,
+            session,
+            observer,
+            "SELECT seq FROM retirement_parent ORDER BY seq",
+            restart_read_snapshot=True,
+        )
         assert rows["rows"] == [["1"], ["2"]], rows
 
 
