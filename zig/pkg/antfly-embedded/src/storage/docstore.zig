@@ -1171,20 +1171,27 @@ pub const DocStore = struct {
             if (self.columnar_owner) |owner| _ = owner.query_generation_revision.fetchAdd(1, .release);
             errdefer self.retained.poisoned = true;
             errdefer if (self.columnar_owner) |owner| owner.committed_replay_next_cached.store(0, .release);
+            @import("db/write_stall_trace.zig").sourcePhase("primary_retained_stage");
             try self.retained.stage(self.alloc, self.asTxn());
             {
                 self.retained.staging = true;
                 defer self.retained.staging = false;
+                @import("db/write_stall_trace.zig").sourcePhase("primary_inputs_stage");
                 try self.artifact_inputs.stage(self.asTxn(), self.retained.staged);
+                @import("db/write_stall_trace.zig").sourcePhase("primary_footprint_stage");
                 try self.artifact_footprint.stage(self.asTxn());
+                @import("db/write_stall_trace.zig").sourcePhase("primary_revisions_stage");
                 try self.document_revisions.stage(self.asTxn());
             }
+            @import("db/write_stall_trace.zig").sourcePhase("primary_certificate_begin");
             const columnar_owner = if (self.columnar_mutation != null or self.columns_invalidated) self.columnar_owner else null;
             const source_owner = self.columnar_owner;
             if (source_owner) |owner| owner.source_certificates.begin(&self.document_revisions.documents);
             defer if (source_owner) |owner| owner.source_certificates.end();
+            @import("db/write_stall_trace.zig").sourcePhase("primary_reference_epoch");
             const payload_session = self.payload_session;
             if (payload_session) |session| try session.stageReferenceEpoch(self);
+            @import("db/write_stall_trace.zig").sourcePhase("source_session_prepare");
             if (payload_session) |session| try session.prepareCommitWithAdmission(deferred_source);
             if (payload_session) |session| session.primary_commit_attempted = true;
             if (self.runtime) |*runtime| {
@@ -2409,8 +2416,10 @@ pub const DocStore = struct {
         // The retirement mask reads candidate markers from this same writer
         // transaction. It remains authoritative during directory migration,
         // so bulk ingestion never needs a foreground whole-store backfill.
+        @import("db/write_stall_trace.zig").sourcePhase("primary_batch_open");
         var batch = try self.beginWriteBatchWithOptions(options);
         errdefer batch.abort();
+        @import("db/write_stall_trace.zig").sourcePhase("primary_batch_stage");
         if (participant) |observer| try batch.setCommitParticipant(observer);
         var txn = batch.asTxn();
         const graph_bulk = bulk_candidate and !try graphBulkIncomingNeedsDelete(self.alloc, txn, writes);
@@ -2441,6 +2450,7 @@ pub const DocStore = struct {
                 try txn.put(kv.key, kv.value);
             }
         }
+        @import("db/write_stall_trace.zig").sourcePhase("primary_replay_stage");
         if (replay) |entry| {
             try batch.setReplayOpaque(entry.sequence, entry.payload);
         }

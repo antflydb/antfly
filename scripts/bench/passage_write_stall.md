@@ -4018,6 +4018,26 @@ a new shard sync inline while a foreground append sync is active.
 Existing workers still drain. This limits new fan-out per builder and
 does not preempt a device operation or remove a durability barrier.
 
+### Interpreting source admission
+
+On the instrumented c8adc6e967 build, four bounded 1,024-row trials
+(control, shared, shared, control) recorded write p95 of 1,101, 658,
+508 and 614 ms. One shared trial skipped a scheduled read. All four
+reached the target sequence and rank one before restart. No status
+poll overlapped a queued writer on the same lock by more than 5 ms.
+Only one run matched the frozen candidate matrix, so these observations
+cannot establish a sharing advantage or qualify the shipping defaults.
+
+The longest observed WAL sync took 1,273 ms. Separately, two trials
+spent 607 and 633 ms between `primary_submit` and `source_admission`.
+This interval precedes the source mutex attempt. For new traces, group
+events by batch and order them by `at_ns`. Inspect batch open and
+staging, replay, retained data, artifact inputs and footprint, revisions,
+history where supported, certificates, reference epoch, session preparation,
+capacity and decoding. Measure source lock acquisition from
+`source_admission` to `source_locked` within the same attempt. A retry
+can repeat phases, so retain each occurrence.
+
 ### Release comparison
 
 Use the shipping defaults on a fresh HBC generation. Check the stored

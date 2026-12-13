@@ -2022,6 +2022,7 @@ pub const Store = struct {
 
     fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
         if (self.read_only) return error.ReadOnly;
+        @import("db/write_stall_trace.zig").sourcePhase("source_capacity_check");
         const reserve = self.migration_disk_reserve.load(.acquire);
         if (reserve != 0) {
             var bytes: u64 = 0;
@@ -2031,6 +2032,7 @@ pub const Store = struct {
         }
         // Decode independent artifact envelopes before entering source writer
         // exclusion. Each request has its own allocator reservation.
+        @import("db/write_stall_trace.zig").sourcePhase("source_decode");
         var local_budget: ?resources.BudgetedAllocator = if (self.group_commit and self.preparation_manager != null)
             resources.BudgetedAllocator.initReclaiming(self.preparation_manager.?, .dense_source_payload_state, self.preparation_alloc, 1)
         else
