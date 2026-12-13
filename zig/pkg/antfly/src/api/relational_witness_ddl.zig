@@ -143,7 +143,7 @@ pub fn prepare(alloc: Allocator, tables: []const records.TableRecord, child_name
             const parent = target.table orelse return error.ForeignKeyParentTableNotFound;
             if (target.requirements.items.len != 0 and (parent.relational_retirement_json.len != 0 or parent.restore_backup_id.len != 0)) return error.TableTransitionActive;
             if (try support.ensureCoverageMany(owned, parent.schema_json, target.requirements.items)) |updated| {
-                const after = try tables_api.applySchemaUpdateRecord(owned, parent, updated);
+                const after = try tables_api.witnessSupportRecord(owned, parent, updated, null, .lineage_v1);
                 try parents.append(owned, .{ .before = parent.*, .after = after });
                 break :blk after.schema_json;
             }
