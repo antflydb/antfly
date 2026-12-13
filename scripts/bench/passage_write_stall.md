@@ -4621,3 +4621,49 @@ From `zig/`, run `zig build antfly-storage-owner-source-test
 All ten linked cases passed on each branch and the staged configuration
 case passed ten additional runs per branch. This verifies inspection
 under contention. It does not time the original 32-batch replay.
+
+### Shared inspection comparison and merge publication contention
+
+The same timer-corrected client ran four series in the order shown.
+Each overlay submitted 32 batches of 32 rows. The first and last
+arms in each series enabled tracing. The middle two used defaults.
+Server a7e80bc6af SHA-256
+`23317472a1bff80f890c17794c95a75c9ac0ff9850be47d3a2778e3fdc67ce43`.
+The merge admission change below was absent from both binaries.
+
+| Server | Series | Scheduled reads | Default gates passed | Trace gates passed | Default targeted s | Default rank one s |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| a545b70ddd | First | 58 | 2/2 | 1/2 | 0.634, 0.633 | 2.129, 2.135 |
+| a7e80bc6af | First | 144 | 0/2 | 0/2 | 6.265, 14.209 | 6.973, 15.015 |
+| a545b70ddd | Repeat | 112 | 2/2 | 0/2 | 0.640, 0.613 | 2.237, 2.250 |
+| a7e80bc6af | Repeat | 71 | 2/2 | 0/2 | 0.686, 0.541 | 2.408, 2.139 |
+
+All 385 scheduled reads succeeded. No skips, scope violations or probe
+errors were recorded. Every replacement converged and returned the
+last vector at rank one in process. The eight candidate restarts
+returned the document in 0.747–1.399 s. Scheduled counts depend on
+window duration. Only two of eight candidate overlays passed all gates,
+compared with five of eight control overlays. The candidate's two
+traced first arms missed write p95 at 672 and 509 ms. The control
+also produced a 23.494 s broad rank-one delay. These samples establish
+neither a performance win nor the absence of a regression.
+
+On the first candidate trace 3, lock 12 operation 2224 queued behind
+two readers 100 ms after final acknowledgement. It waited 7.143 s.
+The same operation appeared in antfly_stall_text_publish with a 44 ms
+commit. The compiled object's release site for the last reader was
+searchWithCapturedRequest. The writer was publishing a prepared merge.
+Seven shared owner inspection attempts returned busy between seconds
+one and eight. These intervals overlap. Trace 0 separately showed
+a 17.24 s broad request already inside kernel execution.
+
+Run `zig build lite-merge-publication-runtime-test` from `zig/`.
+Hold a reader after task selection and try admitting a second reader
+when the prepared merge reaches publication. The release control
+failed with MergeBlockedSecondReader. The candidate drops any borrowed
+index lease before waiting for a gap. It restores fair writer admission
+on producer pressure, shutdown, cancellation or expiration of one
+backpressure budget shared across preparation retries. Commit and
+post-commit rejoin retain their existing fences. All 15 tests passed
+on each branch, plus ten repetitions of the held-reader test each.
+The on-device latency effect remains unmeasured.
