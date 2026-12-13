@@ -22,6 +22,7 @@ const platform = @import("antfly_platform");
 pub const compute = @import("compute.zig");
 pub const memory = @import("memory.zig");
 pub const layout = @import("layout.zig");
+pub const rewrites = @import("rewrites.zig");
 pub const arena = @import("arena.zig");
 pub const Arena = arena.Arena;
 pub const traits = @import("traits.zig");
@@ -61,7 +62,10 @@ pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
     // entries may run inside them, so a model opts in itself.
     const segments = backend.vtable.regions.plan_segment.begin != null;
     const backend_traits = backend.traits();
-    return .{ .frames = segments or (backend_traits.command_frames and !backend_traits.frames_hold_buffers) };
+    return .{
+        .frames = segments or (backend_traits.command_frames and !backend_traits.frames_hold_buffers),
+        .rewrites = rewrites.forBackend(backend),
+    };
 }
 
 /// A model's plan: the backend its forwards run on and the retry rules.
@@ -659,6 +663,141 @@ test "a forward that finds the plan busy runs on the wrapped backend" {
     try std.testing.expect(next_planned);
 }
 
+/// Rewrites over the native test backend, built from its own entries.
+const TestRewrites = struct {
+    var applied: usize = 0;
+    var decline: bool = false;
+
+    /// linear -> relu -> linear as one call.
+    fn mlp(match: *const compute.Match) anyerror!?ops.CT {
+        if (decline) return null;
+        applied += 1;
+        const cb = match.backend();
+        const first = try match.args(.linear, 0);
+        const last = try match.args(.linear, 2);
+        try std.testing.expect(last[1] == compute.chain_value);
+        const hidden = try cb.linear(first[1], first[2], first[3], first[4], first[5], first[6]);
+        defer cb.free(hidden);
+        const active = try cb.relu(hidden);
+        defer cb.free(active);
+        return try cb.linear(active, last[2], last[3], last[4], last[5], last[6]);
+    }
+
+    /// relu(linear(x) + linear(x)): two branches meeting in one node.
+    fn branches(match: *const compute.Match) anyerror!?ops.CT {
+        if (decline) return null;
+        applied += 1;
+        const cb = match.backend();
+        const left = try match.args(.linear, 0);
+        const right = try match.args(.linear, 1);
+        const sum = try match.args(.add, 2);
+        try std.testing.expect(sum[1] == compute.chain_value and sum[2] == compute.chain_value);
+        const a = try cb.linear(left[1], left[2], left[3], left[4], left[5], left[6]);
+        defer cb.free(a);
+        const b = try cb.linear(right[1], right[2], right[3], right[4], right[5], right[6]);
+        defer cb.free(b);
+        const both = try cb.add(a, b);
+        defer cb.free(both);
+        return try cb.relu(both);
+    }
+
+    /// linear(x) + other, where `other` is a free operand.
+    fn residual(match: *const compute.Match) anyerror!?ops.CT {
+        if (decline) return null;
+        applied += 1;
+        const cb = match.backend();
+        const projection = try match.args(.linear, 0);
+        const sum = try match.args(.add, 1);
+        try std.testing.expect(sum[1] == compute.chain_value and sum[2] != compute.chain_value);
+        const a = try cb.linear(projection[1], projection[2], projection[3], projection[4], projection[5], projection[6]);
+        defer cb.free(a);
+        return try cb.add(a, sum[2]);
+    }
+
+    const rules = [_]compute.Rewrite{
+        .{ .name = "mlp", .apply = mlp, .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = .relu, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .linear, .inputs = &.{.{ .from = 1 }} },
+        } },
+        .{ .name = "branches", .apply = branches, .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = .linear },
+            .{ .op = .add, .inputs = &.{ .{ .from = 0, .operand = 0 }, .{ .from = 1, .operand = 1 } } },
+            .{ .op = .relu, .inputs = &.{.{ .from = 2 }} },
+        } },
+        .{ .name = "residual", .apply = residual, .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = .add, .inputs = &.{.{ .from = 0, .operand = 0 }} },
+        } },
+    };
+
+    /// An MLP, two branches meeting, and a residual whose other operand is
+    /// computed between the pattern's two nodes.
+    fn forward(cb: *const ops.ComputeBackend, a: std.mem.Allocator) ![]f32 {
+        const x = try cb.fromFloat32Shape(&.{ 0.5, -1, 2, 3, 0.25, -0.75 }, &.{ 2, 3 });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1, -1 }, &.{ 3, 3 });
+        defer cb.free(w);
+        const b = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3 }, &.{3});
+        defer cb.free(b);
+        const mlp_out = blk: {
+            const hidden = try cb.linear(x, w, b, 2, 3, 3);
+            const active = try cb.relu(hidden);
+            cb.free(hidden);
+            defer cb.free(active);
+            break :blk try cb.linear(active, w, b, 2, 3, 3);
+        };
+        defer cb.free(mlp_out);
+        const branch_out = blk: {
+            const left = try cb.linear(mlp_out, w, b, 2, 3, 3);
+            const right = try cb.linear(mlp_out, w, b, 2, 3, 3);
+            const sum = try cb.add(left, right);
+            cb.free(left);
+            cb.free(right);
+            defer cb.free(sum);
+            break :blk try cb.relu(sum);
+        };
+        defer cb.free(branch_out);
+        const projected = try cb.linear(branch_out, w, b, 2, 3, 3);
+        const other = try cb.relu(branch_out);
+        defer cb.free(other);
+        const out = try cb.add(projected, other);
+        cb.free(projected);
+        defer cb.free(out);
+        return cb.toFloat32(out, a);
+    }
+};
+
+test "plan compute runs backend rewrites of chains and branching subgraphs" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const expected = try TestRewrites.forward(&native.cb, a);
+    defer a.free(expected);
+    for ([_]bool{ false, true }) |decline| {
+        TestRewrites.applied = 0;
+        TestRewrites.decline = decline;
+        defer TestRewrites.decline = false;
+        const plan = try PlanCompute.create(a, native.cb, .{ .fuse = true, .rewrites = &TestRewrites.rules });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(9);
+        const out = try TestRewrites.forward(&cb, a);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+        if (decline) {
+            try std.testing.expectEqual(@as(usize, 0), TestRewrites.applied);
+            try std.testing.expectEqual(@as(u64, 3), plan.stats.declined_rewrites);
+            try std.testing.expectEqual(@as(u64, 0), plan.stats.rewritten_nodes);
+        } else {
+            try std.testing.expectEqual(@as(usize, 3), TestRewrites.applied);
+            try std.testing.expectEqual(@as(u64, 3 + 4 + 2), plan.stats.rewritten_nodes);
+        }
+    }
+}
+
 test "plan compute defers request structs and outlives the caller's copy" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -884,6 +1023,7 @@ test "plan compute leaves entries it cannot represent absent or failing" {
 test {
     _ = memory;
     _ = layout;
+    _ = rewrites;
     _ = arena;
     _ = compute;
 }

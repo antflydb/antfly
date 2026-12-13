@@ -93,6 +93,67 @@ const Node = struct {
     pure: bool,
     dead: bool = false,
     done: bool = false,
+    /// Part of a rewrite that runs at the rewrite's output node.
+    absorbed: bool = false,
+    /// The output node of a matched rewrite: the whole subgraph runs here.
+    rewrite: ?*const Rewritten = null,
+    /// Index in its segment.
+    position: u32 = 0,
+};
+
+/// A backend's rewrite of a small subgraph into one of its entries: the
+/// model writes plain operators and the backend picks its fused path, with
+/// no backend check in architecture code.
+///
+/// `pattern` lists the subgraph's nodes so that every node comes after the
+/// nodes feeding it, the output node last. Each edge says which tensor
+/// operand of a node is another pattern node's result. Every result but the
+/// output's must be read only along the pattern's edges; operands without
+/// an edge are free (weights, or tensors computed elsewhere). The subgraph
+/// runs where its output node would, so every free operand is ready.
+pub const Rewrite = struct {
+    name: []const u8,
+    pattern: []const PatternNode,
+    /// Run the matched subgraph. Null declines: the nodes run as recorded.
+    apply: *const fn (match: *const Match) anyerror!?CT,
+};
+
+pub const PatternNode = struct {
+    op: Op,
+    inputs: []const PatternEdge = &.{},
+};
+
+/// Tensor operand `operand` (counting only tensor operands, in parameter
+/// order) is the result of pattern node `from`.
+pub const PatternEdge = struct { from: u8, operand: u8 = 0 };
+
+const Rewritten = struct {
+    rule: *const Rewrite,
+    /// In pattern order: `nodes[i]` matched `pattern[i]`.
+    nodes: []*Node,
+};
+
+/// Stands for a pattern node's result in `Match.args`; never dereferenced.
+pub const chain_value: CT = @ptrFromInt(0xc4a1_0000);
+
+/// A matched subgraph, as a rewrite's `apply` sees it.
+pub const Match = struct {
+    plan: *PlanCompute,
+    nodes: []const *Node,
+
+    /// The wrapped backend, which runs the rewrite.
+    pub fn backend(self: *const Match) ops.ComputeBackend {
+        return self.plan.inner;
+    }
+
+    /// The operands of pattern node `index` (which runs `op`) as the
+    /// wrapped backend's tensors, with `chain_value` for other pattern
+    /// nodes' results. Element 0 is the backend context.
+    pub fn args(self: *const Match, comptime op: Op, index: usize) !Wrapper(op).Arguments {
+        if (self.nodes[index].op != op) return error.PlanRewriteMismatch;
+        const stored: *const Wrapper(op).Arguments = @ptrCast(@alignCast(self.nodes[index].args));
+        return Wrapper(op).translate(self.plan, stored);
+    }
 };
 
 const CallRecord = struct { sig: u64, null_result: bool };
@@ -111,6 +172,9 @@ pub const Stats = struct {
     predicted_null: u64 = 0,
     dead_nodes: u64 = 0,
     fused_nodes: u64 = 0,
+    /// Nodes run inside a backend rewrite, and rewrites that declined.
+    rewritten_nodes: u64 = 0,
+    declined_rewrites: u64 = 0,
     /// Segments submitted as one backend command frame.
     frames: u64 = 0,
     /// Segments whose frame failed to record or submit; they run unframed.
@@ -158,8 +222,11 @@ pub const Options = struct {
     profile: bool = false,
     /// Keep a text listing of every segment of the last forward (`listing`).
     capture_listing: bool = false,
-    /// Apply `traits.fusion_rules`.
+    /// Apply `traits.fusion_rules` and `rewrites`.
     fuse: bool = true,
+    /// The backend's rewrites, tried before the shared fusion rules
+    /// (`rewrites.forBackend`).
+    rewrites: []const Rewrite = &.{},
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -235,6 +302,9 @@ pub const PlanCompute = struct {
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
+    /// Nodes of the rewrite being applied: their intermediates translate to
+    /// `chain_value`.
+    rewrite_chain: []const *Node = &.{},
     /// False while the backend records this forward's device allocations
     /// (`regions.plan_segment.begin_forward`): its segments run unframed.
     frames_ready: bool = true,
@@ -428,6 +498,7 @@ pub const PlanCompute = struct {
                 for (node.inputs) |input| input.pending_uses -= 1;
             }
         }
+        if (self.options.fuse and self.options.rewrites.len != 0) try self.matchRewrites(nodes);
         if (self.options.capture_listing) self.appendListing(nodes) catch {};
 
         if (self.options.executor.begin_segment) |begin_segment| {
@@ -469,7 +540,19 @@ pub const PlanCompute = struct {
                 continue;
             }
             if (failure != null) {
-                self.discard(node);
+                if (node.rewrite) |chain| {
+                    for (chain.nodes[0 .. chain.nodes.len - 1]) |absorbed| self.discard(absorbed);
+                }
+                if (!node.absorbed) self.discard(node);
+                continue;
+            }
+            // Runs with its chain's last node.
+            if (node.absorbed) continue;
+            if (node.rewrite) |chain| {
+                self.runRewrite(chain, index + 1 < nodes.len) catch |err| {
+                    failure = err;
+                };
+                _ = self.scratch.reset(.retain_capacity);
                 continue;
             }
             const fused = if (self.options.fuse and node.fuse != null) self.tryFuse(nodes, index) catch |err| blk: {
@@ -675,6 +758,131 @@ pub const PlanCompute = struct {
         if (handle.freed and handle.pending_uses == 0) self.release(handle, early);
     }
 
+    fn inChain(self: *const PlanCompute, handle: *const Handle) bool {
+        if (self.rewrite_chain.len < 2) return false;
+        for (self.rewrite_chain[0 .. self.rewrite_chain.len - 1]) |node| {
+            if (node.out == handle) return true;
+        }
+        return false;
+    }
+
+    /// Mark every subgraph the backend's rewrites match. A node joins at
+    /// most one. Output nodes are tried from the end of the segment, so a
+    /// pattern claims its nodes before a smaller one ending inside it can;
+    /// among rules for one output node, the first that matches wins.
+    fn matchRewrites(self: *PlanCompute, nodes: []*Node) !void {
+        const allocator = self.arena.allocator();
+        var producers: std.AutoHashMapUnmanaged(*Handle, *Node) = .empty;
+        for (nodes, 0..) |node, i| {
+            node.position = @intCast(i);
+            if (!node.dead and !node.done) try producers.put(allocator, node.out, node);
+        }
+        var matched: [max_pattern_nodes]?*Node = undefined;
+        var at = nodes.len;
+        while (at > 0) {
+            at -= 1;
+            const root = nodes[at];
+            if (root.dead or root.done or root.absorbed or root.rewrite != null) continue;
+            for (self.options.rewrites) |*rule| {
+                const pattern = rule.pattern;
+                if (pattern.len < 2 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
+                if (!matchPattern(pattern, root, &producers, matched[0..pattern.len])) continue;
+                const found = try allocator.alloc(*Node, pattern.len);
+                for (found, matched[0..pattern.len]) |*slot, node| slot.* = node.?;
+                for (found[0 .. found.len - 1]) |node| node.absorbed = true;
+                const rewritten = try allocator.create(Rewritten);
+                rewritten.* = .{ .rule = rule, .nodes = found };
+                root.rewrite = rewritten;
+                break;
+            }
+        }
+    }
+
+    const max_pattern_nodes = 16;
+
+    fn matchPattern(pattern: []const PatternNode, root: *Node, producers: *const std.AutoHashMapUnmanaged(*Handle, *Node), matched: []?*Node) bool {
+        @memset(matched, null);
+        matched[pattern.len - 1] = root;
+        var reads: [max_pattern_nodes]u32 = @splat(0);
+        var i = pattern.len;
+        while (i > 0) {
+            i -= 1;
+            const node = matched[i] orelse return false;
+            if (node.op != pattern[i].op or node.extra.len != 0 or node.dead or node.done or node.absorbed) return false;
+            if (i + 1 != pattern.len and node.rewrite != null) return false;
+            for (pattern[i].inputs) |edge| {
+                if (edge.from >= i or edge.operand >= node.inputs.len) return false;
+                const producer = producers.get(node.inputs[edge.operand]) orelse return false;
+                if (matched[edge.from]) |existing| {
+                    if (existing != producer) return false;
+                } else {
+                    // A node matches one pattern node only.
+                    for (matched) |other| if (other == producer) return false;
+                    matched[edge.from] = producer;
+                }
+                reads[edge.from] += 1;
+            }
+        }
+        // Every result but the output's is read only inside the pattern.
+        for (matched[0 .. pattern.len - 1], reads[0 .. pattern.len - 1]) |node, count| {
+            const n = node orelse return false;
+            if (!n.out.freed or n.out.pending_uses != count) return false;
+        }
+        return true;
+    }
+
+    /// Run a matched subgraph as its rewrite, or node by node, in segment
+    /// order, if it declines.
+    fn runRewrite(self: *PlanCompute, chain: *const Rewritten, more: bool) !void {
+        const root = chain.nodes[chain.nodes.len - 1];
+        const result = blk: {
+            self.rewrite_chain = chain.nodes;
+            defer self.rewrite_chain = &.{};
+            const match = Match{ .plan = self, .nodes = chain.nodes };
+            break :blk chain.rule.apply(&match) catch |err| {
+                for (chain.nodes) |node| self.discard(node);
+                return err;
+            };
+        };
+        const value = result orelse {
+            self.stats.declined_rewrites += 1;
+            const order = try self.arena.allocator().dupe(*Node, chain.nodes);
+            std.sort.pdq(*Node, order, {}, struct {
+                fn less(_: void, a: *Node, b: *Node) bool {
+                    return a.position < b.position;
+                }
+            }.less);
+            for (order, 0..) |node, i| {
+                self.runNode(node) catch |err| {
+                    for (order[i..]) |rest| self.discard(rest);
+                    return err;
+                };
+                node.done = true;
+                self.produced(node.out, more);
+                for (node.extra) |other| self.produced(other, more);
+                self.releaseInputs(node, more);
+            }
+            return;
+        };
+        self.stats.rewritten_nodes += chain.nodes.len;
+        root.out.inner = value;
+        const intermediates = chain.nodes[0 .. chain.nodes.len - 1];
+        for (chain.nodes) |node| {
+            node.done = true;
+            for (node.inputs) |input| {
+                const internal = for (intermediates) |other| {
+                    if (other.out == input) break true;
+                } else false;
+                if (internal) continue;
+                input.pending_uses -= 1;
+                if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, more);
+            }
+        }
+        // Never materialized.
+        for (intermediates) |node| self.destroyHandle(node.out);
+        self.produced(root.out, more);
+    }
+
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
         const node = nodes[index];
         if (node.extra.len != 0 or !node.out.freed or node.out.pending_uses != 1) return false;
@@ -682,7 +890,7 @@ pub const PlanCompute = struct {
             if (candidate.dead or candidate.done) continue;
             if (std.mem.indexOfScalar(*Handle, candidate.inputs, node.out) != null) break candidate;
         } else return false;
-        if (consumer.extra.len != 0) return false;
+        if (consumer.extra.len != 0 or consumer.absorbed or consumer.rewrite != null) return false;
         if (self.options.executor.allow_fusion) |allow| {
             if (!allow(self.options.executor.ctx, node.op, consumer.op)) return false;
         }
@@ -973,7 +1181,10 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
 fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
     const scratch = self.scratch.allocator();
     switch (comptime paramKind(T)) {
-        .tensor => return (try PlanCompute.handleOf(value)).inner orelse return error.PlanValueUnavailable,
+        .tensor => {
+            const handle = try PlanCompute.handleOf(value);
+            return handle.inner orelse if (self.inChain(handle)) chain_value else error.PlanValueUnavailable;
+        },
         .opt_tensor => return if (value) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null,
         .tensors => {
             const list = try scratch.alloc(CT, value.len);
@@ -1283,7 +1494,7 @@ fn Wrapper(comptime op: Op) type {
         }
 
         /// Arguments for the wrapped backend: handles become its tensors.
-        fn translate(self: *PlanCompute, args: *const Args) !Args {
+        pub fn translate(self: *PlanCompute, args: *const Args) !Args {
             var out = args.*;
             out[0] = self.inner.ptr;
             inline for (1..info.param_types.len) |i| out[i] = try translateOperand(self, P(i), args[i]);
