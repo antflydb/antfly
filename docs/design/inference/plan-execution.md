@@ -244,6 +244,31 @@ hold the plan.
 - `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` adds architectures for trials.
 - A forward that needs an entry plans cannot represent runs eagerly, and the
   model's later requests skip the plan.
+- The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
+  run through `plan.runDetached`. The encoder output is detached back to the
+  request's own backend (`PlanCompute.detach`), so the resident handoff to
+  projection sessions is unchanged.
+- `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts, and
+  the entry a fallback could not represent.
+
+all-MiniLM-L6-v2 run planned (`ANTFLY_INFERENCE_PLAN_ARCHITECTURES=bert`, 32
+sentences, release build):
+
+| Backend | Eager | Planned | Embeddings |
+|---|---|---|---|
+| native | 40–42 ms | 40–41 ms | bit-identical |
+| Metal | 80–82 ms | 126–133 ms | within 1e-4 |
+
+On Metal the eager encoder runs in one frame with resident slots; planned
+segments run unframed, so BERT is not plan-safe there yet.
+
+Whisper's decoder writes its self cache through `cacheWrite`.
+`WhisperNativeDecoder` runs host-read steps as keyed plan forwards over the
+preallocated cache, taking it as foreign tensors (`Options.adopt_foreign`),
+wherever no dense decoder schedule drives the step: CUDA and WASM. On native
+and Metal the dense schedule is already a recorded single-token replay. On
+the synthetic decoder, planned steps match eager logits on native and
+Metal, and Whisper tiny transcribes identically.
 
 | Model | Forwards | Switch |
 |---|---|---|
