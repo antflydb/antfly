@@ -323,6 +323,8 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
 /// Keep the application mount, its peer and its sink alive until unmount returns.
 /// mountReplica also drains inbound peer RPCs. Join background workers separately.
 pub const TableHost = struct {
+    pub const GraphRequestClaim = enum { ordinary_applied, graph_reserved };
+
     alloc: std.mem.Allocator,
     io: std.Io,
     node: u64,
@@ -340,6 +342,7 @@ pub const TableHost = struct {
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!void,
+        claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
         history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
         parent_generation: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
@@ -472,6 +475,7 @@ pub const TableHost = struct {
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
             .identified_batch = @TypeOf(table.*).batchIdentified,
+            .claim_graph_request = @TypeOf(table.*).claimGraphRequest,
             .history_control = @TypeOf(table.*).submitHistoryControl,
             .work = table.workDispatch(),
             .parent_generation = @TypeOf(table.*).parentGeneration,
@@ -616,6 +620,14 @@ pub const TableHost = struct {
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
             else => err,
         };
+    }
+
+    /// Reserve the ordinary row request ID for graph coordination, or replay
+    /// an earlier ordinary result for that ID. The reservation has no row effects.
+    pub fn claimGraphRequest(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !GraphRequestClaim {
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
+        defer self.release(entry);
+        return entry.claim_graph_request(entry.writes.ptr, a, fence, table, req, cancellation, id);
     }
 
     pub fn controlReturnSource(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, command: return_source.Command, context: operation.RequestContext) ![]u8 {
@@ -1712,20 +1724,122 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return return_source.execute(a, self.peer, self.sink, command, context);
         }
 
-        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
-            const self: *Self = @ptrCast(@alignCast(ptr));
+        fn identifiedFingerprint(a: std.mem.Allocator, table: []const u8, req: types.BatchRequest, id: u128) !request_identity.Digest {
             if (id == 0) return error.InvalidRequestIdentity;
-            var req = incoming;
-            req.seed_report = null;
             try requireRows(req);
             if (req.sync_level != .write) return error.UnsupportedWriteGuarantee;
-            const fingerprint = blk: {
-                const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(a, table, req);
-                defer a.free(canonical);
-                break :blk request_identity.digest(canonical);
+            const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(a, table, req);
+            defer a.free(canonical);
+            return request_identity.digest(canonical);
+        }
+
+        fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
+            original.requireFingerprint(fingerprint) catch |err| {
+                if (std.meta.eql(original.fingerprint, @as(?request_identity.Digest, request_identity.graphReservation(fingerprint))))
+                    return error.IdentifiedBatchUnsupported;
+                return err;
             };
+        }
+
+        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var req = incoming;
+            req.seed_report = null;
+            const fingerprint = try identifiedFingerprint(a, table, req, id);
             const identity: RequestIdentity = .{ .id = id, .digest = fingerprint };
             return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity, null);
+        }
+
+        fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var req = incoming;
+            req.seed_report = null;
+            const fingerprint = try identifiedFingerprint(a, table, req, id);
+            const reservation = request_identity.graphReservation(fingerprint);
+            const group = self.peer.log.config.group;
+            if (!self.publicServing() or self.binding.native_first or !self.sink.supportsCommandResults()) return error.IdentifiedBatchUnsupported;
+            if (fence.protocol == metadata.CatalogRouteFence.decision_protocol or fence.route.execution != .replicated or
+                fence.route.group_id != group or fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
+                !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
+                !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
+            const source = &self.apply.write_source;
+            const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+            var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
+            clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
+            clock.cancellation = fence.admission_cancellation;
+            var quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            while (true) {
+                try checkActive(source, fence, cancellation, deadline);
+                const prefix = quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                    error.ConfigurationSealed => return error.TopologyChanged,
+                    error.NotLeader,
+                    error.QuorumUnavailable,
+                    error.ReadSlotUnavailable,
+                    error.PayloadUnavailable,
+                    error.ProposalBudgetExhausted,
+                    error.ReadApplyBudgetExhausted,
+                    error.RaftApplyWriterUnavailable,
+                    error.StorageOwnerAdmissionPending,
+                    error.ConcurrencyUnavailable,
+                    => return error.StorageReadTemporarilyUnavailable,
+                    else => return replicaStorageAvailabilityError(err),
+                };
+                const chosen = proposed: {
+                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, false);
+                    defer admission.deinit();
+                    var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
+                    defer routing.deinit(a);
+                    try checkRouteScope(fence, &routing);
+                    try checkRowKeys(&routing, fence, req);
+                    if (try self.peer.committedRequest(a, id)) |original| {
+                        if (original.index > prefix) continue;
+                        const claim: TableHost.GraphRequestClaim = if (std.meta.eql(original.fingerprint, @as(?request_identity.Digest, reservation)))
+                            .graph_reserved
+                        else ordinary: {
+                            try original.requireFingerprint(fingerprint);
+                            break :ordinary .ordinary_applied;
+                        };
+                        _ = try (self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown).requireSuccess();
+                        return claim;
+                    }
+                    if (!routing.has_dag or prefix == 0) return error.GraphConstraintNotReady;
+                    const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
+                    if (record.sql_persistence != null or record.sql_materialized_view_id != null or
+                        record.storage.engine != .local or record.storage_migration != null) return error.IdentifiedBatchUnsupported;
+                    const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                    const active = try projection.raftBatchProtocolVersionForRequest(group);
+                    if (active < row_protocol) return error.GraphConstraintNotReady;
+                    // Reasserting the current protocol is an ordered no-op.
+                    // The exact prefix CAS prevents accidentally lowering a
+                    // newer protocol or overwriting an ordinary row decision.
+                    const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, active);
+                    defer a.free(barrier);
+                    const encoded = try request_identity.addToBatch(a, reservation, barrier);
+                    errdefer a.free(encoded);
+                    try checkActive(source, fence, cancellation, deadline);
+                    quorum.write_position = .{ .group = group, .slot = prefix +| 1 };
+                    const index = quorum.run(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }) catch |err| {
+                        switch (err) {
+                            error.PrefixChanged, error.RequestConflict => {
+                                a.free(encoded);
+                                continue;
+                            },
+                            error.PreDispatchDecisionAdmissionUnavailable, error.FrameTooLarge, error.ConfigurationSealed => return err,
+                            else => return unknownWriteOutcome(group, prefix +| 1, .submit, err),
+                        }
+                    };
+                    break :proposed .{ .index = index, .bytes = encoded };
+                };
+                defer a.free(chosen.bytes);
+                quorum.run(.admission, Peer.applyThrough, .{ self.peer, chosen.index, self.sink, self.max_entries }) catch |err|
+                    return unknownWriteOutcome(group, chosen.index, .apply, err);
+                const result = self.peer.commandResult(chosen.index, id, chosen.bytes, self.sink) catch |err|
+                    return unknownWriteOutcome(group, chosen.index, .apply, err);
+                _ = try result.requireSuccess();
+                return .graph_reserved;
+            }
         }
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
@@ -1881,7 +1995,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (identity) |identified| {
                             if (try self.peer.committedRequest(a, identified.id)) |original| {
                                 if (original.index > prefix) continue;
-                                try original.requireFingerprint(identified.digest);
+                                try requireOrdinaryRequest(original, identified.digest);
                                 const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
                                     return error.RaftBatchWriteOutcomeUnknown;
                                 _ = try result.requireSuccess();
@@ -2056,7 +2170,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             // applying admission rules for a new mutation.
                             try checkRouteScope(fence, &routing);
                             try checkRowKeys(&routing, fence, req);
-                            try original.requireFingerprint(identity.digest);
+                            try requireOrdinaryRequest(original, identity.digest);
                             // The quorum read has already applied the original
                             // command through the same durable result sink.
                             const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch

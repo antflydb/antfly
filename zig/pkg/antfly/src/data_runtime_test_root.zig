@@ -1132,7 +1132,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         fixture.stale_catalog_incarnation.store(false, .release);
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 4), try sink.appliedIndex(cfg.group));
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 6), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);
         // A raw NotLeader from this barrier would let a lease read serve the local row.
         try std.testing.expectError(error.CatalogRoutingUnavailable, bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "abc", .{}, .leader_lease));
@@ -1142,6 +1142,47 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectEqualStrings("{\"count\":9}", record.json);
         try std.testing.expect(record.version != 0);
         if (pass == 0) version = record.version else try std.testing.expectEqual(version.?, record.version);
+
+        const claim_fence = routing.fenceForRoute(routing.resolveRouteForKey("claimed").?);
+        const ClaimChecks = struct {
+            fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, fence: app.metadata_api.CatalogRouteFence, table: *app.metadata.table_manager.TableRecord, replica_log: *Log, first: bool) !u64 {
+                const ordinary = app.db.types.BatchRequest{ .deletes = &.{"absent"}, .sync_level = .write };
+                const reserved_batch = app.db.types.BatchRequest{ .writes = &.{.{ .key = "claimed", .value = "{\"count\":41}" }}, .sync_level = .write };
+                const ordinary_id = 701;
+                const reserved_id = 702;
+                const before_claim = replica_log.committed;
+                if (first) {
+                    try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
+                    try std.testing.expectError(error.GraphConstraintNotReady, mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                    try std.testing.expectEqual(before_claim + 1, replica_log.committed);
+                    table.routing_has_dag = true;
+                }
+                const after_ordinary = replica_log.committed;
+                try std.testing.expectEqual(.ordinary_applied, try mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, ordinary_id));
+                try std.testing.expectEqual(after_ordinary, replica_log.committed);
+                try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                table.routing_has_dag = false;
+                const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
+                try std.testing.expectEqual(after_claim, replica_log.committed);
+                try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectError(error.IdentifiedBatchUnsupported, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectError(error.RequestConflict, mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, reserved_id));
+                try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
+                try std.testing.expectEqual(after_claim, replica_log.committed);
+                return after_claim;
+            }
+        };
+        const after_claim = claim: {
+            // These calls cross the linked storage boundary, as they do on
+            // the production runtime's request workers.
+            var workers = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+            defer workers.deinit();
+            const io = workers.io();
+            var verification = try io.concurrent(ClaimChecks.run, .{ &table_host, a, claim_fence, &tables[0], &log, pass == 0 });
+            break :claim try verification.await(io);
+        };
+        try std.testing.expect((try bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "claimed", .{}, .read_index)) == null);
+
         if (pass == 0) {
             // Park an admitted read inside the authoritative catalog check.
             // Removal must close admission without stalling the sibling shard.
@@ -1198,7 +1239,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer sibling.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
             try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
-            try std.testing.expectEqual(@as(u64, 3), log.committed);
+            try std.testing.expectEqual(after_claim, log.committed);
             // Hold a signed peer request inside this mount after its local
             // read completes. The group stays reserved throughout both drains.
             {
@@ -1258,8 +1299,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var pending = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"pending\":{\"count\":11}},\"sync_level\":\"propose\"}" });
             defer pending.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), pending.status);
-            try std.testing.expectEqual(@as(u64, 4), log.committed);
-            try std.testing.expectEqual(@as(u64, 3), try sink.appliedIndex(cfg.group));
+            try std.testing.expectEqual(after_claim + 1, log.committed);
+            try std.testing.expectEqual(after_claim, try sink.appliedIndex(cfg.group));
             mount.max_entries = 0;
             // Exhaust the local apply budget. Neither a stale row nor a
             // negative answer is admissible. Leave the new entry for reopen.
