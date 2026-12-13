@@ -111,8 +111,10 @@ pub const SegmentData = union(enum) {
                     try segment_mod.SegmentReader.init(allocator, self.bytes());
                 if (builtin.os.tag == .linux) {
                     const env = @import("antfly_platform").env;
-                    reader.mapped_crc_hints = env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC") or
-                        (builtin.is_test and env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS"));
+                    // Only the checksum winner advises pages. A busy budget or
+                    // failed hint falls back to the same full verification.
+                    reader.mapped_crc_hints = env.getenvBoolDefault("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC", true);
+                    if (builtin.is_test) reader.mapped_crc_hints = env.getenvBoolDefault("ANTFLY_BENCH_TEXT_CRC_HINTS", reader.mapped_crc_hints);
                 }
                 break :blk reader;
             },
@@ -5467,6 +5469,39 @@ fn mapTestSegment(segment_bytes: []const u8) !SegmentData {
     );
     @memcpy(mapped, segment_bytes);
     return SegmentData.fromMapped(mapped);
+}
+
+test "mapped text CRC verifies later windows and leaves heap readers unchanged" {
+    const a = std.testing.allocator;
+    var writer = segment_mod.SegmentWriter.init(a);
+    defer writer.deinit();
+    try writer.addStoredDoc("doc", "source");
+    const field = try writer.addField("content");
+    const payload = try a.alloc(u8, 600 * 1024);
+    defer a.free(payload);
+    @memset(payload, 0x5a);
+    try writer.addSection(field, .inverted_text, payload);
+    const encoded = try writer.build();
+    defer a.free(encoded);
+    var heap = try SegmentData.fromOwnedHeap(encoded).initReader(a);
+    defer heap.deinit();
+    try std.testing.expect(!heap.mapped_crc_hints);
+    const offset: usize = @intCast(heap.fields[0].sections[0].offset);
+    var data = try mapTestSegment(encoded);
+    defer data.deinit(a);
+    {
+        var reader = try data.initReader(a);
+        defer reader.deinit();
+        const env = @import("antfly_platform").env;
+        if (env.getenv("ANTFLY_BENCH_TEXT_CRC_HINTS") == null and env.getenv("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC") == null)
+            try std.testing.expectEqual(builtin.os.tag == .linux, reader.mapped_crc_hints);
+        try std.testing.expectEqualSlices(u8, payload, (try reader.getSection("content", .inverted_text)).?);
+    }
+    // A new generation must verify again, even at the same mapping address.
+    data.mmap[offset + payload.len - 1] ^= 1;
+    var corrupted = try data.initReader(a);
+    defer corrupted.deinit();
+    for (0..2) |_| try std.testing.expectError(error.CrcMismatch, corrupted.getSection("content", .inverted_text));
 }
 
 test "external lake shared immutable mapped segments have one residency owner across forks" {
