@@ -133,7 +133,9 @@ pub fn mutateSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operat
     try request.validate();
     try svc.ensureSqlSequenceDecoderReadyWithContext(context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_sequence_catalog_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    // QuePaxa's decoder check already obtains an applied prefix for this
+    // request. Keep preflight bound to that prefix until conditional proposal.
+    try @import("../metadata/service.zig").ensureTableDefinitionRead(svc, context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const preview = try store.sqlSequencePreflight(alloc, svc.metadata_group_id, request);
     if (preview == .rejected) return std.json.Stringify.valueAlloc(alloc, preview, .{});

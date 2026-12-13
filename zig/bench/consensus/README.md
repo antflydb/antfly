@@ -398,6 +398,26 @@ completed without admission retries. QuePaxa reached 35.23 creates/s and Raft
 reached 55.78 creates/s in that pair.
 [Per-trial results and executable digests](results/hosted-concurrent-catalog-2026-12-13-macos-arm64.jsonl)
 
+The QuePaxa sequence mutation now uses the applied catalog position obtained
+during decoder admission for its preflight. The proposal is still conditional
+on that exact position. If the prefix advances, the existing retry lane
+recaptures it and repeats validation with the same command identity.
+
+Three alternating pairs repeated the four-client catalog workload with the
+same data executable and two stripped QuePaxa metadata builds from the same
+base revision. The metadata builds differ only in reusing the read position.
+
+| Metadata build | Median creates/s | Median create p99 | Median data ops/s |
+| --- | ---: | ---: | ---: |
+| Separate preflight read | 41.99 | 163 ms | 315.84 |
+| Reused decoder read | 64.18 | 116 ms | 314.00 |
+
+The paired catalog throughput gains were 27%, 44%, and 96%. All six trials
+completed without client admission retries and recovered all 192 catalog
+receipts after cold data and metadata quorum restarts. The lost-reply sequence
+test also recovered the exact original receipt on both Raft and QuePaxa.
+[Per-trial results and executable digests](results/hosted-sequence-read-reuse-2026-12-13-macos-arm64.jsonl)
+
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
 to 32 and up to eight concurrent reads per reader across two voters. The

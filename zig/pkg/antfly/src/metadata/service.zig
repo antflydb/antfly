@@ -679,7 +679,7 @@ fn commentColumnWithContextReceipt(service: anytype, context: api_operation.Requ
     return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
 }
 
-fn ensureTableDefinitionRead(service: anytype, context: api_operation.RequestContext) !void {
+pub fn ensureTableDefinitionRead(service: anytype, context: api_operation.RequestContext) !void {
     if (comptime @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext"))
         return service.ensureTableDefinitionReadWithContext(context);
     return service.ensureLinearizableReadWithContext(context);
