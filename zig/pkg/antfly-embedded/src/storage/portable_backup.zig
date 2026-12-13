@@ -936,7 +936,7 @@ fn exportSourceProofs(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutpu
 /// archive writer and cannot emit a portable backup or a restore proof.
 pub fn visitNativePrimaryForInspection(
     alloc: Allocator,
-    store: *DocStore,
+    read: *DocStore.Txn,
     options: FileInspectionOptions,
     context: anytype,
     comptime visit: anytype,
@@ -949,9 +949,7 @@ pub fn visitNativePrimaryForInspection(
     };
     var inspection: PrimaryInspection = .{ .options = options, .context = context, .visit = Adapter.run };
     var out: PortableOutput = .{ .alloc = alloc, .mode = .{ .inspection = &inspection }, .cancellation = options.cancellation };
-    var read = try store.beginReadTxn();
-    defer read.abort();
-    try exportPortableSnapshot(alloc, &read, &out, null, null);
+    try exportPortableSnapshot(alloc, read, &out, null, null);
     return inspection.logical_bytes;
 }
 
@@ -3251,6 +3249,15 @@ pub const FileInspection = struct {
 pub const InspectionDocumentDecoder = struct {
     archive: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = backup_bundle.afb_reader_version, .detach_uncoordinated_cohort = true },
 
+    pub fn useSnapshot(self: *@This(), alloc: Allocator, read: *DocStore.Txn) void {
+        self.archive.snapshot = read;
+        self.archive.snapshot_alloc = alloc;
+    }
+
+    pub fn requiresCoordinatedExport(self: *const @This()) bool {
+        return self.archive.mounted_constraints_require_cohort;
+    }
+
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         self.archive.deinit(alloc);
     }
@@ -4357,6 +4364,7 @@ const PortableArchiveValidation = struct {
     saw_resolver_projection_deltas: bool = false,
     resolver_projection_rows: std.ArrayListUnmanaged(struct { key: []u8, value: []u8 }) = .empty,
     saw_native_resolver_marker: bool = false,
+    mounted_constraints_require_cohort: bool = false,
     resolver_configs: ?[]resolver_catalog.ResolverConfig = null,
     resolver_merge_data: ?[]u8 = null,
 
@@ -4399,13 +4407,21 @@ const PortableArchiveValidation = struct {
         }
     };
 
+    fn checkPublicConstraints(self: *PortableArchiveValidation, requires_cohort: bool) !void {
+        if (!requires_cohort or self.saw_cohort or self.saw_source_copy) return;
+        // A mounted primary already owns these rows. Its inspection can
+        // inventory them without treating the read as a portable export.
+        if (self.snapshot == null) return error.CoordinatedConstraintPortableBackupUnsupported;
+        self.mounted_constraints_require_cohort = true;
+    }
+
     fn retainSchema(self: *PortableArchiveValidation, alloc: Allocator, bytes: []const u8) !SchemaSpool.Ref {
         // Metadata can arrive in any order within the manifest section. Drop
         // compiled entries so a newly arrived public validator is never missed.
         self.clearDecoded(alloc);
         // In AFB2 staging, metadata is durably applied before any row. Reuse
         // those records instead of duplicating history into a scratch file.
-        if (self.staging_store != null) return .{ .offset = 0, .len = 0 };
+        if (self.staging_store != null or self.snapshot != null) return .{ .offset = 0, .len = 0 };
         if (self.spool == null) self.spool = .{ .alloc = alloc };
         return try self.spool.?.append(bytes);
     }
@@ -4461,7 +4477,11 @@ const PortableArchiveValidation = struct {
         var validator: ?public_table_schema.CompiledTableValidator = null;
         const public_ref = self.public_validators.get(version) orelse if (self.durable_schemas) SchemaSpool.Ref{ .offset = 0, .len = 0 } else null;
         if (public_ref) |reference| {
-            const json = if (self.staging_store) |store| blk: {
+            const json = if (self.snapshot) |snapshot| blk: {
+                const key = try public_table_schema.versionedSchemaKeyAlloc(alloc, version);
+                defer alloc.free(key);
+                break :blk try alloc.dupe(u8, try snapshot.get(key));
+            } else if (self.staging_store) |store| blk: {
                 const key = try public_table_schema.versionedSchemaKeyAlloc(alloc, version);
                 defer alloc.free(key);
                 break :blk store.get(alloc, key) catch |err| switch (err) {
@@ -5730,7 +5750,8 @@ fn validateMetadataEntries(
             if (archive.unvalidated_document_rows) if (archive.active_public_validator.?.execution.expressions) |program| {
                 if (program.table.requires_document_expressions) return error.InvalidBackupRequest;
             };
-            if (!archive.saw_cohort and !archive.saw_source_copy and (archive.active_public_validator.?.schema.unique_constraints != null or archive.active_public_validator.?.schema.foreign_keys != null)) return error.CoordinatedConstraintPortableBackupUnsupported;
+            const schema = archive.active_public_validator.?.schema;
+            try archive.checkPublicConstraints(schema.unique_constraints != null or schema.foreign_keys != null);
             var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
             std.crypto.hash.Blake3.hash(entry.value, &digest, .{});
             archive.active_public_digest = digest;
@@ -5749,7 +5770,7 @@ fn validateMetadataEntries(
                 return error.InvalidMetadataBatch;
             }
             defer validator.deinit(alloc);
-            if (!archive.saw_cohort and !archive.saw_source_copy and (validator.schema.unique_constraints != null or validator.schema.foreign_keys != null)) return error.CoordinatedConstraintPortableBackupUnsupported;
+            try archive.checkPublicConstraints(validator.schema.unique_constraints != null or validator.schema.foreign_keys != null);
             if (archive.public_validators.contains(key_version)) return error.InvalidMetadataBatch;
             const ref = try archive.retainSchema(alloc, entry.value);
             try archive.public_validators.putNoClobber(alloc, key_version, ref);

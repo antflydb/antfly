@@ -357,6 +357,17 @@ using them for conditional file reads. The same package passed the
 plaintext native and encrypted portable controls.
 [Native and portable bundle recovery](e2e/antfly/test_backup_restore.py)
 
+Stripped macOS arm64 CLI `d931fb94bf77` inspected fresh and migrated
+encrypted standalone Lite databases with the scratch path set to a regular
+file. The inventory included documents and SQL rows. Tables with
+coordinated constraints report the portable export blocker alongside their
+complete counts. On one 108 MiB encrypted Lite database with 8,192
+documents, the mounted scan produced the same JSON report as the prior
+CLI. Median wall time was 3.16 seconds, down from 8.81 seconds, and median
+peak RSS was 166 MiB, down from 238 MiB, over four alternating measured
+pairs after warmup.
+[Encrypted Lite inspection](e2e/antfly/test_lite_schema_handoff.py)
+
 The pinned Linux ARM64 CLI `16e571bdf7dd` rejected a damaged Lite
 archive. Its next restore to the same path failed when Linux reused
 the discarded staging inode and the old coordination file supplied

@@ -236,7 +236,6 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
                 .cipher = mounted.?.suite.name(),
             };
         }
-        if (protected and stores.options.staging_dir == null) stores.options.staging_dir = std.fs.path.dirname(input_path) orelse ".";
         var lite = try lite_backend.Handle.open(allocator, input_path, .{
             .read_only = true,
             .mounted_file_key = if (mounted) |*key| key else null,
@@ -477,23 +476,9 @@ pub const StoreInspection = struct {
     }
 
     pub fn inspect(self: *StoreInspection, store: *@import("../docstore.zig").DocStore, catalogs: InspectionCatalogs) !void {
-        try self.options.cancellation.check();
-        const scratch = try temporaryPreparationPathIn(self.allocator, self.io, "antfly-prepare-", ".afb", self.options.staging_dir);
-        defer self.allocator.free(scratch);
-        defer std.Io.Dir.cwd().deleteFile(self.io, scratch) catch {};
-        var file = try fs_paths.createFilePortable(self.io, scratch, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-        defer file.close(self.io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(self.io, &buffer);
-        var limited = LimitedWriter.init(&writer.interface, self.remaining_expanded_bytes / 2);
-        portable_backup.exportPortableToWriterWithOptions(self.allocator, store, &limited.interface, .{ .cancellation = self.options.cancellation }) catch |err| {
-            if (limited.exceeded) return error.BackupExpansionLimitExceeded;
-            return err;
-        };
-        try writer.end();
-        const size = (try file.stat(self.io)).size;
-        try self.reserveExpansion(size * 2);
-        try self.inspectFile(file, size, catalogs);
+        const scanned = try self.inspectMountedPrimary(store, catalogs, @min(self.remaining_expanded_bytes, self.remaining_logical_bytes));
+        self.remaining_expanded_bytes -= scanned;
+        self.remaining_logical_bytes -= scanned;
     }
 
     fn inspectNativeShard(self: *StoreInspection, root: [:0]const u8, catalogs: InspectionCatalogs) !void {
@@ -570,7 +555,7 @@ pub const StoreInspection = struct {
             return err;
         };
         defer store.close();
-        try self.inspectNativeStore(&store, catalogs);
+        self.remaining_logical_bytes -= try self.inspectMountedPrimary(&store, catalogs, self.remaining_logical_bytes);
         if (managed) {
             const group_id = catalogs.native_group_id orelse return error.InvalidNativePrimaryOwners;
             // The read mount has authenticated these exact envelope bytes.
@@ -643,28 +628,30 @@ pub const StoreInspection = struct {
         var store = try @import("../docstore.zig").DocStore.open(a, scratch_z, .{});
         defer store.close();
         _ = try @import("../db/core.zig").importStoreSnapshotWithIo(a, io, &store, path, self.options.cancellation);
-        try self.inspectNativeStore(&store, catalogs);
+        self.remaining_logical_bytes -= try self.inspectMountedPrimary(&store, catalogs, self.remaining_logical_bytes);
         return true;
     }
 
-    fn inspectNativeStore(self: *StoreInspection, store: *@import("../docstore.zig").DocStore, catalogs: InspectionCatalogs) !void {
+    fn inspectMountedPrimary(self: *StoreInspection, store: *@import("../docstore.zig").DocStore, catalogs: InspectionCatalogs, limit: u64) !u64 {
+        try self.options.cancellation.check();
+        var read = try store.beginReadTxn();
+        defer read.abort();
         var options = self.options;
-        options.max_expanded_bytes = self.remaining_logical_bytes;
+        options.max_expanded_bytes = limit;
         var inspector: preflight.Inspector = .{ .allocator = self.allocator, .report = self.report, .options = options };
         defer inspector.deinit();
+        inspector.decoder.useSnapshot(self.allocator, &read);
         if (catalogs.indexes_json.len != 0) try inspector.indexCatalogJson(catalogs.indexes_json);
         if (catalogs.replication_sources_json.len != 0) try inspector.replicationSourcesJson(catalogs.replication_sources_json);
-        const scanned = try portable_backup.visitNativePrimaryForInspection(self.allocator, store, .{
+        const scanned = try portable_backup.visitNativePrimaryForInspection(self.allocator, &read, .{
             .max_logical_bytes = options.max_expanded_bytes,
             .max_metadata_bytes = options.max_metadata_bytes,
             .max_document_bytes = options.max_document_bytes,
             .cancellation = options.cancellation,
         }, &inspector, preflight.Inspector.visit);
-        self.remaining_logical_bytes -= scanned;
-    }
-
-    fn inspectFile(self: *StoreInspection, file: std.Io.File, size: u64, catalogs: InspectionCatalogs) !void {
-        return self.inspectArchive(backup_codec.FileReader.init(self.io, file, size), catalogs);
+        if (inspector.decoder.requiresCoordinatedExport() and self.report.restore_blocker == null)
+            self.report.restore_blocker = "coordinated_portable_export_required";
+        return scanned;
     }
 
     fn inspectArchive(self: *StoreInspection, archive: backup_codec.FileReader, catalogs: InspectionCatalogs) !void {
@@ -3785,7 +3772,7 @@ test "backup preflight Lite enumerates named embedded tables with isolated selec
         try named.commit();
     }
     const destination = "{\"version\":1,\"configuration_id\":\"test\",\"requirements\":[]}";
-    const json = try inspectInputJsonAlloc(a, path, destination, .{});
+    const json = try inspectInputJsonAlloc(a, path, destination, .{ .staging_dir = path });
     defer a.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
@@ -3797,7 +3784,7 @@ test "backup preflight Lite enumerates named embedded tables with isolated selec
     try std.testing.expectEqualStrings("blocked", report.object.get("compatibility").?.object.get("verdict").?.string);
     try std.testing.expect(std.mem.indexOf(u8, json, "named-row") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "root-row") == null);
-    // Compute each bounded export's size, then admit each individually while
+    // Measure each mounted table scan, then admit each individually while
     // refusing their aggregate. This catches resetting the budget per table.
     var backend = try lite_backend.Handle.open(a, path, .{ .read_only = true });
     defer backend.deinit();

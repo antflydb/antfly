@@ -174,6 +174,30 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
         capture_output=True,
         timeout=45,
     )
+    inspected = subprocess.run(
+        [
+            binary,
+            "backup",
+            "inspect",
+            "--input",
+            file,
+            "--file-keyring",
+            keyring,
+            "--staging-dir",
+            keyring,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=45,
+    )
+    inventory = json.loads(inspected.stdout)
+    assert inventory["completeness"]["scan_complete"], inventory
+    assert inventory["inventory"]["documents"] == 2, inventory
+    assert inventory["compatibility"]["verdict"] == "blocked", inventory
+    assert inventory["compatibility"]["restore_blocker"] == (
+        "coordinated_portable_export_required"
+    ), inventory
+    assert hashlib.sha256(file.read_bytes()).digest() == hashlib.sha256(stored).digest()
     plain = tmp_path / "plain.aflite"
     subprocess.run(
         [binary, "lite", "init", plain], check=True, capture_output=True, timeout=45

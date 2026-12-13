@@ -27,13 +27,17 @@ connection and catalog-scope flags are not accepted. The draft
 
 ## Encrypted Lite files
 
-Inspect a closed encrypted database with its database keyring. Choose an encrypted volume for the private scratch files used to inspect the table inventory.
+Inspect a closed encrypted database with its database keyring. The inspector
+reads the table inventory and historical schemas from a read-only mount.
 
 ```sh
-antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json --staging-dir /secure/work
+antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json
 ```
 
-Inspection defaults to the database's directory for encrypted Lite input. It reports `file_key_required` when the database keyring is omitted and `file_key_unavailable` when the provider cannot load the referenced key. In either case the inventory is incomplete. Portable encrypted backup archives use the separate `--keyring` option below.
+Inspection reports `file_key_required` when the database keyring is omitted
+and `file_key_unavailable` when the provider cannot load the referenced key.
+In either case the inventory is incomplete. Portable encrypted backup archives
+use the separate `--keyring` option below.
 
 A complete, stable scan returns `source.file_protection.file_id` (32 lowercase
 hex characters), `source.file_protection.wrapping_key_id` and the authenticated
@@ -702,6 +706,9 @@ should exercise access to protected data inside the restored database.
   limitation even when no destination capability file was supplied. A
   portable companion that carries an active schema migration reports
   `unsupported_schema_migration` for independent restore.
+  A mounted table with unique or foreign-key constraints can have a complete
+  inventory and still report `coordinated_portable_export_required`. An
+  independent portable export cannot carry the coordinated constraint cut.
 
 The default library limits are 64 GiB input, 128 GiB scratch/expansion admission,
 4,096 selectors and requirement groups, 16 MiB per metadata key or value,
@@ -732,8 +739,8 @@ normalization without depending on the process call-stack depth.
 
 The inspector uses the restore format readers and schema decoders. It validates
 all portable records, primes metadata before visiting rows, and decodes
-relational rows with their historical schema. Lite uses the existing read-only
-snapshot/export path and enumerates the embedded table directory or the
+relational rows with their historical schema. Lite reads each primary and its
+historical schemas in a single read transaction. It enumerates the embedded table directory or the
 standalone metadata owner's authoritative tables and ranges. Standalone index
 and replication definitions are inspected alongside each table's physical
 catalog and records, including definitions not yet reconciled into that table.
@@ -748,9 +755,9 @@ Lite layouts use `unsupported_lite_layout`. An embedded-only library reader
 also returns this code for a standalone-owned file, whose catalog requires the
 server inspector.
 
-Native archives are authenticated into private scratch;
-every shard is opened read-only and exported through the same bounded portable
-visitor. No target table or enrichment runtime is started. For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
+Native archives are authenticated into private scratch. The inspector opens
+each primary read-only and scans it with the same bounded visitor as Lite.
+For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
 `/tmp`. For encrypted native archives it defaults to the working directory.
 Supply `--staging-dir` to select the volume.
 Process death can leave native/export scratch; durable orphan cleanup is a
