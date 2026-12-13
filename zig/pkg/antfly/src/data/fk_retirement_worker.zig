@@ -151,6 +151,9 @@ pub const Callbacks = struct {
     /// Stop/drain Raft and writers/readers/background owners; run action while
     /// exclusion is still held (table_writes.withQuiescedInitialFkReplica).
     quiesce: *const fn (*anyopaque, Ticket, []const u8, Action) anyerror!void,
+    /// Prove that a missing or empty group has no local admission or active
+    /// owner, then run the durable absence check under the same exclusion.
+    quiesce_missing: ?*const fn (*anyopaque, Ticket, Action) anyerror!void = null,
     /// Compare the entire local identity before removal; preserve a replacement.
     /// Must durably remove the exact old record before returning success.
     remove_catalog_exact: *const fn (*anyopaque, Ticket, []const u8) anyerror!void,
@@ -237,12 +240,19 @@ pub const Worker = struct {
         intent = intent orelse completed;
         if (intent) |value| {
             if (!std.meta.eql(value.ticket, ticket)) return error.InitialFkRetirementWorkChanged;
-        } else {
-            if (!try isDirectory(self.io, paths.group_path)) return error.InitialFkRetirementProofUnavailable;
+        } else if (try hasDirectoryEntries(self.io, paths.group_path)) {
             try requireExactPhase(ticket, try self.callbacks.observe(self.callbacks.ptr, ticket, paths.group_path), self.callbacks.cancel_hidden != null);
             intent = .{ .ticket = ticket, .phase = .prepared };
             try self.persist(paths, intent.?);
             try self.hit(.prepared);
+        } else {
+            if (ticket.replica.retirement_authority != .canceled_plan or try isDirectory(self.io, paths.trash_path))
+                return error.InitialFkRetirementProofUnavailable;
+            const quiesce_missing = self.callbacks.quiesce_missing orelse return error.InitialFkRetirementProofUnavailable;
+            var continuation: Continuation = .{ .worker = self, .paths = paths, .ticket = ticket };
+            try quiesce_missing(self.callbacks.ptr, ticket, .{ .ptr = &continuation, .run = Continuation.runMissing });
+            if (!continuation.completed) return error.InitialFkRetirementNotUnlinked;
+            intent = .{ .ticket = ticket, .phase = .unlinked };
         }
         if (intent.?.phase == .prepared) {
             var continuation: Continuation = .{ .worker = self, .paths = paths, .ticket = ticket };
@@ -514,6 +524,29 @@ pub const Worker = struct {
                 try std.Io.Dir.rename(std.Io.Dir.cwd(), self.paths.group_path, std.Io.Dir.cwd(), self.paths.trash_path, worker.io);
                 try worker.hit(.renamed);
             }
+            try self.finish();
+        }
+
+        fn runMissing(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = self.worker.io;
+            if (try isDirectory(io, self.paths.trash_path)) return error.InitialFkRetirementPathChanged;
+            if (try isDirectory(io, self.paths.group_path)) {
+                // Admission creates the directory before writing the marker.
+                // A crash in between can leave an empty directory. Remove
+                // it only if it is still empty under placement exclusion.
+                std.Io.Dir.cwd().deleteDir(io, self.paths.group_path) catch |err| switch (err) {
+                    error.DirNotEmpty => return error.InitialFkRetirementPathChanged,
+                    else => return err,
+                };
+            }
+            // No path moved. The fsynced parent and the same unlinked journal
+            // make the observed absence durable before the receipt can leave.
+            try self.finish();
+        }
+
+        fn finish(self: *Continuation) !void {
+            const worker = self.worker;
             try fs.syncDirPortable(worker.io, worker.replica_root_dir);
             try fs.syncDirPortable(worker.io, self.paths.trash_dir);
             try worker.hit(.parents_synced);
@@ -645,6 +678,16 @@ fn isDirectory(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
+fn hasDirectoryEntries(io: std.Io, path: []const u8) !bool {
+    const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    return (try entries.next(io)) != null;
+}
+
 fn ensureDirectory(io: std.Io, path: []const u8) !void {
     if (try isDirectory(io, path)) return;
     try fs.createDirPathPortable(io, path);
@@ -736,6 +779,12 @@ const TestOwner = struct {
     fn quiesce(ptr: *anyopaque, _: Ticket, _: []const u8, action: Action) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(self.held);
+        try action.run(action.ptr);
+    }
+    fn quiesceMissing(ptr: *anyopaque, _: Ticket, action: Action) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try std.testing.expect(self.held);
+        if (self.catalog_present) return error.InitialFkRetirementProofUnavailable;
         try action.run(action.ptr);
     }
     fn cancelHidden(ptr: *anyopaque, _: Ticket, _: []const u8, expected: publication.Record) !void {
@@ -847,6 +896,54 @@ test "FK retirement worker recovers a canceled unprovisioned QuePaxa image and r
         .unprovisioned = true,
     }));
     try testCrashBoundaries(true, false);
+}
+
+test "FK retirement worker signs durable absence only for canceled work without local admission" {
+    try testMissingAdmission(false);
+    try testMissingAdmission(true);
+}
+
+fn testMissingAdmission(empty_directory: bool) !void {
+    const alloc = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(alloc, .{});
+    defer io_impl.deinit();
+    const ticket = testTicket();
+    for ([_]FaultPoint{ .parents_synced, .unlinked, .catalog_removed, .acknowledged }) |point| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer alloc.free(root);
+        var worker: Worker = undefined;
+        var owner: TestOwner = .{ .worker = &worker, .ticket = ticket, .fail_at = point };
+        worker = try testWorker(alloc, io_impl.io(), root, &owner);
+        worker.callbacks.quiesce_missing = TestOwner.quiesceMissing;
+        var paths = try Paths.init(alloc, root, ticket);
+        defer paths.deinit(alloc);
+        if (empty_directory) try ensureDirectory(worker.io, paths.group_path);
+
+        try std.testing.expectError(error.InitialFkRetirementProofUnavailable, worker.process(ticket));
+        owner.catalog_present = false;
+        var obsolete = ticket;
+        obsolete.replica.retirement_authority = .published_obsolete;
+        try std.testing.expectError(error.InitialFkRetirementProofUnavailable, worker.process(obsolete));
+        try std.testing.expectEqual(@as(usize, 0), owner.ack_count);
+        try std.testing.expectError(error.InjectedRetirementCrash, worker.process(ticket));
+
+        owner.fail_at = null;
+        worker.reporter_incarnation += 1;
+        if (point == .parents_synced) {
+            // Nothing has been journaled yet. Metadata redelivers the ticket.
+            try std.testing.expectEqual(@as(usize, 0), try worker.recover(8));
+            try worker.process(ticket);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
+        }
+        try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);
+        try std.testing.expect(try blocksPlan(alloc, worker.io, root, ticket.replica.group_id, ticket.replica.plan_id, ticket.replica.plan_digest));
+        try std.testing.expect(!try isDirectory(worker.io, paths.group_path));
+        try std.testing.expect(!try isDirectory(worker.io, paths.trash_path));
+        try std.testing.expect((try worker.load(paths.done_path)) != null);
+    }
 }
 
 fn testCrashBoundaries(quepaxa: bool, provisioned: bool) !void {

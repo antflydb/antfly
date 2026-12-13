@@ -594,9 +594,13 @@ def _schema(parent=None):
 
 
 @pytest.mark.parametrize(
-    "owner_link_fault",
-    ["initial_fk_parent_receipt", "initial_fk_child_provision"],
-    indirect=True,
+    "owner_link_fault,local_admission",
+    [
+        pytest.param("initial_fk_parent_receipt", True, id="provisioned"),
+        pytest.param("initial_fk_child_provision", True, id="unprovisioned"),
+        pytest.param("initial_fk_child_provision", False, id="missing-local-root"),
+    ],
+    indirect=["owner_link_fault"],
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
@@ -604,7 +608,7 @@ def _schema(parent=None):
     indirect=True,
 )
 def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
-    owner_link_fault, three_by_three_backup_cluster
+    owner_link_fault, three_by_three_backup_cluster, local_admission
 ):
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
@@ -704,6 +708,12 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             cluster.data_procs[offline].kill()
             cluster.data_procs[offline].wait(timeout=10)
         assert group_dirs[offline].is_dir()
+        if not local_admission:
+            # Preserve the exact cold image outside the registered store.
+            # This exercises absent local storage after terminal cancellation
+            # without fabricating a decoder response for an unopened voter.
+            isolated_path = cluster.root / "isolated-child-image"
+            group_dirs[offline].rename(isolated_path)
         cluster.restart_crashed_node(metadata=False, index=offline)
         owner_link_fault.resume_initial_fk_retirement()
 
@@ -718,6 +728,8 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             )
 
         assert wait_until(retirement_acknowledged, timeout_s=75), cluster.debug_logs()
+        if not local_admission:
+            assert isolated_path.is_dir()
         assert (
             session.get(writer + "/tables/cancel_child", timeout=5).status_code == 404
         )

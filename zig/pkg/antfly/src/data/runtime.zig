@@ -7392,6 +7392,28 @@ pub const DataServer = struct {
         }, .{ .ptr = action.ptr, .run = action.run });
     }
 
+    fn quiesceMissingInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, action: @import("fk_retirement_worker.zig").Action) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const group = ticket.replica.group_id;
+        // The caller holds the placement reconciliation lock. Directory
+        // absence alone cannot disprove admission in either live engine.
+        if (self.quepaxa_shards) |host| {
+            if (host.mountedReplica(group) != null) return error.InitialFkRetirementProofUnavailable;
+            if (host.snapshotRepairTarget()) |repair| {
+                if (repair.group == group) return error.InitialFkRetirementProofUnavailable;
+            }
+        }
+        {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
+            const host = raft.host.http_host.host;
+            if (host.hasReplica(group) or (host.replicaCatalogContains(group) orelse return error.ReplicaCatalogUnavailable))
+                return error.InitialFkRetirementProofUnavailable;
+        }
+        return self.unlinkQuiescedInitialFkReplica(ticket, action);
+    }
+
     fn cancelHiddenInitialFkRetirement(ptr: *anyopaque, ticket: @import("fk_retirement_worker.zig").Ticket, group_path: []const u8, expected: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Record) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try self.cancelColdInitialFkRecord(self.alloc, group_path, expected, ticket.cancel_revision);
@@ -9335,7 +9357,7 @@ pub const DataServer = struct {
             .continue_work = .{ .ptr = self, .check = continueInitialFkRetirement },
             .recovery_cursor = &self.initial_fk_retirement_recovery_cursor,
             .gc_cursor = &self.initial_fk_retirement_gc_cursor,
-            .callbacks = .{ .ptr = self, .acquire = acquireInitialFkRetirement, .release = releaseInitialFkRetirement, .observe = observeInitialFkRetirement, .cancel_hidden = cancelHiddenInitialFkRetirement, .quiesce = quiesceInitialFkRetirement, .remove_catalog_exact = removeInitialFkRetirementCatalog, .acknowledge = acknowledgeInitialFkRetirement },
+            .callbacks = .{ .ptr = self, .acquire = acquireInitialFkRetirement, .release = releaseInitialFkRetirement, .observe = observeInitialFkRetirement, .cancel_hidden = cancelHiddenInitialFkRetirement, .quiesce = quiesceInitialFkRetirement, .quiesce_missing = quiesceMissingInitialFkRetirement, .remove_catalog_exact = removeInitialFkRetirementCatalog, .acknowledge = acknowledgeInitialFkRetirement },
         };
         _ = worker.recover(8) catch |err| blk: {
             std.log.warn("initial FK retirement recovery deferred err={s}", .{@errorName(err)});
