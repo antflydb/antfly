@@ -1046,7 +1046,24 @@ pub const Context = struct {
         complete: bool = true,
         terms: std.ArrayList(catalog.Condition) = .empty,
         primary_key: ?[]const u8 = null,
+        managed_primary_bounds: catalog.Scan.ManagedPrimaryBounds = .{},
         empty: bool = false,
+
+        fn narrowPrimaryInterval(self: *BoundPredicates, op: ast.Comparison, key: []const u8) void {
+            const lower = switch (op) {
+                .gt, .gte => true,
+                .lt, .lte => false,
+                else => return,
+            };
+            const bound = if (lower) &self.managed_primary_bounds.lower else &self.managed_primary_bounds.upper;
+            const stricter_order: std.math.Order = if (lower) .gt else .lt;
+            const inclusive = op == .gte or op == .lte;
+            if (bound.*) |current| {
+                const order = std.mem.order(u8, key, current.key);
+                if (order != stricter_order and !(order == .eq and current.inclusive and !inclusive)) return;
+            }
+            bound.* = .{ .key = key, .inclusive = inclusive };
+        }
     };
 
     pub fn conditions(self: Context, table_def: catalog.Table, predicate: ?*const ast.Predicate) !BoundPredicates {
@@ -1185,6 +1202,8 @@ pub const Context = struct {
                 }
                 if (std.mem.eql(u8, column.name, "_id")) {
                     if (comparison.op != .eq) {
+                        if (table_def.managed_relational != null)
+                            output.narrowPrimaryInterval(comparison.op, bound_value.string);
                         output.complete = false;
                         return;
                     }
@@ -1320,7 +1339,7 @@ pub const Context = struct {
         defer scan_state.deinit();
         const requested_order = if (!self.binding.primary_order and !statement.count_all) try @import("describe.zig").scanOrder(self.arena, self.binding, statement) else &.{};
         const expression_equalities = try self.expressionEqualities(table_def, !self.binding.primary_order and predicates.primary_key == null and !predicates.empty and limit != 0);
-        const scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
+        const scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
         var ordered_source = false;
         if (self.backend.vtable.supports_scan_order and requested_order.len != 0 and limit != 0 and !predicates.empty) {
             try scan_state.open(self, table_def, scan_request);
@@ -7346,6 +7365,37 @@ test "SQL finalized aggregate runtime stops unordered limits after filtering and
     try std.testing.expectError(error.SqlResultTooLarge, execute(a, overflow.backend(), &unbounded, &.{}, .{ .result_rows = 3 }));
     try std.testing.expectEqual(@as(usize, 4), overflow.emitted);
     try std.testing.expectEqual(@as(usize, 1), overflow.closes);
+}
+
+test "managed SQL primary-key bounds intersect without discarding the residual" {
+    const Provider = struct {
+        fn resolve(ptr: *anyopaque, a: std.mem.Allocator, name: ast.Name, action: catalog.Action) !catalog.Table {
+            var table = try TestBackend.resolve(ptr, a, name, action);
+            table.managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 };
+            table.storage_mode = .relational;
+            return table;
+        }
+
+        fn scan(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const lower = request.managed_primary_bounds.lower orelse return error.TestExpectedEqual;
+            const upper = request.managed_primary_bounds.upper orelse return error.TestExpectedEqual;
+            try std.testing.expectEqualStrings("2", lower.key);
+            try std.testing.expectEqualStrings("5", upper.key);
+            try std.testing.expect(!lower.inclusive and !upper.inclusive);
+            return TestBackend.scan(ptr, a, table, request);
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: TestBackend = .{ .row_count = 7 };
+    var backend = fixture.iface();
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    var compiled = try compiler.compile(a, "SELECT _id FROM things WHERE _id >= '1' AND _id > '2' AND _id >= '2' AND _id <= '5' AND _id < '5'", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend, &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.output.rows.len);
+    try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
+    try std.testing.expectEqualStrings("4", result.output.rows[1][0].string);
 }
 
 test "SQL filtered LIMIT hints require a complete bound predicate and remain advisory" {

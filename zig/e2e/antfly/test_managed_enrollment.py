@@ -4975,13 +4975,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     )
     assert published is not None, cluster.debug_logs()
 
+    split_key = "80"  # Initial midpoint of the two-shard byte keyspace.
     rows = [
         ("0-lower", 3, b"range-lower\x00\xff" + secrets.token_bytes(16)),
+        (split_key, 4, b"range-boundary\x00\xff" + secrets.token_bytes(16)),
         ("z-upper", 5, b"range-upper\xff\x00" + secrets.token_bytes(16)),
     ]
     lookups = [
         {"target": target, "key_hex": key.encode().hex(), "require_serving": True}
-        for key, _, _ in rows
+        for key, _, _ in (rows[0], rows[-1])
     ]
     routes = []
     for lookup in lookups:
@@ -5046,6 +5048,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
         assert private_rows() == rows
+
+        # The exclusive bound at the start of the upper shard skips it.
+        bounded = (
+            "SELECT _id, visits, notes FROM range_records "
+            "WHERE _id >= %s AND _id <= %s AND _id < %s"
+        )
+        assert reads.execute(
+            bounded, ("0-lower", split_key, split_key), prepare=True
+        ).fetchall() == [rows[0]]
+        assert (
+            reads.execute(
+                bounded, (split_key, "z-upper", "z-upperx"), prepare=True
+            ).fetchall()
+            == rows[1:]
+        )
+        assert (
+            reads.execute(
+                bounded, (split_key, "z-upper", split_key), prepare=True
+            ).fetchall()
+            == []
+        )
 
         leader = wait_until(
             lambda: cluster.managed_row_leader(routes[0], lookups[0]),

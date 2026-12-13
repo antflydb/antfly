@@ -3442,8 +3442,11 @@ check for managed single-table range reads before it returns a page.
 It buffers captured rows within statement memory and erases its private
 copies when it consumes or discards them. Public predicates and ordering
 use the SQL read path, and direct protected projections require the
-corresponding decrypt roles. A changed receipt aborts the read before
-row delivery. The stripped pgwire fixture on encrypted APFS verified
+corresponding decrypt roles. The coordinator intersects conjunctive
+`_id` inequalities and sends the interval to metadata and storage.
+Metadata omits shards outside that interval, and the primary cursors seek
+within it. SQL still evaluates the full predicate. A changed receipt
+aborts the read before row delivery. The stripped pgwire fixture on encrypted APFS verified
 a public filtered and ordered query, a binary private projection, and
 rejection before the first result page when a shard's receipt changes.
 The fixture exercises SQL through an in-process shard transport. A

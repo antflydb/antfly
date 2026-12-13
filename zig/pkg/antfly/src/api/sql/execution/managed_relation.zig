@@ -20,7 +20,8 @@ const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
 const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
-const PointRouteRequest = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
+const birth = @import("../../../metadata/managed_table_birth.zig");
+const PointRouteRequest = birth.PointRouteRequest;
 const ManagedOperation = local.storage_managed_operation;
 const protected = local.storage_lite_protected_documents;
 const row_log = @import("../../../data/managed_row_log.zig");
@@ -787,6 +788,17 @@ fn projectionAuthority(table: catalog.Table) !api.ManagedSqlDecryption {
     return if (projected.count() == 0) .none else .{ .selected = projected };
 }
 
+fn encodePrimaryBound(a: A, maybe: ?catalog.Scan.ManagedPrimaryBounds.Bound) !?birth.RangePlanRequest.Bound {
+    const bound = maybe orelse return null;
+    // SQL operands can lie outside the managed physical key domain. The
+    // executor still evaluates those comparisons against the returned rows.
+    const hex = PointRouteRequest.keyHexAlloc(a, bound.key) catch |err| switch (err) {
+        error.InvalidCatalogMutation => return null,
+        else => return err,
+    };
+    return .{ .key_hex = hex, .inclusive = bound.inclusive };
+}
+
 fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan) !catalog.StatementRead {
     if (entry.request.include_primary_digest or root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
@@ -795,7 +807,13 @@ fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.z
     const alloc = budget.reclaimingAllocator(a);
     const default_limit = (local.sql_runtime.Limits{}).retained_bytes;
     const remaining = @min(budget.headroom(alloc) orelse default_limit, default_limit) / 2;
+    const lower = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.lower);
+    defer if (lower) |bound| alloc.free(bound.key_hex);
+    const upper = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.upper);
+    defer if (upper) |bound| alloc.free(bound.key_hex);
     var admitted = try root.server.admitManagedSqlRange(alloc, identity, .{
+        .lower = lower,
+        .upper = upper,
         .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
         .table_id = entry.table.id,
         .physical_table = entry.table.physical_name,

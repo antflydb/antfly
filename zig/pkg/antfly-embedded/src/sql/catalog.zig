@@ -853,6 +853,12 @@ test "SQL document root null provenance marks only explicit declared JSON member
 }
 
 pub const Scan = struct {
+    pub const ManagedPrimaryBounds = struct {
+        pub const Bound = @import("../storage/read_reader_values.zig").PrimaryBound;
+        lower: ?Bound = null,
+        upper: ?Bound = null,
+    };
+
     pub fn needsDocument(self: Scan, table: Table) bool {
         if (self.include_document) return true;
         for (self.fields) |name| if (table.isDocumentRoot(name)) return true;
@@ -935,6 +941,9 @@ pub const Scan = struct {
     /// Exact physical identity, not a schema predicate. Point pages exhaust
     /// after their matching row (or absence), without a continuation probe.
     primary_key: ?[]const u8 = null,
+    /// Bytewise primary-key interval for managed relational reads.
+    /// The SQL predicate remains authoritative for residual evaluation.
+    managed_primary_bounds: ManagedPrimaryBounds = .{},
     /// Snapshot-bound remote candidates. null means a full scan; an empty
     /// slice means no rows. Consumers retain ranking separately from physical
     /// hydration order. The lake cursor owns and validates the selection.
