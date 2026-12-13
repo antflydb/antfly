@@ -509,6 +509,14 @@ directory lets the original voter catch up.
 
 Ordinary SQL views use the shared prepared catalog journal. The production recovery harness checks that a table and its nested views disappear in one catalog revision when `DROP TABLE … CASCADE` completes. It recovers the same committed operation receipt after a cold metadata majority restart. [Production recovery harness](../../bench/consensus/README.md#production-sql-reads)
 
+The shared SQL sequence test drops the metadata reply after a successful
+`CREATE SEQUENCE` and blocks the submitting gateway's outcome lookup.
+The gateway returns a recovery token. A different gateway uses that token
+after a cold metadata restart that excludes the responding voter. Both
+engines recover the original sequence identity, generation, and catalog
+revision from the receipt and accept a new catalog write.
+[Metadata transport fault tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
+
 Logical table renames use the shared catalog mutation in Raft and QuePaxa. The distributed catalog test renames a table through REST and SQL, then renames its namespace and database. After restarting two voters in each role and stopping the remaining original voters, it verifies the original catalog identities, shard ranges, indexed rows, and the SQL comments on the database and namespace. It also updates a row through the renamed path and reads it from the other restarted data voter. [Distributed catalog test](../../e2e/antfly/test_system_catalog.py)
 
 Schema updates and stamped definition replacements share Raft's catalog validation and outcome checks. QuePaxa conditions the replacement on the applied prefix used for validation. Its configuration epoch fills the existing receipt field named `term`, which identifies the replay position together with the index and catalog incarnation. The process fixture races two schema mutations at the same expected version and checks stale definition replacement in both engines. If another QuePaxa decision supersedes a stamped replacement, the metadata response proves non-application. The data server can retry the exact expected and replacement records within its request budget. A lost or inconclusive response still requires observation before replay.
