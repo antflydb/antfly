@@ -244,6 +244,25 @@ fn exerciseStagedColdOwnerBatch() !void {
                 var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
                 defer held.deinit();
                 try expectDenseCatchUp(&owner);
+                // Repeating startup discovery under a retained reader must
+                // inspect live debt without re-publishing an unchanged owner.
+                const Check = struct {
+                    fn admit(_: *anyopaque) bool {
+                        return true;
+                    }
+                };
+                const options: db_types.ArtifactRepairRunOptions = .{
+                    .startup_publication = .{ .ptr = &f, .try_begin = Check.admit },
+                };
+                var observed = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
+                defer observed.deinit(a);
+                if (observed.result.state == .busy) return error.ConfiguredInspectionBlockedByReader;
+                try std.testing.expectEqual(0, observed.result.indexes_added);
+                try std.testing.expect(!held.entry.exclusive_active);
+                f.revision += 1;
+                var stale = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
+                defer stale.deinit(a);
+                try std.testing.expectEqual(.busy, stale.result.state);
                 var old_read = try held.owner().lookupJson("docs", "{\"key\":\"last\",\"include_all_fields\":true}");
                 defer old_read.deinit();
                 try std.testing.expect(std.mem.indexOf(u8, old_read.bytes(), "\"ack\"") != null);
@@ -3819,6 +3838,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const StartupOwnerPublication = struct {
         reader_conflict: bool = false,
+        inspect_configured: bool = false,
         source: *ProvisionedKernelOwnerSource,
         group: u64,
         table: []const u8,
@@ -3881,6 +3901,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // it. Tracing must not extend admission waits for unrelated groups.
         fn tryPromote(self: *@This(), pin: *Lease) ?[]const u8 {
             self.reader_conflict = false;
+            self.inspect_configured = false;
             const source = self.source;
             if (!source.mutex.tryLock()) return "owner_registry";
             defer source.mutex.unlock();
@@ -3894,6 +3915,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // current primary through the next inspection. No prepared
                 // state transfers and the next attempt repeats every fence.
                 self.reader_conflict = !e.catalog_deferred and !e.opened_for_historical_apply;
+                // Never authorize publishing the prepared candidate under
+                // shared access. Reuse only the structural proof, and only
+                // while this pin still fences the exact inspected owner.
+                if (self.reader_conflict and self.descriptor.catalog_observation != null and
+                    std.meta.eql(e.repair_catalog, self.descriptor.catalog_observation) and e.repair_target == null)
+                {
+                    if (e.repair_configuration) |prior| {
+                        self.inspect_configured = prior.indexes_pending == 0 and prior.restore_repair_pending == 0 and
+                            (prior.state == .complete or prior.state == .repair_pending);
+                    }
+                }
                 return "other_owner_leases";
             }
             e.repair_configuration = null;
@@ -3978,13 +4010,23 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return err;
             };
             if (publication.failure) |err| return err;
+            if (publication.inspect_configured) {
+                std.debug.assert(staged_result.?.state == .busy and !pin.exclusive);
+                if (repair_options.cancelled()) return error.Canceled;
+                if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
+                // The admission callback checked group and catalog but refused
+                // promotion. Preparation is discarded. Sample live debt rather
+                // than replaying the previous turn's counters or completion.
+                report(trace_id, group_id, "inspect_configured");
+                staged_result = try pin.owner().inspectConfigured(table_name, descriptor.schema_json);
+            }
             if (staged_result.?.state == .busy) {
                 retry_preparation = if (publication.reader_conflict) .reader_conflict else .busy;
                 if (opened_transient and publication.reader_conflict) report(trace_id, group_id, "retry_shared_owner");
                 if (opened_transient and pin.exclusive) report(trace_id, group_id, "retry_prepared_owner");
                 return .{ .result = .{ .state = .busy } };
             }
-            std.debug.assert(pin.exclusive);
+            std.debug.assert(pin.exclusive or publication.inspect_configured);
         } else if (repair_options.startup_publication != null and !try publication.begin()) {
             return .{ .result = .{ .state = .busy } };
         }
@@ -4028,13 +4070,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             lease.retireAfterConfigurationFailure();
             return err;
         };
-        if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
+        const shared_configuration = configured != null or publication.inspect_configured;
+        if (!shared_configuration) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
         const advance_repair = advance_index_repair and result.state != .busy and result.restore_repair_pending == 0;
         // A successful whole-table inspection already provisioned every named
         // index. The first bounded repair may share that owner with queries.
         const whole_configured = target_index_name == null and result.indexes_pending == 0 and
             result.restore_repair_pending == 0 and (result.state == .complete or result.state == .repair_pending);
-        if ((advance_repair or whole_configured) and configured == null) {
+        if ((advance_repair or whole_configured) and !shared_configuration) {
             const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
             lock(&self.mutex.state);
             if (lease.entry.repair_target) |old| self.alloc.free(old);
