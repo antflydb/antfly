@@ -54,6 +54,32 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenance" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    for (&cluster.peers) |*peer| {
+        peer.mutex.lockUncancelable(peer.io);
+        peer.config.decoder_version = 45;
+        peer.mutex.unlock(peer.io);
+    }
+
+    const draining = &cluster.peers[0];
+    const contender = &cluster.peers[1];
+    try draining.beginMaintenanceDrain();
+    try std.testing.expectError(error.MaintenanceDrainInProgress, draining.beginMaintenanceDrain());
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, contender.beginMaintenanceDrain());
+
+    // Both remain able to vote, and failure clears the contender's mark.
+    try contender.requireDecoderVersion(45);
+    var rng = std.Random.DefaultPrng.init(35);
+    try std.testing.expectEqual(@as(u64, 1), try contender.submit(71, "before drain", rng.random(), 64));
+    cluster.stop(0);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, contender.beginMaintenanceDrain());
+    try std.testing.expectEqual(@as(u64, 2), try contender.submit(72, "during drain", rng.random(), 64));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[2].beginMaintenanceDrain());
+}
+
 test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     var cluster: Cluster = undefined;
     try cluster.initGroups(group_id, 31, true, members, null);

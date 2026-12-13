@@ -351,19 +351,6 @@ pub fn Replica(comptime voters: usize) type {
             return self.prepareMountedCompaction(image);
         }
 
-        /// Count a majority using only the other voters. A positive probe
-        /// is an admission check at this instant, independent of local votes.
-        pub fn requireCompactionQuorum(self: *Self) !void {
-            var remaining: [voters - 1]u64 = undefined;
-            var count: usize = 0;
-            for (self.log.config.members) |node| {
-                if (node == self.log.config.node) continue;
-                remaining[count] = node;
-                count += 1;
-            }
-            try self.peer.requireDecoderQuorumAmong(self.peer.config.decoder_version, remaining[0..count]);
-        }
-
         /// Keep the source mount and its root lock alive until the stage is
         /// discarded or published. Normal traffic can append during staging.
         pub fn prepareMountedCompaction(self: *Self, image: []const u8) !*MountedCompaction {

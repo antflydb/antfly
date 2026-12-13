@@ -189,12 +189,22 @@ copies the tail and current checkpoint, and durably selects the replacement
 generation. Normal startup verifies the generation before reopening the
 voter.
 
-Start one data server with `--quepaxa-data --quepaxa-compact-group ID` to
-request one compaction for its local voter in group `ID`. The request waits
-for a mounted public placement and a quorum of the other voters before
-cutover. Apply the flag to one voter at a time. The server logs the time from
-drain to reopen as `cutover_ms`. Remove the flag before the next restart if
-the request has completed. Periodic scheduling of compaction is still open.
+Start a data server with `--quepaxa-data --quepaxa-compact-group ID` to
+request one compaction for its local voter in group `ID`. Before draining,
+it checks current placement admission, marks its intent, and probes for a
+quorum of other voters that can vote and have no drain pending. A candidate
+keeps serving while probing. If the probe falls short of quorum, the candidate
+clears its intent and retries the staged compaction after a jittered delay.
+The server logs the time from drain to reopen as `cutover_ms`. Remove the flag
+before the next restart if the request has completed. Periodic scheduling
+remains open.
+
+The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
+delayed probes, deferral, unmount, and reopen on fixed three- and five-voter
+groups. A majority stays outside admitted drains even when probes overlap.
+Allowing a probe to count an admitted drain violates the invariant with
+three voters. Run the five-voter model with
+`make tla-check-quepaxa-maintenance` from `zig/`.
 
 ## Peer transport and application
 

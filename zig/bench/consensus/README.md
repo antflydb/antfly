@@ -923,6 +923,15 @@ and compaction publishes. After a cold restart of a data majority, the
 harness retries every client increment and checks both voters' counters and
 the original seeded documents.
 
+Use `--concurrent-mounted-compaction` to request compaction on both the
+original target and the returning peer. Clients use the third voter during
+both cutovers. The two compacted voters then form a cold majority and must
+recover every acknowledged increment and its original receipt. Three
+loopback runs recovered 732 acknowledged increments in total. The longest
+write acknowledgment gaps during the observation windows were 116, 366,
+and 354 ms. The clients retried two strong reads and zero writes across
+those runs.
+
 Three interleaved loopback pairs used the same metadata executable and
 stripped debug data builds. The baseline at `f6ec942ad2` synced each tail
 frame separately. The candidate used durable triplet appends.

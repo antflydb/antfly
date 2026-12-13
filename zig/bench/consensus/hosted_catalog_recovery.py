@@ -3638,9 +3638,10 @@ def assert_initial_placement(
                 restarted[voter]["api_url"], "first", 2, False, cold=True
             )
 
-    def assert_mounted_compaction(stores, group, read_path):
+    def assert_mounted_compaction(stores, group, read_path, *, competing=False):
         local, witness, stopped = 100, 101, 102
-        home = cluster.root / f"data-{local}"
+        candidates = (local, stopped) if competing else (local,)
+        cold_peer = stopped if competing else witness
         batch_path = "/db/v1/tables/placed/batch"
         headers = {
             "Content-Type": "application/json",
@@ -3656,23 +3657,24 @@ def assert_initial_placement(
             "sync_level": "write",
         }
 
-        def selectors():
+        def selectors(voter):
+            home = cluster.root / f"data-{voter}"
             return [
                 p
                 for p in home.rglob("quepaxa-voter-wal.v1")
                 if f"group-{group}" in p.parts
             ]
 
-        def await_log(message):
+        def await_log(voter, message):
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
-                log = logs[local].read_text()
+                log = logs[voter].read_text()
                 if message in log:
                     return log
-                if processes[local].poll() is not None:
+                if processes[voter].poll() is not None:
                     break
                 time.sleep(0.1)
-            raise AssertionError(f"Data process did not report {message}")
+            raise AssertionError(f"Data voter {voter} did not report {message}")
 
         documents = {
             f"compaction-seed-{index:03d}": {
@@ -3702,9 +3704,10 @@ def assert_initial_placement(
         start_data(local, compact_group=group)
         restarted = await_data_restarts(stores, (local,), read_path)
         await_log(
-            f"QuePaxa compaction deferred group_id={group} err=ApplicationDecoderUnavailable"
+            local,
+            f"QuePaxa compaction deferred group_id={group} err=ApplicationDecoderUnavailable",
         )
-        assert selectors() == []
+        assert selectors(local) == []
         status, body = json_request(
             restarted[local]["api_url"] + batch_path, "POST", increment, headers=headers
         )
@@ -3714,31 +3717,31 @@ def assert_initial_placement(
         )
 
         def cutover():
-            start_data(stopped)
+            start_data(stopped, compact_group=group if competing else None)
             recovered_peers = await_data_restarts(restarted, (stopped,))
-            log = await_log(f"QuePaxa compaction reopened group_id={group} cutover_ms=")
-            line = next(
-                line
-                for line in log.splitlines()
-                if f"QuePaxa compaction reopened group_id={group} cutover_ms=" in line
-            )
-            print(line, flush=True)
+            message = f"QuePaxa compaction reopened group_id={group} cutover_ms="
+            for candidate in candidates:
+                log = await_log(candidate, message)
+                line = next(line for line in log.splitlines() if message in line)
+                print(f"Voter {candidate}: {line}", flush=True)
             return recovered_peers
 
-        local_api = restarted[local]["api_url"]
+        traffic_voter = witness if competing else local
+        api = restarted[traffic_voter]["api_url"]
         restarted, counts = exercise_public_cutover_traffic(
             group,
-            local_api,
-            local_api,
+            api,
+            api,
             cutover,
             operation="compaction",
             clients=8,
             warm_seconds=1,
         )
-        (selector,) = selectors()
-        generation = selector.read_bytes()
-        assert generation[:4] in (b"QWG1", b"QWG3"), generation
-        recovered = cold_open_data_majority(restarted, (local, witness), read_path, 2)
+        for candidate in candidates:
+            (selector,) = selectors(candidate)
+            generation = selector.read_bytes()
+            assert generation[:4] in (b"QWG1", b"QWG3"), generation
+        recovered = cold_open_data_majority(restarted, (local, cold_peer), read_path, 2)
         status, body = json_request(
             recovered[local]["api_url"] + batch_path, "POST", increment, headers=headers
         )
@@ -3746,7 +3749,7 @@ def assert_initial_placement(
             status,
             body,
         )
-        await_data_restarts(restarted, (witness,), read_path, 2)
+        await_data_restarts(restarted, (cold_peer,), read_path, 2)
         for key, count in counts.items():
             for sequence in range(1, count + 1):
                 status, body = json_request(
@@ -3764,7 +3767,7 @@ def assert_initial_placement(
                     status,
                     body,
                 )
-            for voter in (local, witness):
+            for voter in (local, cold_peer):
                 assert_mixed_document(recovered[voter]["api_url"], key, count, False)
         for key, document in documents.items():
             status, body = json_request(
@@ -5441,9 +5444,16 @@ def assert_initial_placement(
                             body,
                         )
                         if voter_replacement:
-                            if voter_replacement == "mounted-compaction":
+                            if voter_replacement in (
+                                "mounted-compaction",
+                                "concurrent-compaction",
+                            ):
                                 assert_mounted_compaction(
-                                    stores, next(iter(groups)), read_path
+                                    stores,
+                                    next(iter(groups)),
+                                    read_path,
+                                    competing=voter_replacement
+                                    == "concurrent-compaction",
                                 )
                             else:
                                 assert_voter_replacement(
@@ -6995,6 +7005,13 @@ if __name__ == "__main__":
         help="Compact a serving data voter and qualify the remaining-quorum gate",
     )
     qualification.add_argument(
+        "--concurrent-mounted-compaction",
+        dest="voter_replacement",
+        action="store_const",
+        const="concurrent-compaction",
+        help="Qualify two competing WAL compactions under public traffic",
+    )
+    qualification.add_argument(
         "--compacted-voter-replacement",
         dest="voter_replacement",
         action="store_const",
@@ -7446,6 +7463,10 @@ if __name__ == "__main__":
             if args.voter_replacement == "mounted-compaction":
                 print(
                     "Compaction deferred without a surviving quorum and a cold quorum preserved the write made during staging."
+                )
+            elif args.voter_replacement == "concurrent-compaction":
+                print(
+                    "Both compacted voters formed a cold quorum and verified all acknowledged writes."
                 )
             elif args.voter_replacement:
                 print(

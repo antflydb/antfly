@@ -2593,7 +2593,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ReplicaStillServing, stale.publish());
         var changed = reopened_options.authority;
         changed.assignment.intent.record.metadata_version += 1;
-        try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.publishMountedCompaction(Replica, stale, changed));
+        try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.publishMountedCompaction(stale, changed));
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
 
         // A WAL reader can stage a rewrite while this voter accepts writes.
@@ -2611,9 +2611,12 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expect(staged_cut < recompaction_cut);
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
 
+        // Both other voters must be serving before this voter can drain.
+        donor.replica = try Replica.open(donor.table_host, &network.router, donor_options);
+        donor.host.publish(group, .{ .three = donor.replica }, null);
         const stage = prepared.?;
         prepared = null;
-        try lagging.host.publishMountedCompaction(Replica, stage, reopened_options.authority);
+        try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
         try std.testing.expectEqual(image_cut, compacted.snapshot.index);
@@ -2706,8 +2709,9 @@ const QuePaxaWorkHandoff = struct {
         }
 
         const source_voters: [3]u64 = .{ members[0].node_id, members[1].node_id, members[2].node_id };
-        try std.testing.expectEqual(@as(?[3]u64, source_voters), voters[0].host.publicVoters(group, 1));
-        try std.testing.expectEqual(@as(?[3]u64, null), voters[0].host.publicVoters(group, 2));
+        const source_roster = voters[0].host.publicVoters(group, 1) orelse return error.MissingPublishedVoters;
+        try std.testing.expectEqualSlices(u64, &source_voters, source_roster.nodes());
+        try std.testing.expect(voters[0].host.publicVoters(group, 2) == null);
         const planning_db = dispatcher.server.localShardDbAdapter();
         const median = (try planning_db.fetchMedianKey(a, group)) orelse return error.MissingSplitKey;
         defer a.free(median);
@@ -3021,7 +3025,7 @@ const QuePaxaWorkHandoff = struct {
         const destination_replica = destinations[1].replica;
         const destination_application = destination_replica.peer.log.config.application;
         try std.testing.expect(destinations[1].host.route(destination_group) == .unavailable);
-        try std.testing.expectEqual(@as(?[3]u64, null), destinations[1].host.publicVoters(destination_group, 1));
+        try std.testing.expect(destinations[1].host.publicVoters(destination_group, 1) == null);
         var forged = owner;
         forged.publication.?.cut.digest[0] ^= 1;
         try std.testing.expectError(error.InvalidQuePaxaSplitCutover, destination_replica.mount.publishSplitDestination(a, forged, tables[0]));
@@ -3031,7 +3035,8 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expect(destinations[1].host.route(destination_group) == .unavailable);
         try destination_replica.mount.publishSplitDestination(a, owner, tables[0]);
         try std.testing.expect(destinations[1].host.route(destination_group) == .mounted);
-        try std.testing.expectEqual(@as(?[3]u64, source_voters), destinations[1].host.publicVoters(destination_group, 1));
+        const destination_roster = destinations[1].host.publicVoters(destination_group, 1) orelse return error.MissingPublishedVoters;
+        try std.testing.expectEqualSlices(u64, &source_voters, destination_roster.nodes());
 
         var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
         defer routing.deinit(a);
@@ -4078,13 +4083,16 @@ const QuePaxaWorkHandoff = struct {
         };
         const proposal = try local.storage_db_artifact_catalog_proposal.encode(a, admit.artifact_catalog.?);
         defer a.free(proposal);
-        // Admission makes the first assignment and holds it in the queued job.
-        try original_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
-        var write: [1]app.db.types.BatchWrite = undefined;
-        const suspended = try original.acquireWork(group, .none);
         const original_port = original_dispatch.server.artifactPublicationPort();
         const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
+        const suspended = try original.acquireWork(group, .none);
         try std.testing.expectEqual(suspended.encode(), producer_before);
+        // An unowned control job obtains authority when it runs. Queue
+        // this result with the producer's current token before the handoff.
+        var queued: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+        defer queued.release();
+        try original_port.enqueue_owned_fn.?(original_port.ptr, group, namespace, proposal, producer_before, &queued);
+        var write: [1]app.db.types.BatchWrite = undefined;
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
 
         const successor_port = successor_dispatch.server.artifactPublicationPort();
@@ -4175,6 +4183,7 @@ const QuePaxaWorkHandoff = struct {
         crossed.artifact_catalog.?.namespace[0] ^= 1;
         try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, crossed, .none, replacement));
         try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
+        try std.testing.expect(queued.abandoned());
         try std.testing.expectEqual(before_artifact, try voters[0].replica.appliedIndex());
         try std.testing.expectEqual(before_artifact, try voters[1].replica.appliedIndex());
 

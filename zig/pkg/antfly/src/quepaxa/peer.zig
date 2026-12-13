@@ -129,6 +129,7 @@ pub fn Peer(comptime Log: type) type {
         /// Borrowed from the mounted replica for the life of the peer route.
         voter_snapshot_dir: ?std.Io.Dir = null,
         mutex: std.Io.Mutex = .init,
+        maintenance_draining: bool = false,
         transport_mutex: std.Io.Mutex = .init,
         handoff_archive_mutex: std.Io.Mutex = .init,
 
@@ -254,10 +255,11 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .ack;
                     },
                     .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
-                    .decoder_probe => {
+                    .decoder_probe, .maintenance_probe => {
                         _ = try self.log.readUpperBound();
                         if (self.log.sealed != null) return error.ConfigurationSealed;
-                        break :blk .{ .decoder_version = self.config.decoder_version };
+                        const available = req.message == .decoder_probe or !self.maintenance_draining;
+                        break :blk .{ .decoder_version = if (available) self.config.decoder_version else 0 };
                     },
                     .successor_plan_probe => {
                         _ = try self.log.readUpperBound();
@@ -1246,10 +1248,16 @@ pub fn Peer(comptime Log: type) type {
             return self.probe(voter, nonce);
         }
 
-        fn decoderReady(self: *Self, voter: usize, required: u16) !bool {
+        const ProbePurpose = enum { capability, maintenance };
+
+        fn decoderReady(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !bool {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
-            var got = self.call(voter, try self.log.slot(1), .{ .decoder_probe = nonce }) catch |err| switch (err) {
+            const message: Wire.Message = switch (purpose) {
+                .capability => .{ .decoder_probe = nonce },
+                .maintenance => .{ .maintenance_probe = nonce },
+            };
+            var got = self.call(voter, try self.log.slot(1), message) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => return err,
                 else => return false,
             };
@@ -1263,7 +1271,7 @@ pub fn Peer(comptime Log: type) type {
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
             for (0..n) |voter| {
-                if (!try self.decoderReady(voter, required)) return error.ApplicationDecoderUnavailable;
+                if (!try self.decoderReady(voter, required, .capability)) return error.ApplicationDecoderUnavailable;
             }
         }
 
@@ -1276,6 +1284,10 @@ pub fn Peer(comptime Log: type) type {
         /// Confirm a majority of the current configuration using only the
         /// supplied voters. Reconfiguration can exclude retiring voters.
         pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
+            return self.requireProbeQuorum(required, eligible, .capability);
+        }
+
+        fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
             const Event = union(enum) { ready: anyerror!bool };
             var events: [n]Event = undefined;
@@ -1284,16 +1296,43 @@ pub fn Peer(comptime Log: type) type {
             var probes: usize = 0;
             for (self.log.config.members, 0..) |node, voter| {
                 if (voter == self.log.local or std.mem.indexOfScalar(u64, eligible, node) == null) continue;
-                try selected.concurrent(.ready, decoderReady, .{ self, voter, required });
+                try selected.concurrent(.ready, decoderReady, .{ self, voter, required, purpose });
                 probes += 1;
             }
-            if (!try self.decoderReady(self.log.local, required)) return error.ApplicationDecoderUnavailable;
+            if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
             for (0..probes) |_| {
                 if (ready > n / 2) return;
                 if (try (try selected.await()).ready) ready += 1;
             }
             if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+        }
+
+        /// A draining voter keeps serving but stops counting toward other
+        /// drains. Mark before issuing fresh probes. Among a set of
+        /// overlapping drains, the last to mark cannot count the others.
+        /// On success the owner must keep the mark until this peer unmounts.
+        pub fn beginMaintenanceDrain(self: *Self) !void {
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.maintenance_draining) return error.MaintenanceDrainInProgress;
+                self.maintenance_draining = true;
+            }
+            errdefer {
+                self.mutex.lockUncancelable(self.io);
+                self.maintenance_draining = false;
+                self.mutex.unlock(self.io);
+            }
+
+            var others: [n - 1]u64 = undefined;
+            var count: usize = 0;
+            for (self.log.config.members) |node| {
+                if (node == self.log.config.node) continue;
+                others[count] = node;
+                count += 1;
+            }
+            try self.requireProbeQuorum(self.config.decoder_version, &others, .maintenance);
         }
 
         fn readQuorum(self: *Self) !u64 {

@@ -483,14 +483,20 @@ pub const Host = struct {
     /// admission. A failed quorum probe leaves the source and stage intact.
     pub fn reconcileCompaction(self: *Host, group: u64, authority: replica.PlacementAuthority) !?i96 {
         if (!self.compactionNeedsReconciliation(group)) return null;
-        errdefer self.compaction_retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds +| std.time.ns_per_s;
+        errdefer {
+            // Concurrent candidates may all defer. Stagger their next probes.
+            var draw: u16 = undefined;
+            self.io.random(std.mem.asBytes(&draw));
+            const delay = std.time.ns_per_s + @as(i96, draw % 1000) * std.time.ns_per_ms;
+            self.compaction_retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds +| delay;
+        }
         if (self.compaction) |*job| {
             const staged = job.result catch |err| {
                 self.drainCompaction();
                 return err;
             } orelse unreachable;
             switch (staged) {
-                inline else => |stage| try stage.source.requireCompactionQuorum(),
+                inline else => |stage| try self.admitMountedCompaction(stage, authority),
             }
             // From here, ordinary startup settles an ambiguous publication
             // and reopens the voter. Consume the request before detaching it.
@@ -499,8 +505,7 @@ pub const Host = struct {
             self.compaction_requested = null;
             const started = std.Io.Clock.now(.awake, self.io).nanoseconds;
             switch (staged) {
-                .three => |stage| try self.publishMountedCompaction(Replica, stage, authority),
-                .five => |stage| try self.publishMountedCompaction(FiveVoterReplica, stage, authority),
+                inline else => |stage| try self.cutoverMountedCompaction(stage),
             }
             return started;
         }
@@ -519,13 +524,18 @@ pub const Host = struct {
         self.compaction = null;
     }
 
-    /// Consumes the private stage. The caller holds reconciliation ownership
-    /// and supplies fresh placement admission for the mounted source.
-    pub fn publishMountedCompaction(self: *Host, comptime R: type, stage: *R.MountedCompaction, authority: replica.PlacementAuthority) !void {
-        var detached: ?MountedReplica = null;
-        defer if (detached) |mounted| mounted.deinit();
-        defer stage.deinit();
+    /// Consumes the private stage under fresh placement admission.
+    pub fn publishMountedCompaction(self: *Host, stage: anytype, authority: replica.PlacementAuthority) !void {
+        self.admitMountedCompaction(stage, authority) catch |err| {
+            stage.deinit();
+            return err;
+        };
+        try self.cutoverMountedCompaction(stage);
+    }
+
+    fn admitMountedCompaction(self: *Host, stage: anytype, authority: replica.PlacementAuthority) !void {
         const pinned = stage.source;
+        const R = @typeInfo(@TypeOf(pinned)).pointer.child;
         const group = pinned.log.config.group;
         const mounted = self.mountedReplica(group) orelse return error.WrongReplicaPlacement;
         if (mounted.as(R) != pinned or !mounted.publicServing() or
@@ -535,7 +545,14 @@ pub const Host = struct {
             !std.meta.eql(pinned.mount.binding.metadata_incarnation, authority.catalog.metadata_incarnation))
             return error.WrongReplicaPlacement;
         try authority.requireLocalRoot(pinned.log.config.node);
-        detached = self.takeReplica(group).?;
+        try pinned.peer.beginMaintenanceDrain();
+    }
+
+    fn cutoverMountedCompaction(self: *Host, stage: anytype) !void {
+        const pinned = stage.source;
+        const detached = self.takeReplica(pinned.log.config.group).?;
+        defer detached.deinit();
+        defer stage.deinit();
         pinned.drainRoutes();
         try stage.publish();
     }
