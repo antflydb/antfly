@@ -1221,8 +1221,9 @@ def test_resolution_gateway_timeout_retry_requires_read_only_poll(status):
 
 
 @pytest.mark.parametrize("outcome", ["acknowledged", "unknown", "transport_failure"])
+@pytest.mark.parametrize("superseded", [False, True])
 def test_root_enrollment_observes_exact_identity_without_replaying(
-    monkeypatch, outcome
+    monkeypatch, outcome, superseded
 ):
     import test_backup_restore as backup
 
@@ -1258,6 +1259,11 @@ def test_root_enrollment_observes_exact_identity_without_replaying(
         if url.endswith("/enrollment-status"):
             return get(url, **kwargs)
         writes.append((url, kwargs))
+        assert kwargs["json"] == proof
+        if superseded and len(writes) == 1:
+            result = response(503, "MetadataMutationNotApplied")
+            result.headers["X-Antfly-Raft-Mutation-Outcome"] = "not-applied-v1"
+            return result
         if outcome == "acknowledged":
             return response(200, identity)
         if outcome == "transport_failure":
@@ -1270,20 +1276,27 @@ def test_root_enrollment_observes_exact_identity_without_replaying(
         return response(404, {}) if len(reads) == 1 else response(200, identity)
 
     backup._enroll_store_root_once(
-        SimpleNamespace(post=post, get=get), "http://metadata/db/v1", proof, timeout_s=1
+        SimpleNamespace(post=post, get=get), "http://metadata/db/v1", proof, timeout_s=3
     )
-    assert len(writes) == 1
+    assert len(writes) == (2 if superseded else 1)
     assert len(reads) == 2
-    assert clock.now <= 1
+    assert clock.now <= 3
 
 
-@pytest.mark.parametrize("status", [401, 409])
-def test_root_enrollment_does_not_retry_permanent_rejection(status):
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (401, b"enrollment rejected"),
+        (409, b"enrollment rejected"),
+        (503, b"MetadataMutationNotApplied"),
+    ],
+)
+def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
     import test_backup_restore as backup
 
     response = requests.Response()
     response.status_code = status
-    response._content = b"enrollment rejected"
+    response._content = body
     response.url = "http://metadata/db/v1/store-roots/enroll"
     response.request = requests.Request("POST", response.url).prepare()
     writes = []

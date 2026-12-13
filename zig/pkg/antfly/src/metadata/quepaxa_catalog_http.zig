@@ -709,6 +709,11 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
         }
 
+        fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            try session.ensureSubmissionDecoder(request, topology_protocol.store_root_enrollment_version);
+            return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
+        }
+
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
@@ -1001,8 +1006,7 @@ fn AdapterFor(comptime Group: type) type {
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();
-                    try session.ensureCatalogDecoderActivation(request, topology_protocol.store_root_enrollment_version);
-                    return operations.storeRootMutation(&session, a, request, input);
+                    return retryUnapplied(&session, request, submitStoreRootEnrollment, .{ a, request, input });
                 },
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
                 .fk_initial_retirement_signed_page => |page| return operations.storeRootPage(&session, a, request, page),

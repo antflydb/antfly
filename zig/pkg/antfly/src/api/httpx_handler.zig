@@ -10865,8 +10865,10 @@ pub const AntflyApiHandler = struct {
         const request = parsed.value.toDomain() catch return textResponse(ctx, 400, "invalid store-root enrollment proof");
         var context = operationContext(ctx, identity);
         context.setting_admin = true;
-        const result = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .store_root_enroll = request }) catch |err|
-            return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
+        const result = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .store_root_enroll = request }) catch |err| return switch (err) {
+            error.MetadataMutationNotApplied => metadataMutationNotAppliedResponse(ctx, @errorName(err)),
+            else => textResponse(ctx, system_catalog.httpStatus(err), @errorName(err)),
+        };
         defer ctx.allocator.free(result);
         var observed = std.json.parseFromSlice(@import("../metadata/store_root_enrollment.zig").Identity, ctx.allocator, result, .{}) catch
             return textResponse(ctx, 503, "invalid store-root enrollment result");
@@ -15219,6 +15221,7 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         calls: usize = 0,
         status_reads: usize = 0,
         mismatch_enroll: bool = false,
+        enroll_error: ?anyerror = null,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
         }
@@ -15229,6 +15232,7 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
                 .store_root_enroll => |request| {
                     try request.validate();
                     self.calls += 1;
+                    if (self.enroll_error) |err| return err;
                     var result = request.identity;
                     if (self.mismatch_enroll) result.root_incarnation += 1;
                     return std.json.Stringify.valueAlloc(a, result, .{});
@@ -15295,6 +15299,22 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expectEqual(@as(u16, 503), mismatched.status.code);
     try std.testing.expectEqual(@as(usize, 2), source.calls);
     source.mismatch_enroll = false;
+    source.enroll_error = error.MetadataMutationNotApplied;
+    var superseded = try requestWithRetry(&client, io.io(), .POST, url, body, &admin_headers, 20);
+    defer superseded.deinit();
+    try std.testing.expectEqual(@as(u16, 503), superseded.status.code);
+    const outcome_header = metadata_http_routes.Routes.raft_mutation_outcome_header;
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_not_applied, superseded.headers.get(outcome_header).?);
+    try std.testing.expectEqualStrings("1", superseded.headers.get("Retry-After").?);
+
+    source.enroll_error = error.MetadataMutationOutcomeUnknown;
+    var uncertain = try requestWithRetry(&client, io.io(), .POST, url, body, &admin_headers, 20);
+    defer uncertain.deinit();
+    try std.testing.expectEqual(@as(u16, 503), uncertain.status.code);
+    try std.testing.expectEqualStrings("MetadataMutationOutcomeUnknown", uncertain.body orelse "");
+    try std.testing.expect(uncertain.headers.get(outcome_header) == null);
+    source.enroll_error = null;
+
     const status_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/store-roots/enrollment-status", .{base});
     defer alloc.free(status_url);
     const status_body = try @import("store_root_enrollment_http.zig").encodeIdentityAlloc(alloc, proof.identity);
@@ -15308,7 +15328,7 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expectEqual(@as(u16, 200), allowed_status.status.code);
     try std.testing.expect(std.mem.indexOf(u8, allowed_status.body orelse "", "\"root_incarnation\":\"7\"") != null);
     try std.testing.expectEqual(@as(usize, 1), source.status_reads);
-    try std.testing.expectEqual(@as(usize, 2), source.calls);
+    try std.testing.expectEqual(@as(usize, 4), source.calls);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {

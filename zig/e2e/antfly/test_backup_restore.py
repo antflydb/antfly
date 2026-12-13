@@ -124,7 +124,7 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
 def _enroll_store_root_once(
     client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
 ):
-    """Submit enrollment once and confirm the exact identity through status."""
+    """Retry proven non-application and confirm the exact identity through status."""
     identity = proof["identity"]
     deadline = time.monotonic() + timeout_s
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -137,30 +137,42 @@ def _enroll_store_root_once(
         except (requests.Timeout, requests.ConnectionError):
             return None
 
-    # Discover before sending the one mutation. Discovery may be retried;
-    # once submission begins only exact-identity observations are safe.
-    while (remaining := deadline - time.monotonic()) > 0:
+    # A missing or ambiguous reply switches to observation. Only the
+    # authority's explicit non-application outcome permits another POST.
+    not_applied = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not_applied is not None:
+                raise AssertionError(
+                    f"store-root enrollment was not applied: {not_applied.text}"
+                )
+            raise AssertionError("store-root enrollment route unavailable")
         target = current_url(remaining)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            continue
+        if target is None:
+            time.sleep(min(0.1, remaining))
+            continue
+        try:
+            response = client.post(
+                f"{target}/store-roots/enroll",
+                json=proof,
+                auth=auth,
+                timeout=min(5.0, remaining),
+            )
+        except (requests.Timeout, requests.ConnectionError):
+            response = None
             break
-        if target is not None:
+        if (
+            response.status_code != 503
+            or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            != "not-applied-v1"
+        ):
             break
-        time.sleep(min(0.1, remaining))
-    else:
-        target = None
-    assert target is not None and remaining > 0, (
-        "store-root enrollment route unavailable"
-    )
-    try:
-        response = client.post(
-            f"{target}/store-roots/enroll",
-            json=proof,
-            auth=auth,
-            timeout=min(5.0, remaining),
-        )
-    except (requests.Timeout, requests.ConnectionError):
-        response = None
+        not_applied = response
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
     if response is not None:
         if response.ok:
             assert response.json() == identity, response.text
