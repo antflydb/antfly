@@ -2799,18 +2799,8 @@ pub const ColumnTable = opaque {
         try checkRow(row);
         const schema = s.column_schema.?;
         var projected: [ColumnSchema.max_columns][]const u8 = undefined;
-        var count: usize = 0;
-        for (schema.columns.keys(), schema.columns.values()) |name, kind| {
-            if (kind == .blob) continue;
-            projected[count] = name;
-            count += 1;
-        }
-        // The ordinal row projection serializes only the selected cells.
-        const names = s.config.policy.paths();
-        var selected = grant.decrypted_fields.iterator(.{});
-        while (selected.next()) |ordinal| : (count += 1) projected[count] = names[ordinal];
         var saved = (try s.connection.db.lookup(a, row, .{
-            .fields = projected[0..count],
+            .fields = projectedFields(s, grant.decrypted_fields, &projected),
             .include_all_fields = false,
             .prefer_stored_relational_version = version != null and s.config.replica != null,
         })) orelse return null;
@@ -2828,6 +2818,20 @@ pub const ColumnTable = opaque {
         if (!decrypt) saved.json = &.{};
         if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
+    }
+
+    fn projectedFields(s: *const State, selected: State.FieldMask, output: *[ColumnSchema.max_columns][]const u8) []const []const u8 {
+        const schema = s.column_schema.?;
+        var count: usize = 0;
+        for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+            if (kind == .blob) continue;
+            output[count] = name;
+            count += 1;
+        }
+        const names = s.config.policy.paths();
+        var fields = selected.iterator(.{});
+        while (fields.next()) |ordinal| : (count += 1) output[count] = names[ordinal];
+        return output[0..count];
     }
 
     fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value) !record.SecretBytes {
@@ -2859,6 +2863,137 @@ pub const ColumnTable = opaque {
     }
 
     const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
+
+    pub const RangeOptions = struct {
+        lower: ?RelationalRows.PrimaryBound = null,
+        upper: ?RelationalRows.PrimaryBound = null,
+        conditions: []const RelationalRows.Condition = &.{},
+        private_columns: []const []const u8 = &.{},
+    };
+
+    /// Open one primary snapshot for all pages. Bounds and predicates are
+    /// evaluated on the ordinal rows before any selected column is revealed.
+    /// Close the cursor before closing its owning table.
+    pub fn openRange(self: *ColumnTable, token: []const u8, options: RangeOptions) !*RangeCursor {
+        const s = self.table().state();
+        const grant = try s.admit(token, .read, options.private_columns.len != 0);
+        if (options.lower) |bound| try checkRow(bound.key);
+        if (options.upper) |bound| try checkRow(bound.key);
+        const schema = s.column_schema.?;
+        for (options.conditions) |condition| {
+            const kind = schema.columns.get(condition.column) orelse return error.InvalidArgument;
+            if (kind == .blob) return error.Forbidden;
+        }
+
+        const names = s.config.policy.paths();
+        var selected: State.FieldMask = .empty;
+        for (options.private_columns) |name| {
+            const ordinal = for (names, 0..) |candidate, i| {
+                if (std.mem.eql(u8, candidate, name)) break i;
+            } else return error.InvalidArgument;
+            if (selected.isSet(ordinal)) return error.InvalidArgument;
+            selected.set(ordinal);
+        }
+        if (!selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+        var projected: [ColumnSchema.max_columns][]const u8 = undefined;
+        const cursor = try s.alloc.create(RangeCursor.Cursor);
+        errdefer s.alloc.destroy(cursor);
+        var read = try s.connection.db.beginRelationalRows(s.alloc, .{
+            .fields = projectedFields(s, selected, &projected),
+            .primary_lower = options.lower,
+            .primary_upper = options.upper,
+            .conditions = options.conditions,
+        });
+        errdefer read.deinit();
+        try grant.check(s);
+        cursor.* = .{
+            .state = s,
+            .reader = read,
+            .selected = selected,
+            .revision = grant.revision,
+            .epoch = grant.epoch,
+        };
+        return @ptrCast(cursor);
+    }
+
+    pub const RangeCursor = opaque {
+        const Cursor = struct {
+            state: *State,
+            reader: RelationalRows.Reader,
+            selected: State.FieldMask,
+            revision: u64,
+            epoch: u64,
+            failed: bool = false,
+        };
+
+        pub const Entry = struct {
+            key: []u8,
+            row: Row,
+
+            fn deinit(self: *Entry, a: A) void {
+                self.row.deinit(a);
+                a.free(self.key);
+            }
+        };
+
+        pub const Page = struct {
+            rows: []Entry,
+            more: bool,
+
+            pub fn deinit(self: *Page, a: A) void {
+                for (self.rows) |*entry| entry.deinit(a);
+                a.free(self.rows);
+                self.* = undefined;
+            }
+        };
+
+        fn inner(self: *RangeCursor) *Cursor {
+            return @ptrCast(@alignCast(self));
+        }
+
+        pub fn close(self: *RangeCursor) void {
+            const c = self.inner();
+            c.reader.deinit();
+            c.state.alloc.destroy(c);
+        }
+
+        pub fn next(self: *RangeCursor, a: A, token: []const u8, budget: RelationalRows.Budget) !Page {
+            const c = self.inner();
+            if (c.failed) return error.InvalidProtectedRangeCursor;
+            try budget.validate();
+            if (budget.native_cells) return error.InvalidArgument;
+            const s = c.state;
+            const decrypt = c.selected.count() != 0;
+            const grant = try s.admit(token, .read, decrypt);
+            if (grant.revision != c.revision or grant.epoch != c.epoch or
+                !c.selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+
+            // Once the native page advances, a failure in authorization or
+            // decryption makes this cursor terminal rather than skipping rows.
+            errdefer c.failed = true;
+            var native = try c.reader.nextPage(a, s.io, budget);
+            defer native.deinit();
+            const rows = try a.alloc(Entry, native.rows.len);
+            errdefer a.free(rows);
+            var initialized: usize = 0;
+            errdefer for (rows[0..initialized]) |*entry| entry.deinit(a);
+            for (native.rows, rows) |stored, *entry| {
+                try checkRow(stored.key);
+                var parsed = try parseDocument(a, stored.json, 2 * max_document, false);
+                defer parsed.deinit();
+                var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value) else null;
+                errdefer if (private) |*value| value.deinit(a);
+                try s.column_schema.?.checkPublic(parsed.value);
+                const key = try a.dupe(u8, stored.key);
+                errdefer a.free(key);
+                const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else try a.dupe(u8, stored.json);
+                entry.* = .{ .key = key, .row = .{ .public_json = public, .private_value = private } };
+                initialized += 1;
+            }
+            try grant.check(s);
+            return .{ .rows = rows, .more = native.more };
+        }
+    };
 
     pub const IndexValue = union(enum) { keyword: []const u8, integer: i64, boolean: bool };
 
@@ -3673,7 +3808,57 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const expected_projection = try column_values.encode(scratch, &.{"attachment"}, &.{""});
             try std.testing.expectEqualSlices(u8, expected_projection, projected.private_value.?.bytes);
             try std.testing.expectError(error.CorruptInput, owner.get(a, both, "first", true));
+            {
+                const damaged = try owner.openRange(both, .{ .private_columns = multi.policy.fields });
+                defer damaged.close();
+                try std.testing.expectError(error.CorruptInput, damaged.next(a, both, .{ .rows = 1 }));
+                try std.testing.expectError(error.InvalidProtectedRangeCursor, damaged.next(a, both, .{ .rows = 1 }));
+            }
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
+
+            try owner.insert(author, "below", "{\"visits\":30}", payload);
+            try owner.insert(author, "second", "{\"visits\":31}", payload);
+            try owner.insert(author, "third", "{\"visits\":0}", payload);
+            try owner.insert(author, "upper", "{\"visits\":42}", payload);
+            try std.testing.expectError(error.Forbidden, owner.openRange(doctor, .{ .private_columns = &.{"notes"} }));
+            try std.testing.expectError(error.Forbidden, owner.openRange(both, .{
+                .conditions = &.{.{ .column = "notes", .op = .is_null }},
+            }));
+            {
+                const range = try owner.openRange(doctor, .{
+                    .lower = .{ .key = "first" },
+                    .upper = .{ .key = "upper", .inclusive = false },
+                    .conditions = &.{.{ .column = "visits", .op = .gte, .value = .{ .integer = 3 } }},
+                    .private_columns = &.{"attachment"},
+                });
+                defer range.close();
+                try std.testing.expectError(error.Forbidden, range.next(a, reader, .{ .rows = 1 }));
+                var first = try range.next(a, both, .{ .rows = 1 });
+                defer first.deinit(a);
+                try std.testing.expect(first.more);
+                try std.testing.expectEqual(@as(usize, 1), first.rows.len);
+                try std.testing.expectEqualStrings("first", first.rows[0].key);
+                try std.testing.expectEqualSlices(u8, expected_projection, first.rows[0].row.private_value.?.bytes);
+                try owner.put(author, "second", "{\"visits\":32}", payload);
+                try owner.insert(author, "inserted", "{\"visits\":33}", payload);
+                var second = try range.next(a, doctor, .{ .rows = 8 });
+                defer second.deinit(a);
+                try std.testing.expect(!second.more);
+                try std.testing.expectEqual(@as(usize, 1), second.rows.len);
+                try std.testing.expectEqualStrings("second", second.rows[0].key);
+                try std.testing.expectEqualStrings("{\"visits\":31}", second.rows[0].row.public_json);
+                try std.testing.expectEqualSlices(u8, expected_projection, second.rows[0].row.private_value.?.bytes);
+                revision.store(8, .release);
+                defer revision.store(7, .release);
+                try std.testing.expectError(error.Forbidden, range.next(a, doctor, .{}));
+                const refreshed = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ priv },
+                    .sql_roles = &.{ rdr, priv },
+                    .auth_revision = 8,
+                }, multi.policy.principalScope(.read), now);
+                try std.testing.expectError(error.Forbidden, range.next(a, refreshed, .{}));
+            }
 
             var version: u64 = 0;
             var current = (try owner.getVersioned(a, reader, "first", false, &version)).?;
@@ -3697,6 +3882,14 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer public.deinit(a);
             try std.testing.expect(public.private_value == null);
             try std.testing.expectError(error.ProtectedFieldKeyRequired, reopened.get(a, both, "first", true));
+            {
+                const range = try reopened.openRange(reader, .{ .lower = .{ .key = "first" }, .upper = .{ .key = "first" } });
+                defer range.close();
+                var page = try range.next(a, reader, .{ .rows = 8 });
+                defer page.deinit(a);
+                try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+                try std.testing.expect(page.rows[0].row.private_value == null);
+            }
             try reopened.replacePublic(author, "first", "{\"visits\":4}", version);
             var result = try reopened.queryPublic(a, reader, "SELECT * FROM vitals WHERE visits = 4", &.{});
             defer result.deinit();

@@ -3403,7 +3403,15 @@ table binding, before requesting plaintext. Six-process tests on the macOS
 arm64 package with SHA-256 prefix `a13d48b78249` checked prepared public
 comparisons before and after data leader replacement, and rejected private
 comparisons and null tests under shared and separate decrypt roles.
-Distributed scans and derived search artifacts need separate support.
+
+The native relational owner exposes a primary-key range cursor with an
+explicit private-column projection. Its pages share one ordinal-row
+snapshot. It applies key bounds and public predicates before opening
+selected column envelopes, and checks the current read and decrypt grants
+on each page. An authorization revision or catalog epoch change requires a
+fresh cursor. Query coordination across replicas and derived search
+authorization remain separate work.
+[Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
