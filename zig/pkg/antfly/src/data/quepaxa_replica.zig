@@ -19,7 +19,6 @@ const std = @import("std");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
-const managed_host = @import("../raft/managed_host.zig");
 const wal = @import("../storage/wal_runtime.zig");
 const state_machine = @import("../raft/state_machine/mod.zig");
 const placement = @import("../metadata/initial_placement.zig");
@@ -34,6 +33,10 @@ const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
 const voter_wal = @import("../quepaxa/voter_wal.zig");
 const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const linked_storage = @import("storage_source_options").control_only;
+const ApplyStore = if (linked_storage)
+    @import("../storage/data_raft_apply_client.zig").RaftApplyStore
+else
+    @import("storage/mod.zig").ApplyStore;
 
 pub const Router = quepaxa.Router(qp.wire);
 const handoff = @import("../replication/handoff.zig");
@@ -92,7 +95,7 @@ pub fn Replica(comptime voters: usize) type {
             executor: transport.RequestExecutor,
             peer: Peer.Config,
             apply: *TableApply,
-            projection: *managed_host.DataApplyStore,
+            projection: *ApplyStore,
             restore_descriptor: ?@import("../storage/kernel_owner_descriptor.zig").Descriptor = null,
             max_local_batch: usize = 32,
             sql_lock_authorizer: ?table.SqlLockAuthorizer = null,
@@ -168,7 +171,7 @@ pub fn Replica(comptime voters: usize) type {
             var machine: state_machine.DataStateMachine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
-                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(projection, .retain),
+                .snapshot_builder = projection.snapshotBuilderWithHistory(.retain),
                 .delegate = apply.stateMachine(),
             };
             var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
@@ -802,7 +805,7 @@ pub fn Replica(comptime voters: usize) type {
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
-                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
+                .snapshot_builder = options.projection.snapshotBuilderWithHistory(.retain),
                 .delegate = options.apply.stateMachine(),
             };
             if (generation == null) if (successor) |input| if (input.retained_root) |path| {
@@ -1123,7 +1126,7 @@ pub fn Replica(comptime voters: usize) type {
             }
         }
 
-        fn validateProjection(self: *Self, projection: *managed_host.DataApplyStore) !void {
+        fn validateProjection(self: *Self, projection: *ApplyStore) !void {
             const group = self.log.config.group;
             const complete = try self.checkpoint.appliedIndex(group);
             const batch = try projection.latestBatch(group);

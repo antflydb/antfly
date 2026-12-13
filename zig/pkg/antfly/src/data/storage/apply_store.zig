@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const raft_engine = @import("raft_engine");
+const file_snapshot_artifact = @import("../../replication/file_snapshot_artifact.zig");
 const checkpoint_storage = @import("replication_checkpoint");
 const platform = @import("antfly_platform");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -1969,7 +1970,7 @@ pub const ApplyStore = struct {
         cancelled: std.atomic.Value(bool) = .init(false),
 
         /// Ownership transfers only on success. The two independently pinned
-        /// stores must describe the same shared completed Raft boundary.
+        /// stores must describe the same completed application boundary.
         pub fn attachNative(self: *@This(), native_source: NativeSnapshotSource) !void {
             if (!self.requires_native or self.native != null or native_source.size == 0 or
                 native_source.group_id != self.group_id or native_source.applied_index != self.applied_index)
@@ -1995,7 +1996,7 @@ pub const ApplyStore = struct {
             defer alloc.free(materialized.path);
             defer alloc.free(materialized.application_manifest);
             errdefer std.Io.Dir.cwd().deleteFile(self.owner.runtimeIo(), materialized.path) catch {};
-            return .{ .artifact = try raft_storage_mod.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
+            return .{ .artifact = try file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
                 alloc,
                 self.owner.runtimeIo(),
                 materialized.path,

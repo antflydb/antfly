@@ -749,7 +749,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 defer alloc.free(spool);
                 const fixture_bytes: [128]u8 = @splat('a');
                 try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = spool, .data = &fixture_bytes });
-                const artifact = try @import("../raft/storage/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
+                const artifact = try @import("../replication/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
                 defer artifact.deinit();
                 try persisted.groupStorage().compactSnapshotArtifact(alloc, 7501, .{ .index = 1, .term = 1 }, artifact, 1);
                 const Retainer = struct {

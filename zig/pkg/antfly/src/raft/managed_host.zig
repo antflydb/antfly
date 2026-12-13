@@ -833,127 +833,8 @@ pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBu
 }
 
 pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: DataApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
-    return if (comptime linked_storage)
-        (DataApplySnapshotBuilder(history){ .store = store }).builder()
-    else
-        store.snapshotBuilderWithHistory(history);
+    return store.snapshotBuilderWithHistory(history);
 }
-
-fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) type {
-    return struct {
-        store: *data_apply_client.RaftApplyStore,
-
-        fn builder(self: @This()) state_machine.SnapshotBuilder {
-            return .{
-                .ptr = self.store,
-                .vtable = &.{
-                    .build_snapshot = buildSnapshot,
-                    .prepare_snapshot = prepareSnapshot,
-                    .install_snapshot = installSnapshot,
-                    .apply_batch = applyBatch,
-                    .requires_apply_delegate = requiresApplyDelegate,
-                },
-            };
-        }
-
-        fn requiresApplyDelegate(ptr: *anyopaque) bool {
-            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            return store.native_source_delegate;
-        }
-
-        fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
-            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            return try store.buildSnapshot(alloc, group_id);
-        }
-
-        fn prepareSnapshot(
-            ptr: *anyopaque,
-            group_id: u64,
-            applied_index: u64,
-        ) !?raft_engine.runtime.storage_iface.SnapshotSource {
-            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            var prepared = (try store.prepareSnapshotWithHistory(group_id, applied_index, history)) orelse return null;
-            errdefer prepared.deinit();
-            if (prepared.requiresNative()) {
-                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-                const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
-                errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
-                try prepared.attachNative(capture);
-            }
-            const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
-            source.* = .{ .prepared = prepared };
-            return source.source();
-        }
-
-        fn installSnapshot(
-            ptr: *anyopaque,
-            alloc: std.mem.Allocator,
-            group_id: u64,
-            commit_index: u64,
-            snapshot: []const u8,
-        ) !void {
-            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
-                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-                const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
-                return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
-            }
-            try store.installSnapshot(group_id, commit_index, snapshot);
-        }
-
-        fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
-            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
-        }
-    };
-}
-
-const DataApplyPreparedSnapshotSource = struct {
-    prepared: data_apply_client.RaftApplyStore.PreparedSnapshot,
-
-    fn source(self: *@This()) raft_engine.runtime.storage_iface.SnapshotSource {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .materialize = materialize,
-                .cancel = cancel,
-                .deinit = deinit,
-            },
-        };
-    }
-
-    fn materialize(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-    ) !raft_engine.runtime.storage_iface.SnapshotMaterialization {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        var file = try self.prepared.materializeFile(alloc);
-        errdefer file.deinit(alloc);
-        const artifact = try storage.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
-            alloc,
-            std.Options.debug_io,
-            file.path,
-            file.size,
-            file.application_manifest,
-        );
-        // The artifact duplicated the path and now owns deletion of the file.
-        alloc.free(file.path);
-        alloc.free(file.application_manifest);
-        file = undefined;
-        return .{ .artifact = artifact };
-    }
-
-    fn cancel(ptr: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.prepared.cancel();
-    }
-
-    pub fn deinit(ptr: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.prepared.deinit();
-        std.heap.page_allocator.destroy(self);
-    }
-};
 
 const PreparedHostDeps = struct {
     host: host_mod.HostDeps,
@@ -2117,7 +1998,7 @@ test "managed host default compiled projection preserves its delegate requiremen
     // No foreign owner is opened: an unmounted compiled projection must reject
     // before dereferencing its handle or invoking the ABI at all.
     var store: data_apply_client.RaftApplyStore = .{ .handle = null, .native_source_delegate = true };
-    const builder = (DataApplySnapshotBuilder{ .store = &store }).builder();
+    const builder = store.snapshotBuilderWithHistory(.prune);
     try std.testing.expect(builder.requiresApplyDelegate());
     var machine: state_machine.DataStateMachine = .{
         .alloc = std.testing.allocator,
