@@ -808,6 +808,14 @@ local shard on its mounted voter across query phases.
 Identified DAG writes, stale-authority retry across disjoint voter sets,
 and recovery through concurrent placement changes remain release gates.
 
+The shared public recovery workload verifies a named full-text index and its
+search results after cold Raft and QuePaxa metadata and data quorum restarts.
+Both engines create the index on populated data before the fault. The hot
+standby fixture seeds the index through a checkpoint and runs the same search
+assertions after promotion, including removal of a deleted document.
+[Quorum recovery tests](../../e2e/antfly/test_replication_recovery.py) ·
+[Standby promotion tests](../../e2e/antfly/test_standby.py)
+
 The shared schema lifecycle suite recovers the original rewrite job, replacement
 shard, updated row, and catalog receipt after cold metadata and data restarts.
 It passes with Raft throughout, QuePaxa throughout, and QuePaxa metadata with
