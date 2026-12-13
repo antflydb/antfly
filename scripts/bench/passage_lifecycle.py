@@ -20,11 +20,13 @@ import json
 import math
 import random
 import re
+import select
 import struct
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPException
 from urllib.error import HTTPError
 
@@ -196,6 +198,28 @@ def serving_window(events):
     )
 
 
+def _wait_until(stop, arrival, timer):
+    """Keep the monotonic schedule even if a timer wakes early."""
+    if timer is None:
+        return stop.wait(max(0, arrival - time.monotonic()))
+    # Darwin sys/event.h NOTE_CRITICAL | NOTE_NSECONDS. Ordinary Event.wait
+    # can coalesce by over 100 ms and miss the final 2 Hz arrival on macOS.
+    # Bound cancellation latency to one normal tick even for slow schedules.
+    while not stop.is_set():
+        remaining = arrival - time.monotonic()
+        if remaining <= 0:
+            return False
+        event = select.kevent(
+            1,
+            filter=select.KQ_FILTER_TIMER,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=0x20 | 0x04,
+            data=math.ceil(min(remaining, 0.5) * 1e9),
+        )
+        timer.control([event], 1, 1)
+    return True
+
+
 class LifecycleProbes:
     def __init__(self, path, *, interval=0.5, scheduled=False):
         if interval <= 0:
@@ -278,9 +302,10 @@ class LifecycleProbes:
     def run_schedule(self, stop, read, arrival):
         # The coordinator owns the pending set. Workers never queue behind a
         # saturated client: every scheduled arrival is dispatched or counted.
-        with ThreadPoolExecutor(max_workers=8) as workers:
+        clock = closing(select.kqueue()) if sys.platform == "darwin" else nullcontext()
+        with clock as timer, ThreadPoolExecutor(max_workers=8) as workers:
             pending = set()
-            while not stop.wait(max(0, arrival - time.monotonic())):
+            while not _wait_until(stop, arrival, timer):
                 now = time.monotonic()
                 for future in tuple(pending):
                     if future.done():
