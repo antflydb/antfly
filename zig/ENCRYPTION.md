@@ -3459,7 +3459,7 @@ streaming route across two separately enrolled data shards. It verified
 public filtering and ordering, binary private values, and recovered reads
 after data leader replacement. The same prepared connection lost access
 after revocation. A scan of the replica directories found neither the
-private markers nor their base64 encodings. Large-result throughput,
+private markers nor their base64 encodings. Sustained large-result delivery,
 cursor lease duration under slow-client workloads, and derived search
 authorization remain open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
@@ -3480,6 +3480,15 @@ scratch between shard pages. Stripped Debug package `15afcf2bb314` delivered
 the first row in 0.71 seconds and all 15 MiB in 4.31 seconds (3.48 MiB/s)
 on AES-encrypted APFS. The run also passed the delayed-page, lease expiry,
 leader replacement, and decryption revocation checks.
+
+With 2,304 rows on the same fixed package, the 135 MiB scan delivered
+its first row in 0.73 seconds. The connection then closed during
+delivery at approximately 31 seconds from the end of seeding. The
+Pgwire statement cap and the shard lease are both 30 seconds. The cause of the
+connection closure remains unverified. Sampled resident memory
+peaked at 223 MiB on one metadata process, including its other server
+allocations. Throughput for the complete 135 MiB result remains open. The populated encrypted test root was preserved for
+follow-up.
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
