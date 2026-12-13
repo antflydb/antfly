@@ -789,6 +789,19 @@ restore-owner tests rejected a mismatched scope and an unpublished
 receipt and verified that receipt observation proposed no write.
 [Cold recovery cases](e2e/antfly/test_backup_restore.py)
 
+The merged QuePaxa package `68bd71465c4c` passed five packaged restore
+cases on encrypted APFS. In the protected five-voter case, a cluster
+backup replaced a public table across three shards. With all five data
+voters stopped, the test authenticated the protected primary and
+projection stores, checked for plaintext sentinels, and verified the
+restored rows locally on every voter after reopening. The package also
+passed the five-voter control, cold recovery after adding an index, and
+encrypted portable recovery in both directions between Raft and
+QuePaxa. The native QuePaxa metadata HTTP suite covered placement on
+Raft data voters. The combined branch assigns distinct decoder versions
+to the new QuePaxa capabilities and the encryption capabilities.
+Rolling upgrades from the separate draft builds remain unqualified.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
