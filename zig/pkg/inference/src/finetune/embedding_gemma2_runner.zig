@@ -18,6 +18,7 @@
 const std = @import("std");
 const job = @import("embedding_gemma2_job.zig");
 const data = @import("embedding_gemma2_data.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
 const batch_mod = @import("embedding_gemma2_batch.zig");
 const training = @import("embedding_gemma2_training.zig");
 const model = @import("../models/embedding_gemma2.zig");
@@ -164,16 +165,21 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     // still emits it through the shared runner used for those dry runs.
     if (comptime !@import("build_options").enable_cuda) return error.CudaTrainingBuildRequired;
     try event(io, .{ .event = "identity", .job_fingerprint = &fingerprint, .base_weight_sha256 = job.base_weight_sha256, .prepared_manifest_sha256 = &dataset_digest, .total_steps = total_steps, .precision = "bf16", .attention = job.attention_implementation, .compute_profile = job.compute_profile, .padding_policy = job.padding_policy, .rank = c.lora.rank, .alpha = c.lora.alpha, .seed = c.seed, .logical_batch_size = c.logical_batch_size, .microbatch_size = c.microbatch_size, .query_max_tokens = c.query_max_tokens, .document_max_tokens = c.document_max_tokens, .max_negatives = c.max_negatives });
-    if (std.Io.Dir.cwd().access(io, c.output_dir, .{})) |_| return error.TrainingOutputAlreadyExists else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+    const world = try parallel.World.load();
+    if (world.rank == 0) {
+        if (std.Io.Dir.cwd().access(io, c.output_dir, .{})) |_| return error.TrainingOutputAlreadyExists else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (std.fs.path.dirname(c.output_dir)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+        try std.Io.Dir.cwd().createDir(io, c.output_dir, .default_dir);
     }
-    if (std.fs.path.dirname(c.output_dir)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-    try std.Io.Dir.cwd().createDir(io, c.output_dir, .default_dir);
     // An exclusive directory is retained on failure for diagnostics; durable
     // checkpoints always publish into unique completed-step subdirectories.
     var compute = try cuda.CudaCompute.initWithDeviceMemoryLimit(a, @intCast(c.max_device_bytes - 512 * 1024 * 1024));
     defer compute.deinit();
+    var group = try parallel.Group.init(world, compute.ctx.stream);
+    defer if (group) |*active| active.deinit();
     compute.capability_profile = .embedding_gemma2;
     compute.resident_training_cache = true;
     try loadTextWeights(a, &compute, c.model_dir);
@@ -195,6 +201,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     defer a.free(order);
     var epoch: u64 = 0;
     var cursor: usize = 0;
+    var restored_digest: ?[64]u8 = null;
     if (options.resume_from) |resume_path| {
         var specs_arena = std.heap.ArenaAllocator.init(a);
         defer specs_arena.deinit();
@@ -207,8 +214,16 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             loaded.state.optimizer_step != loaded.state.epoch * steps_per_epoch +
                 (try std.math.divCeil(u64, loaded.state.cursor, c.logical_batch_size))) return error.InvalidTrainingResumeCursor;
         try adapters.restore(&loaded);
+        restored_digest = loaded.tensor_file_sha256;
         epoch = loaded.state.epoch;
         cursor = @intCast(loaded.state.cursor);
+    }
+    if (group) |*active| {
+        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        identity_hash.update(&fingerprint);
+        if (restored_digest) |digest| identity_hash.update(&digest);
+        identity_hash.update(std.mem.asBytes(&adapters.optimizer_step));
+        try active.agree(&compute.ctx, identity_hash.finalResult());
     }
     var invocation_steps: u64 = 0;
     var paused = false;
@@ -217,14 +232,10 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
         job.shuffleEpoch(order, c.seed, epoch);
         while (cursor < order.len) {
             if (control) |value| try value.check();
-            if (options.pause_requested) |requested| if (requested(options.pause_context)) {
-                paused = true;
-                break;
-            };
-            if (options.stop_after_steps) |stop| if (invocation_steps >= stop) {
-                paused = true;
-                break;
-            };
+            const requested = (if (options.pause_requested) |callback| callback(options.pause_context) else false) or
+                (if (options.stop_after_steps) |stop| invocation_steps >= stop else false);
+            paused = if (group) |*active| try active.pause(&compute.ctx, requested) else requested;
+            if (paused) break;
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const ba = arena.allocator();
@@ -244,11 +255,15 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             const started = clock.monotonicNs();
             try adapters.beginLogicalBatch(adapters.optimizer_step, adapters.microbatch_step);
             errdefer adapters.abortLogicalBatch();
-            try capture(ba, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try capture(ba, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
+            try capture(ba, world, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
+            try capture(ba, world, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
+            if (group) |*active| try active.reduce(objective.embeddings.ptr, objective.embeddings.len / 4, .sum);
             const loss = try objective.evaluate();
-            try replay(ba, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try replay(ba, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
+            try replay(ba, world, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
+            try replay(ba, world, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
+            // The shared contrastive objective already normalized each row.
+            // Each replay contributes only its own rows, so SUM, never AVG.
+            if (group) |*active| try active.reduce(adapters.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
             const lr = try job.learningRate(c, adapters.optimizer_step, total_steps);
             _ = try adapters.commitLogicalBatch(.{ .learning_rate = lr, .beta1 = c.optimizer.beta1, .beta2 = c.optimizer.beta2, .epsilon = c.optimizer.epsilon, .weight_decay = c.optimizer.weight_decay, .max_grad_norm = c.optimizer.max_grad_norm }, loss, control);
             try compute.synchronizeEmbeddingGemma2Training();
@@ -261,16 +276,22 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             }
             try event(io, .{ .event = "step", .step = adapters.optimizer_step - 1, .loss = loss, .learning_rate = lr, .step_ms = elapsed_ms, .queries = batch.queries.len, .candidates = candidates.len, .tracked_device_bytes = compute.ctx.device_allocations.snapshot().live });
             if (adapters.optimizer_step % c.checkpoint_every_steps == 0) {
-                try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
+                if (group) |*active| try active.verifyState(&compute.ctx, [_]@TypeOf(adapters.master){ adapters.master, adapters.first_moment, adapters.second_moment });
+                if (world.rank == 0)
+                    try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
                 last_saved = adapters.optimizer_step;
             }
             if (cursor == 0) break;
         }
         if (paused) break;
     }
-    if (last_saved == null or last_saved.? != adapters.optimizer_step)
-        try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
+    if (last_saved == null or last_saved.? != adapters.optimizer_step) {
+        if (group) |*active| try active.verifyState(&compute.ctx, [_]@TypeOf(adapters.master){ adapters.master, adapters.first_moment, adapters.second_moment });
+        if (world.rank == 0)
+            try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
+    }
     const result = Result{ .optimizer_steps = adapters.optimizer_step, .total_steps = total_steps, .paused = paused, .tracked_peak_device_bytes = compute.ctx.device_allocations.snapshot().peak, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
+    if (world.rank != 0) return result;
     const report_path = try std.fs.path.join(a, &.{ c.output_dir, "result.json" });
     defer a.free(report_path);
     const report = try std.Io.Dir.cwd().createFile(io, report_path, .{ .exclusive = true });
@@ -294,10 +315,15 @@ fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u
     return .{ .token_ids = ids, .attention_mask = mask, .batch = padded.batch, .sequence = padded.sequence };
 }
 
-fn capture(a: std.mem.Allocator, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
+fn capture(a: std.mem.Allocator, world: parallel.World, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
     var start: usize = 0;
     while (start < sequences.len) {
         const end = @min(sequences.len, start + micro);
+        if (!world.owns(start / micro)) {
+            try objective.remoteRows(queries, @intCast(start), @intCast(end - start));
+            start = end;
+            continue;
+        }
         const padded = try input(a, sequences[start..end], maximum);
         defer a.free(padded.token_ids);
         defer a.free(padded.attention_mask);
@@ -308,10 +334,14 @@ fn capture(a: std.mem.Allocator, encoder: *encoder_mod.Encoder, objective: *obje
     }
 }
 
-fn replay(a: std.mem.Allocator, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
+fn replay(a: std.mem.Allocator, world: parallel.World, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
     var start: usize = 0;
     while (start < sequences.len) {
         const end = @min(sequences.len, start + micro);
+        if (!world.owns(start / micro)) {
+            start = end;
+            continue;
+        }
         const padded = try input(a, sequences[start..end], maximum);
         defer a.free(padded.token_ids);
         defer a.free(padded.attention_mask);

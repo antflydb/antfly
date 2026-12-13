@@ -233,6 +233,9 @@ pub const Trainer = struct {
         // Its cotangent crosses the same BF16 boundary before decoder backward.
         if (self.reference != null) try tape.math.roundF32ThroughBf16(ctx, grad, grad, tape.values);
         try self.model.trainingGraphVjp(tape);
+        if (self.head.group) |group| try group.average([_]@TypeOf(self.parameters.gradient){
+            self.parameters.gradient, self.head.a.gradient, self.head.b.gradient,
+        });
 
         const math = &self.head.math;
         try math.launchNorm(ctx, .chunks, self.partial, self.parameters.gradient, self.parameters.gradient.len / 4);

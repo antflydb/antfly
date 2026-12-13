@@ -48,7 +48,9 @@ pub const Slot = struct {
     adam_step: u32,
     present: bool,
 };
+const parallel = @import("../ops/cuda/data_parallel.zig");
 pub const State = struct {
+    collective: ?*parallel.Group = null,
     identity: Identity,
     accumulated_microbatches: u32,
     grad_accum_steps: u32,
@@ -67,9 +69,10 @@ pub const State = struct {
 /// An omitted slot is absent (Python grad=None). An explicit zero participates
 /// in accumulation and AdamW, including weight decay and its parameter counter.
 pub const Gradient = struct { slot: usize, value: union(enum) { zero, tensor: CT } };
+pub const Action = enum { submit, flush, synchronize };
 pub const Request = struct {
     expected: Identity,
-    action: enum { submit, flush },
+    action: Action,
     loss: ?f32 = null,
     gradients: []const Gradient = &.{},
 };
@@ -302,7 +305,7 @@ pub fn estimate(state: State, request: Request, limits: Limits) !Estimate {
         return error.TrainingEpochOverflow;
     switch (request.action) {
         .submit => if (request.loss == null or !std.math.isFinite(request.loss.?)) return error.NonFiniteTrainingUpdate,
-        .flush => if (request.loss != null or request.gradients.len != 0) return error.InvalidTrainingGradient,
+        .flush, .synchronize => if (request.loss != null or request.gradients.len != 0) return error.InvalidTrainingGradient,
     }
     if (request.gradients.len > state.slots.len) return error.InvalidTrainingGradient;
     for (request.gradients, 0..) |gradient, i| {
@@ -652,6 +655,7 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
     if ((cb.kind() != .metal and cb.kind() != .cuda) or cb.vtable.residentTrainingPrimitive == null or cb.vtable.residentTrainingInstruction == null or
         cb.vtable.residentTrainingNorm == null or cb.vtable.trainingAdamWManyF32 == null)
         return error.UnsupportedDeviceOptimizerBackend;
+    if (state.collective != null and cb.kind() != .cuda) return error.UnsupportedDeviceOptimizerBackend;
     for (state.groups) |group| if (group.pytorch_fused != null and cb.kind() != .cuda) return error.UnsupportedDeviceOptimizerBackend;
     if (state.pytorch_clip_order != null and cb.kind() != .cuda) return error.UnsupportedDeviceOptimizerBackend;
     const pending = try a.create(Pending);
@@ -773,6 +777,19 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
                 replacement.grad_accum = next;
             }
         };
+        // The controller supplies a group only at a synchronization boundary.
+        // Stage reductions on private replacements before validation/clipping.
+        if (state.collective) |group| {
+            try group.begin();
+            {
+                errdefer group.end() catch {};
+                for (pending.replacements) |replacement| {
+                    const tensor: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(replacement.grad_accum.?));
+                    try group.reduce(tensor.buffer.ptr, try elements(state.slots[replacement.slot], limits), .average);
+                }
+            }
+            try group.end();
+        }
         if (state.pytorch_clip_order) |order| {
             // One reduction over all participating slots, in Python registration
             // order. Never partition this final reduction by optimizer group.

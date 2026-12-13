@@ -27,6 +27,7 @@ const ops = @import("../ops/ops.zig");
 const Shape = @import("../ops/resident_program_ops.zig").Shape;
 const controller = @import("seeded_gradient_trainer.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
 const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
 const A = std.mem.Allocator;
 const platform = @import("antfly_platform");
@@ -66,12 +67,14 @@ pub const Record = struct {
 };
 pub const Label = struct { options: usize, target: usize };
 pub const Dataset = struct {
+    global_options: usize = 0,
+    digest: [32]u8 = @splat(0),
     hidden: std.ArrayList(f32) = .empty,
     labels: std.ArrayList(Label) = .empty,
     batch_ends: std.ArrayList(usize) = .empty,
 
     pub fn optionCount(self: Dataset) usize {
-        var options: usize = 0;
+        var options: usize = self.global_options;
         for (self.labels.items) |label| options = @max(options, label.options);
         return options;
     }
@@ -168,7 +171,7 @@ pub fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, sessio
     return .{ .tokens = tokens, .media = media, .digest = exampleDigest(tokens, media.tensors) };
 }
 
-fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
+fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(64 * 1024 * 1024));
     defer a.free(bytes);
     var result: Dataset = .{};
@@ -179,6 +182,8 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
         batch.clear(a);
         batch.rows.deinit(a);
     }
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var index: usize = 0;
     var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
     while (lines.next()) |line| {
         const parsed = try std.json.parseFromSlice(Record, a, line, .{});
@@ -189,6 +194,14 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
         var example = try prepareExample(arena.allocator(), a, io, file, session, tok, head, r);
         defer example.deinit(a);
         if (training) try train_ids.put(example.digest, {}) else if (train_ids.contains(example.digest)) return error.OverlappingGlideTrainingSplit;
+        if (world.size > 1) {
+            hash.update(&example.digest);
+            hash.update(std.mem.asBytes(&r.target));
+        }
+        result.global_options = @max(result.global_options, r.options.len);
+        const owned = world.owns(index);
+        index += 1;
+        if (!owned) continue;
         try result.labels.append(a, .{ .options = r.options.len, .target = r.target });
         if (example.media.count > 0) {
             // Each image row owns distinct patches. Flush ordinary text first so
@@ -210,11 +223,21 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
         batch.longest = @max(batch.longest, tokens.len);
     }
     try batch.flush(a, session, cb, head, pad, &result);
+    result.digest = hash.finalResult();
+    if (index % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     if (result.labels.items.len == 0) return error.EmptyGlideTrainingSplit;
     return result;
 }
 
 pub const Metrics = struct { nll: f64, correct: usize, rows: usize };
+
+pub fn globalMetrics(group: ?*parallel.Group, ctx: anytype, local: Metrics) !Metrics {
+    const active = group orelse return local;
+    if (active.world.size == 1) return local;
+    var values = [_]f32{ @floatCast(local.nll), @floatFromInt(local.correct) };
+    try active.hostReduce(ctx, &values, .sum);
+    return .{ .nll = @as(f64, values[0]) / @as(f64, @floatFromInt(active.world.size)), .correct = @intFromFloat(values[1]), .rows = local.rows * active.world.size };
+}
 
 /// Stable cross-entropy over each prompt's active options. The small logit
 /// seed is mean-reduced over examples and includes d(logit/T)/d(logit).
@@ -309,12 +332,23 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
     try cfg.validate();
+    const world = try parallel.World.load();
+    if (world.size > 1 and cfg.capture_trajectory) return error.DistributedTrajectoryUnsupported;
+    if (cfg.target == .vision and world.size > 1) return error.VisionTrainingRequiresSingleProcess;
+    if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
+    var local = cfg;
+    local.batch_size = @intCast(cfg.batch_size / world.size);
     var session = if (cfg.method == .qlora) try factory.createGlideNf4TrainingSession(a, cfg.model_dir) else try factory.createCudaSession(a, cfg.model_dir);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     var cb = try factory.getComputeBackend(session, a);
     defer cb.deinit();
     if (cb.kind() != .cuda) return error.ExpectedCudaBackend;
+    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try compute.ctx.makeCurrent();
+    var group = try parallel.Group.init(world, compute.ctx.stream);
+    defer if (group) |*active| active.deinit();
+    const collective: ?*parallel.Group = if (group) |*active| active else null;
     const cwd = std.Io.Dir.cwd();
     const tokenizer_path = try std.fs.path.join(a, &.{ cfg.model_dir, "tokenizer.json" });
     defer a.free(tokenizer_path);
@@ -328,14 +362,20 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
     defer train_ids.deinit();
-    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, feature_batch_rows, cfg.method != .readout);
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, feature_batch_rows, cfg.method != .readout);
     defer train.deinit(a);
-    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, feature_batch_rows, cfg.method != .readout);
+    if (collective) |active| {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&train.digest);
+        hash.update(std.mem.sliceAsBytes(head.readout));
+        try active.agree(&compute.ctx, hash.finalResult());
+    }
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, feature_batch_rows, cfg.method != .readout);
     defer eval.deinit(a);
 
-    if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, cfg, &cb, try factory.glideTailShape(session), head, train, eval);
+    if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.glideTailShape(session), head, train, eval);
     const features_end = if (trace_timing) platform.time.monotonicNs() else 0;
-    const initial_train = try evaluate(head, train);
+    const initial_train = try globalMetrics(collective, &compute.ctx, try evaluate(head, train));
     const initial_eval = try evaluate(head, eval);
     // With zero weight decay and fresh Adam moments, rows outside every
     // training example's option mask stay bit-identical to the checkpoint.
@@ -350,6 +390,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         .execution = .resident_cuda,
     });
     defer trainer.deinit();
+    trainer.collective = collective;
     var stage = try Staging.create(a, io, cfg.output_dir, "training");
     defer stage.deinit();
     var losses: std.ArrayList(f64) = .empty;
@@ -359,9 +400,9 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     for (0..cfg.epochs) |_| {
         var i: usize = 0;
         while (i < train.labels.items.len) {
-            const end = @min(i + cfg.batch_size, train.labels.items.len);
+            const end = @min(i + local.batch_size, train.labels.items.len);
             const loss = try update(a, &cb, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
-            try losses.append(a, loss);
+            try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
             i = end;
         }
     }
@@ -372,11 +413,16 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         });
     }
     try trainer.ensureHostState(null);
+    if (collective) |active| try active.agree(&compute.ctx, try trainer.stateFingerprint(train.digest, null));
     const path = try std.fs.path.join(a, &.{ stage.path, glide.readout_file });
     defer a.free(path);
     const trained = try a.dupe(f32, head.readout);
     defer a.free(trained);
     @memcpy(trained[0..active_weights.len], trainer.owner.regular_params.items[0].weights);
+    var result_head = head.*;
+    result_head.readout = trained;
+    const final_train = try globalMetrics(collective, &compute.ctx, try evaluate(&result_head, train));
+    if (world.rank != 0) return;
     try checkpoint.save(a, path, &.{.{ .name = "weight", .shape = &.{ glide.max_options, head.hidden_size }, .data = trained }});
     const decision_path = try std.fs.path.join(a, &.{ cfg.model_dir, glide.decision_config_file });
     defer a.free(decision_path);
@@ -388,7 +434,6 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer a.destroy(reloaded);
     defer reloaded.deinit();
     if (!std.mem.eql(f32, reloaded.readout, trained)) return error.GlideReadoutReloadMismatch;
-    const final_train = try evaluate(reloaded, train);
     const final_eval = try evaluate(reloaded, eval);
     if (cfg.capture_trajectory) {
         const feature_path = try std.fs.path.join(a, &.{ stage.path, "features.safetensors" });
@@ -396,7 +441,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         // Serving exposes both individual decisions and packed requests. Keep
         // an independent single-row reference for the strict reload check:
         // FP16 GEMMs can round differently when the packed row count changes.
-        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, 1, false);
+        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, 1, false);
         defer single.deinit(a);
         try checkpoint.save(a, feature_path, &.{
             .{ .name = "train", .shape = &.{ train.labels.items.len, head.hidden_size }, .data = train.hidden.items },
@@ -404,7 +449,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
             .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
         });
     }
-    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
     defer a.free(report_path);

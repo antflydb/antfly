@@ -247,13 +247,13 @@ pub const Runtime = struct {
 
 // Encode ordinary text separately from the release's control tokens. Reject
 // reserved IDs produced by tokenizers that recognize special strings in data.
-fn appendTextIds(allocator: std.mem.Allocator, tokenizer: Tokenizer, ids: *std.ArrayList(i32), text: []const u8) !void {
+pub fn appendTextIds(allocator: std.mem.Allocator, tokenizer: Tokenizer, ids: *std.ArrayList(i32), text: []const u8) !void {
     const start = ids.items.len;
     try tokenizer.encodeInto(allocator, text, ids);
     for (ids.items[start..]) |id| if (id < 0 or id >= core.end_of_text) return error.UnsupportedQwen4Request;
 }
 
-fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message, effort: Effort, context_limit: usize) ![]i32 {
+pub fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message, effort: Effort, context_limit: usize) ![]i32 {
     if (messages.len == 0) return error.UnsupportedQwen4Request;
     var ids: std.ArrayList(i32) = .empty;
     errdefer ids.deinit(allocator);

@@ -20,6 +20,10 @@ const cuda = @import("ops/cuda/buffer.zig");
 const training = @import("finetune/frozen_head_lora_cuda.zig");
 const Loss = @import("ops/cuda/softcapped_cross_entropy.zig").Module;
 
+comptime {
+    _ = @import("qwen4_train.zig");
+}
+
 const hidden = 16;
 const vocab = 16;
 const rank = 2;
@@ -35,7 +39,7 @@ fn bf16(value: u16) f64 {
     return @as(f32, @bitCast(bits));
 }
 
-fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, targets: []const u32) f64 {
+fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, targets: []const u32, softcap: bool) f64 {
     var loss: f64 = 0;
     for (targets, 0..) |target, row| {
         var logits: [vocab]f64 = undefined;
@@ -47,7 +51,7 @@ fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, ta
             var base: f64 = 0;
             for (0..hidden) |i| base += bf16(head[label * hidden + i]) * bf16(input[row * hidden + i]);
             for (z, 0..) |value, r| base += value * b[label * rank + r];
-            logit.* = cap * std.math.tanh(base / cap);
+            logit.* = if (softcap) cap * std.math.tanh(base / cap) else base;
         }
         var total: f64 = 0;
         for (logits) |logit| total += @exp(logit);
@@ -57,6 +61,11 @@ fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, ta
 }
 
 test "CUDA frozen vocabulary LoRA gradients match finite differences" {
+    try checkGradients(true);
+    try checkGradients(false);
+}
+
+fn checkGradients(softcap: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -78,7 +87,13 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
     const targets = [_]u32{ 1, 4, 9 };
     var batch = try training.Batch.init(&ctx, &loss, device_input, &targets, hidden, vocab);
     defer batch.deinit(&ctx);
-    var trainer = try training.Trainer.init(allocator, &ctx, &blas, device_head, hidden, vocab, rank, rows, cap, 7);
+    var widened: cuda.DeviceBuffer = .{};
+    defer widened.free(&ctx);
+    if (!softcap) {
+        widened = try cuda.DeviceBuffer.alloc(&ctx, head.len * 4);
+        try loss.convertBf16(&ctx, widened, device_head, head.len);
+    }
+    var trainer = try training.Trainer.initWithProjection(allocator, &ctx, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
     defer trainer.deinit();
 
     var a: [rank * hidden]f32 = undefined;
@@ -89,7 +104,7 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
     try std.testing.expectError(error.InvalidOptimizerState, trainer.train(batch, 1, 1e-100));
     try std.testing.expectError(error.InvalidOptimizerState, trainer.train(batch, 1, 1e100));
     const result = try trainer.train(batch, 1, 0.01);
-    try std.testing.expectApproxEqAbs(nll(&input, &head, &a, &b, &targets), result.loss, 0.000002);
+    try std.testing.expectApproxEqAbs(nll(&input, &head, &a, &b, &targets, softcap), result.loss, 0.000002);
 
     var grad_a: @TypeOf(a) = undefined;
     var grad_b: @TypeOf(b) = undefined;
@@ -101,12 +116,31 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
             const saved = entry.*;
             const eps = 0.001;
             entry.* = saved + eps;
-            const high = nll(&input, &head, &a, &b, &targets);
+            const high = nll(&input, &head, &a, &b, &targets, softcap);
             entry.* = saved - eps;
-            const low = nll(&input, &head, &a, &b, &targets);
+            const low = nll(&input, &head, &a, &b, &targets, softcap);
             entry.* = saved;
             try std.testing.expectApproxEqAbs((high - low) / (2 * eps), @as(f64, actual), 0.00001);
         }
+    }
+    if (softcap) {
+        // Reuse the raw projection from the first forward. The softcap and
+        // adapter VJP must be identical for a quantized decoder's cached logits.
+        var cached = try training.Trainer.init(allocator, &ctx, &blas, null, hidden, vocab, rank, rows, cap, 7);
+        defer cached.deinit();
+        try cached.replaceWeights(std.mem.asBytes(&a), std.mem.asBytes(&b));
+        const projected: training.Batch = .{ .f32 = batch.f32, .projected = trainer.base_logits, .targets = batch.targets, .rows = rows };
+        try std.testing.expectError(error.InvalidShape, cached.evaluate(batch));
+        try std.testing.expectError(error.InvalidShape, trainer.evaluate(projected));
+        const replay = try cached.train(projected, 1, 0.01);
+        try std.testing.expectEqual(result.loss, replay.loss);
+        var replay_a: @TypeOf(a) = undefined;
+        var replay_b: @TypeOf(b) = undefined;
+        try cached.a.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_a));
+        try cached.b.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_b));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(f32, &grad_a, &replay_a);
+        try std.testing.expectEqualSlices(f32, &grad_b, &replay_b);
     }
     const new_loss = try trainer.evaluate(batch);
     try std.testing.expect(new_loss < result.loss);
@@ -214,4 +248,41 @@ test "CUDA frozen vocabulary LoRA FP32 AdamW reproduces fused optimizer weights 
             try std.testing.expectEqualSlices(u32, &expected, &actual);
         }
     }
+}
+
+test "CUDA frozen vocabulary LoRA checkpoint restores all slots and rejects a finite bit flip" {
+    const state = @import("finetune/cuda_lora_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try std.fs.path.join(a, &.{ dir, state.file_name });
+    defer a.free(file);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    const values = [_]f32{ -1, -2, 3, 4, 5, 6 };
+    var device = try cuda.DeviceBuffer.alloc(&ctx, 24);
+    defer device.free(&ctx);
+    var slots: [6]cuda.DeviceBuffer = undefined;
+    for (&slots, 0..) |*slot, i| slot.* = try device.borrowRange(i * 4, 4);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&values));
+    const identity: state.Digest = @splat(7);
+    try state.save(a, io, dir, &ctx, slots, 3, identity);
+    var restored: [6]f32 = @splat(0);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&restored));
+    try ctx.synchronize();
+    try std.testing.expectError(error.InvalidLoraTrainingState, state.restore(a, io, file, &ctx, slots, 3, identity));
+    try std.testing.expectError(error.LoraTrainingStateConfigurationMismatch, state.restore(a, io, file, &ctx, slots, 4, @splat(8)));
+    try std.testing.expectEqual(3, try state.restore(a, io, file, &ctx, slots, 4, identity));
+    try device.copyToHost(&ctx, std.mem.asBytes(&restored));
+    try ctx.synchronize();
+    try std.testing.expectEqualSlices(f32, &values, &restored);
+    const bytes = try tmp.dir.readFileAlloc(io, state.file_name, a, .limited(8192));
+    defer a.free(bytes);
+    const offset = 8 + std.mem.readInt(u64, bytes[0..8], .little);
+    bytes[offset + 4] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = state.file_name, .data = bytes });
+    try std.testing.expectError(error.TrainingStateChecksumMismatch, state.restore(a, io, file, &ctx, slots, 4, identity));
 }

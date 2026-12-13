@@ -113,6 +113,19 @@ pub const ResidentObjective = struct {
         self.captured_candidates += row_count;
     }
 
+    /// Reserve rows owned by another rank. Their embeddings arrive via
+    /// in-place SUM after every rank has filled its disjoint local rows.
+    pub fn remoteRows(self: *ResidentObjective, queries: bool, start: u32, rows: u32) !void {
+        const cursor = if (queries) &self.captured_queries else &self.captured_candidates;
+        const limit = if (queries) self.query_count else self.candidate_count;
+        if (self.evaluated != null or cursor.* != start or rows == 0 or rows > limit - start)
+            return error.InvalidEmbeddingGemma2ObjectiveCapture;
+        const offset = if (queries) start else self.query_count + start;
+        const range = try self.embeddings.borrowRange(offset * 768 * 4, rows * 768 * 4);
+        try self.compute.fillEmbeddingGemma2TrainingF32(range, rows * 768, 0);
+        cursor.* += rows;
+    }
+
     fn capture(self: *ResidentObjective, destination_row: u32, row_count: u32, source: DeviceBuffer) !void {
         const byte_len = try mul(try mul(row_count, 768), @sizeOf(f32));
         if (source.ptr == 0 or source.len < byte_len) return error.InvalidEmbeddingGemma2ObjectiveCapture;

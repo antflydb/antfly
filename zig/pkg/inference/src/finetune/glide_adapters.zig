@@ -271,7 +271,7 @@ fn epoch(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config, plans: *P
     return total;
 }
 
-pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, cb: *ops.ComputeBackend, shape: TailShape, head: *const glide.Head, training: train.Dataset, eval: train.Dataset) !void {
+pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import("../ops/cuda/data_parallel.zig").Group, cb: *ops.ComputeBackend, shape: TailShape, head: *const glide.Head, training: train.Dataset, eval: train.Dataset) !void {
     if (cfg.rank > @min(shape.hidden, shape.intermediate)) return error.InvalidGlideAdapterConfig;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -289,10 +289,11 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, cb: *ops.ComputeBacken
     }
     var trainer = try startTrainer(a, cb, tail, cfg);
     defer trainer.deinit();
+    trainer.collective = collective;
     var stage = try Staging.create(a, io, cfg.output_dir, "training");
     defer stage.deinit();
     const temperature = head.config.temperature;
-    const initial_train = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null);
+    const initial_train = try train.globalMetrics(collective, &compute.ctx, try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null));
     const initial_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
     if (cfg.capture_trajectory) {
         try saveSnapshot(a, cb, &trainer, stage.path, "initial.safetensors", &.{});
@@ -304,10 +305,20 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, cb: *ops.ComputeBacken
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
     for (0..cfg.epochs) |_| _ = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, &losses, if (cfg.capture_trajectory) stage.path else null);
+    if (collective) |group| {
+        try group.agree(&compute.ctx, try trainer.stateFingerprint(training.digest, null));
+        if (group.world.size > 1) {
+            const values = try tmp.alloc(f32, losses.items.len);
+            for (values, losses.items) |*v, loss| v.* = @floatCast(loss);
+            try group.hostReduce(&compute.ctx, values, .sum);
+            for (losses.items, values) |*loss, v| loss.* = @as(f64, v) / @as(f64, @floatFromInt(group.world.size));
+        }
+    }
+    const final_train = try train.globalMetrics(collective, &compute.ctx, try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null));
+    if (collective) |group| if (group.world.rank != 0) return;
     try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
-    const final_train = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null);
     const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
-    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
