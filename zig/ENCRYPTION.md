@@ -5706,11 +5706,9 @@ test also abandons a writer immediately after commit and verifies its next
 open recovers that commit. [Database regression](pkg/antfly-embedded/src/storage/db/db.zig)
 · [Backend regression](pkg/antfly-embedded/src/storage/lsm_backend.zig)
 
-Recovery and retention authenticate the checkpoint that authorizes skipping
-retired primary WAL segments. A protected reader accepts an older unsigned
-initial checkpoint covering zero segments. An unsigned checkpoint claiming
-retired segments from an earlier draft requires a verified migration. A reader
-without support for the signed checkpoint cannot open that checkpoint format.
+Recovery and retention authenticate every primary WAL checkpoint in a
+protected store, including the initial checkpoint covering zero segments.
+Released plaintext stores continue to use unsigned checkpoints.
 
 A protected directory's standalone native checkpoint seals its manifest
 under a distinct key derived from the WAL scope. Managed checkpoints use
@@ -5848,10 +5846,8 @@ A node-local writer can reopen the prepared primary with the exact
 namespace, schema and range for ordered Raft apply. It requires the
 durable Raft authority and existing encrypted envelopes for both
 the primary and its change journal. The journal has its own directory
-key and wrapping scope. A prepared directory from an earlier draft
-without a journal envelope needs an explicit rebuild or migration before
-writer admission. A separate authenticated writer cut includes the verified
-range plan when the current assignment still matches it. The preparation
+key and wrapping scope. A separate authenticated writer cut includes the
+verified range plan when the current assignment still matches it. The preparation
 response keeps its existing wire shape during upgrades. A controlled
 Raft host consumes the writer cut, reopens the prepared writer, and uses the
 committed voter roster. The private peer mount registers with the

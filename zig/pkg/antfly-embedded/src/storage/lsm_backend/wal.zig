@@ -2088,14 +2088,12 @@ fn readBoundCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, r
     if (protected) {
         const key = protection orelse return error.LsmWalKeyRequired;
         if (!std.crypto.timing_safe.eql([32]u8, payload[16..48].*, key.controlTag(checkpoint_domain, payload[0..16]))) return error.AuthenticationFailed;
+    } else if (protection != null) {
+        return error.UnsupportedLsmWalVersion;
     }
     const oldest_retained_segment = std.mem.readInt(u64, payload[0..8], .little);
     const covered_through_segment = std.mem.readInt(u64, payload[8..16], .little);
     if (oldest_retained_segment == 0) return error.CorruptLsmWalIndex;
-    // A legacy initial checkpoint authorizes no omission. Earlier draft
-    // checkpoints claiming retired history need an independently verified cut.
-    if (!protected and protection != null and (oldest_retained_segment != 1 or covered_through_segment != 0))
-        return error.LsmWalMigrationRequired;
     if (covered_through_segment < oldest_retained_segment - 1) return error.CorruptLsmWalIndex;
     return .{
         .oldest_retained_segment = oldest_retained_segment,
@@ -3509,8 +3507,8 @@ test "lsm wal protected retirement checkpoint gates recovery retention and sync"
     try std.testing.expectError(error.AuthenticationFailed, retireCoveredSegmentsWithProtection(storage, a, root, 1, &key));
 
     try writeCheckpointIndex(storage, a, root, retired);
-    try std.testing.expectError(error.LsmWalMigrationRequired, readBoundCheckpointIndex(storage, a, root, &key));
+    try std.testing.expectError(error.UnsupportedLsmWalVersion, readBoundCheckpointIndex(storage, a, root, &key));
     try writeCheckpointIndex(storage, a, root, .{ .oldest_retained_segment = 1, .covered_through_segment = 0 });
-    _ = try replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, .{ .protection = &key });
-    try std.testing.expectEqual(@as(usize, 2), restored.entryCount());
+    try std.testing.expectError(error.UnsupportedLsmWalVersion, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, .{ .protection = &key }));
+    try std.testing.expectEqual(@as(usize, 0), restored.entryCount());
 }
