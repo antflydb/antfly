@@ -725,7 +725,9 @@ Once the source snapshot passes its checks, the runner preserves the
 source measurements and completed samples in JSON if a trial fails.
 The `incomplete_sample` identifies the failed trial and includes
 the admitted job and its last observed status when available. The
-runner still exits with an error.
+runner still exits with an error. A 36-document ReleaseFast fixture on
+encrypted APFS verified the partial report with a one-second wait and
+the complete report with 108 cold replica reads per format.
 
 Staged snapshot import targets 1 MiB of logical key and value bytes per
 page for primary rows and artifact and projection scans. A larger supported
@@ -1039,6 +1041,20 @@ attempt 18 with `RestoreValidationPending` and zero published or
 completed tables. Metadata and data voters logged quorum and authority
 interruptions during the timed-out trial. This series leaves repeatable
 ReleaseFast AFE recovery at this size open.
+
+The volume-only comparison used the same binary and seeded rows on
+another encrypted APFS image, with engine encryption disabled on both
+clusters. Seeding took about 132 seconds. Reading the expected documents
+confirmed one uncertain batch response. The per-shard median was 0.20–0.52 seconds
+and the 95th percentile was 1.25–3.44 seconds. AFE restored in 177.68
+seconds and passed all 2,304 cold replica reads. The AFB command reached
+the 600-second wait deadline. The subsequent job lookup reported
+`succeeded` at attempt 15 with one published and completed table and zero
+tables pending durability. The harness stopped before it could verify
+cold recovery or run the second pair. Cluster quorum and ownership
+interruptions occurred with volume-only protection as well. These local
+runs measure recovery under two storage configurations. Estimating the
+overhead of engine encryption requires complete repeated pairs.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored

@@ -6185,7 +6185,10 @@ archive format with engine encryption on both source and destination
 voters. It verified 2,304 replica reads per format after cold reopen.
 The stripped ReleaseFast run at the same size verified two AFB restores
 and one AFE restore. A second AFE restore reached the 600-second deadline
-before publication. [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
+before publication. The volume-only run also hit a command deadline, and
+its AFB job reached publication before the follow-up observation. Repeat
+recovery at this size still needs qualification.
+[Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.

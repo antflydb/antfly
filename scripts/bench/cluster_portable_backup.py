@@ -338,6 +338,7 @@ def run(args, root, report):
         protected_quepaxa_replicas=protect_source,
         protected_quepaxa_restore_replicas=protect_restore,
         backup_deadline_seconds=args.backup_deadline_seconds,
+        restore_wait_seconds=args.restore_wait_seconds,
         shards=3,
         source_seed={
             "seconds": seed_seconds,
