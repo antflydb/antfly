@@ -281,6 +281,9 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(json);
         return printVerification(init.io, json);
     }
+    if (std.mem.eql(u8, kind, "export-encrypted-directory")) {
+        return exportEncryptedDirectory(init, iterator);
+    }
     if (std.mem.eql(u8, kind, "restore-encrypted-directory")) {
         const db = @import("antfly_local_sources").capi_db;
         var options = db.EncryptedDirectoryRestore{
@@ -515,6 +518,37 @@ fn readPositiveId(iterator: *std.process.Args.Iterator) !u64 {
     return id;
 }
 
+fn exportEncryptedDirectory(init: std.process.Init, iterator: *std.process.Args.Iterator) !void {
+    const local = @import("antfly_local_sources");
+    const db = local.capi_db;
+    const source = iterator.next() orelse return error.InvalidArguments;
+    const archive = iterator.next() orelse return error.InvalidArguments;
+    const archive_keyring = iterator.next() orelse return error.InvalidArguments;
+    if (source.len == 0 or archive_keyring.len == 0 or !std.mem.endsWith(u8, archive, ".afe"))
+        return error.InvalidArguments;
+    const options: local.capi_types.OpenOptions = .{ .open_mode = local.capi_types.open_mode_readonly };
+    var handle: ?*anyopaque = null;
+    const opened = if (iterator.next()) |flag| protected: {
+        if (!std.mem.eql(u8, flag, "--source-keyring")) return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        break :protected db.antfly_db_open_with_keyring(source, owner, keyring, &options, &handle);
+    } else db.antfly_db_open_with_options(source, &options, &handle);
+    if (opened != .ok) {
+        std.debug.print("Could not open source directory ({s})\n", .{std.mem.span(db.antfly_last_error_detail())});
+        return error.DirectoryExportOpenFailed;
+    }
+    defer db.antfly_db_close(handle);
+    const report = try std.json.Stringify.valueAlloc(init.gpa, db.RestoreReport{ .format = "afe", .path = archive }, .{});
+    defer init.gpa.free(report);
+    if (db.antfly_db_backup_encrypted_file(handle, archive, archive_keyring, .{}) != .ok) {
+        std.debug.print("Could not export source directory ({s})\n", .{std.mem.span(db.antfly_last_error_detail())});
+        return error.DirectoryExportFailed;
+    }
+    return printVerification(init.io, report);
+}
+
 fn printVerification(io: std.Io, json: []const u8) !void {
     var buffer: [2048]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
@@ -598,6 +632,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});

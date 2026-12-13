@@ -5106,10 +5106,16 @@ store. AFB and AFE archives from the previous writer were cold-restored
 into both protected directory and encrypted Lite destinations and retained
 equality lookup and uniqueness enforcement.
 
-After writing an embedded database AFE with the SDK's `backup_to_file`,
-restore it to a fresh path with a separate directory keyring:
+Quiesce writes to the source before taking the final migration archive.
+Export an existing embedded directory through a read-only database handle.
+For an enrolled source, append `--source-keyring <owner-id> <keyring>`
+using that source's original credentials. The export streams directly to
+an AFE file and refuses to replace an existing archive. Restore it to a
+fresh path with a separate directory keyring.
 
 ```sh
+antfly storage export-encrypted-directory /secure/old-directory migration.afe \
+  /keys/archive.json
 antfly storage restore-encrypted-directory migration.afe /secure/new-directory \
   /keys/archive.json recovery /keys/directory.json
 ```
@@ -5118,10 +5124,16 @@ The command writes an encrypted sibling generation, verifies the complete
 archive, rebuilds its indexes and publishes the new path with no replacement.
 On success it prints a JSON object with `format` and `path`. Use the directory
 keyring and the same owner ID to cold-open the result before routing traffic.
-Quiesce writes to the source before taking the final migration archive.
 
-For an archive containing policy-managed tables, supply the destination
-authority as well:
+The stripped ReleaseFast package `ca976fa18c13` exported both plaintext
+and enrolled sources on encrypted APFS under an AES-256-GCM write policy.
+It rejected a mismatched source owner and preserved the existing archive
+on a duplicate export. Both destinations returned the named table's row
+after cold reopen with the source and archive keys removed.
+
+For policy-managed tables, create the archive with the SDK's
+`backup_to_file` under the source authority and supply the destination
+authority at restore.
 
 ```sh
 antfly storage restore-encrypted-directory migration.afe /secure/new-directory \

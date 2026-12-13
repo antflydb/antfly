@@ -107,6 +107,79 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
     check(target, target_protected)
 
 
+@pytest.mark.parametrize("protected", [False, True], ids=["plaintext", "enrolled"])
+def test_cli_exports_stopped_directory_for_protected_restore(require_native, tmp_path, monkeypatch, protected):
+    binary = os.environ.get("ANTFLY_BIN")
+    if not binary:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    source, target = tmp_path / "source", tmp_path / "destination"
+    archive = tmp_path / "migration.afe"
+    wrapping = write_ring(tmp_path / "archive.json")
+    recipient = write_ring(tmp_path / "recipient.json")
+    row = "migration-" + secrets.token_hex(16)
+    options = {"storage": af.Storage.DIRECTORY}
+    credentials = []
+    if protected:
+        source_ring = write_ring(tmp_path / "source.json")
+        options.update(directory_owner="source", directory_keyring=source_ring)
+        credentials = ["--source-keyring", "source", source_ring]
+    with af.open(source, **options) as root:
+        root.create_table("reports", {})
+        with root.open_table("reports") as table:
+            table.batch_json({"inserts": {row: {"body": "historical observation"}}})
+
+    command = [binary, "storage", "export-encrypted-directory", source, archive, wrapping]
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+    if protected:
+        wrong_owner = subprocess.run(
+            [*command, "--source-keyring", "other-owner", source_ring],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert wrong_owner.returncode != 0
+        assert not archive.exists()
+    exported = subprocess.run([*command, *credentials], capture_output=True, text=True, timeout=60)
+    assert exported.returncode == 0, exported.stderr
+    assert json.loads(exported.stdout) == {"format": "afe", "path": str(archive)}
+    sealed = archive.read_bytes()
+    assert row.encode() not in sealed
+    verified = subprocess.run(
+        [binary, "--no-agent", "--output", "json", "backup", "verify", "--input", archive, "--keyring", wrapping],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout)["cipher"] == "aes256-gcm"
+    duplicate = subprocess.run([*command, *credentials], capture_output=True, text=True, timeout=60)
+    assert duplicate.returncode != 0
+    assert archive.read_bytes() == sealed
+
+    restored = subprocess.run(
+        [binary, "storage", "restore-encrypted-directory", archive, target, wrapping, "target", recipient],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert restored.returncode == 0, restored.stderr
+    archive.unlink()
+    wrapping.unlink()
+    if protected:
+        source_ring.unlink()
+    with (
+        af.open(
+            target,
+            storage=af.Storage.DIRECTORY,
+            mode=af.OpenMode.READONLY,
+            directory_owner="target",
+            directory_keyring=recipient,
+        ) as root,
+        root.open_table("reports") as table,
+    ):
+        assert table.lookup(row) == {"body": "historical observation"}
+
+
 @pytest.mark.parametrize("historical", [False, True], ids=["current-writer", "historical-writer"])
 def test_cli_migrates_directory_and_recovers_indexes(require_native, tmp_path, historical):
     current_cli = os.environ.get("ANTFLY_BIN")
