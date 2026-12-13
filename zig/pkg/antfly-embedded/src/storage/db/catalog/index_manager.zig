@@ -53624,11 +53624,15 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         try std.testing.expectEqual(@as(usize, count), offset);
         for (ids, positions) |id, position| {
             const row = matrix[position * 768 ..][0..768];
-            const first: f32 = @floatFromInt(id - 1);
-            const scale: f32 = if (cosine) 1 / @sqrt(first * first + 1) else 1;
-            try std.testing.expectApproxEqAbs(first * scale, row[0], 0.000001);
-            try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
-            try std.testing.expectApproxEqAbs(scale, row[767], 0.000001);
+            // Derive the source from the requested ID, independently of
+            // both physical order and the loader. Compare all coordinates
+            // in the index's space (four-bit HBC rotates before scoring).
+            var source: [768]f32 = @splat(0);
+            source[0] = @floatFromInt(id - 1);
+            source[767] = 1;
+            var expected: [768]f32 = undefined;
+            _ = entry.index.transformVector(&source, &expected);
+            try std.testing.expectEqualSlices(f32, &expected, row);
         }
         try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
         try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
