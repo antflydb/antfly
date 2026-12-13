@@ -858,6 +858,11 @@ batch reports a retryable abort after the catalog confirms the abort for that
 exact transaction. The hosted test withholds the successful seal reply on
 Raft and QuePaxa, restarts both quorums, checks that the prepared edits stayed
 invisible, and submits the same batch successfully from a surviving gateway.
+The catalog fault test also drops the successful abort reply itself. When the
+exact outcome lookup is available, the caller receives the cycle rejection.
+When that lookup is withheld, the caller receives `transaction_outcome_unknown`
+with retries disabled. In both cases a cold metadata majority recovers the exact
+abort receipt and cold data voters preserve the original rows.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
 Identified writes first admitted through the DAG coordinator, stale-authority
