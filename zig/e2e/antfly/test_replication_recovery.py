@@ -81,10 +81,38 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
     cluster = three_by_three_backup_cluster
     table = "replication_recovery"
     survivors = (1, 2)
+    schema = {
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}},
+                    "required": ["title"],
+                }
+            }
+        },
+    }
+    statement = f'SELECT "title" FROM "{table}" ORDER BY "title"'
+
+    def read_sql(session, voter):
+        return session.post(
+            f"{cluster.data_api_urls[voter]}/sql",
+            json={"statement": statement},
+            headers={"X-Antfly-Timeout-Ms": "5000"},
+            timeout=10,
+        )
+
+    def assert_sql_rows(session, voter, rows):
+        reply = read_sql(session, voter)
+        assert reply.status_code == 200, (reply.url, reply.text)
+        titles = sorted(row["title"] for row in rows.values())
+        assert reply.json()["rows"] == [[title] for title in titles], reply.text
+
     cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 1}
+            cluster, session, table, {"num_shards": 1, "schema": schema}
         )
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -98,6 +126,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         assert_workload_state(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
+        assert_sql_rows(session, 0, INITIAL_ROWS)
         # The ordinary Raft fixture has no identified document write capability.
         identified_reply = None
         if cluster.backend == "quepaxa":
@@ -136,6 +165,14 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[2], table, "doc:first"
         )
 
+        sql_unavailable = read_sql(session, 2)
+        error = sql_unavailable.json()
+        # A caller deadline may expire while admission waits for quorum.
+        assert sql_unavailable.status_code in (503, 504) or (
+            sql_unavailable.status_code == 400 and error.get("code") == "57014"
+        ), sql_unavailable.text
+        assert "rows" not in error, sql_unavailable.text
+
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)
         for voter in survivors:
@@ -151,6 +188,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
                 rows=UPDATED_ROWS,
                 deleted_keys=DELETED_KEYS,
             )
+            assert_sql_rows(session, voter, UPDATED_ROWS)
             assert_strong_scan(
                 session, cluster.data_api_urls[voter], table, UPDATED_ROWS
             )
