@@ -5700,10 +5700,19 @@ def _cross_backend_table_recovery(
 
 @pytest.mark.objectstore_integration
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("archive_format", ["afb", "afe"])
-def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
-    from test_encrypted_volume_recovery import keyring, recovery_cli
+@pytest.mark.parametrize(
+    "archive_format,multipart",
+    [
+        pytest.param("afb", False, id="afb"),
+        pytest.param("afe", False, id="afe"),
+        pytest.param("afe", True, id="afe-multipart"),
+    ],
+)
+def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format, multipart):
+    from test_encrypted_volume_recovery import keyring, lite_cli, recovery_cli
 
+    if multipart and not _integration_enabled("ANTFLY_S3_MULTIPART_E2E"):
+        pytest.skip("set ANTFLY_S3_MULTIPART_E2E=1 to qualify large portable shards")
     location = _remote_backup_location("s3")
     bucket, prefix = location.removeprefix("s3://").split("/", 1)
     aws = shutil.which("aws")
@@ -5724,10 +5733,10 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
             s3("list-objects-v2", "--bucket", bucket, "--prefix", prefix + "/")
         ).get("Contents", [])
 
-    def read_object(name):
+    def download_object(name):
         output = tmp_path / "verified-object"
         s3("get-object", "--bucket", bucket, "--key", f"{prefix}/{name}", str(output))
-        return output.read_bytes()
+        return output
 
     connection = f"{BACKUP_CONNECTION}-s3"
 
@@ -5754,39 +5763,63 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
         name: {"body": secrets.token_hex(150 * 1024)}
         for name in ("0:low", "8:middle", "z:high")
     }
-    source = RemoteRecoveryCluster(binary, root_parent=tmp_path)
-    try:
-        with requests.Session() as session:
-            _create_cluster_table_when_admitted(
-                source, session, "source", {"num_shards": 3}
+    shard_count = 1 if multipart else 3
+    if multipart:
+        # Build a portable shard over the 64 MiB multipart threshold without
+        # putting large seeding transactions through the destination cluster.
+        writer = keyring(repository / "writer.json", "writer")
+        lite = partial(lite_cli, binary, tmp_path, key=writer)
+        database = repository / "source.aflite"
+        batch_file = repository / "batch.json"
+        lite("init", database)
+        lite("index", "drop", database, "--index", "full_text_index_v0")
+        batch_file.write_text(json.dumps({"inserts": documents}))
+        lite("batch", database, "--file", batch_file)
+        for start in range(0, 132, 12):
+            batch = {
+                f"bulk:{index:03d}": {"body": secrets.token_hex(272 * 1024)}
+                for index in range(start, start + 12)
+            }
+            batch_file.write_text(json.dumps({"inserts": batch}))
+            lite("batch", database, "--file", batch_file)
+            if start in (0, 120):
+                key = "bulk:000" if start == 0 else "bulk:131"
+                documents[key] = batch[key]
+        lite("backup", database, "--out", archive, *key_args)
+    else:
+        source = RemoteRecoveryCluster(binary, root_parent=tmp_path)
+        try:
+            with requests.Session() as session:
+                _create_cluster_table_when_admitted(
+                    source, session, "source", {"num_shards": 3}
+                )
+                assert wait_until(
+                    lambda: source.fully_replicated_topology("source"), timeout_s=90
+                )
+                _seed_cluster_docs_when_writable(source, session, "source", documents)
+            leader = source.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None
+            cli(
+                tmp_path,
+                "backup",
+                "--table",
+                "source",
+                "--backup-id",
+                "retained",
+                "--format",
+                "portable",
+                "--url",
+                source.metadata_admin_urls[leader - 1],
+                "--location",
+                repository.as_uri(),
+                "--connection",
+                BACKUP_CONNECTION,
+                "--out",
+                archive,
+                *key_args,
             )
-            assert wait_until(
-                lambda: source.fully_replicated_topology("source"), timeout_s=90
-            )
-            _seed_cluster_docs_when_writable(source, session, "source", documents)
-        leader = source.metadata_stable_leader_id(timeout_s=30)
-        assert leader is not None
-        cli(
-            tmp_path,
-            "backup",
-            "--table",
-            "source",
-            "--backup-id",
-            "retained",
-            "--format",
-            "portable",
-            "--url",
-            source.metadata_admin_urls[leader - 1],
-            "--location",
-            repository.as_uri(),
-            "--connection",
-            BACKUP_CONNECTION,
-            "--out",
-            archive,
-            *key_args,
-        )
-    finally:
-        source.stop()
+        finally:
+            source.stop()
     shutil.rmtree(repository)
 
     target = RemoteRecoveryCluster(binary, root_parent=tmp_path)
@@ -5807,23 +5840,65 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
             scratch,
             "--wait",
             "--wait-timeout",
-            "180",
+            "420" if multipart else "180",
             *key_args,
         ]
+        if multipart:
+            restore.extend(("--backup-id", "retained"))
         damaged = tmp_path / f"truncated.{archive_format}"
-        backup_bytes = archive.read_bytes()
-        damaged.write_bytes(backup_bytes[:-1])
-        assert cli(tmp_path, *restore, "--input", damaged, check=False).returncode != 0
+        shutil.copyfile(archive, damaged)
+        with damaged.open("r+b") as stream:
+            stream.truncate(archive.stat().st_size - 1)
+        timeout = 450 if multipart else 200
+        assert (
+            cli(
+                tmp_path, *restore, "--input", damaged, check=False, timeout=timeout
+            ).returncode
+            != 0
+        )
         assert objects() == []
         for url in target.data_api_urls:
             assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
-        cli(tmp_path, *restore, "--input", archive, timeout=200)
-        manifest = json.loads(read_object("retained-metadata.json"))
-        assert len(manifest["shards"]) == 3
+        cli(tmp_path, *restore, "--input", archive, timeout=timeout)
+        manifest = json.loads(download_object("retained-metadata.json").read_bytes())
+        assert len(manifest["shards"]) == shard_count
+        multipart_objects = 0
         for shard in manifest["shards"]:
-            data = read_object(shard["snapshot_path"])
-            assert len(data) == shard["artifact_size_bytes"]
-            assert hashlib.sha256(data).hexdigest() == shard["artifact_sha256"]
+            data = download_object(shard["snapshot_path"])
+            assert data.stat().st_size == shard["artifact_size_bytes"]
+            with data.open("rb") as stream:
+                assert (
+                    hashlib.file_digest(stream, "sha256").hexdigest()
+                    == shard["artifact_sha256"]
+                )
+            if multipart and data.stat().st_size > 64 * 1024 * 1024:
+                info = json.loads(
+                    s3(
+                        "head-object",
+                        "--bucket",
+                        bucket,
+                        "--key",
+                        f"{prefix}/{shard['snapshot_path']}",
+                    )
+                )
+                # Ask S3 for part 1. Its length is smaller than the full
+                # object only if the remote service retained multipart layout.
+                first = json.loads(
+                    s3(
+                        "head-object",
+                        "--bucket",
+                        bucket,
+                        "--key",
+                        f"{prefix}/{shard['snapshot_path']}",
+                        "--part-number",
+                        "1",
+                    )
+                )
+                assert info["ContentLength"] == data.stat().st_size
+                assert first["PartsCount"] > 1
+                assert 0 < first["ContentLength"] < info["ContentLength"]
+                multipart_objects += 1
+        assert multipart_objects == int(multipart)
         assert scratch.read_bytes() == b"reserved"
         for path in (archive, damaged, *key_args[1:]):
             path.unlink()
@@ -5833,7 +5908,10 @@ def test_scratchless_portable_bundle_restore_to_s3(tmp_path, archive_format):
             process.wait(timeout=30)
         target.restart_crashed_nodes(metadata=False, indices=range(3))
         topology = wait_until(
-            lambda: target.fully_replicated_topology("recovered"), timeout_s=90
+            lambda: target.fully_replicated_topology(
+                "recovered", shard_count=shard_count
+            ),
+            timeout_s=90,
         )
         assert topology is not None
         _assert_group_local_rows(target, topology, documents)

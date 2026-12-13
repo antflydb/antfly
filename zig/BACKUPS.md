@@ -712,6 +712,16 @@ from their local shards. The test uses the S3 integration settings and
 the AWS CLI for object verification.
 [S3 recovery case](e2e/antfly/test_backup_restore.py)
 
+The opt-in multipart case exported an AES-256-GCM archive from encrypted
+Lite and restored a shard larger than 64 MiB through MinIO on encrypted
+APFS. The same stripped CLI rejected the truncated archive before it
+created any destination objects. For the valid archive, MinIO reported
+multiple parts and a first part shorter than the complete object. The
+downloaded object matched the manifest's size and SHA-256, and all three
+cold-restarted Raft data voters returned the sampled documents after the
+archive and its recovery key were removed. Enable this case with
+`ANTFLY_S3_MULTIPART_E2E=1` and the existing S3 integration settings.
+
 ### Durable Restore Jobs
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
