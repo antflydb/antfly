@@ -46,13 +46,15 @@ from port_reservations import LoopbackPortReservations
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
+    RECOVERY_SCHEMA,
     UPDATED_ROWS,
+    assert_recovered_workload,
     assert_recovery_index,
     assert_strong_document_reads_unavailable,
-    assert_strong_scan,
     assert_workload_state,
     create_recovery_index,
-    withhold_batch_reply,
+    read_recovery_sql,
+    withhold_recovery_batch_reply,
 )
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
@@ -415,11 +417,16 @@ class HAStandaloneNode:
             if time.monotonic() >= deadline:
                 return self._check(response)
 
-    def create_table(self, table_name: str) -> dict[str, Any]:
+    def create_table(
+        self, table_name: str, *, schema: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        definition: dict[str, Any] = {"num_shards": 1}
+        if schema is not None:
+            definition["schema"] = schema
         response = self._request(
             "POST",
             f"{self.url}{DB_API_ROOT}/tables/{table_name}",
-            json={"num_shards": 1},
+            json=definition,
             timeout=30,
         )
         return self._check(response)
@@ -1394,12 +1401,14 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
 
 
 def _bootstrap_table_standby(
-    ha_cluster: HACluster, table_name: str, *, indexed: bool = False
+    ha_cluster: HACluster, table_name: str, *, recovery_workload: bool = False
 ) -> int:
     ha_cluster.primary.start()
-    created = ha_cluster.primary.create_table(table_name)
+    created = ha_cluster.primary.create_table(
+        table_name, schema=RECOVERY_SCHEMA if recovery_workload else None
+    )
     assert created["name"] == table_name
-    if indexed:
+    if recovery_workload:
         # Seed the catalog with the explicit index before enabling HA.
         with requests.Session() as session:
             create_recovery_index(
@@ -1876,7 +1885,7 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
     ha_cluster: HACluster,
 ):
     table_name = "ha_standby_pending"
-    table_id = _bootstrap_table_standby(ha_cluster, table_name, indexed=True)
+    table_id = _bootstrap_table_standby(ha_cluster, table_name, recovery_workload=True)
     _submit_recovery_batch(ha_cluster, table_name, INITIAL_ROWS)
     with requests.Session() as session:
         assert_workload_state(
@@ -1892,15 +1901,15 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
             table_name,
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
-        response = withhold_batch_reply(
-            session,
-            f"{ha_cluster.primary.url}{DB_API_ROOT}",
-            table_name,
-            {
-                "sync_level": "write",
-                "inserts": UPDATED_ROWS,
-                "deletes": list(DELETED_KEYS),
-            },
+        # The HA mutation gate rejects the unclassified SQL POST before execution.
+        sql = read_recovery_sql(
+            session, f"{ha_cluster.primary.url}{DB_API_ROOT}", table_name
+        )
+        assert sql.status_code == 503, sql.text
+        assert sql.json()["code"] == "ha_mutation_not_replicated", sql.text
+        assert "rows" not in sql.json(), sql.text
+        response = withhold_recovery_batch_reply(
+            session, f"{ha_cluster.primary.url}{DB_API_ROOT}", table_name
         )
     applied_lsn, _ = _wait_for_batch_durability(ha_cluster, response)
 
@@ -1950,22 +1959,12 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
     assert promoted["promotion"]["switch_lsn"] == applied_lsn + 1
 
     with requests.Session() as session:
-        assert_workload_state(
+        assert_recovered_workload(
             session,
             f"{ha_cluster.standby.url}{DB_API_ROOT}",
             table_name,
             table_id,
-            rows=UPDATED_ROWS,
-            deleted_keys=(*DELETED_KEYS, tail_key),
-        )
-        assert_strong_scan(
-            session, f"{ha_cluster.standby.url}{DB_API_ROOT}", table_name, UPDATED_ROWS
-        )
-        assert_recovery_index(
-            session,
-            f"{ha_cluster.standby.url}{DB_API_ROOT}",
-            table_name,
-            expected={"updated": ["doc:first"], "delete": []},
+            extra_deleted_keys=(tail_key,),
         )
 
 

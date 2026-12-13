@@ -32,6 +32,18 @@ UPDATED_ROWS = {
 }
 DELETED_KEYS = ("doc:deleted",)
 RECOVERY_INDEX = "recovery_text"
+RECOVERY_SCHEMA = {
+    "default_type": "doc",
+    "document_schemas": {
+        "doc": {
+            "schema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"],
+            }
+        }
+    },
+}
 
 
 def withhold_batch_reply(
@@ -63,6 +75,41 @@ def withhold_batch_reply(
             timeout=30,
         )
     return lost.value.response
+
+
+def withhold_recovery_batch_reply(
+    session: requests.Session, api_url: str, table: str
+) -> requests.Response:
+    return withhold_batch_reply(
+        session,
+        api_url,
+        table,
+        {
+            "sync_level": "write",
+            "inserts": UPDATED_ROWS,
+            "deletes": list(DELETED_KEYS),
+        },
+    )
+
+
+def read_recovery_sql(
+    session: requests.Session, api_url: str, table: str
+) -> requests.Response:
+    return session.post(
+        f"{api_url}/sql",
+        json={"statement": f'SELECT "title" FROM "{table}" ORDER BY "title"'},
+        headers={"X-Antfly-Timeout-Ms": "5000"},
+        timeout=10,
+    )
+
+
+def assert_recovery_sql_rows(
+    session: requests.Session, api_url: str, table: str, rows: dict
+) -> None:
+    reply = read_recovery_sql(session, api_url, table)
+    assert reply.status_code == 200, (reply.url, reply.text)
+    titles = sorted(row["title"] for row in rows.values())
+    assert reply.json()["rows"] == [[title] for title in titles], reply.text
 
 
 def create_recovery_index(session: requests.Session, api_url: str, table: str) -> None:
@@ -234,3 +281,28 @@ def assert_workload_state(
     for key in deleted_keys:
         row = read(lookup_key_path(table, key), consistency="read_index")
         assert row.status_code == 404, (row.url, row.status_code, row.text)
+
+
+def assert_recovered_workload(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    table_id: int,
+    *,
+    extra_deleted_keys: tuple[str, ...] = (),
+) -> None:
+    assert_workload_state(
+        session,
+        api_url,
+        table,
+        table_id,
+        rows=UPDATED_ROWS,
+        deleted_keys=(*DELETED_KEYS, *extra_deleted_keys),
+    )
+    assert_strong_scan(session, api_url, table, UPDATED_ROWS)
+    assert_recovery_index(
+        session,
+        api_url,
+        table,
+        expected={"updated": ["doc:first"], "delete": [], "intermediate": []},
+    )

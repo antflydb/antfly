@@ -19,15 +19,18 @@ import requests
 import test_backup_restore as backups
 from helpers import wait_until
 from replication_recovery_workload import (
-    DELETED_KEYS,
     INITIAL_ROWS,
+    RECOVERY_SCHEMA,
     UPDATED_ROWS,
+    assert_recovered_workload,
     assert_recovery_index,
+    assert_recovery_sql_rows,
     assert_strong_document_reads_unavailable,
-    assert_strong_scan,
     assert_workload_state,
     create_recovery_index,
+    read_recovery_sql,
     withhold_batch_reply,
+    withhold_recovery_batch_reply,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -81,38 +84,10 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
     cluster = three_by_three_backup_cluster
     table = "replication_recovery"
     survivors = (1, 2)
-    schema = {
-        "default_type": "doc",
-        "document_schemas": {
-            "doc": {
-                "schema": {
-                    "type": "object",
-                    "properties": {"title": {"type": "string"}},
-                    "required": ["title"],
-                }
-            }
-        },
-    }
-    statement = f'SELECT "title" FROM "{table}" ORDER BY "title"'
-
-    def read_sql(session, voter):
-        return session.post(
-            f"{cluster.data_api_urls[voter]}/sql",
-            json={"statement": statement},
-            headers={"X-Antfly-Timeout-Ms": "5000"},
-            timeout=10,
-        )
-
-    def assert_sql_rows(session, voter, rows):
-        reply = read_sql(session, voter)
-        assert reply.status_code == 200, (reply.url, reply.text)
-        titles = sorted(row["title"] for row in rows.values())
-        assert reply.json()["rows"] == [[title] for title in titles], reply.text
-
     cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 1, "schema": schema}
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
         )
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -126,7 +101,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         assert_workload_state(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
-        assert_sql_rows(session, 0, INITIAL_ROWS)
+        assert_recovery_sql_rows(session, cluster.data_api_urls[0], table, INITIAL_ROWS)
         # The ordinary Raft fixture has no identified document write capability.
         identified_reply = None
         if cluster.backend == "quepaxa":
@@ -142,15 +117,8 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
 
-        response = withhold_batch_reply(
-            session,
-            cluster.data_api_urls[0],
-            table,
-            {
-                "sync_level": "write",
-                "inserts": UPDATED_ROWS,
-                "deletes": list(DELETED_KEYS),
-            },
+        response = withhold_recovery_batch_reply(
+            session, cluster.data_api_urls[0], table
         )
         assert response.status_code == 201, (response.text, cluster.debug_logs())
         assert response.json()["status"] == "committed", response.text
@@ -165,7 +133,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[2], table, "doc:first"
         )
 
-        sql_unavailable = read_sql(session, 2)
+        sql_unavailable = read_recovery_sql(session, cluster.data_api_urls[2], table)
         error = sql_unavailable.json()
         # A caller deadline may expire while admission waits for quorum.
         assert sql_unavailable.status_code in (503, 504) or (
@@ -180,21 +148,9 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
                 _assert_identified_replay(
                     session, cluster, voter, table, identified_reply
                 )
-            assert_workload_state(
-                session,
-                cluster.data_api_urls[voter],
-                table,
-                table_id,
-                rows=UPDATED_ROWS,
-                deleted_keys=DELETED_KEYS,
+            assert_recovered_workload(
+                session, cluster.data_api_urls[voter], table, table_id
             )
-            assert_sql_rows(session, voter, UPDATED_ROWS)
-            assert_strong_scan(
+            assert_recovery_sql_rows(
                 session, cluster.data_api_urls[voter], table, UPDATED_ROWS
-            )
-            assert_recovery_index(
-                session,
-                cluster.data_api_urls[voter],
-                table,
-                expected={"updated": ["doc:first"], "delete": [], "intermediate": []},
             )
