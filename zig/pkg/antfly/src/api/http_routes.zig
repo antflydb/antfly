@@ -301,6 +301,7 @@ pub const Routes = struct {
     pub const batch_suffix = "/batch";
     pub const routed_batch_suffix = "/batch-routed-v1";
     pub const identified_batch_suffix = "/batch-identified-v1";
+    pub const graph_request_claim_suffix = "/graph-request-claim-v1";
     pub const source_plan_control_suffix = "/source-plan/control-v1";
     pub const source_plan_observe_suffix = "/source-plan/observe-v1";
     pub const source_scope_control_suffix = "/source-scope/control-v1";

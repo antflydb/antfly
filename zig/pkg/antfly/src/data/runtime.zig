@@ -9567,6 +9567,7 @@ pub const DataServer = struct {
             api_server_cfg.split_import = .{ .ptr = self, .apply = acceptQuePaxaSplitImport };
             api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve = resolveQuePaxaShardWork };
             api_server_cfg.online_merge_write = self.onlineMergeWritePort();
+            api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimQuePaxaGraphRequest };
             api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
         }
         api_server_cfg.restore_owner = .{ .ptr = self, .execute_fn = restoreOwnerControl };
@@ -9887,6 +9888,17 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (host.workRoutingMount(group, request, work) == null) return error.GroupLeaderUnavailable;
         return work.encode();
+    }
+
+    fn claimQuePaxaGraphRequest(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken, id: u128) !@import("../api/graph_request_claim.zig").Claim {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
+        return switch (shards.route(fence.route.group_id)) {
+            .mounted => |host| host.claimGraphRequest(alloc, fence, table, req, cancellation, id),
+            .unavailable => error.StorageReadTemporarilyUnavailable,
+            .raft => error.IdentifiedBatchUnsupported,
+        };
     }
 
     pub fn onlineMergeWritePort(self: *DataServer) @import("../replication/online_merge_write.zig").Port {

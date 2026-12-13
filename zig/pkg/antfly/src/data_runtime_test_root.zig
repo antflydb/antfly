@@ -1073,7 +1073,18 @@ test "QuePaxa routed rows survive a linked owner restart" {
         _ = reads.withLocalReadSource(bound.owner.readSource());
         const http = app.public_api.http_server;
         const service_key = "quepaxa-multishard-internal-test-key";
-        var api = http.ApiHttpServer.init(a, .{ .routed_raft_batch_writer = table_host.forwardedWriter(), .internal_service_secret = service_key, .internal_service_issuer = "quepaxa-table-test" }, .{
+        const ClaimPort = struct {
+            fn claim(ptr: *anyopaque, alloc: std.mem.Allocator, fence: app.metadata_api.CatalogRouteFence, table_name: []const u8, req: app.db.types.BatchRequest, cancellation: app.db.types.CancellationToken, id: u128) !mounted.TableHost.GraphRequestClaim {
+                const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
+                return shard_host.claimGraphRequest(alloc, fence, table_name, req, cancellation, id);
+            }
+        };
+        var api = http.ApiHttpServer.init(a, .{
+            .routed_raft_batch_writer = table_host.forwardedWriter(),
+            .internal_service_secret = service_key,
+            .internal_service_issuer = "quepaxa-table-test",
+            .graph_request_claim = .{ .ptr = &table_host, .claim_fn = ClaimPort.claim },
+        }, .{
             .ptr = &fixture,
             .routing = try catalog.routingSource(),
             .vtable = &.{ .status = Catalog.status, .system_catalog = Catalog.systemCatalog, .admin_snapshot = Catalog.admin, .free_admin_snapshot = Catalog.free },
@@ -1145,7 +1156,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
 
         const claim_fence = routing.fenceForRoute(routing.resolveRouteForKey("claimed").?);
         const ClaimChecks = struct {
-            fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, fence: app.metadata_api.CatalogRouteFence, table: *app.metadata.table_manager.TableRecord, replica_log: *Log, first: bool) !u64 {
+            fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, client: *app.public_api.ApiHttpClient, address: []const u8, fence: app.metadata_api.CatalogRouteFence, table: *app.metadata.table_manager.TableRecord, replica_log: *Log, first: bool) !u64 {
                 const ordinary = app.db.types.BatchRequest{ .deletes = &.{"absent"}, .sync_level = .write };
                 const reserved_batch = app.db.types.BatchRequest{ .writes = &.{.{ .key = "claimed", .value = "{\"count\":41}" }}, .sync_level = .write };
                 const ordinary_id = 701;
@@ -1153,7 +1164,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 const before_claim = replica_log.committed;
                 if (first) {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
-                    try std.testing.expectError(error.GraphConstraintNotReady, mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                    try std.testing.expectError(error.GraphConstraintNotReady, client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
                     try std.testing.expectEqual(before_claim + 1, replica_log.committed);
                     table.routing_has_dag = true;
                 }
@@ -1162,15 +1173,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
                     try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
                 }
-                try std.testing.expectEqual(.ordinary_applied, try mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, ordinary_id));
+                try std.testing.expectEqual(.ordinary_applied, try client.claimGraphRequest(address, fence, table.name, ordinary, ordinary_id, .{}));
                 try std.testing.expectEqual(after_ordinary, replica_log.committed);
-                try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
                 table.routing_has_dag = false;
                 const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
                 try std.testing.expectEqual(after_claim, replica_log.committed);
-                try std.testing.expectEqual(.graph_reserved, try mounted_host.claimGraphRequest(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
                 try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
-                try std.testing.expectError(error.RequestConflict, mounted_host.claimGraphRequest(alloc, fence, table.name, ordinary, .none, reserved_id));
+                try std.testing.expectError(error.RequestConflict, client.claimGraphRequest(address, fence, table.name, ordinary, reserved_id, .{}));
                 try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
                 try std.testing.expectEqual(after_claim, replica_log.committed);
                 return after_claim;
@@ -1182,7 +1193,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var workers = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
             defer workers.deinit();
             const io = workers.io();
-            var verification = try io.concurrent(ClaimChecks.run, .{ &table_host, a, claim_fence, &tables[0], &log, pass == 0 });
+            var listener = try @import("api/http_test_runtime.zig").Runtime.startOwned(a, &api);
+            defer listener.deinit();
+            const address = try listener.baseUri(a);
+            defer a.free(address);
+            var transport = app.raft.transport.StdHttpExecutor.init(a, .{});
+            defer transport.deinit();
+            var client = app.public_api.ApiHttpClient.init(a, transport.executor());
+            const unauthorized_batch: app.db.types.BatchRequest = .{ .deletes = &.{"claimed"}, .sync_level = .write };
+            const before = log.committed;
+            _ = client.withInternalServiceAuth("wrong-quepaxa-internal-test-key", "quepaxa-table-test");
+            try std.testing.expectError(error.Unauthorized, client.claimGraphRequest(address, claim_fence, "docs", unauthorized_batch, 703, .{}));
+            try std.testing.expectEqual(before, log.committed);
+            _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+            var verification = try io.concurrent(ClaimChecks.run, .{ &table_host, a, &client, address, claim_fence, &tables[0], &log, pass == 0 });
             break :claim try verification.await(io);
         };
         try std.testing.expect((try bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "claimed", .{}, .read_index)) == null);

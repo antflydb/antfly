@@ -1840,6 +1840,7 @@ pub const ApiHttpServerConfig = struct {
     online_merge_io: ?@import("online_merge_io.zig").Port = null,
     owned_online_merge_io: ?@import("online_merge_io.zig").OwnedPort = null,
     online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
+    graph_request_claim: ?@import("graph_request_claim.zig").Port = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,

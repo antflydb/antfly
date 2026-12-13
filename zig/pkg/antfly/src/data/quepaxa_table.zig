@@ -323,7 +323,7 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
 /// Keep the application mount, its peer and its sink alive until unmount returns.
 /// mountReplica also drains inbound peer RPCs. Join background workers separately.
 pub const TableHost = struct {
-    pub const GraphRequestClaim = enum { ordinary_applied, graph_reserved };
+    pub const GraphRequestClaim = @import("../api/graph_request_claim.zig").Claim;
 
     alloc: std.mem.Allocator,
     io: std.Io,
