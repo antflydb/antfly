@@ -2222,6 +2222,34 @@ for a sustained p95 claim. One single-caller trial read 3.9% more bytes
 with hints. The checksum winner still verifies every byte and releases
 each hint reservation before advancing to the next 256 KiB window.
 
+### Ordered posting follow-up without payload aliases
+
+Using the same a855b54750 fixture and checksum hints, set
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1`. No other read optimization
+was added. The first two eight-caller trials issued 3,135 and 3,166
+physical reads, transferred 168.0 and 169.0 MB, and finished in 12.72
+and 10.61 s respectively. Slowest service times were 12.61 and 10.51 s.
+The slowest warm requests took 59.3 and 58.4 ms. One cold trial exceeded
+the 12 s target. Two subsequent single-caller runs finished cold in
+3.91 and 4.82 s but took 38.9 and 39.1 ms warm.
+
+Because the earlier single-caller control was much faster warm, we
+repeated the comparison in interleaved order with the same binary.
+The shared VM slot excluded competing trials throughout each series.
+
+| Ordered | Physical reads | MB read | Cold (s) | Warm (ms) |
+| --- | --- | --- | --- | --- |
+| Off | 1,688 | 133.0 | 5.61 | 37.5 |
+| On | 1,163 | 141.8 | 3.91 | 42.1 |
+| On | 1,143 | 141.8 | 4.42 | 39.1 |
+| Off | 1,662 | 133.0 | 5.51 | 38.5 |
+
+All cold and warm rankings and projections passed the same checks as
+the baseline. The interleaved control also slowed down warm. Ordered
+reads improved cold single-query latency at a cost of 6.5% more bytes.
+Two warm observations per arm cannot establish a 5% regression bound.
+Keep the planner opt-in pending sustained warm and sparse controls.
+
 ### Whole-section and selective checks on the same scheduled queries
 
 The ABBA trial used the same VM, 4-bit reference and shared exact
