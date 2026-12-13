@@ -1032,44 +1032,58 @@ def _report_stopped_graph_voters(cluster, survivors):
         for index, node in enumerate(cluster.data_node_ids)
         if index not in survivors
     }
-    snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
-    for store in snapshot["stores"]:
-        if int(store["node_id"]) not in stopped:
-            continue
-        store_id = int(store["store_id"])
-        report = {
-            "store_id": store_id,
-            "reporter_incarnation": int(store["reporter_incarnation"]),
-            "status_generation": int(store["status_generation"]),
-            "schema_reader": store["schema_reader"],
-            "group_statuses": store["group_statuses"],
-            "relational_topology_protocol_version": store[
-                "relational_topology_protocol_version"
-            ],
-            "artifact_sources_protocol_version": store[
-                "artifact_sources_protocol_version"
-            ],
-            "dense_native_storage_protocol_version": store[
-                "dense_native_storage_protocol_version"
-            ],
-            "live": False,
-            "health_class": "unhealthy",
-        }
-        response = requests.post(
-            f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{store_id}/status/heartbeat",
-            json=report,
-            headers=internal_service_headers(),
-            timeout=10,
-        )
-        assert response.status_code == 202, response.text
 
-    def stopped_in_catalog():
-        stores = cluster.metadata_snapshot(0, request_timeout_s=10)["stores"]
-        return stopped <= {
-            int(store["node_id"]) for store in stores if not store["live"]
-        }
+    def publish_stopped_voters():
+        snapshot = cluster.metadata_snapshot_response(0, request_timeout_s=10)
+        if snapshot.status_code == 503:
+            return False
+        snapshot.raise_for_status()
+        reported = set()
+        for store in snapshot.json()["stores"]:
+            node = int(store["node_id"])
+            if node not in stopped:
+                continue
+            if not store["live"]:
+                reported.add(node)
+                continue
+            store_id = int(store["store_id"])
+            report = {
+                "store_id": store_id,
+                "reporter_incarnation": int(store["reporter_incarnation"]),
+                "status_generation": int(store["status_generation"]),
+                "schema_reader": store["schema_reader"],
+                "group_statuses": store["group_statuses"],
+                "relational_topology_protocol_version": store[
+                    "relational_topology_protocol_version"
+                ],
+                "artifact_sources_protocol_version": store[
+                    "artifact_sources_protocol_version"
+                ],
+                "dense_native_storage_protocol_version": store[
+                    "dense_native_storage_protocol_version"
+                ],
+                "live": False,
+                "health_class": "unhealthy",
+            }
+            response = requests.post(
+                f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{store_id}/status/heartbeat",
+                json=report,
+                headers=internal_service_headers(),
+                timeout=10,
+            )
+            if response.status_code != 202:
+                assert (response.status_code, response.text) in {
+                    (409, "store report generation changed; send a full report"),
+                    (503, "store report outcome unavailable"),
+                }, (response.status_code, response.text)
+                # Observe the current reporter identity and liveness before
+                # attempting another heartbeat with an uncertain outcome.
+                break
+        return stopped <= reported
 
-    assert wait_until(stopped_in_catalog, timeout_s=30), cluster.debug_logs()
+    assert wait_until(publish_stopped_voters, timeout_s=45, interval_s=0.2), (
+        cluster.debug_logs()
+    )
 
 
 def _exercise_hosted_generated_dag_publication(
