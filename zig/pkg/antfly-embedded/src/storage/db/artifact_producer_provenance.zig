@@ -1304,7 +1304,7 @@ pub fn stageIndexed(txn: anytype, command: publication.Command, encoded_proof: [
 /// writer transaction on any error.
 pub fn stageAdoptedIndexed(txn: anytype, proof: Proof, encoded_proof: []const u8, positions: []const ?publication.Position, adoption_position: publication.Position, prepared: *const PreparedDocumentReferences, sequence: u64) !void {
     try proof.validate();
-    if (proof.origin == null or proof.producer_kind != .index) return error.ArtifactAdoptionUnsupported;
+    if (proof.origin == null or (proof.producer_kind != .index and proof.producer_kind != .graph)) return error.ArtifactAdoptionUnsupported;
     if (positions.len != proof.effects.len) return error.ArtifactCatalogCorrupt;
     try adoption_position.requireNamespace(publication.namespaceFromBytes(proof.namespace));
     const authority: publication.Authority = .{ .namespace = proof.namespace, .epoch = proof.authority_epoch, .catalog_digest = proof.catalog_digest };
@@ -1313,7 +1313,8 @@ pub fn stageAdoptedIndexed(txn: anytype, proof: Proof, encoded_proof: []const u8
     // present output must already carry its own exact local revision; only an
     // absent postimage may acquire a new witness at adoption apply.
     for (proof.effects, positions) |effect, maybe_position| {
-        if (effect.family == .graph or !publication.validFamilyKey(effect.family, effect.key)) return error.ArtifactAdoptionUnsupported;
+        if ((effect.family == .graph) != (proof.producer_kind == .graph) or
+            !publication.validFamilyKey(effect.family, effect.key)) return error.ArtifactAdoptionUnsupported;
         if (maybe_position) |position| try position.requireNamespace(publication.namespaceFromBytes(proof.namespace));
         const current_revision = try publication.artifactRevision(txn, proof.namespace, effect.key);
         if (maybe_position) |position| {

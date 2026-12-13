@@ -80,6 +80,7 @@ pub const BatchMutationPayload = struct {
 };
 
 const graph_apply_envelope_version: u32 = 21;
+const graph_adoption_version: u32 = 26;
 
 fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 {
     var payload = input;
@@ -117,7 +118,7 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (hasSqlLocks(request)) return 24;
     if (request.resolver_review != null) return 22;
     if (request.graph_endpoint_cleanup) return 18;
-    if (request.merge_proof_adoption != null) return 17;
+    if (request.merge_proof_adoption) |command| return if (command.graph_rebinding) graph_adoption_version else 17;
     if (request.artifact_publication_transport != null) return 16;
     if (request.artifact_publication != null) return 14;
     if (request.artifact_catalog != null) return 12;
@@ -639,7 +640,7 @@ pub fn encodeArtifactPublicationTransportMutationRequestAlloc(alloc: Allocator, 
 pub fn encodeMergeProofAdoptionMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
     if (request.merge_proof_adoption == null or entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
     try @import("merge_proof_adoption.zig").validateRequest(request);
-    return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = 17, .request = request, .merge_proof_adoption_raft_entry = entry });
+    return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = batchMutationVersion(request), .request = request, .merge_proof_adoption_raft_entry = entry });
 }
 
 test "storage.hot_standby ordered artifact inventory merge adoption requires a versioned standby entry" {
@@ -666,6 +667,22 @@ test "storage.hot_standby ordered artifact inventory merge adoption requires a v
     defer alloc.free(downgraded);
     const bad: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = downgraded };
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, bad));
+    var graph = request;
+    graph.merge_proof_adoption.?.graph_rebinding = true;
+    const graph_encoded = try encodeMergeProofAdoptionMutationRequestAlloc(alloc, graph, .{ .term = 2, .index = 6 });
+    defer alloc.free(graph_encoded);
+    var graph_record = record;
+    graph_record.payload = graph_encoded;
+    var graph_decoded = try decodeBatchMutationRequest(alloc, graph_record);
+    defer graph_decoded.deinit();
+    try std.testing.expectEqual(graph_adoption_version, graph_decoded.value.schema_version);
+    try std.testing.expectEqualDeep(graph.merge_proof_adoption.?, graph_decoded.value.request.merge_proof_adoption.?);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, graph_record)) == null);
+    graph_decoded.value.schema_version = 17;
+    const graph_downgraded = try std.json.Stringify.valueAlloc(alloc, graph_decoded.value, .{});
+    defer alloc.free(graph_downgraded);
+    graph_record.payload = graph_downgraded;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, graph_record));
 }
 
 pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
@@ -865,7 +882,7 @@ pub fn decodeBatchMutationRequest(
     if (parsed.value.native_topology_position != null) return error.InvalidControlReceiptPosition;
     try db_types.validateGraphEndpointCleanupCommand(parsed.value.request);
     if (parsed.value.schema_version != batchMutationVersion(parsed.value.request)) return error.UnsupportedBatchMutationPayloadVersion;
-    if ((parsed.value.schema_version == 17) != (parsed.value.merge_proof_adoption_raft_entry != null)) return error.InvalidBatchRequest;
+    if ((parsed.value.schema_version == 17 or parsed.value.schema_version == graph_adoption_version) != (parsed.value.merge_proof_adoption_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.merge_proof_adoption_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("merge_proof_adoption.zig").validateRequest(parsed.value.request);
@@ -987,7 +1004,7 @@ pub fn decodeRestoreFinishForReplay(
         return if (parsed.value.request.restore_staging) |staging| staging.finish else null;
     }
     if (parsed.value.ordinary_raft_entry != null) return error.InvalidBatchRequest;
-    if (parsed.value.schema_version == 17) {
+    if (parsed.value.schema_version == 17 or parsed.value.schema_version == graph_adoption_version) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

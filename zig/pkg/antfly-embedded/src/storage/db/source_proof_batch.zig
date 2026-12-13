@@ -18,6 +18,7 @@
 const std = @import("std");
 const provenance = @import("artifact_producer_provenance.zig");
 const publication = @import("artifact_publication.zig");
+const Digest = publication.Digest;
 const inventory = @import("artifact_inventory.zig");
 const catalog_view = @import("artifact_catalog_view.zig");
 
@@ -146,6 +147,7 @@ pub const DonorIdentity = struct {
 /// is not an adoption certificate: apply must revalidate it in its own writer
 /// transaction before staging receipts or activating a producer capability.
 pub const ReceiverCandidate = struct {
+    graph_rebinding: bool,
     arena: std.heap.ArenaAllocator,
     donor: DonorIdentity,
     receiver: struct { namespace: publication.Namespace, binding: inventory.Binding },
@@ -170,12 +172,14 @@ pub const ReceiverCandidate = struct {
 /// without re-parsing catalogs per proof. Graph outputs still require value/key
 /// rebinding before this identity is usable.
 pub const ReceiverProducerPlan = struct {
+    const GraphPlan = @import("online_graph_artifacts.zig").Plan;
     const IndexBinding = struct { kind: u8, donor: u64, receiver: u64 };
     const GenerationBinding = struct { donor: u64, receiver: u64 };
     arena: std.heap.ArenaAllocator,
     donor_binding: inventory.Binding,
     receiver_binding: inventory.Binding,
     indexes: std.StringHashMapUnmanaged(IndexBinding),
+    graphs: ?GraphPlan,
     enrichments: std.StringHashMapUnmanaged(GenerationBinding),
     resolvers: std.StringHashMapUnmanaged(GenerationBinding),
 
@@ -256,9 +260,15 @@ pub const ReceiverProducerPlan = struct {
             }
         }
         if (indexes.count() != receiver_indexes.count()) return error.SourceSnapshotCorrupt;
+        var values = indexes.valueIterator();
+        const have_graphs = while (values.next()) |entry| {
+            if (entry.kind == 3) break true;
+        } else false;
+        var graphs = if (have_graphs) try GraphPlan.init(alloc, donor_catalog, donor_binding, receiver_catalog, receiver_binding) else null;
+        errdefer if (graphs) |*plan| plan.deinit();
         const enrichments = try mapFamily(alloc, owned, donor_catalog.enrichments, receiver_catalog.enrichments, donor_binding.epoch, receiver_binding.epoch);
         const resolvers = try mapFamily(alloc, owned, donor_catalog.resolvers, receiver_catalog.resolvers, null, null);
-        return .{ .arena = arena, .donor_binding = donor_binding, .receiver_binding = receiver_binding, .indexes = indexes, .enrichments = enrichments, .resolvers = resolvers };
+        return .{ .arena = arena, .donor_binding = donor_binding, .receiver_binding = receiver_binding, .indexes = indexes, .graphs = graphs, .enrichments = enrichments, .resolvers = resolvers };
     }
 
     /// The merge checkpoint committed the donor layout under the exact copy
@@ -284,6 +294,7 @@ pub const ReceiverProducerPlan = struct {
     }
 
     pub fn deinit(self: *ReceiverProducerPlan) void {
+        if (self.graphs) |*plan| plan.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -302,6 +313,48 @@ pub const ReceiverProducerPlan = struct {
         return entry.receiver;
     }
 };
+
+const ArtifactInput = struct { key: []const u8, digest: ?Digest, value_bytes: u64 };
+
+/// A native graph transfer changes generations in keys and values. Read
+/// the exact receiver key and validate its postimage in donor coordinates
+/// before recording the digest in receiver coordinates for ordered apply.
+fn captureArtifact(
+    alloc: std.mem.Allocator,
+    txn: anytype,
+    producer_plan: *const ReceiverProducerPlan,
+    donor_key: []const u8,
+    expected_digest: ?Digest,
+    expected_size: ?u64,
+) !?ArtifactInput {
+    const graph = @import("online_graph_artifacts.zig");
+    const plan = if (graph.isKey(donor_key))
+        if (producer_plan.graphs) |*mapping| mapping else return error.ArtifactAdoptionUnsupported
+    else
+        null;
+    const key = if (plan) |mapping|
+        (try mapping.rebind(alloc, donor_key, null)).key
+    else
+        try alloc.dupe(u8, donor_key);
+    const raw = txn.get(key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    const wanted = expected_digest orelse return if (raw == null) .{ .key = key, .digest = null, .value_bytes = 0 } else null;
+    const value = raw orelse return null;
+    const donor_value = if (plan) |mapping| mapping.donorPostimage(alloc, key, value) catch |err| switch (err) {
+        error.GraphGenerationMismatch => return null,
+        else => return err,
+    } else null;
+    defer if (donor_value) |equivalent| alloc.free(equivalent);
+    const donor: []const u8 = if (donor_value) |equivalent| equivalent else value;
+    if (expected_size) |size| if (size != donor.len) return null;
+    var digest: Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(donor, &digest, .{});
+    if (!std.mem.eql(u8, &digest, &wanted)) return null;
+    if (plan != null) std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+    return .{ .key = key, .digest = digest, .value_bytes = value.len };
+}
 
 /// Return null when a donor read-set or selected output is no longer exact at
 /// the receiver. The caller can regenerate that stream instead of silently
@@ -356,50 +409,40 @@ pub fn prepareReceiverCandidate(
         if (receiver.exists != donor.exists or receiver.timestamp != donor.timestamp or
             !std.mem.eql(u8, &receiver.content_digest, &donor.content_digest)) return null;
     }
+    var graph_rebinding = proof.producer_kind == .graph;
+    const graph = @import("online_graph_artifacts.zig");
     const artifact_sources = try owned.alloc(publication.ArtifactSource, proof.artifact_sources.len);
     for (proof.artifact_sources, artifact_sources) |donor, *receiver| {
-        const raw = txn.get(donor.key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        if (raw) |value| {
-            const expected = donor.content_digest orelse return null;
-            var actual: publication.Digest = undefined;
-            std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
-            if (!std.mem.eql(u8, &actual, &expected)) return null;
-        } else if (donor.content_digest != null) return null;
+        const captured = (try captureArtifact(owned, txn, producer_plan, donor.key, donor.content_digest, null)) orelse return null;
+        graph_rebinding = graph_rebinding or graph.isKey(donor.key);
         receiver.* = .{
-            .key = try owned.dupe(u8, donor.key),
-            .content_digest = donor.content_digest,
-            .input_position = try publication.artifactRevision(txn, receiver_namespace, donor.key),
+            .key = captured.key,
+            .content_digest = captured.digest,
+            .input_position = try publication.artifactRevision(txn, receiver_namespace, captured.key),
             .source_index = donor.source_index,
         };
     }
+    if (graph_rebinding) std.mem.sort(publication.ArtifactSource, artifact_sources, {}, struct {
+        fn before(_: void, lhs: publication.ArtifactSource, rhs: publication.ArtifactSource) bool {
+            return std.mem.order(u8, lhs.key, rhs.key) == .lt;
+        }
+    }.before);
     const selected_effects = try owned.alloc(ReceiverEffect, proof.effects.len);
     var selected_count: usize = 0;
     for (proof.effects) |effect| {
         if (decoded.bitmap[effect.source_index / 8] & (@as(u8, 1) << @intCast(effect.source_index % 8)) == 0) continue;
-        const raw = txn.get(effect.key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        if (raw) |value| {
-            const expected = effect.value_digest orelse return null;
-            if (value.len != effect.value_bytes) return null;
-            var actual: publication.Digest = undefined;
-            std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
-            if (!std.mem.eql(u8, &actual, &expected)) return null;
-        } else if (effect.value_digest != null) return null;
-        const input_position = try publication.artifactRevision(txn, receiver_namespace, effect.key);
+        if ((effect.family == .graph) != (proof.producer_kind == .graph)) return error.ArtifactAdoptionUnsupported;
+        if (effect.family == .graph and !graph.matchesIndex(effect.key, proof.producer_name)) return error.SourceSnapshotCorrupt;
+        const captured = (try captureArtifact(owned, txn, producer_plan, effect.key, effect.value_digest, effect.value_bytes)) orelse return null;
+        const input_position = try publication.artifactRevision(txn, receiver_namespace, captured.key);
         // A present imported postimage needs a receiver-owned physical
         // revision. Only an absent output may acquire one at ordered adoption.
-        if (raw != null and input_position == null) return null;
+        if (captured.digest != null and input_position == null) return null;
         var local = effect;
-        local.key = try owned.dupe(u8, effect.key);
-        selected_effects[selected_count] = .{
-            .effect = local,
-            .input_position = input_position,
-        };
+        local.key = captured.key;
+        local.value_digest = captured.digest;
+        local.value_bytes = captured.value_bytes;
+        selected_effects[selected_count] = .{ .effect = local, .input_position = input_position };
         selected_count += 1;
     }
     const producer_name = try owned.dupe(u8, proof.producer_name);
@@ -409,6 +452,7 @@ pub fn prepareReceiverCandidate(
     returned = true;
     return .{
         .arena = arena,
+        .graph_rebinding = graph_rebinding,
         .receiver = .{ .namespace = receiver_namespace, .binding = receiver_binding },
         .receiver_producer_generation = receiver_producer_generation,
         .donor = .{
@@ -502,15 +546,13 @@ pub const AdoptedProof = struct {
 };
 
 pub fn buildAdoptedProofAlloc(alloc: std.mem.Allocator, candidate: *const ReceiverCandidate) !AdoptedProof {
-    // Graph key/value generations must first be rebound and compared against
-    // their receiver postimages. Non-index producer generations need their
-    // own catalog identity mapping. Never inherit the donor's generation.
-    if (candidate.donor.producer_kind != .index) return error.ArtifactAdoptionUnsupported;
+    const kind = candidate.donor.producer_kind;
+    if (kind != .index and (kind != .graph or !candidate.graph_rebinding)) return error.ArtifactAdoptionUnsupported;
     const generation = candidate.receiver_producer_generation orelse return error.ArtifactAdoptionUnsupported;
     const effects = try alloc.alloc(provenance.Effect, candidate.effects.len);
     errdefer alloc.free(effects);
     for (candidate.effects, effects) |selected, *effect| {
-        if (selected.effect.family == .graph) return error.ArtifactAdoptionUnsupported;
+        if ((selected.effect.family == .graph) != (kind == .graph)) return error.ArtifactAdoptionUnsupported;
         effect.* = selected.effect;
     }
     var proof: provenance.Proof = .{

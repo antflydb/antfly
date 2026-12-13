@@ -20198,7 +20198,10 @@ pub const DataServer = struct {
             return @import("../common/data_raft_protocol.zig").batch_row_semantics_protocol_version;
         if (req.logical_publication_gc != null) return @import("../common/data_raft_protocol.zig").batch_publication_collection_protocol_version;
         if (req.logical_publication_control != null) return @import("../common/data_raft_protocol.zig").batch_publication_capture_protocol_version;
-        if (req.merge_proof_adoption != null) return data_raft_batch.merge_proof_adoption_protocol_version;
+        if (req.merge_proof_adoption) |command| return if (command.graph_rebinding)
+            @import("../common/data_raft_protocol.zig").batch_merge_graph_proof_protocol_version
+        else
+            data_raft_batch.merge_proof_adoption_protocol_version;
         if (req.artifact_publication_transport != null) return @import("../common/data_raft_protocol.zig").batch_artifact_publication_transport_protocol_version;
         const extended = @import("../common/data_raft_protocol.zig").batch_artifact_publication_protocol_version;
         if (req.artifact_publication != null) return extended;

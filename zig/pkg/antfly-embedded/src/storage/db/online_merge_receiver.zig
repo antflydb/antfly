@@ -196,7 +196,7 @@ pub fn proofAdoptionJson(db: *DB, alloc: Allocator, request: wire.Request, cance
     }
     const authority = (try publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
     const frontier = try adoption.Frontier.read(&read, receipt, authority);
-    const command = frontier.next orelse return error.ArtifactCatalogCorrupt;
+    var command = frontier.next orelse return error.ArtifactCatalogCorrupt;
     if (try adoption.Receipt.read(&read, command, authority) == null) {
         try cancellation.check();
         const resources = @import("../resource_manager.zig");
@@ -216,6 +216,7 @@ pub fn proofAdoptionJson(db: *DB, alloc: Allocator, request: wire.Request, cance
         }) orelse return encoded(alloc, request, null);
         defer candidate.deinit(work_alloc);
         if (!std.mem.eql(u8, &candidate.candidate.donor.record_digest, &command.record_digest)) return error.ArtifactCatalogCorrupt;
+        command.graph_rebinding = candidate.candidate.graph_rebinding;
     }
     try cancellation.check();
     return encoded(alloc, request, .{ .merge_proof_adoption = command });

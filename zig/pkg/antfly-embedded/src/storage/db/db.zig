@@ -37486,8 +37486,11 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         if (fence) |*current| if (prepared) |*candidate| {
-            if (std.mem.eql(u8, &candidate.candidate.donor.record_digest, &command.record_digest) and
+            if (candidate.candidate.graph_rebinding == command.graph_rebinding and
+                std.mem.eql(u8, &candidate.candidate.donor.record_digest, &command.record_digest) and
                 try current.matchesStored(&txn) and
+                (candidate.candidate.donor.producer_kind != .graph or
+                    !try @import("artifact_inventory.zig").requiresDagCohort(preparation_alloc, &txn)) and
                 try proof_batch.revalidateReceiverCandidate(preparation_alloc, &txn, candidate.candidate.receiver.namespace, candidate.candidate))
             {
                 // No donor receipt, sequence or physical position is trusted.

@@ -3281,10 +3281,11 @@ pub const ApplyStore = struct {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
         }
-        if (decoded.batch.req.merge_proof_adoption != null) {
+        if (decoded.batch.req.merge_proof_adoption) |command| {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try @import("antfly_local_sources").storage_db_merge_proof_adoption.validateRequest(decoded.batch.req);
-            try operations.append(alloc, .{ .require_batch_protocol = protocol.batch_merge_proof_adoption_protocol_version });
+            const required = if (command.graph_rebinding) protocol.batch_merge_graph_proof_protocol_version else protocol.batch_merge_proof_adoption_protocol_version;
+            try operations.append(alloc, .{ .require_batch_protocol = required });
             return;
         }
         if (decoded.batch.req.graph_endpoint_cleanup) {
@@ -3571,21 +3572,27 @@ test "data raft integrity transfer refuses projection only owners and retains na
 
 test "data merge proof adoption requires the native delegate and activated protocol" {
     const alloc = std.testing.allocator;
-    const bytes = try data_raft_batch.encode(alloc, "rows", .{ .merge_proof_adoption = .{
+    var command: db_types.BatchRequest = .{ .merge_proof_adoption = .{
         .transition_id = 7,
         .attempt = .{ .donor_term = 3, .sequence = 4 },
         .source_pin = @splat(1),
         .proof_digest = @splat(2),
         .record_digest = @splat(3),
-    } });
-    defer alloc.free(bytes);
-    var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
-    defer operations.deinit(alloc);
-    try std.testing.expectError(error.StorageKernelOwnerUnavailable, ApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null, false));
-    try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-    try ApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null, false);
-    try std.testing.expectEqual(@as(usize, 1), operations.items.len);
-    try std.testing.expectEqual(data_raft_batch.merge_proof_adoption_protocol_version, operations.items[0].require_batch_protocol);
+    } };
+    for ([_]bool{ false, true }) |graph| {
+        command.merge_proof_adoption.?.graph_rebinding = graph;
+        const bytes = try data_raft_batch.encode(alloc, "rows", command);
+        defer alloc.free(bytes);
+        var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
+        defer operations.deinit(alloc);
+        try std.testing.expectError(error.StorageKernelOwnerUnavailable, ApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null, false));
+        try std.testing.expectEqual(@as(usize, 0), operations.items.len);
+        try ApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null, false);
+        try std.testing.expectEqual(@as(usize, 1), operations.items.len);
+        const protocol = @import("../../common/data_raft_protocol.zig");
+        const expected = if (graph) protocol.batch_merge_graph_proof_protocol_version else protocol.batch_merge_proof_adoption_protocol_version;
+        try std.testing.expectEqual(expected, operations.items[0].require_batch_protocol);
+    }
 }
 
 test "data raft history control projection requires a native delegate and the durable barrier" {

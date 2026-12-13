@@ -35,6 +35,15 @@ pub const Command = struct {
     source_pin: Digest,
     proof_digest: Digest,
     record_digest: Digest,
+    graph_rebinding: bool = false,
+
+    pub fn nativeJsonSkipField(self: Command, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "graph_rebinding")) and !self.graph_rebinding;
+    }
+
+    pub fn jsonStringify(self: Command, stream: anytype) !void {
+        try @import("relational/integrity/json.zig").write(self, stream);
+    }
 
     pub fn validate(self: Command) !void {
         if (self.transition_id == 0 or self.attempt.donor_term == 0 or self.attempt.sequence == 0 or
@@ -106,7 +115,9 @@ pub const Frontier = struct {
     /// Caller rechecks the current page under the apply lock. Recheck the
     /// cursor and authority here so concurrent attempts cannot skip a witness.
     pub fn advance(self: Frontier, txn: anytype, progress: pages.Progress, command: Command, authority: publication.Authority) !void {
-        if (!std.meta.eql(self.next, @as(?Command, command))) return;
+        var witness = command;
+        witness.graph_rebinding = false;
+        if (!std.meta.eql(self.next, @as(?Command, witness))) return;
         if (!std.meta.eql(try publication.authority(txn), @as(?publication.Authority, authority)) or
             !std.meta.eql(try readAfter(txn, self.identity), self.after) or
             try Receipt.read(txn, command, authority) == null) return;
@@ -329,7 +340,13 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, current: *const Fence, co
     const identity = @import("doc_identity.zig");
     identity.encodeNamespace(&receiver_namespace, current.progress.value.receiver_namespace);
     identity.encodeNamespace(&donor_namespace, current.progress.value.source.namespace);
-    return proof_batch.prepareAdoption(alloc, txn, receiver_namespace, try current.donorRange(), command.source_pin, donor_namespace, command.proof_digest, &mapping);
+    var candidate = (try proof_batch.prepareAdoption(alloc, txn, receiver_namespace, try current.donorRange(), command.source_pin, donor_namespace, command.proof_digest, &mapping)) orelse return null;
+    errdefer candidate.deinit(alloc);
+    // A live DAG enrollment also owns cross-shard cycle and visibility state.
+    // Matching artifact bytes alone cannot adopt that authority.
+    if (candidate.candidate.donor.producer_kind == .graph and try @import("artifact_inventory.zig").requiresDagCohort(alloc, txn))
+        return error.ArtifactAdoptionUnsupported;
+    return candidate;
 }
 
 /// A proof-adoption log entry is its own bounded control. Mixing it with row,

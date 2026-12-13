@@ -964,6 +964,14 @@ test "db replicated transaction commits each raft receipt atomically" {
 }
 
 test "storage.hot_standby merge proof adoption certifies receiver-local absent output" {
+    try exerciseMergeProofAdoption(false);
+}
+
+test "storage.hot_standby merge proof adoption certifies a rebound graph postimage" {
+    try exerciseMergeProofAdoption(true);
+}
+
+fn exerciseMergeProofAdoption(comptime graph: bool) !void {
     const alloc = std.testing.allocator;
     const publication = @import("antfly_local_sources").storage_db_artifact_publication;
     const provenance = @import("antfly_local_sources").storage_db_artifact_producer_provenance;
@@ -977,7 +985,7 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     defer cleanupTempDir(path);
     const receiver_namespace: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
     const donor_namespace: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
-    const options: OpenOptions = .{ .identity_namespace = receiver_namespace, .start_index_workers = false, .start_optional_runtimes = false };
+    const options: OpenOptions = .{ .identity_namespace = receiver_namespace, .online_source_authority = .raft, .start_index_workers = false, .start_optional_runtimes = false };
     var db = try DB.open(alloc, std.mem.span(path), options);
     var db_open = true;
     defer if (db_open) db.close();
@@ -986,9 +994,19 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     defer alloc.free(row_key);
     const ttl_key = try keys.ttlKeyAlloc(alloc, "doc");
     defer alloc.free(ttl_key);
-    const output_key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "output");
+    const output_key = if (graph)
+        try keys.graphEdgeArtifactKeyAlloc(alloc, "doc", "index", "links", "target")
+    else
+        try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "output");
     defer alloc.free(output_key);
-    const index_prefix = "AIDX\x02\x00\x00\x00\x01\x00\x00\x00\x05\x00\x00\x00index\x00\x02\x00\x00\x00{}";
+    const codec = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;
+    const donor_value: ?[]u8 = if (graph) try codec.encodeGraphEdgeAlloc(alloc, null, 1, 1, 7, 11, "{}") else null;
+    defer if (donor_value) |value| alloc.free(value);
+    const receiver_value: ?[]u8 = if (graph) try codec.encodeGraphEdgeAlloc(alloc, null, 9, 1, 7, 11, "{}") else null;
+    defer if (receiver_value) |value| alloc.free(value);
+    const received_position: publication.Position = .{ .raft = .{ .term = 4, .index = if (graph) 5 else 7 } };
+    const index_prefix = "AIDX\x02\x00\x00\x00\x01\x00\x00\x00\x05\x00\x00\x00index" ++
+        (if (graph) "\x03" else "\x00") ++ "\x02\x00\x00\x00{}";
     const donor_catalog: inventory.Catalogs = .{ .indexes = index_prefix ++ "\x01\x00\x00\x00\x00\x00\x00\x00" };
     const receiver_catalog: inventory.Catalogs = .{ .indexes = index_prefix ++ "\x09\x00\x00\x00\x00\x00\x00\x00" };
     const donor_binding: inventory.Binding = .{ .epoch = 1, .digest = donor_catalog.digest(), .semantic_digest = try donor_catalog.semanticDigest(alloc), .effect_protocol = 15 };
@@ -1021,8 +1039,14 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     var row_digest: publication.Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(row, &row_digest, .{});
     const source = publication.Source{ .document_key = "doc", .content_digest = row_digest, .timestamp = 7, .input_position = null };
-    const effect = provenance.Effect{ .family = .base_vector, .key = output_key, .source_index = 0, .value_digest = null, .value_bytes = 0 };
-    var donor_proof: provenance.Proof = .{ .namespace = donor_bytes, .authority_epoch = donor_binding.epoch, .catalog_digest = donor_binding.digest, .producer_kind = .index, .producer_name = "index", .producer_generation = 1, .producer_artifact_name = "output", .publication_digest = @splat(4), .input_digest = undefined, .sources = (&source)[0..1], .artifact_sources = &.{}, .effects = (&effect)[0..1] };
+    const effect = provenance.Effect{
+        .family = if (graph) .graph else .base_vector,
+        .key = output_key,
+        .source_index = 0,
+        .value_digest = artifactDigest(donor_value),
+        .value_bytes = if (donor_value) |value| value.len else 0,
+    };
+    var donor_proof: provenance.Proof = .{ .namespace = donor_bytes, .authority_epoch = donor_binding.epoch, .catalog_digest = donor_binding.digest, .producer_kind = if (graph) .graph else .index, .producer_name = "index", .producer_generation = 1, .producer_artifact_name = "output", .publication_digest = @splat(4), .input_digest = undefined, .sources = (&source)[0..1], .artifact_sources = &.{}, .effects = (&effect)[0..1] };
     donor_proof.input_digest = donor_proof.inputCommand().inputDigest();
     const proof_raw = try provenance.encodeAlloc(alloc, donor_proof);
     defer alloc.free(proof_raw);
@@ -1044,6 +1068,12 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         errdefer txn.abort();
         try txn.put(row_key, row);
         try txn.put(ttl_key, &ttl);
+        if (receiver_value) |value| {
+            try txn.put(output_key, value);
+            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+            const marker = orderedApplyReceiptWrite(.{ .term = 4, .index = 3 }, &marker_bytes);
+            try txn.put(marker.key, marker.value);
+        }
         try txn.put(inventory.index_key, receiver_catalog.indexes);
         try inventory.refresh(&txn);
         try txn.put(inventory.ordered_key, ordered_raw);
@@ -1057,7 +1087,7 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         try txn.commit();
     }
     const adoption = @import("antfly_local_sources").storage_db_merge_proof_adoption;
-    const command: adoption.Command = .{ .transition_id = progress.transition_id, .attempt = progress.attempt, .source_pin = progress.source.pin_digest, .proof_digest = donor_proof.publication_digest, .record_digest = record_digest };
+    const command: adoption.Command = .{ .transition_id = progress.transition_id, .attempt = progress.attempt, .source_pin = progress.source.pin_digest, .proof_digest = donor_proof.publication_digest, .record_digest = record_digest, .graph_rebinding = graph };
     const authority: publication.Authority = .{ .namespace = receiver_bytes, .epoch = receiver_binding.epoch, .catalog_digest = receiver_binding.digest };
     const merge_io = @import("antfly_local_sources").storage_db_online_merge_io;
     const wire = @import("antfly_local_sources").storage_db_online_merge_io_contract;
@@ -1087,6 +1117,35 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         progress.tail_sequence,
         progress.source.applied_index,
     );
+    if (graph) {
+        const other_output = try codec.encodeGraphEdgeAlloc(alloc, null, 9, 1, 7, 11, "{\"changed\":true}");
+        defer alloc.free(other_output);
+        const Replace = struct {
+            fn run(owner: *DB, key: []const u8, value: []const u8, index: u64) !void {
+                var txn = try owner.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(key, value);
+                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+                const marker = orderedApplyReceiptWrite(.{ .term = 4, .index = index }, &marker_bytes);
+                try txn.put(marker.key, marker.value);
+                try txn.commit();
+            }
+        };
+        try Replace.run(&db, output_key, other_output, 4);
+        const stale_json = try merge_io.executeJson(&db, alloc, request, .none);
+        defer alloc.free(stale_json);
+        const stale = try std.json.parseFromSlice(wire.Prepared, alloc, stale_json, .{});
+        defer stale.deinit();
+        try std.testing.expect(stale.value.request == null);
+        try Replace.run(&db, output_key, receiver_value.?, 5);
+        // Replay at the older decoder floor cannot adopt a graph output.
+        var old = command;
+        old.graph_rebinding = false;
+        try server_test_adapter.applyOrdered(&db, .{ .merge_proof_adoption = old }, .{ .term = 4, .index = 6 });
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect((try adoption.Receipt.read(&read, command, authority)) == null);
+    }
     const pending_json = try merge_io.executeJson(&db, alloc, request, .none);
     defer alloc.free(pending_json);
     const pending = try std.json.parseFromSlice(wire.Prepared, alloc, pending_json, .{});
@@ -1097,6 +1156,24 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         defer read.abort();
         try std.testing.expect((try adoption.completion(&read, progress, request.operation.proof_adoption.finish.cut_digest)) == null);
     }
+    const effects = @import("antfly_local_sources").storage_db_replication_effects;
+    const replay_entry: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt = .{ .term = 4, .index = 7 };
+    const encoded = try effects.encodeMergeProofAdoptionMutationRequestAlloc(alloc, pending.value.request.?, replay_entry);
+    defer alloc.free(encoded);
+    const replay = try effects.decodeBatchMutationRequest(alloc, .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = encoded,
+    });
+    defer replay.deinit();
+    try std.testing.expectEqual(@as(u32, if (graph) 26 else 17), replay.value.schema_version);
+    try std.testing.expectEqualDeep(command, replay.value.request.merge_proof_adoption.?);
+    try std.testing.expectEqualDeep(replay_entry, replay.value.merge_proof_adoption_raft_entry.?);
     try server_test_adapter.applyOrdered(&db, pending.value.request.?, .{ .term = 4, .index = 7 });
     const receipt = receipt: {
         var read = try db.core.store.beginReadTxn();
@@ -1104,12 +1181,16 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         const receipt = (try adoption.Receipt.read(&read, command, authority)).?;
         try std.testing.expectEqual(@as(u64, 4), receipt.term);
         try std.testing.expectEqual(@as(u64, 7), receipt.index);
+        var stored_proof = try provenance.decodeAlloc(alloc, try read.get(&provenance.key(receiver_bytes, receipt.proof_digest)));
+        defer stored_proof.deinit();
+        try std.testing.expectEqual(@as(u64, 9), stored_proof.proof.producer_generation);
+        try std.testing.expectEqualDeep(artifactDigest(receiver_value), stored_proof.proof.effects[0].value_digest);
         break :receipt receipt;
     };
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expectEqualDeep(publication.Position{ .raft = .{ .term = 4, .index = 7 } }, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
+        try std.testing.expectEqualDeep(received_position, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
     }
     try std.testing.expectEqual(@as(u64, 7), (try db.orderedApplyReceipt()).?.index);
     var wrong = command;
@@ -1140,7 +1221,7 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
         var later_authority = authority;
         later_authority.epoch += 1;
         try std.testing.expect((try adoption.Receipt.read(&read, command, later_authority)) == null);
-        try std.testing.expectEqualDeep(publication.Position{ .raft = .{ .term = 4, .index = 7 } }, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
+        try std.testing.expectEqualDeep(received_position, (try publication.artifactRevision(&read, receiver_bytes, output_key)).?);
         try std.testing.expectEqual(@as(u64, 9), (try db.orderedApplyReceipt()).?.index);
         try adoption.validateCompletion(&read, progress, finish);
         var forged = finish;
@@ -1168,6 +1249,13 @@ test "storage.hot_standby merge proof adoption certifies receiver-local absent o
     }
     try server_test_adapter.applyOrdered(&db, completion, .{ .term = 5, .index = 10 });
     try std.testing.expectEqual(@as(u64, 10), (try db.orderedApplyReceipt()).?.index);
+}
+
+fn artifactDigest(bytes: ?[]const u8) ?[32]u8 {
+    const value = bytes orelse return null;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+    return digest;
 }
 
 test "storage.hot_standby stale merge proof adoption advances only its ordered watermark" {
