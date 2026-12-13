@@ -4305,6 +4305,35 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             f"last_index_response={last_index_response}\n{cluster.debug_logs()}"
         )
         source_versions = {row["_id"]: row["version"] for row in source_rows}
+        expected_sql_rows = [
+            [str(row["id"]), str(row["price"])]
+            for row in sorted(relational_rows.values(), key=lambda row: row["id"])
+        ]
+
+        def read_sql_rows(api_url: str) -> list[list[str]] | None:
+            try:
+                response = session.post(
+                    f"{api_url}/sql",
+                    json={
+                        "statement": f'SELECT id, price FROM "{relational_table}" ORDER BY id'
+                    },
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code in (503, 504):
+                return None
+            return _check_response(response)["rows"]
+
+        assert (
+            wait_until(
+                lambda: read_sql_rows(cluster.data_api_urls[0]),
+                timeout_s=30,
+                interval_s=0.25,
+            )
+            == expected_sql_rows
+        ), cluster.debug_logs()
+
         backup_dir = Path(
             tempfile.mkdtemp(prefix="mixed-repository-", dir=cluster.root)
         )
@@ -4473,6 +4502,14 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             assert {
                 row["_id"]: row["version"] for row in restored_rows
             } == source_versions
+            assert (
+                wait_until(
+                    lambda base=base: read_sql_rows(base),
+                    timeout_s=30,
+                    interval_s=0.25,
+                )
+                == expected_sql_rows
+            ), cluster.debug_logs()
             for item in restored_rows:
                 original = relational_rows[item["_id"]]
                 assert item["row"] == {"id": original["id"], "price": original["price"]}

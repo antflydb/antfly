@@ -180,12 +180,13 @@ ANTFLY_E2E_QUEPAXA=1 \
 ```
 
 The mixed restore tests cover portable and native snapshots after coordinator
-and data-owner crashes. The online merge test restarts every data process after
-cutover and drops the first successful donor-release reply. The same checks run
-against both backends. The row-policy test uses authenticated document reads and
-writes across three shards. It checks enforcement before and after a cold data
-restart, then disables the policy and verifies that the original rows become
-visible again.
+and data-owner crashes. They check partial-index results and row versions, then
+use SQL through each data gateway to verify the full restored row set. The
+online merge test restarts every data process after cutover and drops the first
+successful donor-release reply. The same checks run against both backends.
+The row-policy test uses authenticated document reads and writes across three
+shards. It checks enforcement before and after a cold data restart, then
+disables the policy and verifies that the original rows become visible again.
 
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
 
