@@ -773,6 +773,7 @@ pub const storage_rewrite_tail_spool = @import("storage/rewrite_tail_spool.zig")
 pub const storage_row_identity = @import("storage/row_identity.zig");
 pub const storage_runtime_backend = @import("storage/runtime_backend.zig");
 pub const storage_schema = @import("storage/schema.zig");
+pub const storage_schema_spool = @import("storage/schema_spool.zig");
 pub const storage_shard = @import("storage/shard.zig");
 pub const storage_sim_fixture = @import("storage/sim_fixture.zig");
 pub const storage_sim_runtime = @import("storage/sim_runtime.zig");

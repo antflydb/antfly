@@ -570,6 +570,7 @@ comptime {
     _ = @import("rowsource/mod.zig");
     _ = @import("antfly_local_sources").storage_rowsource_types;
     _ = @import("antfly_local_sources").storage_schema;
+    _ = @import("antfly_local_sources").storage_schema_spool;
     _ = @import("antfly_local_sources").storage_shard;
     _ = @import("antfly_local_sources").storage_sim_runtime;
     _ = @import("antfly_local_sources").storage_transactions;
