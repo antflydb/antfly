@@ -12,6 +12,9 @@ Paths below are relative to `zig/pkg/inference/src/`.
 | `plan/compute.zig` | `PlanCompute`: the recording `ComputeBackend`, segments, the guide cache and the generic executor |
 | `plan/traits.zig` | Operator purity, operators that borrow their operands, shared fusion rules |
 | `plan/memory.zig` | Activation lifetimes and arena placement |
+| `plan/layout.zig` | `Planner`: records a forward's allocations and replays them at planned offsets, for host and device arenas |
+| `plan/arena.zig` | `Arena`: the host allocator built on a `Planner` |
+| `ops/cuda/plan_frame.zig`, `ops/cuda/plan_arena.zig` | CUDA graphs for segments and the CUDA device arena |
 | `plan/root.zig` | Exports, `key(tag, dims)`, tests |
 
 ## Recording
@@ -77,12 +80,47 @@ Backends take part in three ways:
 
 | Mechanism | Use |
 |---|---|
-| `Options.frames` | Each segment of two or more live nodes is one command frame of the wrapped backend (`regions.commands`): begin, replay, submit and wait; cancel on failure. `plan.optionsFor(backend)` turns it on for WebGPU and WASM, where a frame only marks where to submit. Metal frames restrict which entries may run inside them, so a Metal model opts in itself. |
-| `Options.executor` | `begin_segment`/`end_segment` bracket a segment with something else (a CUDA graph capture); `allow_fusion` vetoes a shared rule. |
+| `Options.frames` | Each segment of two or more live nodes is one frame of the wrapped backend: begin, replay, submit; cancel on failure. A backend's `regions.plan_segment` takes precedence over its `regions.commands`. `plan.optionsFor(backend)` turns frames on where the backend has `plan_segment` (CUDA) or where its traits say a frame only marks where to submit (WebGPU, WASM). Metal frames hold buffers until submission, so Metal runs segments unframed. |
+| `Options.executor` | `begin_segment`/`end_segment` bracket a segment with something else; `allow_fusion` vetoes a shared rule. |
 | Fused entries | A backend opts into a fusion rule by implementing the fused entry and may decline operands by returning null. |
 
 Frames belong to the executor: the plan backend's `regions.commands` is empty,
-so frame calls in architecture code do nothing under a plan.
+so frame calls in architecture code do nothing under a plan. Only keyed
+forwards open frames.
+
+### CUDA graphs
+
+On CUDA a frame is a stream capture (`ops/cuda/plan_frame.zig`). Submitting it
+ends the capture and launches the graph. A graph with as many nodes as a
+cached one updates that executable in place (`cuGraphExecUpdate`); otherwise
+it is instantiated into a 32-entry LRU. While capturing, the backend refuses
+work a graph cannot hold (host copies, `cuMemAlloc` on an allocation-cache
+miss, synchronization).
+
+Upload nodes (`fromFloat32Shape`, `fromInt32Shape`, `fromFloat32`) run before
+the frame opens, since their host copies cannot be captured. A segment whose
+frame fails is cancelled. Nothing in it has run, so the forward fails with
+`PlanDiverged` and `Session` reruns it. After three failures under one key and
+segment ordinal, that segment runs unframed for good. `Stats.declined_frames`
+counts the failures. `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0` turns graphs off.
+
+### WebGPU
+
+A WebGPU frame batches a segment into one command encoder and one submission.
+There is nothing further to replay. WebGPU cannot resubmit a command buffer,
+and compute passes have no bundles. Host-side encoding is also not where the
+time goes. On the Parakeet test clip in Chrome on Apple silicon,
+`createBindGroup` costs 2–4 ms over two transcriptions, 1–2% of the run. A
+bind group cache keyed by buffer identity hit only 2–6% of dispatches,
+because uniform slots move with batch boundaries, so it was not kept.
+
+### Backend traits
+
+Architecture code asks `cb.traits()` (`ops.BackendTraits`) for what it used
+to infer from `cb.kind()`: whether the backend prefers resident inputs, has
+command frames, holds buffers in frames, runs batched relative attention,
+warms cache rows, and their row alignment. A backend answers through its
+`backendTraits` vtable entry, otherwise `BackendTraits.forKind` applies.
 
 ## Plans as data
 
@@ -100,15 +138,26 @@ released, with sizes from `tensorShape`. `memory.place` assigns arena offsets
 by best fit with coalescing. `Stats` reports `total_bytes`, `peak_live_bytes`
 and `arena_bytes`.
 
-`plan/arena.zig` applies the same placement to host memory. `Arena` is an
-allocator that a host backend is built on. On the first guided forward under
-a key it records every allocation and free, places them, and from then on
-serves the n-th allocation of a forward from its planned offset in one
-buffer. An allocation whose size or alignment differs from the record, or
-whose slot overlaps a live block, goes to the parent allocator, so a wrong
-layout costs speed and never correctness. Allocations that outlive the
-forward are not planned. `Session.init` takes the arena; models pass one only
-for the native CPU backend.
+`plan/layout.zig` applies the same placement to real allocations. A
+`Planner` is bookkeeping over addresses; its owner allocates the buffer. On
+the first guided forward under a key it records every allocation and
+release, places them, and from then on serves the n-th allocation of a
+forward from its planned offset in one buffer. An allocation whose size or
+alignment differs from the record, or whose slot overlaps a live block, is
+allocated as usual by the owner, so a wrong layout costs speed and never
+correctness. Allocations that outlive the forward are not planned.
+
+- **Host.** `plan/arena.zig`'s `Arena` is an allocator built on a `Planner`.
+  `Session.init` takes it; models pass one only for the native CPU backend.
+- **CUDA.** `ops/cuda/plan_arena.zig` routes tensor and operation-scratch
+  allocations of a planned forward through a `Planner` over one device
+  buffer. The buffer grows only while nothing in it is live. A released
+  place is reusable at once, because the backend runs on one stream. The
+  executor brackets guided forwards with `regions.plan_segment.begin_forward`
+  and `end_forward`. `begin_forward` returns false while the arena records,
+  and a backend with these hooks frames only forwards that replay their
+  allocations, so captures do not decline on a cold allocation cache.
+  `ANTFLY_INFERENCE_PLAN_CUDA_ARENA=0` turns the arena off.
 
 ## Entry rules added for the converted encoders
 
@@ -138,16 +187,22 @@ normalization. Against the host front end the largest difference is 5e-5.
 
 ## Users
 
-Plans are opt-in until they pass parity on Metal, CUDA and WebGPU hardware.
+Plans are on by default for the models below; `ANTFLY_INFERENCE_PLAN=0` runs
+them eagerly. In the browser, `loadDiarizationBundle` and `loadParakeetBundle`
+take `{ plans: false }`. TransNet V2 stays opt-in: the server shares one
+loaded copy across requests, and a plan session runs one forward at a time.
 
-`plan.Session` holds a model's plan and its retry rules: rerun once after
-`PlanDiverged`, turn the plan off for good after `PlanUnsupportedOp`.
+`plan.Session` holds a model's plan and its retry rules:
+
+- rerun once after `PlanDiverged`;
+- rerun a forward whose frame failed, up to `max_frame_retries`;
+- turn the plan off for good after `PlanUnsupportedOp`.
 
 | Model | Forwards | Switch |
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --plan` |
-| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=1`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN=1`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
 
 The device front end exists only when plans are on. It then defaults on for
 Metal, CUDA and WebGPU and off for the native CPU backend, where the host
@@ -167,30 +222,66 @@ second is guided. Six test forwards over two keys run in 13 segments.
 
 `zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
 `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR` and `ANTFLY_PARAKEET_MODEL_DIR` set
-for the model tests. The tests
-compare plan output with eager output bit for bit on the native CPU backend
-for both models, and cover dead-node removal, fusion (accepted, declined and
-vetoed), recorded optional outcomes, request structs, command frames, segment
-hooks, profiling, plan export and import, unsupported entries and arena
-placement. From host features the planned Parakeet encoder is bit-identical
-to eager; from raw audio its hidden states differ by at most 4.9e-6 and the
-transcript is the same. Raw-audio diarization embeddings differ by at most
-1.4e-4 with no change in thresholded speaker activity. Command frames are
-tested against a test double, not a device.
+for the model tests. Add `-Dcuda=true` on a CUDA host. `ANTFLY_PLAN_BENCH=1`
+adds a timing of the diarization forwards. The browser tests are
+`web/test-diarization-webgpu.mjs` and `web/test-parakeet-webgpu.mjs`.
+
+The unit tests cover:
+
+- dead-node removal and fusion (accepted, declined and vetoed);
+- recorded optional outcomes and request structs;
+- command frames and frame retry, and frames waiting for allocation replay;
+- segment hooks, profiling, and plan export and import;
+- unsupported entries, and host and device layout placement.
+
+On the native CPU backend, plan output matches eager bit for bit. From
+host features the planned Parakeet encoder is bit-identical to eager. From
+raw audio its hidden states differ by at most 4.9e-6 and the transcript is
+the same. Raw-audio diarization embeddings differ by at most 1.4e-4, with no
+change in thresholded speaker activity.
+
+On devices, against native eager:
+
+| Backend | Nemotron 3 | Sortformer | Parakeet | TransNet V2 |
+|---|---|---|---|---|
+| Metal (Apple silicon) | 0/6400 decisions differ | 0/3200 | same transcript | max diff ≤ 4e-7 |
+| CUDA (GB10) | 0/6400 | 0/3200 | same transcript, hidden max diff 4.8e-6 | max diff 4.2e-7 |
+| WebGPU (Chrome, Apple silicon) | 100% of frames agree | — | same transcript | — |
+
+On CUDA, once a forward replays its allocations:
+
+| Model | Segments as CUDA graphs | Declined |
+|---|---|---|
+| Nemotron 3 | 20 of 24 | none |
+| Sortformer | 19 | none |
+| Parakeet | 122 of 165 | 8 (early forwards) |
+
+Speed is neutral where it was measured. The Nemotron 3 embed and step
+forwards over 800 frames, best of 8:
+
+| Backend | Eager | Plan |
+|---|---|---|
+| Metal | 113.6–117.2 ms | 113.3–116.9 ms (three runs, within ±2% of eager) |
+| CUDA | 41.7 ms | 41.8 ms with graphs, 42.0 ms without |
+
+These forwards are large enough that kernel launches don't dominate.
+
+Parakeet on WebGPU, on a warm second request: rtf 0.046 eager and 0.045–0.046
+planned. A first request is faster planned: rtf 0.070–0.083 against
+0.12–0.17.
+
+The gain is memory on host backends:
+
+- Nemotron 3: 15.9 MB of activations fit a 270 KB arena.
+- Parakeet: 885 MB of allocations are served from a 26.9 MB buffer.
 
 ## Not done
 
-- No run on Metal, CUDA or WebGPU. Frames on WebGPU and WASM are on by
-  default for plan users but have only been exercised through the test double.
-  The device log-mel front ends default on for those backends and are
-  likewise untested there.
-- CUDA replay. CUDA has no command frames; a CUDA graph capture needs stable
-  device pointers across forwards. `Options.executor` is the attachment
-  point.
-- The arena covers host memory only. Device buffers still come from each
-  backend's own pools.
 - Parakeet decoding (CTC and TDT) is eager: it makes a host decision per
   token.
-- Whisper and the other architectures are not converted, and the
-  `cb.kind()` checks in the converted encoders remain.
+- Whisper and the other architectures are not converted.
 - Entries inside `VTable.regions` are not deferred.
+- Metal runs segments unframed: its frames hold buffers until submission,
+  and plans measure even with eager there.
+- TransNet V2 plans are opt-in until the server serializes forwards on its
+  shared copy.

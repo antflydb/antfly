@@ -44,16 +44,15 @@ pub var test_override: ?bool = null;
 /// `inference_set_plans`); takes precedence over ANTFLY_INFERENCE_PLAN.
 pub var host_override: ?bool = null;
 
-/// Whether the process asked for plan execution. Plans are opt-in
-/// (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity on Metal, CUDA and
-/// WebGPU hardware.
+/// Whether models that support plan execution use it. On by default;
+/// `ANTFLY_INFERENCE_PLAN=0` runs their forwards eagerly.
 pub fn requested() bool {
     if (@import("builtin").is_test) {
         if (test_override) |value| return value;
     }
     if (host_override) |value| return value;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return false;
-    return std.mem.eql(u8, value, "1");
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
+    return !std.mem.eql(u8, value, "0");
 }
 
 pub fn optionsFor(backend: *const ops.ComputeBackend) Options {

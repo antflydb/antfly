@@ -374,8 +374,7 @@ pub const Model = struct {
         return .{ .data = try self.embed(allocator, features.data, features.frames), .frames = features.frames };
     }
 
-    /// Plans are opt-in (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity
-    /// on Metal, CUDA and WebGPU; otherwise forwards run on the backend.
+    /// Forwards run through plans unless `ANTFLY_INFERENCE_PLAN=0`.
     fn planEnabled() bool {
         return plan_mod.requested();
     }
@@ -723,7 +722,6 @@ test "nemotron3 diarization matches the transformers reference" {
 test "diarization plan execution matches eager calls" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
-    // Plans are opt-in; turn this model's on.
     plan_mod.test_override = true;
     defer plan_mod.test_override = null;
     var model = try Model.load(a, null, model_dir, .native);
@@ -841,6 +839,8 @@ test "diarization plan from raw audio matches the host front end" {
 test "nemotron3 diarization accelerated backends match native" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    defer plan_mod.test_override = null;
+    plan_mod.test_override = false;
     var reference = try Model.load(a, null, model_dir, .native);
     defer reference.deinit();
     // Two voices from the codec fixtures, back to back.
@@ -858,7 +858,6 @@ test "nemotron3 diarization accelerated backends match native" {
     var checked: usize = 0;
     // Each backend runs eagerly and through plans (with its device log-mel
     // front end), both against native eager.
-    defer plan_mod.test_override = null;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
         for ([_]bool{ false, true }) |planned| {
             plan_mod.test_override = planned;

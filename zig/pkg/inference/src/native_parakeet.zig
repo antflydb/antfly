@@ -450,8 +450,7 @@ pub const Model = struct {
         self.vocab.deinit();
     }
 
-    /// Plans are opt-in (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity
-    /// on Metal, CUDA and WebGPU; otherwise the encoder runs on the backend.
+    /// The encoder runs through a plan unless `ANTFLY_INFERENCE_PLAN=0`.
     fn planEnabled() bool {
         return plan_mod.requested();
     }

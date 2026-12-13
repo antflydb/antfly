@@ -338,7 +338,7 @@ export class ParakeetSession {
 
   /** Loading again replaces the current model; it is released first so both
    * never share wasm32 memory. Concurrent loads are rejected. */
-  /** `options.plans` runs the encoder through plan execution. */
+  /** The encoder runs through plan execution unless `options.plans` is false. */
   async load(files, precision, progress, options = {}) {
     if (this.loading) throw new Error('Parakeet bundle load in progress');
     this.loading = true;
@@ -355,7 +355,7 @@ export class ParakeetSession {
       const file = info.weights[0];
       const tokenizer = await info.files.get('tokenizer.json').text();
       // Plans apply to models finalized after the switch.
-      abi.exports.inference_set_plans?.(options.plans ? 1 : 0);
+      abi.exports.inference_set_plans?.(options.plans !== false ? 1 : 0);
       progress?.({ stage: 'weights', file, loaded: 0, total: info.bytes });
       const model = await loadParakeet({
         abi, config: info.config, processor: info.processor, tokenizer, weights: blobReader(info.files.get(file)),

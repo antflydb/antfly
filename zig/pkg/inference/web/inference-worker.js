@@ -1326,7 +1326,7 @@ self.onmessage = async (e) => {
       // --- Parakeet worker handlers ---
 
       case 'parakeet-load': {
-        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }), { plans: !!e.data.plans });
+        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }), { plans: e.data.plans !== false });
         self.postMessage({ type: 'parakeet-load-done', id, model });
         break;
       }
@@ -1371,7 +1371,7 @@ self.onmessage = async (e) => {
         const controller = new AbortController();
         diarizerLoad = controller;
         // Plans apply to models finalized after the switch.
-        abi.exports.inference_set_plans?.(e.data.plans ? 1 : 0);
+        abi.exports.inference_set_plans?.(e.data.plans !== false ? 1 : 0);
         const loaded = await loadDiarizer({
           signal: controller.signal,
           abi,
