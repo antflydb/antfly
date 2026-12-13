@@ -59,11 +59,11 @@ pub fn requested() bool {
 
 /// Frames on a backend whose frames hold buffers until submission (Metal).
 /// A segment then is one command buffer, as a Metal encoder frame is; an
-/// entry the frame refuses fails the segment, which reruns unframed.
-/// `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=1`.
+/// entry the frame refuses fails the segment, which reruns unframed. On by
+/// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
 fn holdingFrames() bool {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return false;
-    return std.mem.eql(u8, value, "1");
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return true;
+    return !std.mem.eql(u8, value, "0");
 }
 
 pub fn optionsFor(backend: *const ops.ComputeBackend) Options {

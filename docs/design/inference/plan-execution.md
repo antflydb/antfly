@@ -93,7 +93,7 @@ Backends take part in three ways:
 
 | Mechanism | Use |
 |---|---|
-| `Options.frames` | Each segment of two or more live nodes is one frame of the wrapped backend: begin, replay, submit; cancel on failure. A backend's `regions.plan_segment` takes precedence over its `regions.commands`. `plan.optionsFor(backend)` turns frames on where the backend has `plan_segment` (CUDA) or where its traits say a frame only marks where to submit (WebGPU, WASM). Metal frames hold buffers until submission, so Metal runs segments unframed. |
+| `Options.frames` | Each segment of two or more live nodes is one frame of the wrapped backend: begin, replay, submit; cancel on failure. A backend's `regions.plan_segment` takes precedence over its `regions.commands`. `plan.optionsFor(backend)` turns frames on where the backend has `plan_segment` (CUDA) or where its traits say a frame only marks where to submit (WebGPU, WASM). On Metal, whose frames hold buffers until submission, a segment is one command frame; an entry a frame refuses fails the segment, which reruns unframed. `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs Metal segments unframed. |
 | `Options.executor` | `begin_segment`/`end_segment` bracket a segment with something else; `allow_fusion` vetoes a shared rule. |
 | Fused entries | A backend opts into a fusion rule by implementing the fused entry and may decline operands by returning null. |
 
@@ -259,8 +259,10 @@ sentences, release build):
 | native | 40–42 ms | 40–41 ms | bit-identical |
 | Metal | 80–82 ms | 126–133 ms | within 1e-4 |
 
-On Metal the eager encoder runs in one frame with resident slots; planned
-segments run unframed, so BERT is not plan-safe there yet.
+On Metal the eager encoder runs in one frame with resident slots. Unframed
+plan segments were 55% slower. With plan segment frames, single-request CLI
+runs were even with eager (96 ms eager, 97–118 ms planned, warm), within
+the noise of a cold process.
 
 Whisper's decoder writes its self cache through `cacheWrite`.
 `WhisperNativeDecoder` runs host-read steps as keyed plan forwards over the
@@ -329,37 +331,40 @@ bench, the others from the parity tests):
 | Sortformer | 19 of 63 | none |
 | Parakeet | 75 of 156 | none |
 
-Speed is neutral where it was measured. The Nemotron 3 embed and step
-forwards over 800 frames, best of 8:
+The Nemotron 3 embed and step forwards over 800 frames, best of 8, release
+builds:
 
 | Backend | Eager | Plan |
 |---|---|---|
-| Metal | 113.6–117.2 ms | 113.3–116.9 ms (three runs, within ±2% of eager) |
+| Metal | 103–105 ms | 13.5–13.7 ms with segment frames; 105 ms unframed |
 | CUDA | 41.7 ms | 41.8 ms with graphs, 42.0 ms without |
 
-These forwards are large enough that kernel launches don't dominate.
+On Metal, eager execution pays a command buffer per operation; a framed
+segment encodes all of its operations into one, which is where the 7.6x
+comes from. On CUDA these forwards are large enough that kernel launches
+don't dominate, so graphs gain little.
 
 Parakeet on WebGPU, on a warm second request: rtf 0.046 eager and 0.045–0.046
 planned. A first request is faster planned: rtf 0.070–0.083 against
 0.12–0.17.
 
-The gain is memory on host backends:
+On host backends the gain is memory:
 
 - Nemotron 3: 15.9 MB of activations fit a 270 KB arena.
 - Parakeet: 885 MB of allocations are served from a 26.9 MB buffer.
 
 ## Not done
 
-- **Decoders.** GPT, the Gemma family and Whisper's decoder don't run
-  through plans yet. The pieces they need are in place: cache writes,
-  attention over a cache, device argmax, and per-request plans with shared
-  guides. Each decoder still has to be rewritten onto them, its region and
-  `kind()` paths replaced by rewrite rules, with the decode step replayed as
-  one keyed forward. That replaces `regions.replay` and `regions.decoder`.
+- **Decoders.** GPT and the Gemma family don't run through plans yet.
+  Whisper's decoder does where no dense schedule drives it. The pieces are
+  in place: cache writes, attention over a cache, device argmax, implicit
+  adoption, and per-request plans with shared guides. Each decoder still has
+  to be rewritten onto them, its region and `kind()` paths replaced by
+  rewrite rules, with the decode step replayed as one keyed forward with the
+  KV length as an input rather than part of the key. That replaces
+  `regions.replay` and `regions.decoder`.
 - **TDT.** Parakeet's TDT loop makes a host decision per step: token and
   duration argmax, the LSTM gates and dictionary biasing.
 - **Plan-safe architectures.** None yet on the shared path; each needs its
   region fast paths moved into rewrite rules and its speed checked.
 - **Regions.** Entries inside `VTable.regions` are not deferred.
-- **Metal.** Segments run unframed: Metal frames hold buffers until
-  submission, and plans measure even with eager there.
