@@ -3423,13 +3423,16 @@ Raft read proof and primary-key-ordered rows with binary private values.
 The voter rechecks the publication, cohort, and leadership before writing
 the completion marker. The client validates the proof, key bounds, and
 row order and requires that marker before it can accept the rows. It can
-try another voter before a successful stream starts. The stripped
-two-shard, three-voter recovery fixture on encrypted APFS exercised this
-client and the Raft-backed data operation through an in-process HTTP
+try another voter before a successful stream starts. The coordinator can
+admit the plan through the live SQL principal and delegate the requested
+decrypt roles in one scoped grant for its shards. That grant carries the
+publication's revision and the data owner verifies it on each page. The
+stripped two-shard, three-voter recovery fixture on encrypted APFS exercised
+this client and the Raft-backed data operation through an in-process HTTP
 transport adapter. The packaged HTTP path still needs qualification. SQL
-execution still needs to dispatch the shard reads and combine them under
-a statement-level snapshot contract. Derived search authorization remains
-open.
+execution still needs to dispatch the shard reads and establish a data cut
+shared by the selected shard snapshots before returning rows. Derived
+search authorization remains open.
 [Protected range reader](pkg/antfly-embedded/src/storage/lite/protected_documents.zig) · [Storage-kernel interface](pkg/antfly-embedded/src/storage/kernel_owner_abi.zig) · [Internal range stream](pkg/antfly/src/api/managed_range_operations.zig)
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`

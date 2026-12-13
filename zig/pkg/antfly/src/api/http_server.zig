@@ -10641,18 +10641,21 @@ pub const ApiHttpServer = struct {
     /// Managed document grants use the durable per-table revision. SQL
     /// role UUIDs must be admitted through the relational catalog.
     fn managedPointGrantScope(target: system_catalog.Target, route: managed_birth.PointRoute, access: usermgr.row_policy_authority.Access) !usermgr.row_policy_authority.Scope {
-        var scope = route.scope;
+        if (route.scope.table_id != route.range.namespace.table_id) return error.CatalogGenerationChanged;
+        return managedGrantScope(target, route.scope, route.publication, access);
+    }
+
+    fn managedGrantScope(target: system_catalog.Target, scope: usermgr.row_policy_authority.Scope, publication: managed_birth.Publication, access: usermgr.row_policy_authority.Access) !usermgr.row_policy_authority.Scope {
         const enrolled = scope.managed_table orelse return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, target.database, scope.database) or
             !std.mem.eql(u8, target.namespace, enrolled.namespace) or
             !std.mem.eql(u8, target.table, scope.table) or
-            scope.table_id != route.publication.table_id or
-            scope.table_id != route.range.namespace.table_id or
-            scope.catalog_epoch != route.publication.catalog_epoch or
-            !std.mem.eql(u8, &enrolled.policy_id, &route.publication.policy_id))
+            scope.table_id != publication.table_id or scope.catalog_epoch != publication.catalog_epoch or
+            !std.mem.eql(u8, &enrolled.policy_id, &publication.policy_id))
             return error.CatalogGenerationChanged;
-        scope.access = access;
-        return scope;
+        var scoped = scope;
+        scoped.access = access;
+        return scoped;
     }
 
     fn signManagedDocumentPointGrant(
@@ -10931,15 +10934,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: ManagedSqlDecryption, tracked: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
-        if (decrypt != .none and context.forbid_managed_field_decryption) return error.Forbidden;
-        const sql = @import("antfly_local_sources").system_catalog_privileges;
-        const access: usermgr.row_policy_authority.Access = if (privilege == .select) .read else .write;
-        const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
-        const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
-        if (identity.is_internal_service or manager != self.cfg.user_manager) return error.RowPolicyAuthenticationRequired;
-        if (identity.row_filter.len != 0) return error.Forbidden;
-        const secret = self.cfg.managed_grant_secret orelse return error.RowPolicyAuthenticationRequired;
-        const principal: sql.Principal = .{ .kind = .user, .instance = instance };
+        const principal = try self.managedSqlPrincipal(identity, decrypt, context);
         var serving = lookup;
         serving.require_serving = true;
         serving.sql_principal = principal;
@@ -10947,12 +10942,53 @@ pub const ApiHttpServer = struct {
         errdefer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
         const authority = route.grant_authority orelse return error.ReadUnavailable;
+        const scope = try managedPointGrantScope(lookup.target, route, if (privilege == .select) .read else .write);
+        const membership = route.sql_authority orelse return error.ReadUnavailable;
+        const grant = try self.signManagedSqlCut(alloc, identity, lookup.target, scope, route.publication, authority, membership, .{
+            .table_id = table_id,
+            .physical_table = physical_table,
+            .expected_policy = expected_policy,
+            .privilege = privilege,
+            .mutation = mutation,
+            .decrypt = decrypt,
+            .tracked = tracked,
+        });
+        return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant };
+    }
+
+    const SqlPrincipal = @import("antfly_local_sources").system_catalog_privileges.Principal;
+
+    fn managedSqlPrincipal(self: *const ApiHttpServer, identity: *const AuthenticatedIdentity, decrypt: ManagedSqlDecryption, context: api_operation.RequestContext) !SqlPrincipal {
+        if (decrypt != .none and context.forbid_managed_field_decryption) return error.Forbidden;
+        const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
+        const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
+        if (identity.is_internal_service or manager != self.cfg.user_manager or self.cfg.managed_grant_secret == null)
+            return error.RowPolicyAuthenticationRequired;
+        if (identity.row_filter.len != 0) return error.Forbidden;
+        return .{ .kind = .user, .instance = instance };
+    }
+
+    const ManagedSqlSelection = struct {
+        table_id: u64,
+        physical_table: []const u8,
+        expected_policy: ?system_catalog.ManagedRelationalVersion,
+        privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege = .select,
+        mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege = null,
+        decrypt: ManagedSqlDecryption = .none,
+        tracked: bool = false,
+    };
+
+    fn signManagedSqlCut(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, target: system_catalog.Target, scope: usermgr.row_policy_authority.Scope, publication: managed_birth.Publication, authority: managed_birth.PointRoute.GrantAuthority, membership: @import("antfly_local_sources").system_catalog_privileges.Authority, selection: ManagedSqlSelection) ![]u8 {
         if (authority.kind != .relational) return error.Forbidden;
-        const scope = try managedPointGrantScope(lookup.target, route, access);
+        const sql = @import("antfly_local_sources").system_catalog_privileges;
+        const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
+        const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
+        const secret = self.cfg.managed_grant_secret orelse return error.RowPolicyAuthenticationRequired;
+        const principal: sql.Principal = .{ .kind = .user, .instance = instance };
         const enrolled = scope.managed_table orelse return error.InvalidCatalogRecord;
-        if (scope.table_id != table_id or !std.mem.eql(u8, enrolled.physical_name, physical_table))
+        if (scope.table_id != selection.table_id or !std.mem.eql(u8, enrolled.physical_name, selection.physical_table))
             return error.CatalogGenerationChanged;
-        if (expected_policy) |expected| {
+        if (selection.expected_policy) |expected| {
             const actual: system_catalog.ManagedRelationalVersion = .{
                 .policy_id = enrolled.policy_id,
                 .generation = scope.policy_generation,
@@ -10960,14 +10996,13 @@ pub const ApiHttpServer = struct {
             };
             if (!std.meta.eql(expected, actual)) return error.CatalogGenerationChanged;
         }
-        const membership = route.sql_authority orelse return error.ReadUnavailable;
         try membership.validate(alloc, principal);
         var projected_roles: [ManagedSqlDecryption.max_fields][]const u8 = undefined;
-        const decrypt_roles: []const []const u8 = switch (decrypt) {
+        const decrypt_roles: []const []const u8 = switch (selection.decrypt) {
             .none => &.{},
             .all => authority.decrypt_roles,
             .selected => |fields| roles: {
-                if (expected_policy == null or fields.count() == 0) return error.InvalidSqlBackendResponse;
+                if (selection.expected_policy == null or fields.count() == 0) return error.InvalidSqlBackendResponse;
                 if (authority.decrypt_roles.len == 0) break :roles &.{};
                 var count: usize = 0;
                 var iterator = fields.iterator(.{});
@@ -10978,9 +11013,9 @@ pub const ApiHttpServer = struct {
                 break :roles projected_roles[0..count];
             },
         };
-        const logical = try lookup.target.resourceNameAlloc(alloc);
+        const logical = try target.resourceNameAlloc(alloc);
         defer alloc.free(logical);
-        if (mutation) |write| {
+        if (selection.mutation) |write| {
             var role_id: [16]u8 = undefined;
             _ = std.fmt.hexToBytes(&role_id, authority.write_role) catch return error.InvalidCatalogRecord;
             for (membership.roles) |role| {
@@ -10988,26 +11023,119 @@ pub const ApiHttpServer = struct {
             } else return error.Forbidden;
             if (!try manager.sqlCredentialPermits(identity.username, instance, identity.credential_principal, logical, sql.Access.bit(write))) return error.Forbidden;
         }
-        const grant = try manager.signManagedSqlGrant(
+        return manager.signManagedSqlGrant(
             alloc,
             identity.username,
             identity.credential_principal,
             logical,
-            .{ .principal_instance = instance, .required = sql.Access.bit(privilege), .roles = membership.roles },
+            .{ .principal_instance = instance, .required = sql.Access.bit(selection.privilege), .roles = membership.roles },
             secret,
             authority.issuer,
             scope,
             @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)),
             .{
-                .revision = route.publication.grant_revision,
-                .required_role = if (access == .read) authority.read_role else authority.write_role,
-                .decrypt_role = if (decrypt != .none and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
+                .revision = publication.grant_revision,
+                .required_role = if (scope.access == .read) authority.read_role else authority.write_role,
+                .decrypt_role = if (selection.decrypt != .none and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
                 .decrypt_roles = decrypt_roles,
-                .require_all_decrypt_roles = decrypt == .selected,
-                .include_principal_instance = tracked,
+                .require_all_decrypt_roles = selection.decrypt == .selected,
+                .include_principal_instance = selection.tracked,
             },
         );
-        return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant };
+    }
+
+    const managed_ranges = @import("managed_range_operations.zig");
+
+    pub const ManagedSqlRangeInput = struct {
+        target: system_catalog.Target,
+        lower: ?managed_birth.RangePlanRequest.Bound = null,
+        upper: ?managed_birth.RangePlanRequest.Bound = null,
+        table_id: u64,
+        physical_table: []const u8,
+        expected_policy: system_catalog.ManagedRelationalVersion,
+        decrypt: ManagedSqlDecryption = .none,
+        private_columns: []const []const u8 = &.{},
+    };
+
+    pub const ManagedSqlRange = struct {
+        alloc: std.mem.Allocator,
+        parsed: std.json.Parsed(?managed_birth.RangePlan),
+        client: managed_ranges.Client,
+        input: ManagedSqlRangeInput,
+        grant: []u8,
+
+        pub fn deinit(self: *ManagedSqlRange) void {
+            std.crypto.secureZero(u8, self.grant);
+            self.alloc.free(self.grant);
+            self.parsed.deinit();
+            self.* = undefined;
+        }
+
+        pub fn plan(self: *const ManagedSqlRange) managed_birth.RangePlan {
+            return self.parsed.value.?;
+        }
+
+        pub fn readShard(self: *const ManagedSqlRange, a: std.mem.Allocator, shard_index: usize, minimum_index: u64, conditions: []const managed_ranges.Request.Condition, max_bytes: usize, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !managed_ranges.Prefix {
+            const cut = self.plan();
+            if (shard_index >= cut.shards.len) return error.InvalidCatalogMutation;
+            if (self.input.private_columns.len != 0 and context.forbid_managed_field_decryption) return error.Forbidden;
+            const shard = cut.shards[shard_index];
+            const anchor = if (shard.start.len != 0) shard.start else "\x01";
+            const key_hex = try managed_birth.PointRouteRequest.keyHexAlloc(a, anchor);
+            defer a.free(key_hex);
+            return self.client.fetch(a, cut, shard_index, .{
+                .lookup = .{ .target = self.input.target, .key_hex = key_hex, .require_serving = true },
+                .expected = shard.range,
+                .publication = cut.publication,
+                .cohort_digest = shard.cohort_digest,
+                .grant = self.grant,
+                .minimum_index = minimum_index,
+                .lower = self.input.lower,
+                .upper = self.input.upper,
+                .private_columns = self.input.private_columns,
+                .conditions = conditions,
+            }, max_bytes, consumer, context);
+        }
+    };
+
+    /// One metadata read supplies the publication, role membership, and all
+    /// enrolled destinations. The resulting grant is shared by those shards.
+    pub fn admitManagedSqlRange(self: *ApiHttpServer, a: std.mem.Allocator, identity: *const AuthenticatedIdentity, input: ManagedSqlRangeInput, context: api_operation.RequestContext) !ManagedSqlRange {
+        const principal = try self.managedSqlPrincipal(identity, input.decrypt, context);
+        switch (input.decrypt) {
+            .none => if (input.private_columns.len != 0) return error.InvalidSqlBackendResponse,
+            .selected => |fields| if (input.private_columns.len == 0 or input.private_columns.len != fields.count()) return error.InvalidSqlBackendResponse,
+            .all => if (input.private_columns.len == 0) return error.InvalidSqlBackendResponse,
+        }
+        if (input.private_columns.len > ManagedSqlDecryption.max_fields) return error.InvalidSqlBackendResponse;
+        const transport = try self.managedPointClient();
+        var admin = context;
+        admin.setting_admin = true;
+        const bytes = try self.source.systemCatalog(a, admin, .{ .managed_table_range_plan = .{
+            .target = input.target,
+            .sql_principal = principal,
+            .lower = input.lower,
+            .upper = input.upper,
+        } });
+        defer a.free(bytes);
+        if (bytes.len > managed_birth.RangePlan.max_encoded_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(?managed_birth.RangePlan, a, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        const cut = parsed.value orelse return error.ReadUnavailable;
+        const scope = try managedGrantScope(input.target, cut.scope, cut.publication, .read);
+        const grant = try self.signManagedSqlCut(a, identity, input.target, scope, cut.publication, cut.grant_authority, cut.sql_authority, .{
+            .table_id = input.table_id,
+            .physical_table = input.physical_table,
+            .expected_policy = input.expected_policy,
+            .decrypt = input.decrypt,
+        });
+        return .{
+            .alloc = a,
+            .parsed = parsed,
+            .client = .{ .executor = transport.executor, .secret = transport.secret, .issuer = transport.issuer },
+            .input = input,
+            .grant = grant,
+        };
     }
 
     pub fn writeManagedDocumentPoint(
@@ -44929,6 +45057,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         delivered: usize = 0,
         transport_error: ?anyerror = null,
         decrypted: usize = 0,
+        planned_ranges: usize = 0,
+        streamed_ranges: usize = 0,
         expected_decrypt_role: ?[]const u8 = null,
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
@@ -44968,6 +45098,35 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 };
                 return std.json.Stringify.valueAlloc(alloc, result, .{});
             }
+            if (call == .managed_table_range_plan) {
+                const query = call.managed_table_range_plan;
+                const membership = self.route.sql_authority orelse return error.Forbidden;
+                try std.testing.expect(query.sql_principal.eql(membership.principal));
+                try std.testing.expectEqualStrings(target.table, query.target.table);
+                try std.testing.expectEqualStrings("726f77", query.lower.?.key_hex);
+                self.planned_ranges += 1;
+                var adjacent = self.route.range;
+                adjacent.group_id = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(64);
+                adjacent.namespace.shard_id = adjacent.group_id;
+                adjacent.namespace.range_id = adjacent.group_id;
+                var publication = self.route.publication;
+                publication.ranges = 2;
+                const plan: birth.RangePlan = .{
+                    .catalog_revision = 23,
+                    .publication = publication,
+                    .primary_policy = self.route.primary_policy,
+                    .policy_digest = self.route.policy_digest,
+                    .scope = self.route.scope,
+                    .grant_authority = self.route.grant_authority.?,
+                    .sql_authority = membership,
+                    .endpoints = &.{.{ .identity = self.route.replicas[0], .data_url = "https://data.invalid" }},
+                    .shards = &.{
+                        .{ .ordinal = 0, .range = self.route.range, .cohort_digest = self.route.cohort_digest, .start = "", .end = "s", .replicas = &.{0} },
+                        .{ .ordinal = 1, .range = adjacent, .cohort_digest = @splat(4), .start = "s", .end = null, .replicas = &.{0} },
+                    },
+                };
+                return plan.encode(alloc);
+            }
             const query = call.managed_table_point_route;
             try std.testing.expect(query.include_data_urls and query.include_grant_authority and query.require_serving);
             try std.testing.expectEqualStrings(target.table, query.target.table);
@@ -44994,6 +45153,37 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 if (decrypt) try std.testing.expectEqualStrings(self.expected_decrypt_role orelse grant_roles.decrypt_role, verified.value.sql_roles[1]);
             }
             try std.testing.expectError(error.Forbidden, authority.verify(alloc, "fedcba9876543210fedcba9876543210", issuer, scope, now, token));
+        }
+
+        fn stream(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const range = @import("managed_range_operations.zig");
+            try std.testing.expectEqualStrings("https://data.invalid" ++ range.path, request.uri);
+            var parsed = try std.json.parseFromSlice(range.Request, alloc, request.body, .{ .allocate = .alloc_always });
+            defer parsed.deinit();
+            defer std.crypto.secureZero(u8, parsed.value.grant);
+            const read = parsed.value;
+            try read.validate();
+            try std.testing.expectEqualStrings(if (self.streamed_ranges == 0) "01" else "73", read.lookup.key_hex);
+            try std.testing.expectEqualStrings("726f77", read.lower.?.key_hex);
+            try std.testing.expectEqualStrings("notes", read.private_columns[0]);
+            try std.testing.expectEqual(self.route.publication.grant_revision, read.publication.grant_revision);
+            var scope = self.route.scope;
+            scope.access = .read;
+            const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+            var verified = try authority.verify(alloc, secret, issuer, scope, now, read.grant);
+            defer verified.deinit();
+            try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
+
+            var wire: std.Io.Writer.Allocating = .init(alloc);
+            defer wire.deinit();
+            const proof: range.Prefix = .{ .group = read.expected.group_id, .term = 3, .applied_index = 8 };
+            try proof.write(&wire.writer);
+            try range.finish(&wire.writer);
+            try writer.start(alloc, .{ .status = 200, .content_type = range.content_type });
+            try writer.writeAll(wire.written());
+            self.streamed_ranges += 1;
+            return true;
         }
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
@@ -45129,7 +45319,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .managed_grant_secret = Fixture.secret,
         .internal_service_secret = "different-internal-service-secret",
         .internal_service_issuer = "node",
-        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute, .execute_stream = Fixture.stream } },
     }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .supports_sql_authorization = true, .supports_query_definitions = true } }, null, null);
     defer server.deinit();
     {
@@ -45190,6 +45380,41 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     }
     var selected: ApiHttpServer.ManagedSqlDecryption.Fields = .empty;
     selected.set(0);
+    {
+        const range = @import("managed_range_operations.zig");
+        const Observe = struct {
+            fn row(_: *anyopaque, _: range.Row) !void {
+                return error.TestUnexpectedResult;
+            }
+        };
+        var input: ApiHttpServer.ManagedSqlRangeInput = .{
+            .target = target,
+            .lower = .{ .key_hex = lookup.key_hex },
+            .table_id = 7,
+            .physical_table = "table:7",
+            .expected_policy = .{ .policy_id = @splat(8), .generation = 2, .catalog_epoch = 3 },
+            .decrypt = .{ .selected = selected },
+            .private_columns = &.{"notes"},
+        };
+        try std.testing.expectError(error.Forbidden, server.admitManagedSqlRange(a, &identity, input, producer));
+        try std.testing.expectEqual(@as(usize, 0), fixture.planned_ranges);
+        {
+            var read = try server.admitManagedSqlRange(a, &identity, input, .{});
+            defer read.deinit();
+            for (read.plan().shards, 0..) |shard, i| {
+                const proof = try read.readShard(a, i, 8, &.{}, 4096, .{ .ptr = &fixture, .row = Observe.row }, .{});
+                try std.testing.expectEqual(shard.range.group_id, proof.group);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), fixture.planned_ranges);
+        try std.testing.expectEqual(@as(usize, 2), fixture.streamed_ranges);
+        fixture.route.sql_authority.?.roles = &.{reader};
+        try std.testing.expectError(error.Forbidden, server.admitManagedSqlRange(a, &identity, input, .{}));
+        fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
+        input.expected_policy.generation += 1;
+        try std.testing.expectError(error.CatalogGenerationChanged, server.admitManagedSqlRange(a, &identity, input, .{}));
+        try std.testing.expectEqual(@as(usize, 2), fixture.streamed_ranges);
+    }
     try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .{ .selected = selected }, producer));
     try std.testing.expectError(error.Forbidden, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, .all, producer));
     fixture.route.sql_authority.?.principal.instance = @splat(7);
