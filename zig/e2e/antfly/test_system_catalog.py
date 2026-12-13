@@ -1411,6 +1411,85 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
 
 
 @both_replication_backends
+def test_distributed_sql_view_cascade_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
+
+        created = sql(
+            writer, "CREATE TABLE view_source(id BIGINT PRIMARY KEY, label TEXT)"
+        )
+        cluster.table_ids["view_source"] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("view_source", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        sql(writer, "INSERT INTO view_source VALUES (1, 'preserved')")
+        sql(writer, "CREATE VIEW view_root AS SELECT id, label FROM view_source")
+        sql(writer, "CREATE VIEW view_leaf AS SELECT id, label FROM view_root")
+        sql(writer, "CREATE VIEW view_tip AS SELECT label FROM view_leaf")
+        sql(writer, "CREATE VIEW view_sibling AS SELECT label FROM view_source")
+        assert sql(writer, "SELECT label FROM view_tip")["rows"] == [["preserved"]]
+
+        restricted = session.post(
+            writer + "/sql",
+            json={"statement": "DROP VIEW view_root RESTRICT"},
+            timeout=15,
+        )
+        assert restricted.json().get("code") == "2BP01", restricted.text
+        assert sql(writer, "SELECT label FROM view_tip")["rows"] == [["preserved"]]
+
+        dropped = sql(writer, "DROP VIEW view_root CASCADE")
+        receipt = dropped["catalog_receipt"]
+        assert receipt["state"] == "committed", receipt
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            origin = cluster.data_api_urls[voter]
+            assert sql(origin, "SELECT label FROM view_source")["rows"] == [
+                ["preserved"]
+            ]
+            assert sql(origin, "SELECT label FROM view_sibling")["rows"] == [
+                ["preserved"]
+            ]
+            recovered = _committed_sql_catalog_receipt(
+                cluster, session, origin, receipt["recovery_token"]
+            )
+            assert recovered["catalog_revision"] == receipt["catalog_revision"]
+            for view in ("view_root", "view_leaf", "view_tip"):
+                missing = session.post(
+                    origin + "/sql",
+                    json={"statement": f"SELECT label FROM {view}"},
+                    timeout=15,
+                )
+                assert missing.json().get("code") == "42P01", missing.text
+
+        # Reuse both names to exercise removal of the original dependency edges.
+        origin = cluster.data_api_urls[survivors[0]]
+        sql(origin, "CREATE VIEW view_root AS SELECT id FROM view_source")
+        sql(origin, "CREATE VIEW view_leaf AS SELECT id FROM view_source")
+        sql(origin, "DROP VIEW view_root RESTRICT")
+        assert sql(origin, "SELECT label FROM view_source")["rows"] == [["preserved"]]
+
+
+@both_replication_backends
 def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     database = f"retire_{uuid.uuid4().hex[:12]}"

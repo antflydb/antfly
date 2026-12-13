@@ -673,9 +673,9 @@ fn AdapterFor(comptime Group: type) type {
                 .publish => |publish| publish.definition.requiredFormat() < 3 or
                     Catalog.table_topology_version >= topology_protocol.sql_document_view_indexes_version,
                 .rename => true,
-                // Cascading drops can retire a dependent materialized view's
-                // physical backing, which needs shard retirement.
-                .drop => |drop| !drop.materialized and !drop.cascade,
+                // The prepared catalog reducer verifies the dependency closure
+                // and retires any backing owners in the same transaction.
+                .drop => |drop| !drop.materialized,
             };
         }
 
