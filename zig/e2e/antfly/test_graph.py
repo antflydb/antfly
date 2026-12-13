@@ -792,13 +792,40 @@ def test_hosted_dag_transactions_across_replica_sets(
         # An invalid reversal in one table may not publish the valid change
         # in the other table. Enter on a voter that mounts only the wide table.
         endpoint = cluster.data_api_urls[min(survivors - members[narrow]) - 4]
-        cycle = submit(
-            endpoint,
-            {
-                narrow: {"inserts": {"target": {"parents": "source"}}},
-                wide: {"inserts": {"target": {"marker": "must-not-commit"}}},
-            },
-        )
+        cycle_batch = {
+            narrow: {"inserts": {"target": {"parents": "source"}}},
+            wide: {"inserts": {"target": {"marker": "must-not-commit"}}},
+        }
+        if cluster.backend == "quepaxa" and interruption == "blocked_delivery":
+            with fault.lock:
+                fault.dag_evidence_group = groups[narrow]
+            try:
+                # One submission must reach cycle validation even though the
+                # first evidence endpoint closes without a reply.
+                cycle = session.post(
+                    f"{endpoint}/batch",
+                    json={"tables": cycle_batch, "sync_level": "write"},
+                    timeout=30,
+                )
+                with fault.lock:
+                    evidence_attempts = tuple(fault.dag_evidence_attempts)
+                    evidence_replies = tuple(fault.dag_evidence_replies)
+                assert len(evidence_attempts) == 2 and any(
+                    status == 200 and voter != evidence_attempts[0]
+                    for voter, status in evidence_replies
+                ), (
+                    evidence_attempts,
+                    evidence_replies,
+                    sorted(stopped),
+                    cycle.status_code,
+                    cycle.text,
+                    cluster.debug_logs(),
+                )
+            finally:
+                with fault.lock:
+                    fault.dag_evidence_group = None
+        else:
+            cycle = submit(endpoint, cycle_batch)
         assert cycle.status_code == 409 and cycle.json()["code"] == "graph_cycle", (
             f"{cycle.status_code} {cycle.text}\n{fault.failed_responses()}\n"
             f"{cluster.debug_logs()}"
@@ -811,15 +838,11 @@ def test_hosted_dag_transactions_across_replica_sets(
 
         # The recovered transaction must release its source intents and graph
         # locks. Reparent those same sources through the surviving gateway.
-        reparented = submit(
-            endpoint,
-            {
-                table: {
-                    "inserts": {"source": {"parents": "new-target"}, "new-target": {}}
-                }
-                for table in replica_counts
-            },
-        )
+        reparent = {
+            table: {"inserts": {"source": {"parents": "new-target"}, "new-target": {}}}
+            for table in replica_counts
+        }
+        reparented = submit(endpoint, reparent)
         assert reparented.status_code in (201, 202), (
             reparented.text,
             cluster.debug_logs(),

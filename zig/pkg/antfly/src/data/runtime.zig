@@ -17397,6 +17397,10 @@ pub const DataServer = struct {
             if (remaining_ms == 0) return error.DeadlineExceeded;
             const uri = (try peers.nodeUri(alloc, node)) orelse continue;
             defer alloc.free(uri);
+            // Evidence reads may already have observed this peer closing its
+            // connection. Prefer another serving participant before sending
+            // a write whose transport outcome could become ambiguous.
+            if (self.read_endpoint_backoff.coolingDown(uri, self.dataRaftMonotonicNs())) continue;
             hop.remaining_ms = @intCast(remaining_ms);
             var writer: Writer = .{ .client = &client, .base_uri = uri };
             return writer.writer().write(alloc, authority, group, table, req, hop, context) catch |err| switch (err) {
@@ -17840,23 +17844,18 @@ pub const DataServer = struct {
         return self.readDagActivationControlBounded(allocator, table, cancellation, T, route, control, null);
     }
 
-    // Evidence lookups never propose a mutation. Losing the read-index owner
-    // invalidates this proof and lets the caller discover the new leader.
+    // Evidence lookups never propose a mutation. A lost read reply leaves
+    // the caller without proof and permits another catalog-fenced read.
     fn dagLookupError(err: anyerror) anyerror {
-        return switch (err) {
+        return switch (@import("../api/read_operational_errors.zig").normalizeDistributedReadTransportError(err)) {
             error.NotLeader,
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.ReadUnavailable,
             error.StorageReadTemporarilyUnavailable,
             error.GenerationTransitionActive,
-            error.ConnectionRefused,
-            error.ConnectionResetByPeer,
-            error.BrokenPipe,
             error.EndOfStream,
-            error.UpstreamResponseTruncated,
             error.HttpConnectionClosing,
-            error.NetworkUnreachable,
             error.ReadIndexTimeout,
             error.CatalogRoutingSnapshotTimeout,
             error.TopologyChanged,
@@ -17887,9 +17886,11 @@ pub const DataServer = struct {
             const group_id = route.fence.route.group_id;
             var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
             budget.cancellation = cancellation;
-            var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
-            defer target.deinit(allocator);
-            if (target == .remote) {
+            const max_attempts = 3;
+            for (0..max_attempts) |attempt| {
+                var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
+                defer target.deinit(allocator);
+                if (target == .local) break;
                 var lane = try self.acquireDataRaftForwardLane();
                 defer lane.release();
                 var executor = antfly.common.http.IoHttpExecutor.init(allocator, lane.io(), .{});
@@ -17901,7 +17902,19 @@ pub const DataServer = struct {
                     .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
                     .catalog_route_fence = route.fence,
                     .relational_topology_json = json,
-                }) catch |err| return dagLookupError(err);
+                }) catch |err| {
+                    std.log.debug("DAG evidence read deferred group={d} node={d} err={s}", .{ group_id, target.remote.node_id, @errorName(err) });
+                    const transport = @import("../api/read_operational_errors.zig");
+                    if (transport.isReadEndpointFailure(err) or err == error.UpstreamResponseTruncated or err == error.EndOfStream) {
+                        if (router.vtable.observe_read_endpoint_failure) |observe| {
+                            // Evidence reads are side effect free. Resolve another
+                            // replica under the same budget and catalog fence.
+                            observe(router.ptr, target.remote.base_uri);
+                            if (attempt + 1 < max_attempts) continue;
+                        }
+                    }
+                    return dagLookupError(err);
+                };
                 defer response.deinit(allocator);
                 try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
                 return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
@@ -22615,6 +22628,11 @@ pub const DataServer = struct {
                             };
                             if (leader_base_uri) |base_uri| {
                                 defer alloc.free(base_uri);
+                                if (self.read_endpoint_backoff.coolingDown(base_uri, self.dataRaftMonotonicNs())) {
+                                    failed_known_leader_node_id = target_node_id;
+                                    last_placement_target_node_id = target_node_id;
+                                    continue;
+                                }
                                 // Forward through the DataServer's borrowed
                                 // transport authority. Constructing a native
                                 // executor here escapes VoprIo and gives this
@@ -22847,6 +22865,7 @@ pub const DataServer = struct {
         last_target_node_id.* = target_node_id;
         const base_uri = (try peers.forwardingUri(alloc, target_node_id)) orelse return false;
         defer alloc.free(base_uri);
+        if (self.read_endpoint_backoff.coolingDown(base_uri, self.dataRaftMonotonicNs())) return false;
 
         var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
         defer forward_lane.release();

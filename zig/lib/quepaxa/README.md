@@ -795,10 +795,12 @@ an ingress that mounts neither group. It separately loses an applied
 resolution reply and blocks source delivery until the metadata majority and
 both data majorities reopen. It verifies both rows after recovery, checks that
 a subsequent cycle aborts the whole two-table transaction, and then reparents
-both sources through a surviving gateway. In one QuePaxa blocked-delivery run,
-the committed rows recovered but the next mutation remained retryable until the
-test deadline. The isolated rerun passed. This case remains a qualification gap
-for new graph writes after failover.
+both sources through a surviving gateway. In the QuePaxa blocked-delivery case,
+the first endpoint selected for a post-recovery evidence read closes without
+replying. The gateway retries that read on another replica under the same
+catalog fence and deadline. Before dispatching a participant write, the router
+skips endpoints that recently failed a read. A single public submission reaches
+cycle validation and neither table publishes the rejected changes.
 [Hosted graph tests](../../e2e/antfly/test_graph.py)
 
 The data server exposes routed writes and participant delivery through

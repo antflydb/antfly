@@ -216,6 +216,9 @@ class OwnerLinkFault:
         self.blocked_merge_writes = {}
         self.held_dag_group = None
         self.dag_resolution_blocked = threading.Event()
+        self.dag_evidence_group = None
+        self.dag_evidence_attempts = deque(maxlen=2)
+        self.dag_evidence_replies = deque(maxlen=8)
         self.accepted_request = None
         self.pause_after_accept = False
         self.allow_begin_copy = False
@@ -238,6 +241,26 @@ class OwnerLinkFault:
         self.owner_timings = {}
         self.status_delay_s = 0.0
 
+    def matches_dag_evidence_read(self, control):
+        path = control.get("_fault_path", "")
+        return (
+            self.dag_evidence_group is not None
+            and f"/groups/{self.dag_evidence_group}/" in path
+            and path.endswith("/document-read")
+            and "dag_bound_domains" in control.get("query", "")
+        )
+
+    def drop_dag_evidence_reply(self, index, control):
+        with self.lock:
+            if not self.matches_dag_evidence_read(control):
+                return False
+            if not self.dag_evidence_attempts:
+                self.dag_evidence_attempts.append(index)
+            failed = self.dag_evidence_attempts[0]
+            if index != failed and len(self.dag_evidence_attempts) == 1:
+                self.dag_evidence_attempts.append(index)
+            return index == failed
+
     @staticmethod
     def transaction_identity(body):
         path = body.get("_fault_path", "")
@@ -258,6 +281,8 @@ class OwnerLinkFault:
 
     def observe_response(self, index, body, response):
         with self.lock:
+            if self.matches_dag_evidence_read(body):
+                self.dag_evidence_replies.append((index, response.status_code))
             path = body.get("_fault_path", "")
             if path.endswith("/quepaxa/work-owner") and body.get(
                 "minimum_decoder_version"
@@ -1264,6 +1289,11 @@ def owner_link_fault(request, monkeypatch):
                 raft_blocked = not is_owner and fault.raft_cut.is_set()
                 if is_owner:
                     fault.observe_request(control)
+                if is_owner and fault.drop_dag_evidence_reply(index, control):
+                    # Keep the selected endpoint failing while other replicas
+                    # can answer the same catalog-fenced evidence lookup.
+                    self.close_connection = True
+                    return
                 if raft_blocked:
                     fault.raft_seen.set()
                 if is_owner and fault.reject_before_proposal(index, control):
