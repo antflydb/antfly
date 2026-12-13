@@ -3532,7 +3532,7 @@ def main() -> None:
                         "bearer_token": "speech-bearer-key",
                         "language_code": "fr",
                         "timestamps": True,
-                        "diarization": True,
+                        "diarization": {},
                     }
                 },
                 "extractors": {
@@ -4695,7 +4695,7 @@ def main() -> None:
                             "mock-transcriber",
                             language="fr",
                             timestamps=True,
-                            diarization=True,
+                            diarization={},
                         ), Upstream.requests[-1]
                         invoke(
                             "/ai/v1/" + operation,
@@ -4710,7 +4710,7 @@ def main() -> None:
                             "mock-transcriber",
                             language="fr",
                             timestamps=True,
-                            diarization=True,
+                            diarization={},
                         ), Upstream.requests[-1]
                         invoke(
                             "/ai/v1/" + operation,
@@ -4718,14 +4718,14 @@ def main() -> None:
                                 "transcribers/speech",
                                 language="de",
                                 timestamps=False,
-                                diarization=False,
+                                diarization={"max_speakers": 2},
                             ),
                         )
                         assert Upstream.requests[-1][1] == audio_body(
                             "mock-transcriber",
                             language="de",
                             timestamps=False,
-                            diarization=False,
+                            diarization={"max_speakers": 2},
                         ), Upstream.requests[-1]
                     # Creation latency must not consume the backend's remaining
                     # lifetime before the public handle can be used.

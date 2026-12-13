@@ -4858,6 +4858,7 @@ fn preserveIndexArtifactVisibility(dst: *db_mod.types.DBIndexStats, cached: db_m
     dst.term_count = cached.term_count;
     dst.edge_count = cached.edge_count;
     dst.graph_counts_pending = cached.graph_counts_pending;
+    dst.graph_relation_drops = cached.graph_relation_drops;
     dst.node_count = cached.node_count;
     dst.root_node = cached.root_node;
     dst.publication_target_count = cached.publication_target_count;

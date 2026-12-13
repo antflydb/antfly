@@ -264,7 +264,7 @@ fn listTablesMode(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     if (resp.data) |parsed| {
-        if (output == .json or cli.useJson()) return cli.writeJson(allocator, io, parsed.value);
+        if (output == .json or (cli.useJson() and !cli.output.policy.enveloped())) return cli.writeJson(allocator, io, parsed.value);
         const Summary = struct { name: []const u8, shards: usize, indexes: usize, storage: []const u8 };
         const summaries = try allocator.alloc(Summary, parsed.value.len);
         defer allocator.free(summaries);

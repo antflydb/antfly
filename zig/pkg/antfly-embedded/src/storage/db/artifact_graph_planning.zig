@@ -30,7 +30,17 @@ const types = @import("types.zig");
 pub const Catalog = struct {
     entries: []Entry,
     resolvers: struct { items: []resolvers.ResolverConfig },
-    pub const Entry = struct { config: types.IndexConfig, artifact_sources: []manager.GraphArtifactSource, max_edges_per_document: u32, ttl_duration_ns: u64 };
+    pub const Entry = struct {
+        drops: types.GraphRelationDrops = .{},
+        config: types.IndexConfig,
+        artifact_sources: []manager.GraphArtifactSource,
+        max_edges_per_document: u32,
+        ttl_duration_ns: u64,
+
+        pub fn recordDrops(self: *Entry, drops: types.GraphRelationDrops) void {
+            self.drops.add(drops);
+        }
+    };
 
     pub fn graphIndexes(self: *const Catalog) []const Entry {
         return self.entries;

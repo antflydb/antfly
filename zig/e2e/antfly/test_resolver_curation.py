@@ -656,7 +656,7 @@ def test_runtime_entity_curation_preserves_future_promotion(
     )
 
     # Table qualification is accepted by server and embedded traversal. A bare
-    # incoming key on a resolver graph must not silently select the source table.
+    # incoming key always names the source table, even for a foreign resolver.
     def traversal(start, deduplicate=True):
         return api._request(
             "POST",
@@ -681,13 +681,12 @@ def test_runtime_entity_curation_preserves_future_promotion(
     seed = "concept/canonical" if action == "merge" else "concept/healthy_0"
     for start in ({"keys": [seed]}, {"identities": [{"key": seed}]}):
         bare = traversal(start)
-        assert bare.status_code == 422, bare.text
-        assert bare.json()["reason"] == "qualified_start_identity_required", bare.text
+        assert bare.ok, bare.text
+        assert not bare.json()["responses"][0]["graph_results"]["incoming"]["nodes"]
     qualified = {"identities": [{"table": destination, "key": seed}]}
     # A valid incoming query must not be blamed for a later query's rejection
     # when the error crosses an independently compiled archive.
     for invalid_params, reason in (
-        ({"start": {"keys": [seed]}}, "qualified_start_identity_required"),
         (
             {"start": qualified, "deduplicate_nodes": False},
             "deduplicate_nodes_must_be_true",
@@ -740,6 +739,8 @@ def test_runtime_entity_curation_preserves_future_promotion(
         assert reached.ok, reached.text
         last_graph = reached.json()
         nodes = last_graph["responses"][0]["graph_results"]["incoming"]["nodes"]
+        for node in nodes:
+            assert node["path"][0]["table"] == destination
         return nodes if {node["key"] for node in nodes} == expected_nodes else None
 
     assert wait_until(graph_published, timeout_s=30), (

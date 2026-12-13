@@ -1,13 +1,14 @@
 import type React from "react";
 import { useMemo } from "react";
+import { formatDuration, type PipelineStep } from "@/lib/ask";
 import { PipelineEdge } from "./PipelineEdge";
 import { PipelineNode } from "./PipelineNode";
 import { computeLayout } from "./pipeline-layout";
-import type { PipelineStepState } from "./pipeline-types";
 import "./pipeline-graph.css";
 
 interface PipelineGraphProps {
-  steps: PipelineStepState[];
+  /** The steps of the pipeline, in the order they run. */
+  steps: PipelineStep[];
   selectedStepId: string | null;
   onSelectStep: (stepId: string) => void;
 }
@@ -51,8 +52,7 @@ export const PipelineGraph: React.FC<PipelineGraphProps> = ({
       {/* HTML nodes */}
       {layout.nodes.map((node) => {
         const step = steps[node.index];
-        const duration =
-          step.startTime && step.endTime ? `${(step.endTime - step.startTime).toFixed(0)}ms` : null;
+        const duration = step.duration === null ? null : formatDuration(step.duration);
 
         return (
           <PipelineNode

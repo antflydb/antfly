@@ -1037,6 +1037,7 @@ pub const storage_db_group_source_snapshot = @import("storage/db/group_source_sn
 pub const storage_db_group_source_state = @import("storage/db/group_source_state.zig");
 pub const storage_db_group_source_transfer = @import("storage/db/group_source_transfer.zig");
 
+pub const storage_db_enrichment_speaker_times = @import("storage/db/enrichment/speaker_times.zig");
 pub const storage_db_enrichment_media_output = @import("storage/db/enrichment/media_output.zig");
 
 pub const storage_db_enrichment_media_output_counts = @import("storage/db/enrichment/media_output_counts.zig");

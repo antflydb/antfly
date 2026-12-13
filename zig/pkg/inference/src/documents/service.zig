@@ -3522,7 +3522,7 @@ fn testDurableReading(comptime Node: type, node: *Node, comptime audio: bool) !v
     defer arena.deinit();
     const work = arena.allocator();
     const request = if (audio)
-        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"audio/wav"}],"audio_options":{"timestamps":true,"diarization":true}}
+        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"audio/wav"}],"audio_options":{"timestamps":true,"diarization":{}}}
     else
         \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
     ;
@@ -3827,10 +3827,10 @@ const AudioPlanTestNode = struct {
         try control.check();
         const bytes = try std.json.Stringify.valueAlloc(a, .{ .path = path, .options = options, .revision = self.audio_revision }, .{});
         defer a.free(bytes);
-        return .{ .identity = durable.hash(bytes), .speaker_revision = if (options.diarization orelse false) @as([64]u8, @splat(self.audio_revision)) else null };
+        return .{ .identity = durable.hash(bytes), .speaker_revision = if (options.diarization != null) @as([64]u8, @splat(self.audio_revision)) else null };
     }
     pub fn documentValidateAudioOptions(self: *@This(), _: A, _: []const u8, options: c.AudioReadOptions, _: ?[]const u8, _: ?i64) !void {
-        if (self.reject_features and (options.language != null or (options.timestamps orelse false) or (options.diarization orelse false))) return error.UnsupportedAudioReadCapability;
+        if (self.reject_features and (options.language != null or (options.timestamps orelse false) or options.diarization != null)) return error.UnsupportedAudioReadCapability;
     }
     fn readDocumentArtifact(self: *@This(), a: A, _: []const u8) ![]u8 {
         return a.dupe(u8, self.retained orelse return error.UnexpectedCall);
@@ -3882,7 +3882,7 @@ const AudioPlanTestNode = struct {
         try std.testing.expectEqualStrings("RIFF", bytes[0..4]);
         self.reads += 1;
         const truncated = self.incomplete or (self.repair and std.mem.eql(u8, model, "gemma4-fast"));
-        const audio_json = if (self.hosted) try a.dupe(u8, "{\"duration_ms\":null,\"language\":null,\"language_source\":\"unknown\",\"segments\":null,\"speakers\":null}") else if ((options.timestamps orelse false) or (options.diarization orelse false)) try a.dupe(u8, "{\"duration_ms\":90000,\"language\":\"en\",\"language_source\":\"forced\",\"segments\":[{\"text\":\"Alice spoke.\",\"text_start\":0,\"text_end\":12,\"start_ms\":65000,\"end_ms\":66000,\"speaker\":\"SPEAKER_00\"}],\"speakers\":[\"SPEAKER_00\"]}") else null;
+        const audio_json = if (self.hosted) try a.dupe(u8, "{\"duration_ms\":null,\"language\":null,\"language_source\":\"unknown\",\"segments\":null,\"speakers\":null}") else if ((options.timestamps orelse false) or options.diarization != null) try a.dupe(u8, "{\"duration_ms\":90000,\"language\":\"en\",\"language_source\":\"forced\",\"segments\":[{\"text\":\"Alice spoke.\",\"text_start\":0,\"text_end\":12,\"start_ms\":65000,\"end_ms\":66000,\"speaker\":\"SPEAKER_00\"}],\"speakers\":[\"SPEAKER_00\"]}") else null;
         return .{ .unresolved = self.unresolved, .audio_json = audio_json, .text = try a.dupe(u8, if (self.silent) "" else if (truncated) "Alice" else "Alice spoke."), .prompt_tokens = if (self.hosted) null else if (self.silent) 0 else 10, .completion_tokens = if (self.hosted) null else if (self.silent) 0 else 3, .truncated = if (self.silent) false else truncated, .silent_audio = self.silent };
     }
     fn extractDirectWithControl(self: *@This(), a: A, _: []const u8, request: @import("antfly_extracting").Request, _: Control) !@import("antfly_extracting").Response {
@@ -4007,7 +4007,7 @@ test "document audio preflights feature requirements through nested fallback gra
     try std.testing.expectError(error.UnsupportedAudioReadCapability, Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":true}}", .{}));
     try std.testing.expectEqual(@as(usize, 0), node.downloads);
     try std.testing.expectEqual(@as(usize, 0), node.reads);
-    _ = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":false,\"diarization\":false}}", .{});
+    _ = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":false}}", .{});
     try std.testing.expect(node.reads > 0);
 }
 
@@ -4016,7 +4016,7 @@ test "document audio temporal evidence survives nested reads and retained extrac
     defer arena.deinit();
     const a = arena.allocator();
     var node = AudioPlanTestNode{};
-    const bytes = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":true}}", .{});
+    const bytes = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":{}}}", .{});
     const value = try std.json.parseFromSliceLeaky(V, a, bytes, .{});
     const audio = value.object.get("data").?.array.items[0].object.get("audio").?;
     const segment = audio.object.get("segments").?.array.items[0].object;

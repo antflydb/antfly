@@ -28,7 +28,7 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const backup_manifest = @import("backup_manifest.zig");
 const object_storage = @import("antfly_local_sources").storage_object_storage;
 const seed_namespace_control = @import("seed_namespace_control.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const validation = @import("validation.zig");
 
 pub const chunked_format_version: u16 = 2;

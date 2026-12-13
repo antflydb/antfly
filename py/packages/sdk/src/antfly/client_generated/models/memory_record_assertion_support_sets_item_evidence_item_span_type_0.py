@@ -10,10 +10,12 @@ T = TypeVar("T", bound="MemoryRecordAssertionSupportSetsItemEvidenceItemSpanType
 
 @_attrs_define
 class MemoryRecordAssertionSupportSetsItemEvidenceItemSpanType0:
-    """
-    Attributes:
-        start (int):
-        end (int):
+    """Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on
+    code point boundaries.
+
+        Attributes:
+            start (int):
+            end (int):
     """
 
     start: int

@@ -6228,11 +6228,13 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
                 return self.store.beginRead();
             }
 
-            fn term(_: *anyopaque, _: operation.RequestContext) !?u64 {
+            fn term(_: *anyopaque, context: operation.RequestContext) !?u64 {
+                try context.ensureActive();
                 return 1;
             }
 
-            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: operation.RequestContext) !bool {
+            fn propose(ptr: *anyopaque, bytes: []const u8, expected: u64, submitted: *bool, context: operation.RequestContext) !bool {
+                if ((try term(ptr, context)) != expected) return error.NotLeader;
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 submitted.* = true;
                 self.writes += 1;

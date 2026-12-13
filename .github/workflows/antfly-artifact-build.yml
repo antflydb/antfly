@@ -51,6 +51,7 @@ jobs:
       build_profile: ${{ steps.profile.outputs.build_profile }}
       build_cli_snapshot: ${{ steps.profile.outputs.build_cli_snapshot }}
       channel: ${{ steps.channel.outputs.channel }}
+      publish_homebrew: ${{ steps.channel.outputs.publish_homebrew }}
       publish_embedded: ${{ steps.channel.outputs.publish_embedded }}
       build_controller_commit: ${{ steps.controller.outputs.commit }}
       python_build: ${{ steps.toolchain.outputs.python_build }}
@@ -280,6 +281,7 @@ jobs:
           if-no-files-found: warn
 
   test-macos-homebrew:
+    if: ${{ needs.release-plan.outputs.publish_homebrew == 'true' }}
     name: Test Apple Silicon Homebrew install and upgrade
     needs:
       - release-plan
@@ -305,8 +307,20 @@ jobs:
           bash scripts/packaging/test_homebrew_install.sh \
             dist/antfly.rb dist/release-archives "$version"
 
+  test-linux-upgrade:
+    name: Qualify Linux server and Lite upgrades
+    if: ${{ inputs.release_line == '0.3' || inputs.release_line == '0.4' || inputs.release_line == 'nightly' }}
+    needs: build-zig-runtime-archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-zig-linux-amd64-gnu
+          path: dist/release-archives
       - name: Qualify in-place upgrade from released v0.3.0 data
-        if: ${{ inputs.release_line == '0.3' || inputs.release_line == '0.4' || inputs.release_line == 'nightly' }}
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
@@ -314,11 +328,11 @@ jobs:
           stage="$RUNNER_TEMP/v03-upgrade"
           mkdir -p "$stage/old" "$stage/new"
           curl --fail --location --retry 3 \
-            https://github.com/antflydb/antfly/releases/download/v0.3.0/antfly_0.3.0_Darwin_arm64.tar.gz \
+            https://github.com/antflydb/antfly/releases/download/v0.3.0/antfly_0.3.0_Linux_x86_64_gnu.tar.gz \
             -o "$stage/old.tar.gz"
-          echo "ae1cf137fae51ed79e6ebee5d4da4e22e48bce79f74e4a93cc9782a942b4b51b  $stage/old.tar.gz" | shasum -a 256 --check --strict
+          echo "3ac909e8a4ba5dee9187a1a427e86d347eb9d18861e68ce3a611dffa03bfeedb  $stage/old.tar.gz" | shasum -a 256 --check --strict
           tar -xzf "$stage/old.tar.gz" -C "$stage/old"
-          tar -xzf "dist/release-archives/antfly_${RELEASE_TAG#v}_Darwin_arm64.tar.gz" -C "$stage/new"
+          tar -xzf "dist/release-archives/antfly_${RELEASE_TAG#v}_Linux_x86_64_gnu.tar.gz" -C "$stage/new"
           python3 scripts/ci/qualify-v03-server-upgrade.py \
             --old-bin "v0.3.0=$stage/old/antfly" \
             --new-bin "$stage/new/antfly" \
@@ -329,7 +343,7 @@ jobs:
             --work-dir "$stage/evidence/lite"
 
       - name: Upload in-place upgrade evidence
-        if: ${{ always() && (inputs.release_line == '0.3' || inputs.release_line == '0.4' || inputs.release_line == 'nightly') }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 14
@@ -435,6 +449,7 @@ jobs:
       - package-embedded-zig-source
       - package-release-source
       - test-macos-homebrew
+      - test-linux-upgrade
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

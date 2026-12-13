@@ -27,6 +27,8 @@ const api = @import("../api/http_client.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const operation = @import("antfly_local_sources").api_operation;
 const Allocator = std.mem.Allocator;
+const merge_write = @import("../replication/online_merge_write.zig");
+const Assignment = @import("../replication/shard_work_routing.zig").Assignment;
 
 fn artifactCatalogsCompatible(donor: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding, receiver: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding) bool {
     const source_binding = donor orelse return false;
@@ -140,8 +142,58 @@ pub const Context = struct {
     record: state_mod.MergeTransitionRecord,
     donor: ?table.RangeRecord,
     receiver: table.RangeRecord,
-    lease: @import("reconcile_lease.zig").ReconcileLeaseRecord,
+    authority: union(enum) {
+        raft: @import("reconcile_lease.zig").ReconcileLeaseRecord,
+        quepaxa: @import("quepaxa_catalog.zig").ReadCut,
+    },
 };
+pub fn validateContext(context: Context, expected: online.State) !void {
+    const current = context.record.online orelse return error.OnlineMergeRevisionChanged;
+    try current.validateRecord(context.record);
+    if (!current.eql(expected)) return error.OnlineMergeRevisionChanged;
+    const receiver = context.receiver;
+    if (receiver.table_id != expected.scope.receiver_namespace.table_id or
+        table.rangeDocIdentityShardId(receiver) != expected.scope.receiver_namespace.shard_id or
+        table.rangeDocIdentityRangeId(receiver) != expected.scope.receiver_namespace.range_id) return error.OnlineMergeReceiptMismatch;
+    if (context.donor) |donor| {
+        if (donor.table_id != expected.scope.fence.namespace.table_id or
+            table.rangeDocIdentityShardId(donor) != expected.scope.fence.namespace.shard_id or
+            table.rangeDocIdentityRangeId(donor) != expected.scope.fence.namespace.range_id) return error.OnlineMergeReceiptMismatch;
+    } else if (expected.phase != .release and expected.phase != .complete) return error.OnlineMergeReceiptMismatch;
+}
+
+pub const Routes = struct {
+    donor_uri: []const u8,
+    receiver_uri: []const u8,
+    donor_replica_uris: []const []const u8,
+    donor_work: ?Assignment = null,
+    receiver_work: ?Assignment = null,
+
+    pub fn deinit(self: @This(), alloc: Allocator) void {
+        alloc.free(self.donor_uri);
+        alloc.free(self.receiver_uri);
+        for (self.donor_replica_uris) |uri| alloc.free(uri);
+        alloc.free(self.donor_replica_uris);
+    }
+};
+
+pub const Catalog = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+    internal_service_secret: ?[]const u8,
+    internal_service_issuer: ?[]const u8,
+
+    pub const VTable = struct {
+        current: *const fn (*anyopaque, online.State) anyerror!online.Driver.Current,
+        context: *const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror!Context,
+        admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
+        routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
+        admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
+        compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
+        io: *const fn (*anyopaque) anyerror!std.Io,
+    };
+};
+
 pub const Runtime = struct {
     driver: online.Driver,
     destroy: *const fn (*anyopaque) void,
@@ -151,34 +203,16 @@ pub const Runtime = struct {
     }
 };
 
-pub fn create(service: anytype, executor: http.RequestExecutor, capabilities: online.Capabilities) !Runtime {
+pub fn create(alloc: Allocator, catalog: Catalog, executor: http.RequestExecutor, capabilities: online.Capabilities) !Runtime {
     try capabilities.require();
-    const T = Adapter(@TypeOf(service.*));
-    const value = try service.alloc.create(T);
-    value.* = .{ .service = service, .executor = executor, .alloc = service.alloc };
+    const T = Adapter;
+    const value = try alloc.create(T);
+    value.* = .{ .catalog = catalog, .executor = executor, .alloc = alloc };
     return .{ .driver = .{ .ptr = value, .capabilities = capabilities, .observe = T.observe, .execute = T.execute, .compare_and_set = T.cas, .release_observation = T.releaseObservation, .current_state = T.current, .admit = T.admit }, .destroy = T.destroy };
 }
 
 fn validatePreparedFields(request: types.BatchRequest, comptime allowed: []const []const u8) !void {
-    const empty: types.BatchRequest = .{};
-    inline for (@typeInfo(types.BatchRequest).@"struct".field_names, @typeInfo(types.BatchRequest).@"struct".field_types) |reflected_name, field_type| {
-        const permitted = comptime blk: {
-            for (allowed) |name| if (std.mem.eql(u8, reflected_name, name)) break :blk true;
-            break :blk false;
-        };
-        if (!permitted) {
-            const actual = @field(request, reflected_name);
-            if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
-                if (actual.len != 0) return error.OnlineMergeReceiptMismatch;
-            } else if (comptime std.mem.eql(u8, reflected_name, "document_version_scheme")) {
-                // admit_current is an ingress sentinel, not a persisted effect.
-                // An absent wire field decodes as legacy for old commands.
-                // Neither changes these private controls; explicit document
-                // revision activation remains outside the prepared receipt.
-                if (actual != .admit_current and actual != .legacy) return error.OnlineMergeReceiptMismatch;
-            } else if (!std.meta.eql(actual, @field(empty, reflected_name))) return error.OnlineMergeReceiptMismatch;
-        }
-    }
+    merge_write.validateFields(request, allowed) catch return error.OnlineMergeReceiptMismatch;
 }
 
 fn validatePrepared(state: online.State, operation_kind: @FieldType(io_contract.Request, "operation"), result: io_contract.Prepared) !void {
@@ -259,372 +293,385 @@ fn artifactSlice(cursor: *usize, replicas: []const []const u8, target: []const u
     return error.OnlineSourcePinMissing;
 }
 
-fn Adapter(comptime Service: type) type {
-    return struct {
-        service: *Service,
-        executor: http.RequestExecutor,
-        alloc: Allocator,
-        artifact_peer_cursor: usize = 0,
-        const Self = @This();
-        const Owned = struct {
-            arena: *std.heap.ArenaAllocator,
-            context: Context,
-            request: operation.RequestContext,
-            donor_uri: []const u8,
-            receiver_uri: []const u8,
-            donor_replica_uris: []const []const u8,
-            receiver_status: ?io_contract.ReceiverStatus = null,
-            fn uri(self: Owned, group: u64) ![]const u8 {
-                if (group == self.context.record.donor_group_id) return self.donor_uri;
-                if (group == self.context.record.receiver_group_id) return self.receiver_uri;
-                return error.OnlineSourceScopeChanged;
-            }
-        };
-        fn destroy(ptr: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            self.alloc.destroy(self);
+const Adapter = struct {
+    catalog: Catalog,
+    executor: http.RequestExecutor,
+    alloc: Allocator,
+    artifact_peer_cursor: usize = 0,
+    const Self = @This();
+    const Owned = struct {
+        arena: *std.heap.ArenaAllocator,
+        context: Context,
+        request: operation.RequestContext,
+        donor_uri: []const u8,
+        receiver_uri: []const u8,
+        donor_replica_uris: []const []const u8,
+        donor_work: ?Assignment,
+        receiver_work: ?Assignment,
+        receiver_status: ?io_contract.ReceiverStatus = null,
+        fn work(self: Owned, group: u64) ?Assignment {
+            return if (group == self.context.record.donor_group_id) self.donor_work else self.receiver_work;
         }
-        fn current(ptr: *anyopaque, expected: online.State) !online.Driver.Current {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            return @import("service.zig").currentOnlineMerge(self.service, expected);
+
+        fn uri(self: Owned, group: u64) ![]const u8 {
+            if (group == self.context.record.donor_group_id) return self.donor_uri;
+            if (group == self.context.record.receiver_group_id) return self.receiver_uri;
+            return error.OnlineSourceScopeChanged;
         }
-        fn admit(ptr: *anyopaque, queued: state_mod.MergeTransitionRecord) !?online.State {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            const arena = try self.alloc.create(std.heap.ArenaAllocator);
-            arena.* = std.heap.ArenaAllocator.init(self.alloc);
-            defer {
-                arena.deinit();
-                self.alloc.destroy(arena);
-            }
-            const alloc = arena.allocator();
-            const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
-            const context = try @import("service.zig").onlineMergeAdmissionContext(self.service, alloc, queued, request);
-            if (context.record.online) |existing| {
-                try existing.validateRecord(context.record);
-                return existing;
-            }
-            if (context.record.phase != .prepare or context.record.rollback_reason != null) return null;
-            // Coordinated tables additionally require the exact immutable
-            // catalog/activation proof on BOTH owners below. REF3 retains
-            // integrity changes in the same committed frames as primary rows.
-            try context.record.table_contract.validateForMerge(context.record.allow_doc_identity_reassignment);
-            const source_identity = context.record.table_contract.source_identity;
-            const target_identity = context.record.table_contract.target_identity;
-            // Current source admission is same-table/no identity reassignment.
-            if (source_identity.shard_id != context.record.donor_group_id or target_identity.shard_id != context.record.receiver_group_id) return null;
-            var initial: online.State = .{ .scope = .{
-                .fence = .{ .transition_id = context.record.transition_id, .owner_group_id = context.record.donor_group_id, .peer_group_id = context.record.receiver_group_id, .namespace = .{ .table_id = context.record.table_contract.table_id, .shard_id = source_identity.shard_id, .range_id = source_identity.range_id }, .role = .merge_source, .attempt = 0, .admission_epoch = 0, .catalog_digest = @splat(0) },
-                .receiver_namespace = .{ .table_id = context.record.table_contract.table_id, .shard_id = target_identity.shard_id, .range_id = target_identity.range_id },
-                .consumer_epoch = 0,
-                .copy_attempt = .{ .donor_term = 0, .sequence = 0 },
-            } };
-            const resolved = try @import("service.zig").onlineMergeRoutes(self.service, alloc, context.record.donor_group_id, context.record.receiver_group_id, request);
-            const owned: Owned = .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris };
-            const donor = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .donor });
-            const receiver = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .receiver });
-            if (!donor.namespace.eql(initial.scope.fence.namespace) or !receiver.namespace.eql(initial.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
-            if (!donor.eligible or !receiver.eligible) return null;
-            // Older owners can report row-derived eligibility but cannot
-            // manufacture the ordered inventory proof added by protocol 13.
-            if (!artifactCatalogsCompatible(donor.artifact_catalog, receiver.artifact_catalog)) return null;
-            initial.artifact_catalog = donor.artifact_catalog;
-            initial.receiver_artifact_catalog = receiver.artifact_catalog;
-            const coordinated = context.record.table_contract.integrity_protocol != .none;
-            if (coordinated != (donor.integrity != null) or coordinated != (receiver.integrity != null)) return null;
-            if (coordinated) {
-                if (!std.meta.eql(donor.integrity, receiver.integrity) or
-                    !std.mem.eql(u8, &donor.integrity.?.catalog_digest, &donor.catalog_digest) or
-                    !std.mem.eql(u8, &receiver.integrity.?.catalog_digest, &receiver.catalog_digest)) return error.OnlineMergeReceiptMismatch;
-            }
-            if (donor.next_topology_epoch == 0 or donor.next_consumer_epoch == 0 or donor.donor_term == 0 or donor.next_copy_sequence == 0) return error.OnlineMergeReceiptMismatch;
-            initial.scope.fence.catalog_digest = donor.catalog_digest;
-            initial.scope.fence.admission_epoch = donor.next_topology_epoch;
-            initial.scope.fence.attempt = donor.next_consumer_epoch;
-            initial.scope.consumer_epoch = donor.next_consumer_epoch;
-            initial.scope.copy_attempt = .{ .donor_term = donor.donor_term, .sequence = donor.next_copy_sequence };
-            try initial.validateRecord(context.record);
-            // Exact immutable record + lease CAS prevents conversion after a
-            // competing ordinary step/cancellation/schema or placement change.
-            try @import("service.zig").admitOnlineMerge(self.service, context, initial, request);
-            return initial;
+    };
+    fn destroy(ptr: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.alloc.destroy(self);
+    }
+    fn current(ptr: *anyopaque, expected: online.State) !online.Driver.Current {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.catalog.vtable.current(self.catalog.ptr, expected);
+    }
+    fn admit(ptr: *anyopaque, queued: state_mod.MergeTransitionRecord) !?online.State {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const arena = try self.alloc.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(self.alloc);
+        defer {
+            arena.deinit();
+            self.alloc.destroy(arena);
         }
-        fn timeout(request: operation.RequestContext) !u32 {
-            try request.ensureActive();
-            const remaining = (request.deadline_ns orelse return error.DeadlineExceeded) -| @import("antfly_platform").time.monotonicNs();
-            if (remaining < std.time.ns_per_ms) return error.DeadlineExceeded;
-            return @intCast(@min(2000, remaining / std.time.ns_per_ms));
+        const alloc = arena.allocator();
+        const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
+        const context = try self.catalog.vtable.admission(self.catalog.ptr, alloc, queued, request);
+        if (context.record.online) |existing| {
+            try existing.validateRecord(context.record);
+            return existing;
         }
-        fn releaseObservation(_: *anyopaque, observation: *online.Observation) void {
-            if (observation.owned_arena) |arena| {
-                const alloc = arena.child_allocator;
-                arena.deinit();
-                alloc.destroy(arena);
-            }
-            observation.owned_arena = null;
-            observation.execution_context = null;
+        if (context.record.phase != .prepare or context.record.rollback_reason != null) return null;
+        // Coordinated tables additionally require the exact immutable
+        // catalog/activation proof on BOTH owners below. REF3 retains
+        // integrity changes in the same committed frames as primary rows.
+        try context.record.table_contract.validateForMerge(context.record.allow_doc_identity_reassignment);
+        const source_identity = context.record.table_contract.source_identity;
+        const target_identity = context.record.table_contract.target_identity;
+        // Current source admission is same-table/no identity reassignment.
+        if (source_identity.shard_id != context.record.donor_group_id or target_identity.shard_id != context.record.receiver_group_id) return null;
+        var initial: online.State = .{ .scope = .{
+            .fence = .{ .transition_id = context.record.transition_id, .owner_group_id = context.record.donor_group_id, .peer_group_id = context.record.receiver_group_id, .namespace = .{ .table_id = context.record.table_contract.table_id, .shard_id = source_identity.shard_id, .range_id = source_identity.range_id }, .role = .merge_source, .attempt = 0, .admission_epoch = 0, .catalog_digest = @splat(0) },
+            .receiver_namespace = .{ .table_id = context.record.table_contract.table_id, .shard_id = target_identity.shard_id, .range_id = target_identity.range_id },
+            .consumer_epoch = 0,
+            .copy_attempt = .{ .donor_term = 0, .sequence = 0 },
+        } };
+        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, alloc, context.record.table_contract.table_id, context.record.donor_group_id, context.record.receiver_group_id, request);
+        const owned: Owned = .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
+        const donor = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .donor });
+        const receiver = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .receiver });
+        if (!donor.namespace.eql(initial.scope.fence.namespace) or !receiver.namespace.eql(initial.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
+        if (!donor.eligible or !receiver.eligible) return null;
+        // Older owners can report row-derived eligibility but cannot
+        // manufacture the ordered inventory proof added by protocol 13.
+        if (!artifactCatalogsCompatible(donor.artifact_catalog, receiver.artifact_catalog)) return null;
+        initial.artifact_catalog = donor.artifact_catalog;
+        initial.receiver_artifact_catalog = receiver.artifact_catalog;
+        const coordinated = context.record.table_contract.integrity_protocol != .none;
+        if (coordinated != (donor.integrity != null) or coordinated != (receiver.integrity != null)) return null;
+        if (coordinated) {
+            if (!std.meta.eql(donor.integrity, receiver.integrity) or
+                !std.mem.eql(u8, &donor.integrity.?.catalog_digest, &donor.catalog_digest) or
+                !std.mem.eql(u8, &receiver.integrity.?.catalog_digest, &receiver.catalog_digest)) return error.OnlineMergeReceiptMismatch;
         }
-        fn begin(self: *Self, state: online.State) !Owned {
-            const arena = try self.alloc.create(std.heap.ArenaAllocator);
-            arena.* = std.heap.ArenaAllocator.init(self.alloc);
-            errdefer {
-                arena.deinit();
-                self.alloc.destroy(arena);
-            }
-            const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
-            const context = try @import("service.zig").onlineMergeContext(self.service, arena.allocator(), state, request);
-            const resolved = try @import("service.zig").onlineMergeRoutes(self.service, arena.allocator(), state.scope.fence.owner_group_id, if (state.needsReceiver()) state.scope.fence.peer_group_id else null, request);
-            return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris };
+        if (donor.next_topology_epoch == 0 or donor.next_consumer_epoch == 0 or donor.donor_term == 0 or donor.next_copy_sequence == 0) return error.OnlineMergeReceiptMismatch;
+        initial.scope.fence.catalog_digest = donor.catalog_digest;
+        initial.scope.fence.admission_epoch = donor.next_topology_epoch;
+        initial.scope.fence.attempt = donor.next_consumer_epoch;
+        initial.scope.consumer_epoch = donor.next_consumer_epoch;
+        initial.scope.copy_attempt = .{ .donor_term = donor.donor_term, .sequence = donor.next_copy_sequence };
+        try initial.validateRecord(context.record);
+        // Exact immutable record + lease CAS prevents conversion after a
+        // competing ordinary step/cancellation/schema or placement change.
+        try self.catalog.vtable.admit(self.catalog.ptr, context, initial, request);
+        return initial;
+    }
+    fn timeout(request: operation.RequestContext) !u32 {
+        try request.ensureActive();
+        const remaining = (request.deadline_ns orelse return error.DeadlineExceeded) -| @import("antfly_platform").time.monotonicNs();
+        if (remaining < std.time.ns_per_ms) return error.DeadlineExceeded;
+        return @intCast(@min(2000, remaining / std.time.ns_per_ms));
+    }
+    fn releaseObservation(_: *anyopaque, observation: *online.Observation) void {
+        if (observation.owned_arena) |arena| {
+            const alloc = arena.child_allocator;
+            arena.deinit();
+            alloc.destroy(arena);
         }
-        fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
-            var result = api.ApiHttpClient.init(alloc, self.executor);
-            _ = result.withInternalServiceAuth(self.service.internal_service_secret, self.service.internal_service_issuer);
-            return result;
+        observation.owned_arena = null;
+        observation.execution_context = null;
+    }
+    fn begin(self: *Self, state: online.State) !Owned {
+        const arena = try self.alloc.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer {
+            arena.deinit();
+            self.alloc.destroy(arena);
         }
-        fn fetch(self: *Self, comptime T: type, owned: Owned, state: online.State, op: @FieldType(io_contract.Request, "operation")) !T {
-            const alloc = owned.arena.allocator();
-            const request: io_contract.Request = .{ .scope = state.scope, .operation = op };
-            var transport = self.client(alloc);
-            var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
-            var response = transport.fetchGroupOnlineMergeIo(try owned.uri(request.ownerGroup()), request.ownerGroup(), owned.context.record.table_contract.table_name, request, try timeout(owned.request), &cancellation) catch |err| {
-                if (err == error.OnlineSourcePinMissing and op == .snapshot) {
-                    // Publication is replicated; its export receipt is local.
-                    // Prefer the new leader's own verified immutable seal.
-                    // Its supervised exporter survives these short RPC polls.
-                    // Only a genuinely absent seal needs replica transfer.
-                    const certificate = self.fetch(?@import("antfly_local_sources").storage_source_snapshot.Certificate, owned, state, .publication) catch |recovery_error| {
-                        if (recovery_error != error.OnlineSourcePinMissing) return recovery_error;
-                        try self.rehydrate(owned, state);
-                        return error.OnlineMergeArtifactPending;
-                    };
-                    if (certificate) |value| {
-                        if (state.certificate == null or !value.eql(state.certificate.?)) return error.OnlineMergeReceiptMismatch;
-                    }
+        const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
+        const context = try self.catalog.vtable.context(self.catalog.ptr, arena.allocator(), state, request);
+        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (state.needsReceiver()) state.scope.fence.peer_group_id else null, request);
+        return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
+    }
+    fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
+        var result = api.ApiHttpClient.init(alloc, self.executor);
+        _ = result.withInternalServiceAuth(self.catalog.internal_service_secret, self.catalog.internal_service_issuer);
+        return result;
+    }
+    fn fetch(self: *Self, comptime T: type, owned: Owned, state: online.State, op: @FieldType(io_contract.Request, "operation")) !T {
+        const alloc = owned.arena.allocator();
+        const request: io_contract.Request = .{ .scope = state.scope, .operation = op };
+        var transport = self.client(alloc);
+        var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
+        var response = transport.fetchGroupOnlineMergeIoWithWork(try owned.uri(request.ownerGroup()), request.ownerGroup(), owned.context.record.table_contract.table_name, request, try timeout(owned.request), &cancellation, owned.work(request.ownerGroup())) catch |err| {
+            if (err == error.OnlineSourcePinMissing and op == .snapshot) {
+                // Publication is replicated; its export receipt is local.
+                // Prefer the new leader's own verified immutable seal.
+                // Its supervised exporter survives these short RPC polls.
+                // Only a genuinely absent seal needs replica transfer.
+                const certificate = self.fetch(?@import("antfly_local_sources").storage_source_snapshot.Certificate, owned, state, .publication) catch |recovery_error| {
+                    if (recovery_error != error.OnlineSourcePinMissing) return recovery_error;
+                    try self.rehydrate(owned, state);
                     return error.OnlineMergeArtifactPending;
+                };
+                if (certificate) |value| {
+                    if (state.certificate == null or !value.eql(state.certificate.?)) return error.OnlineMergeReceiptMismatch;
                 }
-                return err;
-            };
-            defer response.deinit(alloc);
-            return std.json.parseFromSliceLeaky(T, alloc, response.body, .{ .allocate = .alloc_always });
+                return error.OnlineMergeArtifactPending;
+            }
+            return err;
+        };
+        defer response.deinit(alloc);
+        return std.json.parseFromSliceLeaky(T, alloc, response.body, .{ .allocate = .alloc_always });
+    }
+    const ReplicaTransport = struct {
+        self: *Self,
+        uri: []const u8,
+        scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope,
+        pub fn onlineSourceArtifact(replica: *@This(), alloc: Allocator, group: u64, table_name: []const u8, request: @import("antfly_local_sources").storage_db_source_artifact_transfer.Request, context: operation.RequestContext) ![]u8 {
+            if (group != replica.scope.fence.owner_group_id or !std.meta.eql(request.scope(), replica.scope)) return error.OnlineSourceScopeChanged;
+            var transport = replica.self.client(alloc);
+            var cancel: http.RequestCancellation = .{ .borrowed_context = context.cancellation.ptr, .borrowed_is_cancelled = context.cancellation.is_cancelled_fn };
+            var result = try transport.fetchGroupOnlineMergeIo(replica.uri, group, table_name, .{ .scope = replica.scope, .operation = .{ .artifact = request } }, try timeout(context), &cancel);
+            defer result.deinit(alloc);
+            return alloc.dupe(u8, result.body);
         }
-        const ReplicaTransport = struct {
-            self: *Self,
-            uri: []const u8,
-            scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope,
-            pub fn onlineSourceArtifact(replica: *@This(), alloc: Allocator, group: u64, table_name: []const u8, request: @import("antfly_local_sources").storage_db_source_artifact_transfer.Request, context: operation.RequestContext) ![]u8 {
-                if (group != replica.scope.fence.owner_group_id or !std.meta.eql(request.scope(), replica.scope)) return error.OnlineSourceScopeChanged;
-                var transport = replica.self.client(alloc);
-                var cancel: http.RequestCancellation = .{ .borrowed_context = context.cancellation.ptr, .borrowed_is_cancelled = context.cancellation.is_cancelled_fn };
-                var result = try transport.fetchGroupOnlineMergeIo(replica.uri, group, table_name, .{ .scope = replica.scope, .operation = .{ .artifact = request } }, try timeout(context), &cancel);
-                defer result.deinit(alloc);
-                return alloc.dupe(u8, result.body);
+    };
+    fn rehydrate(self: *Self, owned: Owned, state: online.State) !void {
+        const Worker = struct {
+            adapter: *Self,
+            owned: Owned,
+            state: online.State,
+            fn run(worker: @This(), donor_uri: []const u8) !void {
+                var donor: ReplicaTransport = .{ .self = worker.adapter, .uri = donor_uri, .scope = worker.state.scope };
+                var target: ReplicaTransport = .{ .self = worker.adapter, .uri = worker.owned.donor_uri, .scope = worker.state.scope };
+                _ = try @import("online_merge_artifact.zig").step(worker.owned.arena.allocator(), .from(&donor), .from(&target), worker.owned.context.record.table_contract.table_name, worker.state, worker.owned.request);
             }
         };
-        fn rehydrate(self: *Self, owned: Owned, state: online.State) !void {
-            const Worker = struct {
+        try artifactSlice(&self.artifact_peer_cursor, owned.donor_replica_uris, owned.donor_uri, Worker{ .adapter = self, .owned = owned, .state = state });
+    }
+    fn submit(self: *Self, owned: Owned, state: online.State, group: u64, batch: types.BatchRequest) !void {
+        try owned.request.ensureActive();
+        // Recheck lease/state immediately before each externally durable
+        // effect; a stale scheduler never invents a new copy attempt.
+        const current_context = try self.catalog.vtable.context(self.catalog.ptr, owned.arena.allocator(), state, owned.request);
+        const alloc = owned.arena.allocator();
+        var proposed = batch;
+        if (proposed.merge_checkpoint) |*checkpoint_value| if (checkpoint_value.page_source) |source_identity| if (source_identity.artifact_catalog) |binding| {
+            if (binding.effect_protocol >= 15 and checkpoint_value.page_source_catalogs == null) {
+                const catalogs = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Catalogs, owned, state, .source_catalog);
+                if (!std.mem.eql(u8, &catalogs.digest(), &binding.digest)) return error.OnlineMergeArtifactCatalogChanged;
+                checkpoint_value.page_source_catalogs = catalogs;
+            }
+        };
+        const install_side: ?io_contract.Side = if (batch.online_source) |command| (if (command == .admit and state.artifact_catalog != null) .donor else null) else if (batch.merge_checkpoint) |control| (if (control.kind == .accept and state.receiver_artifact_catalog != null) .receiver else null) else null;
+        if (install_side) |side| {
+            var unbound = state;
+            unbound.scope.consumer_epoch = 0;
+            unbound.scope.copy_attempt = .{};
+            unbound.scope.fence.attempt = 0;
+            unbound.scope.fence.admission_epoch = 0;
+            unbound.scope.fence.catalog_digest = @splat(0);
+            const catalog = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Command, owned, unbound, .{ .artifact_catalog = side });
+            const expected = if (side == .donor) state.artifact_catalog else state.receiver_artifact_catalog;
+            if (!std.meta.eql(@as(?@import("antfly_local_sources").storage_db_artifact_inventory.Binding, catalog.binding), expected)) return error.OnlineMergeArtifactCatalogChanged;
+            proposed.artifact_catalog = catalog;
+        }
+        const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, proposed);
+        var transport = self.client(alloc);
+        if (current_context.authority == .quepaxa) {
+            const assignment = owned.work(group) orelse return error.GroupLeaderUnavailable;
+            return transport.submitOnlineMergeWrite(try owned.uri(group), group, current_context.record.table_contract.table_name, .{
+                .owner = assignment,
+                .expected = state,
+                .cancel = current_context.record.rollback_reason != null,
+                .batch_json = body,
+            }, owned.request);
+        }
+        var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
+        const timeout_ms = try timeout(owned.request);
+        var response = try transport.fetchGroupBatchWithForwarding(try owned.uri(group), group, owned.context.record.table_contract.table_name, body, timeout_ms, .{ .remaining_ms = timeout_ms, .forwards_remaining = 2, .campaign_allowed = true }, &cancellation, null);
+        defer response.deinit(alloc);
+    }
+    fn observe(ptr: *anyopaque, state: online.State) !online.Observation {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        var owned = try self.begin(state);
+        errdefer {
+            owned.arena.deinit();
+            self.alloc.destroy(owned.arena);
+        }
+        const alloc = owned.arena.allocator();
+        const donor = if (state.needsReceiver()) blk: {
+            const StatusWorker = struct {
                 adapter: *Self,
                 owned: Owned,
                 state: online.State,
-                fn run(worker: @This(), donor_uri: []const u8) !void {
-                    var donor: ReplicaTransport = .{ .self = worker.adapter, .uri = donor_uri, .scope = worker.state.scope };
-                    var target: ReplicaTransport = .{ .self = worker.adapter, .uri = worker.owned.donor_uri, .scope = worker.state.scope };
-                    _ = try @import("online_merge_artifact.zig").step(worker.owned.arena.allocator(), .from(&donor), .from(&target), worker.owned.context.record.table_contract.table_name, worker.state, worker.owned.request);
+                fn run(worker: @This(), side: io_contract.Side) !api.QueryResponse {
+                    // The shared turn arena is not thread-safe. Each
+                    // transport uses the service's concurrent allocator.
+                    var transport = worker.adapter.client(worker.adapter.alloc);
+                    var cancellation: http.RequestCancellation = .{ .borrowed_context = worker.owned.request.cancellation.ptr, .borrowed_is_cancelled = worker.owned.request.cancellation.is_cancelled_fn };
+                    const request: io_contract.Request = .{ .scope = worker.state.scope, .operation = .{ .status = side } };
+                    return transport.fetchGroupOnlineMergeIoWithWork(try worker.owned.uri(request.ownerGroup()), request.ownerGroup(), worker.owned.context.record.table_contract.table_name, request, try timeout(worker.owned.request), &cancellation, worker.owned.work(request.ownerGroup()));
                 }
             };
-            try artifactSlice(&self.artifact_peer_cursor, owned.donor_replica_uris, owned.donor_uri, Worker{ .adapter = self, .owned = owned, .state = state });
+            const io = try self.catalog.vtable.io(self.catalog.ptr);
+            var responses = try concurrentStatuses(io, self.alloc, StatusWorker{ .adapter = self, .owned = owned, .state = state });
+            defer responses.deinit(self.alloc);
+            const receiver = try std.json.parseFromSliceLeaky(io_contract.ReceiverStatus, alloc, responses.receiver.body, .{ .allocate = .alloc_always });
+            if (!std.meta.eql(receiver.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
+            owned.receiver_status = receiver;
+            break :blk try std.json.parseFromSliceLeaky(io_contract.SourceStatus, alloc, responses.donor.body, .{ .allocate = .alloc_always });
+        } else try self.fetch(io_contract.SourceStatus, owned, state, .{ .status = .donor });
+        if (state.phase == .admit and donor.ordinary_conflict) {
+            if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
+            return .{ .owned_arena = owned.arena, .scope = state.scope, .source_progress = donor.progress, .ordinary_conflict = true };
         }
-        fn submit(self: *Self, owned: Owned, state: online.State, group: u64, batch: types.BatchRequest) !void {
-            try owned.request.ensureActive();
-            // Recheck lease/state immediately before each externally durable
-            // effect; a stale scheduler never invents a new copy attempt.
-            _ = try @import("service.zig").onlineMergeContext(self.service, owned.arena.allocator(), state, owned.request);
-            const alloc = owned.arena.allocator();
-            var proposed = batch;
-            if (proposed.merge_checkpoint) |*checkpoint_value| if (checkpoint_value.page_source) |source_identity| if (source_identity.artifact_catalog) |binding| {
-                if (binding.effect_protocol >= 15 and checkpoint_value.page_source_catalogs == null) {
-                    const catalogs = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Catalogs, owned, state, .source_catalog);
-                    if (!std.mem.eql(u8, &catalogs.digest(), &binding.digest)) return error.OnlineMergeArtifactCatalogChanged;
-                    checkpoint_value.page_source_catalogs = catalogs;
-                }
-            };
-            const install_side: ?io_contract.Side = if (batch.online_source) |command| (if (command == .admit and state.artifact_catalog != null) .donor else null) else if (batch.merge_checkpoint) |control| (if (control.kind == .accept and state.receiver_artifact_catalog != null) .receiver else null) else null;
-            if (install_side) |side| {
-                var unbound = state;
-                unbound.scope.consumer_epoch = 0;
-                unbound.scope.copy_attempt = .{};
-                unbound.scope.fence.attempt = 0;
-                unbound.scope.fence.admission_epoch = 0;
-                unbound.scope.fence.catalog_digest = @splat(0);
-                const catalog = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Command, owned, unbound, .{ .artifact_catalog = side });
-                const expected = if (side == .donor) state.artifact_catalog else state.receiver_artifact_catalog;
-                if (!std.meta.eql(@as(?@import("antfly_local_sources").storage_db_artifact_inventory.Binding, catalog.binding), expected)) return error.OnlineMergeArtifactCatalogChanged;
-                proposed.artifact_catalog = catalog;
+        if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
+        if (!donor.row_derived_indexes and owned.context.record.rollback_reason == null and
+            state.phase != .cancel_receiver and state.phase != .cancel_release and state.phase != .release and !state.terminal())
+            return error.OnlineMergeArtifactTailsUnsupported;
+        const receiver_state = if (owned.receiver_status) |receiver| receiver.state else null;
+        const finalized = if (receiver_state) |value| value.phase == .finalized and value.bootstrap_complete and value.bootstrap_applied_index == state.final_applied_index else false;
+        const retained = try owned.arena.allocator().create(Owned);
+        retained.* = owned;
+        return .{
+            .owned_arena = owned.arena,
+            .execution_context = retained,
+            .scope = state.scope,
+            .source_progress = donor.progress,
+            .certificate = donor.certificate,
+            .receiver = if (owned.receiver_status) |receiver| receiver.progress else null,
+            .retained_head = donor.retained_head,
+            .retained_reclaimed = donor.retained_reclaimed,
+            .retained_reclaimable = donor.retained_reclaimable,
+            .source_fence = if (donor.fence != null and donor.fence.?.eql(state.scope.fence)) (if (donor.drained) .drained else .draining) else .absent,
+            .cutover_prepared = state.phase == .cutover and finalized,
+            .receiver_cancelled = if (receiver_state) |value| value.phase == .rolled_back else false,
+            .source_admission_closed = donor.next_epoch > state.scope.fence.admission_epoch and donor.fence == null and !donor.ordinary_scope_conflict,
+        };
+    }
+    fn checkpoint(state: online.State, context: Context, kind: types.MergeReplicationCheckpoint.Kind) !types.MergeReplicationCheckpoint {
+        const receiver = context.receiver;
+        const donor = context.donor orelse return error.OnlineMergeReceiptMismatch;
+        const donor_first = std.mem.order(u8, donor.start_key, receiver.start_key) == .lt;
+        const donor_end = donor.end_key orelse "";
+        const receiver_end = receiver.end_key orelse "";
+        if (!(if (donor_first) std.mem.eql(u8, donor_end, receiver.start_key) else std.mem.eql(u8, receiver_end, donor.start_key))) return error.OnlineMergeReceiptMismatch;
+        // Metadata authorizes logical reconstruction into the receiver's
+        // identity. No native raw-identity reassignment is requested: the
+        // row-derived-only page applier assigns target-local identities.
+        const source_identity = if (state.certificate != null) try state.sourceIdentity() else null;
+        const bind_source = kind == .begin_copy or (kind == .accept and source_identity != null and (source_identity.?.integrity != null or source_identity.?.artifact_catalog != null));
+        if (bind_source and source_identity == null) return error.OnlineMergeReceiptMismatch;
+        return .{ .kind = kind, .transition_id = state.scope.fence.transition_id, .donor_group_id = state.scope.fence.owner_group_id, .receiver_group_id = state.scope.fence.peer_group_id, .receiver_base_start = receiver.start_key, .receiver_base_end = receiver_end, .merged_start = if (donor_first) donor.start_key else receiver.start_key, .merged_end = if (donor_first) receiver_end else donor_end, .bootstrap_applied_index = if (kind == .bootstrap_complete or kind == .finalize) state.final_applied_index else 0, .copy_attempt = state.scope.copy_attempt, .page_source = if (bind_source) source_identity else null, .page_receiver_namespace = if (bind_source) state.scope.receiver_namespace else null };
+    }
+    fn prepared(self: *Self, owned: Owned, state: online.State, operation_kind: @FieldType(io_contract.Request, "operation")) !void {
+        var prepared_operation = operation_kind;
+        if (prepared_operation == .checkpoint) if (prepared_operation.checkpoint.page_source) |source_identity| if (source_identity.artifact_catalog) |binding| {
+            if (binding.effect_protocol >= 15) {
+                const catalogs = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Catalogs, owned, state, .source_catalog);
+                if (!std.mem.eql(u8, &catalogs.digest(), &binding.digest)) return error.OnlineMergeArtifactCatalogChanged;
+                prepared_operation.checkpoint.page_source_catalogs = catalogs;
             }
-            const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, proposed);
-            var transport = self.client(alloc);
-            var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
-            const timeout_ms = try timeout(owned.request);
-            var response = try transport.fetchGroupBatchWithForwarding(try owned.uri(group), group, owned.context.record.table_contract.table_name, body, timeout_ms, .{ .remaining_ms = timeout_ms, .forwards_remaining = 2, .campaign_allowed = true }, &cancellation, null);
-            defer response.deinit(alloc);
+        };
+        const result = try self.fetch(io_contract.Prepared, owned, state, prepared_operation);
+        try validatePrepared(state, prepared_operation, result);
+        if (result.request) |request| {
+            try self.submit(owned, state, state.scope.fence.peer_group_id, request);
         }
-        fn observe(ptr: *anyopaque, state: online.State) !online.Observation {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            var owned = try self.begin(state);
-            errdefer {
+    }
+    fn execute(ptr: *anyopaque, state: online.State, action: online.Action, observation: *const online.Observation) !void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const retained: *const Owned = @ptrCast(@alignCast(observation.execution_context orelse return error.OnlineMergeReceiptMismatch));
+        var owned = retained.*;
+        // Reuse this step's authenticated receipt and routing snapshot.
+        // Preparation and apply compare the exact receipt; submit still
+        // revalidates metadata authority immediately before every write.
+        // Preserve the existing separate bounded execution deadline.
+        owned.request.deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s;
+        switch (action) {
+            .source_command => |command| try self.submit(owned, state, state.scope.fence.owner_group_id, .{ .online_source = command }),
+            .prepare_certificate => {
+                // Publication has a DB-owned lifetime: HTTP polls never
+                // restart a large immutable export at their deadline.
+                if (try self.fetch(?@import("antfly_local_sources").storage_source_snapshot.Certificate, owned, state, .publication) == null)
+                    return error.OnlineMergePublicationPending;
+            },
+            .freeze_and_drain => try self.submit(owned, state, state.scope.fence.owner_group_id, .{ .relational_topology = .{ .fence = state.scope.fence, .action = .begin } }),
+            .cancel_source_admission => {
+                const prepared_revoke = try self.fetch(io_contract.Prepared, owned, state, .revoke);
+                const batch = try validateRevocation(state, prepared_revoke);
+                try self.submit(owned, state, state.scope.fence.owner_group_id, batch);
+            },
+            .snapshot_page, .tail_page, .cutover, .cancel_receiver => {
+                const receiver = owned.receiver_status orelse return error.OnlineMergeReceiptMismatch;
+                if (!std.meta.eql(receiver.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
+                if (receiver.state == null) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .accept) });
+                // Even cancellation before initialization needs a durable
+                // exact-transition receipt. Accept first, then roll back
+                // on the next bounded step; absence is not cleanup proof.
+                if (action == .cancel_receiver) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .rollback) });
+                if (receiver.progress == null) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .begin_copy) });
+                const receipt = receiver.progress.?;
+                if (!receipt.source.eql(try state.sourceIdentity())) return error.OnlineMergeReceiptMismatch;
+                if (action == .cutover) {
+                    if (receipt.phase != .complete or receipt.final_applied_index != state.final_applied_index or !std.mem.eql(u8, &receipt.final_cut_digest, &state.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
+                    return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, if (receiver.state.?.bootstrap_complete) .finalize else .bootstrap_complete) });
+                }
+                switch (receipt.phase) {
+                    .cleanup, .cleanup_integrity => try self.prepared(owned, state, .{ .cleanup = receipt }),
+                    .rows => try self.prepared(owned, state, .{ .snapshot = .{ .receipt = receipt, .certificate = state.certificate.? } }),
+                    .artifacts => if (receipt.source.integrity != null)
+                        try self.prepared(owned, state, .{ .integrity = .{ .receipt = receipt, .certificate = state.certificate.? } })
+                    else
+                        try self.prepared(owned, state, .{ .snapshot = .{ .receipt = receipt, .certificate = state.certificate.? } }),
+                    .tail => try self.prepared(owned, state, .{ .tail = receipt }),
+                    .complete => {},
+                }
+            },
+        }
+    }
+    fn cas(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool) !bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (previous.phase == .cutover and next.phase == .release) {
+            const owned = try self.begin(previous);
+            defer {
                 owned.arena.deinit();
                 self.alloc.destroy(owned.arena);
             }
-            const alloc = owned.arena.allocator();
-            const donor = if (state.needsReceiver()) blk: {
-                const StatusWorker = struct {
-                    adapter: *Self,
-                    owned: Owned,
-                    state: online.State,
-                    fn run(worker: @This(), side: io_contract.Side) !api.QueryResponse {
-                        // The shared turn arena is not thread-safe. Each
-                        // transport uses the service's concurrent allocator.
-                        var transport = worker.adapter.client(worker.adapter.alloc);
-                        var cancellation: http.RequestCancellation = .{ .borrowed_context = worker.owned.request.cancellation.ptr, .borrowed_is_cancelled = worker.owned.request.cancellation.is_cancelled_fn };
-                        const request: io_contract.Request = .{ .scope = worker.state.scope, .operation = .{ .status = side } };
-                        return transport.fetchGroupOnlineMergeIo(try worker.owned.uri(request.ownerGroup()), request.ownerGroup(), worker.owned.context.record.table_contract.table_name, request, try timeout(worker.owned.request), &cancellation);
-                    }
-                };
-                const io = (try self.service.ensureBackendRuntime()).io() orelse return error.BackendIoUnavailable;
-                var responses = try concurrentStatuses(io, self.alloc, StatusWorker{ .adapter = self, .owned = owned, .state = state });
-                defer responses.deinit(self.alloc);
-                const receiver = try std.json.parseFromSliceLeaky(io_contract.ReceiverStatus, alloc, responses.receiver.body, .{ .allocate = .alloc_always });
-                if (!std.meta.eql(receiver.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
-                owned.receiver_status = receiver;
-                break :blk try std.json.parseFromSliceLeaky(io_contract.SourceStatus, alloc, responses.donor.body, .{ .allocate = .alloc_always });
-            } else try self.fetch(io_contract.SourceStatus, owned, state, .{ .status = .donor });
-            if (state.phase == .admit and donor.ordinary_conflict) {
-                if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
-                return .{ .owned_arena = owned.arena, .scope = state.scope, .source_progress = donor.progress, .ordinary_conflict = true };
-            }
-            if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
-            if (!donor.row_derived_indexes and owned.context.record.rollback_reason == null and
-                state.phase != .cancel_receiver and state.phase != .cancel_release and state.phase != .release and !state.terminal())
-                return error.OnlineMergeArtifactTailsUnsupported;
-            const receiver_state = if (owned.receiver_status) |receiver| receiver.state else null;
-            const finalized = if (receiver_state) |value| value.phase == .finalized and value.bootstrap_complete and value.bootstrap_applied_index == state.final_applied_index else false;
-            const retained = try owned.arena.allocator().create(Owned);
-            retained.* = owned;
-            return .{
-                .owned_arena = owned.arena,
-                .execution_context = retained,
-                .scope = state.scope,
-                .source_progress = donor.progress,
-                .certificate = donor.certificate,
-                .receiver = if (owned.receiver_status) |receiver| receiver.progress else null,
-                .retained_head = donor.retained_head,
-                .retained_reclaimed = donor.retained_reclaimed,
-                .retained_reclaimable = donor.retained_reclaimable,
-                .source_fence = if (donor.fence != null and donor.fence.?.eql(state.scope.fence)) (if (donor.drained) .drained else .draining) else .absent,
-                .cutover_prepared = state.phase == .cutover and finalized,
-                .receiver_cancelled = if (receiver_state) |value| value.phase == .rolled_back else false,
-                .source_admission_closed = donor.next_epoch > state.scope.fence.admission_epoch and donor.fence == null and !donor.ordinary_scope_conflict,
-            };
+            const receiver = try self.fetch(io_contract.ReceiverStatus, owned, previous, .{ .status = .receiver });
+            const finished = receiver.state orelse return error.OnlineMergeReceiptMismatch;
+            const receipt = receiver.progress orelse return error.OnlineMergeReceiptMismatch;
+            if (!std.meta.eql(receiver.scope, previous.scope) or finished.phase != .finalized or !finished.bootstrap_complete or
+                finished.bootstrap_applied_index != previous.final_applied_index or receipt.phase != .complete or receipt.final_applied_index != previous.final_applied_index or
+                !receipt.source.eql(try previous.sourceIdentity()) or !std.mem.eql(u8, &receipt.final_cut_digest, &previous.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
+            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
         }
-        fn checkpoint(state: online.State, context: Context, kind: types.MergeReplicationCheckpoint.Kind) !types.MergeReplicationCheckpoint {
-            const receiver = context.receiver;
-            const donor = context.donor orelse return error.OnlineMergeReceiptMismatch;
-            const donor_first = std.mem.order(u8, donor.start_key, receiver.start_key) == .lt;
-            const donor_end = donor.end_key orelse "";
-            const receiver_end = receiver.end_key orelse "";
-            if (!(if (donor_first) std.mem.eql(u8, donor_end, receiver.start_key) else std.mem.eql(u8, receiver_end, donor.start_key))) return error.OnlineMergeReceiptMismatch;
-            // Metadata authorizes logical reconstruction into the receiver's
-            // identity. No native raw-identity reassignment is requested: the
-            // row-derived-only page applier assigns target-local identities.
-            const source_identity = if (state.certificate != null) try state.sourceIdentity() else null;
-            const bind_source = kind == .begin_copy or (kind == .accept and source_identity != null and (source_identity.?.integrity != null or source_identity.?.artifact_catalog != null));
-            if (bind_source and source_identity == null) return error.OnlineMergeReceiptMismatch;
-            return .{ .kind = kind, .transition_id = state.scope.fence.transition_id, .donor_group_id = state.scope.fence.owner_group_id, .receiver_group_id = state.scope.fence.peer_group_id, .receiver_base_start = receiver.start_key, .receiver_base_end = receiver_end, .merged_start = if (donor_first) donor.start_key else receiver.start_key, .merged_end = if (donor_first) receiver_end else donor_end, .bootstrap_applied_index = if (kind == .bootstrap_complete or kind == .finalize) state.final_applied_index else 0, .copy_attempt = state.scope.copy_attempt, .page_source = if (bind_source) source_identity else null, .page_receiver_namespace = if (bind_source) state.scope.receiver_namespace else null };
-        }
-        fn prepared(self: *Self, owned: Owned, state: online.State, operation_kind: @FieldType(io_contract.Request, "operation")) !void {
-            var prepared_operation = operation_kind;
-            if (prepared_operation == .checkpoint) if (prepared_operation.checkpoint.page_source) |source_identity| if (source_identity.artifact_catalog) |binding| {
-                if (binding.effect_protocol >= 15) {
-                    const catalogs = try self.fetch(@import("antfly_local_sources").storage_db_artifact_inventory.Catalogs, owned, state, .source_catalog);
-                    if (!std.mem.eql(u8, &catalogs.digest(), &binding.digest)) return error.OnlineMergeArtifactCatalogChanged;
-                    prepared_operation.checkpoint.page_source_catalogs = catalogs;
-                }
-            };
-            const result = try self.fetch(io_contract.Prepared, owned, state, prepared_operation);
-            try validatePrepared(state, prepared_operation, result);
-            if (result.request) |request| {
-                try self.submit(owned, state, state.scope.fence.peer_group_id, request);
-            }
-        }
-        fn execute(ptr: *anyopaque, state: online.State, action: online.Action, observation: *const online.Observation) !void {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            const retained: *const Owned = @ptrCast(@alignCast(observation.execution_context orelse return error.OnlineMergeReceiptMismatch));
-            var owned = retained.*;
-            // Reuse this step's authenticated receipt and routing snapshot.
-            // Preparation and apply compare the exact receipt; submit still
-            // revalidates metadata authority immediately before every write.
-            // Preserve the existing separate bounded execution deadline.
-            owned.request.deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s;
-            switch (action) {
-                .source_command => |command| try self.submit(owned, state, state.scope.fence.owner_group_id, .{ .online_source = command }),
-                .prepare_certificate => {
-                    // Publication has a DB-owned lifetime: HTTP polls never
-                    // restart a large immutable export at their deadline.
-                    if (try self.fetch(?@import("antfly_local_sources").storage_source_snapshot.Certificate, owned, state, .publication) == null)
-                        return error.OnlineMergePublicationPending;
-                },
-                .freeze_and_drain => try self.submit(owned, state, state.scope.fence.owner_group_id, .{ .relational_topology = .{ .fence = state.scope.fence, .action = .begin } }),
-                .cancel_source_admission => {
-                    const prepared_revoke = try self.fetch(io_contract.Prepared, owned, state, .revoke);
-                    const batch = try validateRevocation(state, prepared_revoke);
-                    try self.submit(owned, state, state.scope.fence.owner_group_id, batch);
-                },
-                .snapshot_page, .tail_page, .cutover, .cancel_receiver => {
-                    const receiver = owned.receiver_status orelse return error.OnlineMergeReceiptMismatch;
-                    if (!std.meta.eql(receiver.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
-                    if (receiver.state == null) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .accept) });
-                    // Even cancellation before initialization needs a durable
-                    // exact-transition receipt. Accept first, then roll back
-                    // on the next bounded step; absence is not cleanup proof.
-                    if (action == .cancel_receiver) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .rollback) });
-                    if (receiver.progress == null) return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, .begin_copy) });
-                    const receipt = receiver.progress.?;
-                    if (!receipt.source.eql(try state.sourceIdentity())) return error.OnlineMergeReceiptMismatch;
-                    if (action == .cutover) {
-                        if (receipt.phase != .complete or receipt.final_applied_index != state.final_applied_index or !std.mem.eql(u8, &receipt.final_cut_digest, &state.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
-                        return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, if (receiver.state.?.bootstrap_complete) .finalize else .bootstrap_complete) });
-                    }
-                    switch (receipt.phase) {
-                        .cleanup, .cleanup_integrity => try self.prepared(owned, state, .{ .cleanup = receipt }),
-                        .rows => try self.prepared(owned, state, .{ .snapshot = .{ .receipt = receipt, .certificate = state.certificate.? } }),
-                        .artifacts => if (receipt.source.integrity != null)
-                            try self.prepared(owned, state, .{ .integrity = .{ .receipt = receipt, .certificate = state.certificate.? } })
-                        else
-                            try self.prepared(owned, state, .{ .snapshot = .{ .receipt = receipt, .certificate = state.certificate.? } }),
-                        .tail => try self.prepared(owned, state, .{ .tail = receipt }),
-                        .complete => {},
-                    }
-                },
-            }
-        }
-        fn cas(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool) !bool {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            if (previous.phase == .cutover and next.phase == .release) {
-                const owned = try self.begin(previous);
-                defer {
-                    owned.arena.deinit();
-                    self.alloc.destroy(owned.arena);
-                }
-                const receiver = try self.fetch(io_contract.ReceiverStatus, owned, previous, .{ .status = .receiver });
-                const finished = receiver.state orelse return error.OnlineMergeReceiptMismatch;
-                const receipt = receiver.progress orelse return error.OnlineMergeReceiptMismatch;
-                if (!std.meta.eql(receiver.scope, previous.scope) or finished.phase != .finalized or !finished.bootstrap_complete or
-                    finished.bootstrap_applied_index != previous.final_applied_index or receipt.phase != .complete or receipt.final_applied_index != previous.final_applied_index or
-                    !receipt.source.eql(try previous.sourceIdentity()) or !std.mem.eql(u8, &receipt.final_cut_digest, &previous.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
-                return @import("service.zig").compareAndSetOnlineMerge(self.service, previous, next, cancel, @import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
-            }
-            return @import("service.zig").compareAndSetOnlineMerge(self.service, previous, next, cancel, null);
-        }
-    };
-}
+        return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, null);
+    }
+};
 
 test "metadata transition driver online artifact progress retains healthy peer and advances failed candidates" {
     const Worker = struct {
@@ -677,10 +724,10 @@ test "metadata transition driver online constructs every native checkpoint witho
         .record = .{ .transition_id = 9, .donor_group_id = 2, .receiver_group_id = 3 },
         .donor = .{ .group_id = 2, .table_id = 1, .start_key = "", .end_key = "m" },
         .receiver = .{ .group_id = 3, .table_id = 1, .start_key = "m", .end_key = null },
-        .lease = .{ .owner_node_id = 1, .expires_at_ms = 100 },
+        .authority = .{ .raft = .{ .owner_node_id = 1, .expires_at_ms = 100 } },
     };
     inline for (.{ .accept, .begin_copy, .bootstrap_complete, .finalize, .rollback }) |kind| {
-        const command = try Adapter(void).checkpoint(state, context, kind);
+        const command = try Adapter.checkpoint(state, context, kind);
         try (io_contract.Request{ .scope = state.scope, .operation = .{ .checkpoint = command } }).validate();
         try std.testing.expect(command.receiver_identity_reassignment_namespace == null);
         try std.testing.expect(!command.allow_doc_identity_reassignment);
@@ -749,7 +796,7 @@ test "metadata transition driver online constructs every native checkpoint witho
     var coordinated = state;
     coordinated.certificate.?.integrity = .{ .catalog_digest = state.scope.fence.catalog_digest, .generation_set = @splat(8) };
     inline for (.{ .accept, .begin_copy }) |kind| {
-        var checkpoint_request = try Adapter(void).checkpoint(coordinated, context, kind);
+        var checkpoint_request = try Adapter.checkpoint(coordinated, context, kind);
         try std.testing.expect(checkpoint_request.page_source.?.integrity != null);
         try (io_contract.Request{ .scope = coordinated.scope, .operation = .{ .checkpoint = checkpoint_request } }).validate();
         if (kind == .accept) checkpoint_request.copy_attempt = .{};
@@ -771,12 +818,12 @@ test "metadata transition driver online constructs every native checkpoint witho
     reversed.donor.?.end_key = null;
     reversed.receiver.start_key = "";
     reversed.receiver.end_key = "m";
-    try (io_contract.Request{ .scope = state.scope, .operation = .{ .checkpoint = try Adapter(void).checkpoint(state, reversed, .accept) } }).validate();
+    try (io_contract.Request{ .scope = state.scope, .operation = .{ .checkpoint = try Adapter.checkpoint(state, reversed, .accept) } }).validate();
     reversed.receiver.end_key = "l";
-    try std.testing.expectError(error.OnlineMergeReceiptMismatch, Adapter(void).checkpoint(state, reversed, .accept));
+    try std.testing.expectError(error.OnlineMergeReceiptMismatch, Adapter.checkpoint(state, reversed, .accept));
     var reassignment = context;
     reassignment.record.allow_doc_identity_reassignment = true;
-    const reconstructed = try Adapter(void).checkpoint(state, reassignment, .accept);
+    const reconstructed = try Adapter.checkpoint(state, reassignment, .accept);
     try (io_contract.Request{ .scope = state.scope, .operation = .{ .checkpoint = reconstructed } }).validate();
     try std.testing.expect(!reconstructed.allow_doc_identity_reassignment);
     try std.testing.expect(reconstructed.receiver_identity_reassignment_namespace == null);

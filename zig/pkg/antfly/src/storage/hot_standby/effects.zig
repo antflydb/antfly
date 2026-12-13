@@ -28,7 +28,7 @@ pub const schema_owner_control = codecs.schema_owner_control;
 const publication_control = codecs.publication_control;
 const Namespace = @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace;
 const db_types = @import("antfly_local_sources").storage_db_types;
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const schema_mod = @import("antfly_local_sources").storage_schema;
 

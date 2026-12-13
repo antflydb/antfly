@@ -84,6 +84,7 @@ pub const Field = struct {
     description: ?[]const u8 = null,
     threshold: ?f64 = null,
     choices: []const []const u8 = &.{},
+    require_literal: bool = false,
     cardinality: ?Cardinality = null,
     exclusive: bool = false,
     validators: []const RegexValidator = &.{},
@@ -508,16 +509,18 @@ const Parser = struct {
         _ = try clean(.{ .string = name }, false);
         if (value == .string) return .{ .name = name, .dtype = try dtypeName(value.string) };
         const obj = try object(value);
-        try keys(obj, &.{ "type", "dtype", "description", "threshold", "enum", "choices", "cardinality", "exclusive", "validators" });
+        try keys(obj, &.{ "type", "dtype", "description", "threshold", "enum", "choices", "require_literal", "cardinality", "exclusive", "validators" });
         if (present(obj, "enum") != null and present(obj, "choices") != null) return error.ConflictingStructureChoices;
         const choices = if (present(obj, "enum") orelse present(obj, "choices")) |raw| try self.labels(raw, false) else &.{};
+        const require_literal = try boolean(obj, "require_literal", false);
+        if (require_literal and choices.len == 0) return error.ConflictingStructureChoices;
         const field_dtype = try dtype(obj, .str);
         const cardinality = try optionalEnum(Cardinality, obj, "cardinality");
         if (cardinality) |card| {
             const list = card == .zero_or_more or card == .one_or_more;
             if (list != (field_dtype == .list)) return error.ConflictingFieldCardinality;
         }
-        return .{ .name = name, .dtype = field_dtype, .description = try optionalText(obj, "description", false), .threshold = try probability(obj, "threshold"), .choices = choices, .cardinality = cardinality, .exclusive = try boolean(obj, "exclusive", false), .validators = try self.validators(present(obj, "validators")) };
+        return .{ .name = name, .dtype = field_dtype, .description = try optionalText(obj, "description", false), .threshold = try probability(obj, "threshold"), .choices = choices, .require_literal = require_literal, .cardinality = cardinality, .exclusive = try boolean(obj, "exclusive", false), .validators = try self.validators(present(obj, "validators")) };
     }
     fn parseRelations(self: *Parser, value: Value) ![]const Relation {
         const values = try array(value);
@@ -711,7 +714,7 @@ fn sameSet(a: []const usize, b: []const usize) bool {
     }
     return true;
 }
-fn dtypeName(name: []const u8) !DType {
+pub fn dtypeName(name: []const u8) !DType {
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "string")) return .str;
     if (std.mem.eql(u8, name, "list") or std.mem.eql(u8, name, "array")) return .list;
     return error.UnsupportedExtractionFieldType;

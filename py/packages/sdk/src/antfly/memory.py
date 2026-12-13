@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -95,6 +97,39 @@ class MemoryOperations:
                 "X-Antfly-Namespace": namespace,
             },
         )
+
+    def wait_for_recall_index(
+        self,
+        space: str,
+        *,
+        timeout: float = 300,
+        poll_interval: float = 1,
+        database: str = "default",
+        namespace: str = "public",
+        branch: str = "",
+    ) -> dict[str, Any]:
+        """Poll until supersession retrieval is indexed. Times are in seconds.
+
+        Always inspect once. The timeout bounds subsequent polling, while an
+        in-flight inspection uses the client's request timeout.
+        """
+        if not math.isfinite(timeout) or timeout < 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise ValueError("Expected a finite nonnegative timeout and a positive polling interval")
+        deadline = time.monotonic() + timeout
+        while True:
+            inspection = self.execute(
+                space, "inspect", body={"limit": 1}, database=database, namespace=namespace, branch=branch
+            )
+            progress = inspection["state"].get("recall_index")
+            if progress is None:
+                raise RuntimeError("Recall index progress is unavailable for this space")
+            if progress["ready"]:
+                return progress
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, poll_interval))
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Recall index for {space!r} is still pending: {progress}")
 
     def execute(
         self,

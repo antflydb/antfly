@@ -795,7 +795,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -4046,7 +4046,7 @@ pub const EmbeddingsIndexConfig = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -4768,7 +4768,7 @@ pub const EnrichmentConfig = struct {
     refresh: ?EnrichmentRefreshConfig = null,
     /// Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity.
     execution: ?ExecutionPolicy = null,
-    /// Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json.
+    /// Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json.
     transcriber: ?TranscriberEnrichmentConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -7454,6 +7454,8 @@ pub const GraphIndexStats = struct {
     @"error": ?[]const u8 = null,
     /// Total number of edges in the graph
     total_edges: ?u64 = null,
+    /// Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint.
+    dropped_relations: ?std.json.Value = null,
     /// True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
     counts_pending: ?bool = null,
     /// Count of edges per edge type
@@ -7539,6 +7541,7 @@ pub const GraphIndexStats = struct {
         .{ "milestones", "milestones", true },
         .{ "error", "error", true },
         .{ "total_edges", "total_edges", true },
+        .{ "dropped_relations", "dropped_relations", true },
         .{ "counts_pending", "counts_pending", true },
         .{ "edge_types", "edge_types", true },
         .{ "rebuilding", "rebuilding", true },
@@ -7635,6 +7638,10 @@ pub const GraphIndexStats = struct {
         }
         if (self.total_edges) |value| {
             try jw.objectField("total_edges");
+            try jw.write(value);
+        }
+        if (self.dropped_relations) |value| {
+            try jw.objectField("dropped_relations");
             try jw.write(value);
         }
         if (self.counts_pending) |value| {
@@ -10745,7 +10752,7 @@ pub const IndexConfig = struct {
     algorithm: ?DenseIndexAlgorithm = null,
     /// LEANN tuning (dense only; requires algorithm=leann).
     leann: ?LeannIndexConfig = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -12454,6 +12461,48 @@ pub const TextAnalysisConfig = struct {
     }
 };
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const TranscriberDiarizationConfig = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Speech-to-text provider for the `transcriber` enrichment shorthand. Carries the provider's STT configuration (`provider`, `model`, `api_url`, `api_key`, ...) plus the transcription options below. The fields are declared inline rather than composed from `STTConfig` so that a generated client can leave an option out: a composed schema makes a typed client serialize every field, and a `max_download_bytes` of zero would reject every recording. **Example:** ```yaml name: call_transcripts kind: asset field: recording_url transcriber: provider: antfly model: openai/whisper-base language_code: en timestamps: true ```
 pub const TranscriberEnrichmentConfig = struct {
     provider: antfly_audio_openapi.STTProvider,
@@ -12475,8 +12524,8 @@ pub const TranscriberEnrichmentConfig = struct {
     language_code: ?[]const u8 = null,
     /// Request timestamped transcript segments so chunks carry recording offsets. Providers without segment timing return plain text.
     timestamps: ?bool = null,
-    /// Request speaker labels on transcript segments where the provider supports them.
-    diarization: ?bool = null,
+    /// Label transcript phrases with their speakers. Present (even empty) enables diarization: locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone who did.
+    diarization: ?TranscriberDiarizationConfig = null,
     /// Largest recording fetched from a URL, in bytes. Defaults to 128 MiB, which covers a one hour voice memo or podcast.
     max_download_bytes: ?i64 = null,
     /// For Apple transcription, explicitly permit preparing and installing the selected on-device Speech assets.

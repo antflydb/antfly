@@ -30,6 +30,8 @@ type Catalog struct {
 	Principals []string  `json:"principals"`
 }
 type Binding struct {
+	Provider string `json:"provider,omitempty"`
+	LastSync int64  `json:"last_sync,omitempty"`
 	// A safe machine code reports synchronization trouble without withdrawing an
 	// otherwise valid retained publication or exposing provider error prose.
 	SyncErrorCode string `json:"sync_error_code,omitempty"`

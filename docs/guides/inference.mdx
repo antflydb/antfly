@@ -247,6 +247,48 @@ Reranking supports `antfly`, `cohere`, and `vertex`. Ollama reranking is not adv
 
 The chunkers `fixed_bert` and `fixed_bpe` are built in and need no download. Chunk sizing nests under `text`, and `target_tokens` must be larger than `overlap_tokens` or the request fails with `InvalidChunkOverlap`.
 
+## GLiNER2.5 extraction options by model
+
+For local `POST /ai/v1/extract` with `schema_version: 2`, choose a model and request shape together. OpenAPI lists options across models. Each request must fit one supported combination for the installed checkpoint, backend and precision.
+
+| Option | `fastino/gliner2.5-base-v1` (single window) | `fastino/GLiNER2.5-Decide` (v2) |
+| --- | --- | --- |
+| Tasks | Entities, attributes, relations, structures and classification | Classification only |
+| Classification | Single label, including structured labels and constraints | Single or multiple labels (`multi_label: true`), label definitions, prompts, examples and constraints |
+| Classification fields to omit | `multi_label: true`, `mode: "multi"`, `prompt`, `instruction`, `examples`, `hypothesis_template` | `hypothesis_template` |
+| Structure fields | `str` or `string` for text, `list` or `array` for lists. Choices and field rules are supported. Omit `validators`. | No structures |
+| Entity overlap | `flat` or its alias `disallow`. See below for `allow`. Omit `nested` and `longest`. | No entity spans |
+
+The local GLiNER v2 schema compiler rejects `date` and `number` structure fields. Extract those values as strings and parse them in your application.
+
+**Overlapping entities.** For compatibility with 0.3.9 and 0.3.10-rc.2, use `flat` or `disallow`. Both releases rejected `allow`. The current base FP32 profile also supports this single-window request with plain entity labels, automatic decoding, whitespace splitting and Unicode code point offsets. Adding relations, descriptions or classification, or switching to the default UTF-8 byte offsets, falls outside this profile.
+
+```json
+{
+  "model": "fastino/gliner2.5-base-v1",
+  "schema_version": 2,
+  "inputs": [{"content": "Mara Quill joined Fennel Labs."}],
+  "schema": {"entities": ["person", "company"]},
+  "options": {"overlap": "allow", "offset_unit": "unicode_codepoints"}
+}
+```
+
+**Long documents.** With `options.long_document.mode` set to `window`, start with flat entities, optional relations and UTF-8 byte offsets. The current base FP32 profile also supports descriptions and single-label classification when each window fits the model's token budget. Decide repeats the full classification schema in every window.
+
+For `UNSUPPORTED_EXTRACTION_FEATURE`, check `reason`, `unsupported_features` and `unsupported_combination` when present. The [base qualification record](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25.md) and [Decide runtime notes](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25_DECIDE.md) describe the checkpoint and length limits.
+
+## Optional choices in structured extraction
+
+GLiNER boundary extraction scores the supplied labels even when the text never states a value. A high score measures preference for a label and can occur without evidence. `optional_one` allows an empty result, while `threshold` filters by score.
+
+For a field that needs literal evidence, set `require_literal` on a choice field. The extractor excludes labels absent from the input before selecting a value.
+
+```json
+{"stage":{"type":"str","cardinality":"optional_one","choices":["pilot","customer"],"require_literal":true}}
+```
+
+A question about export formats now leaves the stage empty. Literal matching can miss paraphrases and cannot distinguish a negation from an assertion. For inferred categories, another option is to include a `"not stated"` label and treat it as abstention in your application. Check that behavior against your own examples.
+
 ## Capacity, Admission, and Memory
 
 - **Request admission.** At most 32 concurrent inference requests by default (`resources.inference.admission.max_concurrent_requests`).
@@ -301,7 +343,7 @@ The [inference runtime reference](../reference/inference-runtime.md) covers weig
 
 ### Loading models in Antfarm
 
-Antfarm's Models page shows whether a local model is available, loading, loaded, or in use. **Load model** warms the same cache used by ordinary inference. **Unload** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
+Antfarm's Models page (`/models`) shows whether a local model is available, loading, loaded, or in use. **Load model**, on a model's page, warms the same cache used by ordinary inference. **Unload instance** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
 
 The controls affect the shared local inference process, not just the current browser tab. Loading does not pin weights: normal idle and memory-pressure eviction still applies. Loaded models may use streamed or backend-managed weights rather than full GPU residency. Models that are loading, serving requests, or managed by startup preload configuration cannot be unloaded from the dashboard.
 

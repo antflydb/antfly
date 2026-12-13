@@ -5,6 +5,9 @@ import { ConnectionStatusBanner } from "./connection-status-banner";
 vi.mock("@/hooks/use-api-config", () => ({
   useApiConfig: () => ({ apiUrl: "/hosted/instance/db/v1", inferenceApiUrl: "/hosted/instance" }),
 }));
+vi.mock("@/hooks/use-api-connection", () => ({
+  useApiConnection: () => ({ apiUrl: "/hosted/instance/db/v1" }),
+}));
 vi.mock("@/config/products", () => ({ isProductEnabled: () => true }));
 const fetchMock = vi.fn<typeof fetch>();
 

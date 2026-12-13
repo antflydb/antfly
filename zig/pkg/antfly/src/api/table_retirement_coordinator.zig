@@ -20,6 +20,7 @@ const std = @import("std");
 const root = @import("../metadata/retirement/table/ledger.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const Server = @import("http_server.zig").ApiHttpServer;
+const ownership = @import("group_work_ownership.zig");
 
 /// One durable metadata/owner effect per quantum. No volatile plan, name
 /// recapture or accepted-receipt cache is needed after failover or restart.
@@ -77,7 +78,9 @@ fn stepWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u6
     };
 }
 
-fn applyWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, context: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child, work: root.Work) !u64 {
+fn applyWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, request: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child, work: root.Work) !u64 {
+    var context = request;
+    var token: ownership.RetirementToken = undefined;
     try work.head.validate();
     if (!std.meta.eql(work.head.lookup, lookup)) return error.InvalidCatalogRecord;
     if (expected_parent) |parent| if (!std.meta.eql(work.head.scope.parent, @as(?@import("../metadata/retirement/scope/ledger.zig").Child, parent))) return error.InvalidCatalogRecord;
@@ -90,9 +93,7 @@ fn applyWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u
             defer effects.deinit();
             if (!std.meta.eql(try effects.value.reference(), work.head.effects) or !std.mem.eql(u8, &effects.value.metadata_incarnation, &work.head.incarnation)) return error.InvalidCatalogRecord;
             if (effects.value.root_ranges.len == 0) return error.GenerationAdmissionPending;
-            // Elect a stable data-owner coordinator for preparation. Every
-            // mutation still revalidates its metadata/data Raft leadership.
-            if (!try @import("group_work_ownership.zig").mayCoordinate(server.cfg.relational_maintenance_leadership, a, effects.value.root.table_id, effects.value.root_ranges[0].group_id, effects.value.root.sql_persistence, .retirement, context)) return next;
+            if (!try ownership.scheduleRetirement(server.cfg.relational_maintenance_leadership, a, effects.value.root.table_id, effects.value.root_ranges[0].group_id, effects.value.root.sql_persistence, request, &token, &context)) return next;
             if (work.head.phase == .reserved) {
                 command = .{ .seal = .{ .lookup = lookup, .expected_revision = work.head.revision, .plan = try @import("fk_generation_plan_builder.zig").buildReservedTableRetirement(server, a, context, work.head, effects.value) } };
             } else if (effects.value.survivors.len == 0) {
@@ -120,7 +121,7 @@ fn applyWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u
             defer effects.deinit();
             if (!std.meta.eql(try effects.value.reference(), work.head.effects) or !std.mem.eql(u8, &effects.value.metadata_incarnation, &work.head.incarnation)) return error.InvalidCatalogRecord;
             const captured = try capturedOwner(effects.value, owner.table, owner.group);
-            if (!try @import("group_work_ownership.zig").mayCoordinate(server.cfg.relational_maintenance_leadership, a, owner.table, owner.group, captured.table.sql_persistence, .retirement, context)) return next;
+            if (!try ownership.scheduleRetirement(server.cfg.relational_maintenance_leadership, a, owner.table, owner.group, captured.table.sql_persistence, request, &token, &context)) return next;
             const step_kind: root.physical.Step = @fromBackingInt(@backingInt(work.head.physical.?.phase));
             const proof: root.physical.Evidence = if (step_kind == .source_fenced)
                 .{ .source = server.executeCapturedFkGenerationSource(a, captured, .{ .plan_id = lookup.id, .child_table_id = lookup.table, .child_table_name = work.root_name, .child_group_id = owner.group, .action = .fence }, context) catch |err| switch (err) {

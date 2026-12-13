@@ -30,6 +30,8 @@ class ExtractionStructureFieldType1:
         step (float | Unset):
         enum (list[str] | Unset):
         dtype (ExtractionStructureFieldType1Dtype | Unset):
+        require_literal (bool | Unset): Only admit choices mentioned literally in the input for GLiNER boundary
+            extraction. Requires choices or enum. Default: False.
         choices (list[str] | Unset):
         description (str | Unset):
         threshold (float | Unset):
@@ -47,6 +49,7 @@ class ExtractionStructureFieldType1:
     step: float | Unset = UNSET
     enum: list[str] | Unset = UNSET
     dtype: ExtractionStructureFieldType1Dtype | Unset = UNSET
+    require_literal: bool | Unset = False
     choices: list[str] | Unset = UNSET
     description: str | Unset = UNSET
     threshold: float | Unset = UNSET
@@ -77,6 +80,8 @@ class ExtractionStructureFieldType1:
         dtype: str | Unset = UNSET
         if not isinstance(self.dtype, Unset):
             dtype = self.dtype.value
+
+        require_literal = self.require_literal
 
         choices: list[str] | Unset = UNSET
         if not isinstance(self.choices, Unset):
@@ -118,6 +123,8 @@ class ExtractionStructureFieldType1:
             field_dict["enum"] = enum
         if dtype is not UNSET:
             field_dict["dtype"] = dtype
+        if require_literal is not UNSET:
+            field_dict["require_literal"] = require_literal
         if choices is not UNSET:
             field_dict["choices"] = choices
         if description is not UNSET:
@@ -164,6 +171,8 @@ class ExtractionStructureFieldType1:
         else:
             dtype = ExtractionStructureFieldType1Dtype(_dtype)
 
+        require_literal = d.pop("require_literal", UNSET)
+
         choices = cast(list[str], d.pop("choices", UNSET))
 
         description = d.pop("description", UNSET)
@@ -197,6 +206,7 @@ class ExtractionStructureFieldType1:
             step=step,
             enum=enum,
             dtype=dtype,
+            require_literal=require_literal,
             choices=choices,
             description=description,
             threshold=threshold,

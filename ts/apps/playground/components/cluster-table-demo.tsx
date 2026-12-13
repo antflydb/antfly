@@ -30,6 +30,8 @@ export function ClusterTableDemo() {
   return (
     <div className="max-w-3xl">
       <DataTable
+        label="Clusters"
+        bordered
         columns={columns}
         data={rows}
         filterColumn="name"

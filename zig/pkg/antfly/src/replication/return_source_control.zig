@@ -1,0 +1,154 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Bounded authenticated control for a mounted native QuePaxa return source.
+const std = @import("std");
+const handoff = @import("handoff.zig");
+const export_source = @import("return_export.zig");
+const operation = @import("antfly_local_sources").api_operation;
+
+pub const max_request_bytes = 2 * 1024 * 1024;
+pub const max_snapshot_bytes = 32 * 1024 * 1024;
+const max_entries = 4096;
+
+pub const Command = union(enum) {
+    draft: struct {
+        destination: export_source.Destination,
+        entries: u64,
+        snapshot_bytes: usize,
+    },
+    seal: Approval,
+    attest: struct { approval: Approval, receipts: []const handoff.ReplayReceipt },
+};
+
+pub const Approval = struct {
+    plan: handoff.ReturnPlan,
+    approved: [32]u8,
+
+    fn require(self: Approval) !void {
+        if (!std.mem.eql(u8, &self.approved, &try self.plan.digest())) return error.ConflictingHandoff;
+    }
+};
+
+// The HTTP server and data runtime may be compiled in separate Zig modules.
+// Translate failures in the runtime before crossing its local error numbering.
+pub const Result = union(enum) {
+    success: []u8,
+    failure: struct { status: u16, message: []const u8 },
+
+    pub fn fromError(command: Command, group: u64, err: anyerror) Result {
+        const status: u16, const message: []const u8 = switch (err) {
+            error.WrongReplicaPlacement,
+            error.ConflictingHandoff,
+            error.PrefixChanged,
+            error.WrongSuccessor,
+            error.ParentNotSealed,
+            error.ConfigurationSealed,
+            error.WrongHandoffApplication,
+            error.MissingImageSourceAttestation,
+            error.InvalidHandoffReceipt,
+            => .{ 409, @errorName(err) },
+            error.HandoffEntryLimitExceeded, error.HandoffSnapshotTooLarge => .{ 413, @errorName(err) },
+            error.InvalidRaftReturnControl, error.InvalidHandoffPlan => .{ 400, @errorName(err) },
+            error.TableNotMounted,
+            error.MetadataSnapshotUnavailable,
+            error.RaftReturnSourceBusy,
+            error.ProposalBudgetExhausted,
+            error.UnsupportedOperation,
+            error.ApplicationResultsUnavailable,
+            error.ApplicationResultPending,
+            error.HandoffSnapshotUnavailable,
+            error.RaftApplyWriterUnavailable,
+            => .{ 503, @errorName(err) },
+            error.Canceled, error.Cancelled => .{ 408, @errorName(err) },
+            error.DeadlineExceeded, error.Timeout => .{ 504, "return control deadline exceeded" },
+            else => blk: {
+                std.log.err("native return source {s} failed for group {d} with {s}", .{ @tagName(command), group, @errorName(err) });
+                break :blk .{ 500, "return control failed" };
+            },
+        };
+        return .{ .failure = .{ .status = status, .message = message } };
+    }
+};
+
+pub const Port = struct {
+    ptr: *anyopaque,
+    execute: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Command, operation.RequestContext) Result,
+};
+
+pub fn execute(a: std.mem.Allocator, peer: anytype, checkpoint: anytype, command: Command, context: operation.RequestContext) ![]u8 {
+    try context.ensureActive();
+    switch (command) {
+        .draft => |draft_request| {
+            if (draft_request.entries == 0 or draft_request.entries > max_entries or
+                draft_request.snapshot_bytes == 0 or draft_request.snapshot_bytes > max_snapshot_bytes or
+                !draft_request.destination.identified_rows)
+                return error.InvalidRaftReturnControl;
+            var draft = try peer.draftRaftReturn(checkpoint, draft_request.destination, .{
+                .entries = draft_request.entries,
+                .snapshot_bytes = draft_request.snapshot_bytes,
+            });
+            defer draft.deinit();
+            try context.ensureActive();
+            const base64 = std.base64.standard.Encoder;
+            const snapshot = try a.alloc(u8, base64.calcSize(draft.snapshot.len));
+            defer a.free(snapshot);
+            const manifest = try a.alloc(u8, base64.calcSize(draft.application_manifest.len));
+            defer a.free(manifest);
+            const digest = std.fmt.bytesToHex(try draft.plan.digest(), .lower);
+            return std.json.Stringify.valueAlloc(a, .{
+                .plan = draft.plan,
+                .plan_digest = &digest,
+                .receipts = draft.receipts,
+                .snapshot_base64 = base64.encode(snapshot, draft.snapshot),
+                .manifest_base64 = base64.encode(manifest, draft.application_manifest),
+            }, .{});
+        },
+        .seal => |approval| {
+            try approval.require();
+            const plan = approval.plan;
+            if (!plan.identified_rows or plan.image_source != peer.log.config.node) return error.InvalidRaftReturnControl;
+            if (try peer.approvedRaftReturnCut(plan.cut, approval.approved)) |cut|
+                return std.json.Stringify.valueAlloc(a, .{ .cut = cut }, .{});
+            var draft = try peer.draftRaftReturn(checkpoint, .{
+                .migration = plan.migration,
+                .group = plan.target_group,
+                .incarnation = plan.target_incarnation,
+                .voters = plan.target_voters,
+                .image_source = plan.image_source,
+                .identified_rows = plan.identified_rows,
+            }, .{ .entries = max_entries, .snapshot_bytes = max_snapshot_bytes });
+            defer draft.deinit();
+            if (!std.mem.eql(u8, &try draft.plan.digest(), &approval.approved)) return error.ConflictingHandoff;
+            try checkpoint.recordVerifiedRaftReturnImage(approval.approved);
+            try context.ensureActive();
+            const entropy: std.Random.IoSource = .{ .io = peer.io };
+            const cut = try peer.sealApprovedRaftReturn(plan, approval.approved, entropy.interface(), 16);
+            return std.json.Stringify.valueAlloc(a, .{ .cut = cut }, .{});
+        },
+        .attest => |request| {
+            try request.approval.require();
+            const plan = request.approval.plan;
+            if (!plan.identified_rows or request.receipts.len > max_entries) return error.InvalidRaftReturnControl;
+            const node = peer.log.config.node;
+            const key = handoff.voterKey(peer.config.key, plan.source_group, node);
+            const receipt = if (plan.image_source == node)
+                try peer.attestApprovedRaftReturnImage(plan, checkpoint, request.receipts, key)
+            else
+                try peer.attestRaftReturnWitness(plan, checkpoint, request.receipts, key);
+            return std.json.Stringify.valueAlloc(a, receipt, .{});
+        },
+    }
+}

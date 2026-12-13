@@ -651,6 +651,11 @@ fn hashTaggedTranscriptSpans(hasher: *Sha256, spans: []const document_extraction
         // Turning diarization on changes what the artifact says, so it has
         // to change the fingerprint too or the unit is never re-enriched.
         hashU64(hasher, if (span.speaker_index) |index| @as(u64, index) + 1 else 0);
+        hashU64(hasher, span.speakers);
+        if (span.extra_speakers) |words| {
+            hashU64(hasher, std.math.maxInt(u64));
+            for (words) |word| hashU64(hasher, word);
+        }
     }
 }
 

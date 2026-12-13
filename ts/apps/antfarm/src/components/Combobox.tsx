@@ -29,6 +29,10 @@ interface ComboboxProps {
   allowCustomValue?: boolean;
   className?: string;
   disabled?: boolean;
+  /** The trigger's id, which a field's label points at. */
+  id?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: true;
 }
 
 export function Combobox({
@@ -41,6 +45,9 @@ export function Combobox({
   allowCustomValue = false,
   className,
   disabled = false,
+  id,
+  "aria-describedby": describedBy,
+  "aria-invalid": invalid,
 }: ComboboxProps) {
   const [open, setOpen] = React.useState(false);
   const [searchValue, setSearchValue] = React.useState("");
@@ -73,8 +80,12 @@ export function Combobox({
     >
       <PopoverTrigger asChild>
         <Button
+          type="button"
           variant="outline"
           role="combobox"
+          id={id}
+          aria-describedby={describedBy}
+          aria-invalid={invalid}
           aria-expanded={open}
           className={cn(
             "w-full justify-between",

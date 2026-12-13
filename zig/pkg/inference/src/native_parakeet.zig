@@ -228,10 +228,14 @@ pub const Model = struct {
         var vocab = try parakeet.Vocab.parse(allocator, tok_bytes);
         errdefer vocab.deinit();
 
-        const tensor_store = switch (format) {
+        const raw_store = switch (format) {
             .gguf => (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore(),
             .safetensors => (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore(),
         };
+        // NVIDIA's own GGUF exports keep NeMo module names; the architecture
+        // reads them through their transformers names.
+        const nemo = isNemoExport(raw_store);
+        const tensor_store = if (nemo) try @import("models/renamed_tensor_store.zig").RenamedStore.init(allocator, raw_store, nemo_names.toStore) else raw_store;
 
         var source: ?tensor_store_mod.TensorStore = tensor_store;
         defer if (source) |store| store.deinit();
@@ -449,6 +453,7 @@ pub const Model = struct {
             var transcript = try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb, .{
                 .control = options.control,
                 .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
+                .dictionary_sequences = options.dictionary_sequences,
             });
             defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
@@ -485,6 +490,15 @@ pub const Model = struct {
     }
 };
 
+const nemo_names = @import("models/parakeet_nemo_names.zig");
+
+fn isNemoExport(store: tensor_store_mod.TensorStore) bool {
+    const file = store.ggufFile() orelse return false;
+    for (file.tensors) |tensor| if (std.mem.eql(u8, tensor.name, "encoder.pre_encode.out.weight")) return true;
+    return false;
+}
+
+/// Model (transformers) names of every tensor the architecture may read.
 fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore) ![][]const u8 {
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer {
@@ -492,8 +506,14 @@ fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore
         names.deinit(allocator);
     }
     if (store.ggufFile()) |file| {
+        const nemo = isNemoExport(store);
         try names.ensureTotalCapacity(allocator, file.tensors.len);
-        for (file.tensors) |tensor| names.appendAssumeCapacity(try allocator.dupe(u8, tensor.name));
+        for (file.tensors) |tensor| {
+            if (nemo and nemo_names.unused(tensor.name)) continue;
+            var buf: [256]u8 = undefined;
+            const name = if (nemo) nemo_names.toModel(&buf, tensor.name) orelse tensor.name else tensor.name;
+            names.appendAssumeCapacity(try allocator.dupe(u8, name));
+        }
     } else if (store.singleSafetensorsReader()) |reader| {
         try names.ensureTotalCapacity(allocator, reader.header.tensors.count());
         var it = reader.header.tensors.iterator();

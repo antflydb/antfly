@@ -22,11 +22,12 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const fencing = @import("fencing.zig");
-const primary_mod = @import("primary.zig");
+const fencing = @import("../../replication/hot_standby/fencing.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const promotion = @import("../../replication/hot_standby/promotion.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const slot_store = @import("slot_store.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 
 var test_path_counter: u64 = 0;
 
@@ -89,34 +90,9 @@ pub const StandbySnapshot = struct {
     can_serve_safe_reads: bool,
 };
 
-pub const PromotionCheck = struct {
-    required_lsn: ?u64 = null,
-    fencing_confirmed: bool = false,
-    force: bool = false,
-};
-
-pub const PromotionMode = enum {
-    blocked,
-    safe,
-    forced,
-    lossy,
-};
-
-pub const PromotionAssessment = struct {
-    required_lsn: u64,
-    received_lsn: u64,
-    applied_lsn: u64,
-    has_required_lsn: bool,
-    caught_up_to_received: bool,
-    fencing_confirmed: bool,
-    force: bool,
-    mode: PromotionMode,
-    data_loss_possible: bool,
-    safe: bool,
-    requires_fencing: bool,
-    requires_force: bool,
-    can_promote: bool,
-};
+pub const PromotionCheck = promotion.PromotionCheck;
+pub const PromotionMode = promotion.PromotionMode;
+pub const PromotionAssessment = promotion.PromotionAssessment;
 
 pub const PrimaryStatusDocument = struct {
     schema_version: u32 = 1,
@@ -235,46 +211,11 @@ pub fn standbySnapshot(standby: *const standby_mod.Standby, upstream_lsn: ?u64) 
     };
 }
 
+pub const promotionMode = promotion.promotionMode;
+
 pub fn assessPromotion(standby: *const standby_mod.Standby, check: PromotionCheck) PromotionAssessment {
     const progress = standby.currentProgress();
-    const required_lsn = check.required_lsn orelse progress.received_lsn;
-    const has_required_lsn = progress.received_lsn >= required_lsn;
-    const caught_up_to_received = progress.applied_lsn >= progress.received_lsn;
-    const data_loss_possible = !has_required_lsn or !caught_up_to_received or progress.applied_lsn < required_lsn;
-    const requires_fencing = !check.fencing_confirmed and !check.force;
-    const requires_force = data_loss_possible and !check.force;
-    const safe = check.fencing_confirmed and !data_loss_possible;
-    const can_promote = !requires_fencing and (!requires_force or check.force);
-    return .{
-        .required_lsn = required_lsn,
-        .received_lsn = progress.received_lsn,
-        .applied_lsn = progress.applied_lsn,
-        .has_required_lsn = has_required_lsn,
-        .caught_up_to_received = caught_up_to_received,
-        .fencing_confirmed = check.fencing_confirmed,
-        .force = check.force,
-        .mode = promotionMode(.{
-            .force = check.force,
-            .data_loss_possible = data_loss_possible,
-            .can_promote = can_promote,
-        }),
-        .data_loss_possible = data_loss_possible,
-        .safe = safe,
-        .requires_fencing = requires_fencing,
-        .requires_force = requires_force,
-        .can_promote = can_promote,
-    };
-}
-
-pub fn promotionMode(input: struct {
-    force: bool,
-    data_loss_possible: bool,
-    can_promote: bool,
-}) PromotionMode {
-    if (!input.can_promote) return .blocked;
-    if (input.data_loss_possible) return .lossy;
-    if (input.force) return .forced;
-    return .safe;
+    return promotion.assessProgress(progress.received_lsn, progress.applied_lsn, check);
 }
 
 pub fn assessPromotionWithFence(standby: *const standby_mod.Standby, receipt: fencing.Receipt) PromotionAssessment {

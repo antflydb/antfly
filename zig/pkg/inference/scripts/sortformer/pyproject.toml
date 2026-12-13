@@ -1,0 +1,6 @@
+[project]
+name = "sortformer-reference"
+version = "0.0.0"
+description = "NeMo reference outputs and GGUF export for NVIDIA Sortformer diarization checkpoints"
+requires-python = ">=3.12,<3.13"
+dependencies = ["nemo_toolkit[asr]>=2.4", "soundfile", "safetensors", "gguf", "scipy"]

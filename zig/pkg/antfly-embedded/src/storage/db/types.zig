@@ -132,6 +132,7 @@ pub const SplitTransitionMutation = struct {
         start,
         finalize,
         rollback,
+        cancel,
     };
 
     kind: Kind,
@@ -496,6 +497,30 @@ pub const BatchRequest = struct {
     transaction: ?TransactionMutation = null,
     logical_publication_control: ?@import("../../system_catalog/logical_replication_capture.zig").Control = null,
     logical_publication_gc: ?@import("../../system_catalog/logical_replication_publisher.zig").GcPermission = null,
+
+    /// Restrict application decisions that cover only the ordinary document
+    /// mutation. Private control or effect fields must use their own path.
+    pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
+        if ((self.source_producer != .ordinary and self.source_producer != .unlabelled) or
+            (self.writes.len == 0 and self.deletes.len == 0 and self.transforms.len == 0)) return false;
+        const rows: @This() = .{
+            .writes = self.writes,
+            .deletes = self.deletes,
+            .transforms = self.transforms,
+            .source_producer = self.source_producer,
+            .timestamp_ns = self.timestamp_ns,
+            .sync_level = self.sync_level,
+            .document_version_scheme = self.document_version_scheme,
+        };
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            const actual = @field(self, name);
+            const expected = @field(rows, name);
+            if (comptime @typeInfo(@TypeOf(actual)) == .pointer and @typeInfo(@TypeOf(actual)).pointer.size == .slice) {
+                if (actual.len != expected.len) return false;
+            } else if (!std.meta.eql(actual, expected)) return false;
+        }
+        return true;
+    }
 
     /// Freeze an ingress default only when the request carries row effects.
     /// Explicit replay/import schemes retain their original contract, while
@@ -2465,6 +2490,15 @@ pub const QueryInferenceBinding = struct {
     metadata_json: []const u8 = "",
 };
 
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;
@@ -2498,6 +2532,8 @@ pub const SearchRequest = struct {
     /// Retained after native filters are consumed; never encoded on the wire.
     value_search_candidate_keys: []const []const u8 = &.{},
     value_search_work: ?*@import("../../search/value_query.zig").Work = null,
+    /// Selected under the read lease. Never trust a caller-supplied plan.
+    primary_value_scan: bool = false,
     value_search_scope: ?@import("../../search/value_membership.zig").Scope = null,
     native_text_tie_rank: ?@import("../../search/scorer.zig").TieRank = null,
     text_navigation_plan: ?*const @import("../../search/search.zig").TextNavigationPlan = null,
@@ -2763,6 +2799,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "field_projection_transport",
     "value_search_candidate_keys",
     "value_search_work",
+    "primary_value_scan",
     "value_search_scope",
     "document_authority_mode",
     "document_authority_group",
@@ -3071,6 +3108,7 @@ pub const GraphTableReadAuthorization = struct {
 pub const GraphTableReadAuthorizer = struct {
     const NativeCallbacks = struct { authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table") };
     const NativeBoundary = @import("../named_callback.zig").Boundary(NativeCallbacks);
+    response_names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
 
     ctx: ?*const anyopaque,
@@ -5292,6 +5330,9 @@ pub const ArtifactRepairRunOptions = struct {
     /// proven canonical initial build. It must never construct/activate a
     /// shadow while holding the short connection publication fence.
     source_replay_only: bool = false,
+    /// A mounted replica may maintain projections of its own committed rows.
+    /// Provider-backed work requires separate, replicated publisher authority.
+    replica_local_only: bool = false,
     /// Absolute local catalog-admission deadline in the source routing clock.
     /// Background admission must not consume the quantum waiting for metadata.
     admission_deadline_ns: ?u64 = null,
@@ -5619,6 +5660,8 @@ pub const IndexLifecycleWorkClass = enum {
     repair,
 };
 
+pub const GraphRelationDrops = index_repair_status.GraphRelationDrops;
+
 pub const DBIndexStats = struct {
     name: []const u8,
     kind: IndexKind,
@@ -5665,6 +5708,7 @@ pub const DBIndexStats = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: GraphRelationDrops = .{},
     root_node: u64 = 0,
     // Exact physical artifact cardinality owned by this index incarnation.
     // Unlike source coverage, this remains correct for chunked projections

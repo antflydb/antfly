@@ -2064,10 +2064,10 @@ pub fn reconcileStorageKernelOwnerDb(
     inference: InferenceDefaults,
     installed: ?*OwnerManagedConfig,
 ) !StorageKernelReconcileResult {
-    return reconcileStorageKernelOwnerDbStaged(alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, null);
+    return reconcileStorageKernelOwnerDbControlled(alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, .{}, false);
 }
 
-pub fn reconcileStorageKernelOwnerDbStaged(
+pub fn reconcileStorageKernelOwnerDbControlled(
     alloc: std.mem.Allocator,
     db: *db_mod.DB,
     table_name: []const u8,
@@ -2079,9 +2079,10 @@ pub fn reconcileStorageKernelOwnerDbStaged(
     antfly_provider: ?managed_embedder.AntflyProvider,
     inference: InferenceDefaults,
     installed: ?*OwnerManagedConfig,
-    publication: ?db_mod.types.RepairActivationCheck,
+    repair_options: db_mod.types.ArtifactRepairRunOptions,
+    staged_publication: bool,
 ) !StorageKernelReconcileResult {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, publication });
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, repair_options, staged_publication });
     const trace = db_mod.types.write_stall_trace;
     const reconcile_id = if (trace.enabled()) trace.nextId() else null;
     const report = reportOwnerReconcile;
@@ -2090,7 +2091,8 @@ pub fn reconcileStorageKernelOwnerDbStaged(
     // borrows immutable schema bytes and never installs a runtime or a catalog.
     var staged: ?db_mod.DB.PreparedSchemaRehydration = null;
     defer if (staged) |*candidate| candidate.deinit();
-    if (publication) |fence| {
+    if (staged_publication) {
+        const fence = repair_options.activation_check orelse return error.InvalidArgument;
         if (target_index_name != null or advance_index_repair or schema_json.len == 0) return error.InvalidArgument;
         report(reconcile_id, db, "schema_prepare");
         staged = db.prepareSchemaRehydration(schema_json) catch |err| switch (err) {
@@ -2111,6 +2113,19 @@ pub fn reconcileStorageKernelOwnerDbStaged(
     if (try db.ownerReconcileMustDefer(schema_json)) {
         report(reconcile_id, db, "child_fence_deferred");
         return .{ .state = .busy };
+    }
+    if (repair_options.replica_local_only) {
+        const fence = repair_options.activation_check orelse return error.RepairOwnershipLost;
+        if (repair_options.cancelled() or !try fence.current()) return error.RepairOwnershipLost;
+        if (advance_index_repair or target_index_name != null) return error.InvalidArgument;
+        if (indexes_json.len == 0) return .{};
+        const indexes = try metadata_table_provisioner.reconcileReplicaLocalIndexes(alloc, db, indexes_json);
+        return .{
+            .state = if (indexes.indexes_pending != 0) .repair_pending else .complete,
+            .indexes_added = @intCast(indexes.indexes_added),
+            .indexes_removed = @intCast(indexes.indexes_removed),
+            .indexes_pending = @intCast(indexes.indexes_pending),
+        };
     }
     report(reconcile_id, db, "schema");
     if (target_index_name == null and schema_json.len > 0) {

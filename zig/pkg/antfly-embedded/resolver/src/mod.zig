@@ -704,11 +704,18 @@ pub const Resolver = struct {
             }
         }
 
+        var decision: Decision = .new;
+        if (self.scorer == null) for (candidates) |candidate| {
+            if (std.mem.eql(u8, candidate.doc_ref.table, self.table) and std.mem.eql(u8, candidate.doc_ref.key, minted_key) and self.permitsCandidate(candidate)) {
+                decision = .match;
+                break;
+            }
+        };
         return .{
             .local_id = local_id,
             .doc_ref = try self.mintRef(a, entity),
             .confidence = 1.0,
-            .decision = .new,
+            .decision = decision,
             .label = try a.dupe(u8, entity.label),
             .canonical_name = try a.dupe(u8, entity.text),
             .surface_form = try a.dupe(u8, entity.text),
@@ -3833,6 +3840,17 @@ test "deterministic resolution consults aliases without embedding IO and retains
     var parsed = try parseResolution(alloc, result);
     defer parsed.deinit();
     try testing.expectEqualStrings("table:original", parsed.entities[0].doc_ref.storage_table.?);
+}
+
+test "unscored exact key reuses an existing entity" {
+    var resolver = try Resolver.parse(testing.allocator,
+        \\{ "table": "entities", "key_template": "{{ slug _entity.text }}" }
+    );
+    defer resolver.deinit();
+    const candidate = Candidate{ .doc_ref = .{ .table = "entities", .key = "juniper" }, .label = "company", .record = .{ .fields = &.{} } };
+    var result = try resolver.resolve(testing.allocator, 1, &.{.{ .local_id = "e0", .text = "Juniper", .label = "product" }}, &.{&.{candidate}});
+    defer result.deinit();
+    try testing.expectEqual(Decision.match, result.entities[0].decision);
 }
 
 test "resolution exact minted key aliases require no scorer" {

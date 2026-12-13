@@ -127,15 +127,17 @@ def sync_detailed(
 
     Named `outputs` independently embed, transcribe, classify, or diarize
     each source. A `diarize` target returns source-scoped `speaker_spans`
-    without ASR. On transcription outputs, `diarize: true` enables the same
-    source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-    with a diarization-enabled boundary target to split audio at detected
-    turns while respecting model limits. Speaker analysis runs before the
-    first chunk only as far as that chunk requires; matching outputs share
-    embeddings and timelines. Continuations reuse cached speaker state and
-    boundary directories, with durable checkpoints for recovery. Adding speaker
-    annotations alone preserves parent IDs; enabling speaker boundaries
-    binds the speaker model revision and settings into the plan.
+    (which may overlap) without ASR. On transcription outputs, a
+    `diarization` object labels phrases with the same source-scoped
+    speakers. Set `policy.audio_speaker_turns: true` with a
+    diarization-enabled boundary target to close audio or video windows
+    at speaker turns while respecting model limits. Speaker analysis runs
+    before the first chunk only as far as that chunk requires; matching
+    outputs share one timeline. Continuations reuse cached speaker state
+    and boundary directories, with durable checkpoints for recovery.
+    Adding speaker annotations alone preserves parent IDs; enabling
+    speaker boundaries binds the diarizer revision and settings into the
+    plan.
 
     ## Models
 
@@ -190,15 +192,17 @@ def sync(
 
     Named `outputs` independently embed, transcribe, classify, or diarize
     each source. A `diarize` target returns source-scoped `speaker_spans`
-    without ASR. On transcription outputs, `diarize: true` enables the same
-    source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-    with a diarization-enabled boundary target to split audio at detected
-    turns while respecting model limits. Speaker analysis runs before the
-    first chunk only as far as that chunk requires; matching outputs share
-    embeddings and timelines. Continuations reuse cached speaker state and
-    boundary directories, with durable checkpoints for recovery. Adding speaker
-    annotations alone preserves parent IDs; enabling speaker boundaries
-    binds the speaker model revision and settings into the plan.
+    (which may overlap) without ASR. On transcription outputs, a
+    `diarization` object labels phrases with the same source-scoped
+    speakers. Set `policy.audio_speaker_turns: true` with a
+    diarization-enabled boundary target to close audio or video windows
+    at speaker turns while respecting model limits. Speaker analysis runs
+    before the first chunk only as far as that chunk requires; matching
+    outputs share one timeline. Continuations reuse cached speaker state
+    and boundary directories, with durable checkpoints for recovery.
+    Adding speaker annotations alone preserves parent IDs; enabling
+    speaker boundaries binds the diarizer revision and settings into the
+    plan.
 
     ## Models
 
@@ -250,15 +254,17 @@ async def asyncio_detailed(
 
     Named `outputs` independently embed, transcribe, classify, or diarize
     each source. A `diarize` target returns source-scoped `speaker_spans`
-    without ASR. On transcription outputs, `diarize: true` enables the same
-    source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-    with a diarization-enabled boundary target to split audio at detected
-    turns while respecting model limits. Speaker analysis runs before the
-    first chunk only as far as that chunk requires; matching outputs share
-    embeddings and timelines. Continuations reuse cached speaker state and
-    boundary directories, with durable checkpoints for recovery. Adding speaker
-    annotations alone preserves parent IDs; enabling speaker boundaries
-    binds the speaker model revision and settings into the plan.
+    (which may overlap) without ASR. On transcription outputs, a
+    `diarization` object labels phrases with the same source-scoped
+    speakers. Set `policy.audio_speaker_turns: true` with a
+    diarization-enabled boundary target to close audio or video windows
+    at speaker turns while respecting model limits. Speaker analysis runs
+    before the first chunk only as far as that chunk requires; matching
+    outputs share one timeline. Continuations reuse cached speaker state
+    and boundary directories, with durable checkpoints for recovery.
+    Adding speaker annotations alone preserves parent IDs; enabling
+    speaker boundaries binds the diarizer revision and settings into the
+    plan.
 
     ## Models
 
@@ -311,15 +317,17 @@ async def asyncio(
 
     Named `outputs` independently embed, transcribe, classify, or diarize
     each source. A `diarize` target returns source-scoped `speaker_spans`
-    without ASR. On transcription outputs, `diarize: true` enables the same
-    source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-    with a diarization-enabled boundary target to split audio at detected
-    turns while respecting model limits. Speaker analysis runs before the
-    first chunk only as far as that chunk requires; matching outputs share
-    embeddings and timelines. Continuations reuse cached speaker state and
-    boundary directories, with durable checkpoints for recovery. Adding speaker
-    annotations alone preserves parent IDs; enabling speaker boundaries
-    binds the speaker model revision and settings into the plan.
+    (which may overlap) without ASR. On transcription outputs, a
+    `diarization` object labels phrases with the same source-scoped
+    speakers. Set `policy.audio_speaker_turns: true` with a
+    diarization-enabled boundary target to close audio or video windows
+    at speaker turns while respecting model limits. Speaker analysis runs
+    before the first chunk only as far as that chunk requires; matching
+    outputs share one timeline. Continuations reuse cached speaker state
+    and boundary directories, with durable checkpoints for recovery.
+    Adding speaker annotations alone preserves parent IDs; enabling
+    speaker boundaries binds the diarizer revision and settings into the
+    plan.
 
     ## Models
 

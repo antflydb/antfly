@@ -29,16 +29,14 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
         const size_t k = 1536, n = 256, bytes = n * k / 32 * 18;
         id<MTLDevice> device = runtime->device;
         if (@available(macOS 26.1, *)) {
-            if (![device.name hasPrefix:@"Apple M4"]) {
-                fprintf(stderr, "Packed Q4 cache check requires Apple M4 TensorOps\n");
+            if (!runtime->apple_simdgroup_device) {
+                fprintf(stderr, "Packed Q4 cache check requires Apple GPU family 7 or later\n");
                 return 0;
             }
         } else {
             fprintf(stderr, "Packed Q4 cache check requires macOS 26.1\n");
             return 0;
         }
-        // Exercise the M4 Pro route on this M4 Max with an actual Metal queue.
-        runtime->apple_m4_pro = YES;
         runtime->workload_profile_active = 1;
         id<MTLBuffer> weights[2];
         for (size_t bank = 0; bank < 2; ++bank) {
@@ -51,11 +49,11 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
                 memset(blocks + i + 2, bank == 0 ? 0x99 : 0xaa, 16);
             }
         }
-        id<MTLBuffer> input = [device newBufferWithLength:193 * k * sizeof(float) options:MTLResourceStorageModeShared];
+        const size_t rows[] = {128, 2003, 129};
+        id<MTLBuffer> input = [device newBufferWithLength:rows[1] * k * sizeof(float) options:MTLResourceStorageModeShared];
         if (input == nil) return 1;
         float *x = input.contents;
-        for (size_t i = 0; i < 193 * k; ++i) x[i] = 1.0f;
-        const size_t rows[] = {128, 193, 129};
+        for (size_t i = 0; i < rows[1] * k; ++i) x[i] = 1.0f;
         id<MTLBuffer> output[3];
         for (size_t i = 0; i < 3; ++i) {
             output[i] = [device newBufferWithLength:rows[i] * n * sizeof(float) options:MTLResourceStorageModeShared];
@@ -132,10 +130,8 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
 static int check_bounded_q6_cache(antfly_metal_decode_runtime *runtime) {
     @autoreleasepool {
         id<MTLDevice> device = runtime->device;
-        if (![device.name hasPrefix:@"Apple M4"]) return 0;
-        runtime->q6_screen.pack = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_prepare_q4_bounds");
-        runtime->q6_screen.seed = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_seed");
-        runtime->q6_screen.refine = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_refine");
+        if (!runtime->apple_simdgroup_device) return 0;
+        if (!runtime->q6_screen.pack || !runtime->q6_screen.seed || !runtime->q6_screen.refine) return 10;
         const size_t vocab = 262144, width = 1536, larger_width = 2560;
         const size_t stride = width / 256 * 210;
         id<MTLBuffer> weights = [device newBufferWithLength:vocab * stride options:MTLResourceStorageModeShared];

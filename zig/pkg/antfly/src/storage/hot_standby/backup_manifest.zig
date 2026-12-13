@@ -22,7 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Crc32 = @import("antfly_hash").Crc32;
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 
 pub const magic = [8]u8{ 'A', 'F', 'H', 'A', 'B', 'K', 'P', '\n' };
 pub const format_version: u16 = 1;
