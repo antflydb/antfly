@@ -3247,7 +3247,9 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
     };
     defer file.close(io);
 
+    trace.sourcePhase("lsm_append_stat");
     const size = (try file.stat(io)).size;
+    trace.sourcePhase("lsm_append_seek");
     var file_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &file_buf);
     writer.seekTo(size) catch |err| {

@@ -321,9 +321,22 @@ pub const ApplyRwLock = struct {
     }
 
     pub fn unlockShared(self: *@This()) void {
+        self.unlockSharedFrom(@returnAddress());
+    }
+
+    // A lease can cross execution contexts. Identify the release that
+    // unblocks the writer directly from the lock transition, without a
+    // thread-local acquisition stack or holding up the wake for logging.
+    pub fn unlockSharedFrom(self: *@This(), caller: usize) void {
+        const id = self.trace_id;
         const previous = self.state.fetchSub(1, .release);
         std.debug.assert(previous & ~writer_bit != 0);
-        if (previous == writer_bit + 1) self.signal();
+        if (previous != writer_bit + 1) return;
+        const end = if (id == 0) 0 else platform_time.monotonicNs();
+        self.signal();
+        if (id != 0) std.log.info("antfly_stall_last_reader lock={d} activity={s} caller=0x{x} at_ns={d}", .{
+            id, stall.currentActivity(), caller, end,
+        });
     }
 
     pub fn tryLockExclusive(self: *@This()) bool {

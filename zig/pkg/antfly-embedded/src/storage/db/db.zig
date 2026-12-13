@@ -81526,6 +81526,9 @@ test "db close retires runtime owners for memory primary backend" {
 }
 
 test "db apply fences wait through their borrowed runtime" {
+    const previous_level = std.testing.log_level;
+    if (types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_level;
     const vopr = @import("vopr");
     const alloc = std.testing.allocator;
     var runtime_io = try vopr.vopr_io.VoprIo.init(.{ .monotonic_ns = 100 * std.time.ns_per_s });
@@ -144444,6 +144447,9 @@ test "db runUntilIdle drains scheduled text merges after repeated writes" {
 }
 
 test "db text merge descriptor admission failures retry without quarantine" {
+    const previous_level = std.testing.log_level;
+    if (types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_level;
     const alloc = std.testing.allocator;
 
     var path_tmp = try TestDirectory.init("db");

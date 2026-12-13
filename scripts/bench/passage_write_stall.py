@@ -167,6 +167,9 @@ def write_trace(path, batch):
     active_apply = {}
     waiting_apply = set()
     shared_intervals = []
+    last_readers = []
+    publications = {}
+    exclusive_intervals = {}
     queued_at = {}
     waits = []
     waiting_capacity = set()
@@ -180,6 +183,20 @@ def write_trace(path, batch):
             line = line.rstrip()
             ours = fields.get("batch") == batch
             include = ours
+            if (
+                "antfly_stall_last_reader " in line
+                or "antfly_stall_text_publish " in line
+            ):
+                if line.count("antfly_") != 1 or "lock" not in fields:
+                    continue
+                if "antfly_stall_last_reader " in line:
+                    if fields.get("at_ns", "").isdecimal():
+                        last_readers.append(
+                            (fields["lock"], int(fields["at_ns"]), line)
+                        )
+                elif fields.get("op", "").isdecimal():
+                    publications[fields["lock"], fields["op"]] = line
+                continue
             if "antfly_stall_reader " in line:
                 # Release logging happens after wakeup, possibly after the
                 # queued writer logged acquisition. Join by monotonic time.
@@ -195,8 +212,16 @@ def write_trace(path, batch):
                 lock, event = fields.get("lock"), fields.get("event")
                 if lock is None or event is None:
                     continue
+                timestamp = fields.get("at_ns", "")
+                if (
+                    event in ("acquired", "released")
+                    and fields.get("op", "").isdecimal()
+                    and timestamp.isdecimal()
+                    and line.count("antfly_") == 1
+                ):
+                    pair = exclusive_intervals.setdefault((lock, fields["op"]), {})
+                    pair[event] = int(timestamp)
                 if ours:
-                    timestamp = fields.get("at_ns", "")
                     if event == "queued":
                         queued_at[lock] = (
                             int(timestamp) if timestamp.isdecimal() else None
@@ -245,6 +270,15 @@ def write_trace(path, batch):
                     waiting_capacity.remove(wake)
             if include:
                 trace.append(line)
+    # Both diagnostic messages can be emitted after the writer wakes.
+    # Attribute a merge by its actual hold, never just by log adjacency.
+    for key, line in publications.items():
+        span = exclusive_intervals.get(key, {})
+        if "acquired" in span and "released" in span:
+            shared_intervals.append((key[0], span["acquired"], span["released"], line))
+    for lock, at, line in last_readers:
+        if any(lock == key and queued <= at <= done for key, queued, done in waits):
+            trace.append(line)
     for lock, start, end, line in shared_intervals:
         if any(
             lock == key and max(start, queued) < min(end, done)
