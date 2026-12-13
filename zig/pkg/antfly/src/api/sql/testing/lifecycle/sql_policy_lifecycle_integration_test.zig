@@ -57,16 +57,19 @@ fn commandRows(ctx: *fixture.Context, headers: []const http.RequestHeader, state
         defer parsed.deinit();
         try std.testing.expectEqualStrings(code, parsed.value.code);
     } else {
-        try std.testing.expectEqual(@as(u16, 200), response.status);
         var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
         defer parsed.deinit();
         const tag = commandTag(statement) orelse return error.UnexpectedPolicyCommand;
         if (std.mem.eql(u8, parsed.value.command_tag, "DDL PENDING")) {
+            try std.testing.expectEqual(@as(u16, 202), response.status);
             // Public async DDL acknowledges a durable intent, not activation.
             // The campaign waits for exact owner ACKs before any row probe.
             try std.testing.expect(parsed.value.mutation_outcome == .committed_pending);
             try std.testing.expect(std.mem.eql(u8, tag, "ALTER TABLE") or std.mem.eql(u8, tag, "CREATE POLICY") or std.mem.eql(u8, tag, "ALTER POLICY") or std.mem.eql(u8, tag, "DROP POLICY"));
-        } else try std.testing.expectEqualStrings(tag, parsed.value.command_tag);
+        } else {
+            try std.testing.expectEqual(@as(u16, 200), response.status);
+            try std.testing.expectEqualStrings(tag, parsed.value.command_tag);
+        }
         if (expected_rows) |rows| try expectResult(parsed.value, rows) else {
             try std.testing.expectEqual(@as(usize, 0), parsed.value.columns.len);
             try std.testing.expectEqual(@as(usize, 0), parsed.value.rows.len);
