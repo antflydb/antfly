@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
@@ -328,6 +329,7 @@ def run(args, root, report):
             _assert_quepaxa_table_protection(cluster, groups, markers)
 
     samples = {"afb": [], "afe": []}
+    failed_samples = []
     report.update(
         binary_sha256=archive_sha256(args.binary),
         backend=args.backend,
@@ -348,6 +350,7 @@ def run(args, root, report):
         source_verification=source_verification,
         snapshot=snapshot,
         samples=samples,
+        failed_samples=failed_samples,
     )
     first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
     for trial in range(args.trials):
@@ -430,7 +433,12 @@ def run(args, root, report):
                             )
                             if job is not None:
                                 incomplete["restore_job"] = job
-                            raise
+                            incomplete["restore_exit_code"] = exc.returncode
+                            exc.add_note(cluster.debug_logs())
+                            traceback.print_exception(exc)
+                            failed_samples.append(incomplete)
+                            del report["incomplete_sample"]
+                            continue
                         receipt.seek(0)
                         job = json.load(receipt)
                     assert job["phase"] == "succeeded", job
@@ -455,6 +463,7 @@ def run(args, root, report):
                     _assert_group_local_rows(cluster, topology, documents)
                     verified_replica_rows = len(documents) * len(cluster.data_procs)
                 sample = {
+                    "trial": trial + 1,
                     "archive_bytes": size,
                     "export": export,
                     "restore": restore | server_rss,
@@ -464,10 +473,12 @@ def run(args, root, report):
                 samples[mode].append(sample)
                 del report["incomplete_sample"]
                 print(
-                    json.dumps({"trial": trial + 1, "archive": mode, **sample}),
+                    json.dumps({"archive": mode, **sample}),
                     file=sys.stderr,
                     flush=True,
                 )
+    if failed_samples:
+        raise SystemExit(f"{len(failed_samples)} restore trial(s) failed")
 
 
 def stop_data_voters(cluster):

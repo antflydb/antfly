@@ -670,10 +670,9 @@ Use `--first-archive afe` to start the first pair with encrypted restore.
 `--restore-wait-seconds` sets the restore observation deadline and defaults
 to 300 seconds. If the CLI exits after admission, the benchmark reads the
 existing job and checks alternate coordinators if needed. It records the job's
-phase and recovery counts before stopping the fixture. Each verified sample
-is also written to standard error,
-so its measurements survive a failure in a later sample. A timed-out sample
-still fails qualification.
+phase and recovery counts before stopping that fixture and running the
+remaining trials on fresh clusters. Each verified sample is also written to
+standard error. A timed-out sample still fails qualification.
 
 With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
 engine-level storage encryption on the source and destination voters. The
@@ -723,11 +722,14 @@ values. A 36-document smoke run on `06fcf44cf28f` verified the timing fields
 and all 108 replica reads per archive in both protection modes.
 Once the source snapshot passes its checks, the runner preserves the
 source measurements and completed samples in JSON if a trial fails.
-The `incomplete_sample` identifies the failed trial and includes
-the admitted job and its last observed status when available. The
-runner still exits with an error. A 36-document ReleaseFast fixture on
-encrypted APFS verified the partial report with a one-second wait and
-the complete report with 108 cold replica reads per format.
+Every entry in `failed_samples` identifies a restore CLI failure by
+archive and trial, with the exit code and the last observed state of the
+admitted job when available. An unexpected interruption leaves the active
+trial under `incomplete_sample`. The runner exits with an error if any
+trial failed. In a 36-document ReleaseFast fixture on encrypted APFS, an
+intentional one-second AFE deadline preserved the admitted job and its
+status. The subsequent AFB trial verified all 108 cold replica reads on a
+fresh cluster and the series returned an error.
 
 Staged snapshot import targets 1 MiB of logical key and value bytes per
 page for primary rows and artifact and projection scans. A larger supported
