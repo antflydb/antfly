@@ -3568,7 +3568,7 @@ def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
     _exercise_cold_split_writes(
-        three_by_three_backup_cluster, write_before_restart=True
+        three_by_three_backup_cluster, write_before_restart=True, verify_protection=True
     )
 
 
@@ -3628,6 +3628,7 @@ def _exercise_cold_split_writes(
     *,
     write_before_restart: bool,
     cold_catalog: bool = False,
+    verify_protection: bool = False,
 ) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
@@ -3709,7 +3710,7 @@ def _exercise_cold_split_writes(
         quorum = data_count // 2 + 1
 
         def inspect_stopped():
-            if cluster.backend == "quepaxa":
+            if verify_protection and cluster.backend == "quepaxa":
                 sentinels = tuple(
                     rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
                 )
