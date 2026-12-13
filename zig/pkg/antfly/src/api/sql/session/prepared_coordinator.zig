@@ -1278,6 +1278,70 @@ const ParticipantTransport = struct {
     }
 };
 
+fn identifiedGraphOutcome(decision: registry.Decision, participant_count: usize) !distributed.CommitOutcome {
+    if (decision.status == .committed) return .{ .committed = .{ .participant_count = participant_count } };
+    if (decision.graph_cycle) return error.GraphCycle;
+    return error.TransactionPrepareAbortedUnavailable;
+}
+
+fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest, cut: registry.Snapshot) !?distributed.CommitOutcome {
+    if (cut.graph_receipt) |receipt| {
+        receipt.requireRequest(request, source.actor.principal(), source.database_id) catch |err| return switch (err) {
+            error.ExternalTransactionDecisionChanged => error.RequestConflict,
+            else => err,
+        };
+        return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
+    }
+    if (cut.records.len == 0) return null;
+    const pending = cut.records[0];
+    if (!pending.identity.principal.eql(source.actor.principal()) or pending.identity.database_id != source.database_id) return error.Forbidden;
+    if (!std.meta.eql(pending.identity.graph_request.?, request)) return error.RequestConflict;
+    var transport: ParticipantTransport = undefined;
+    try transport.init(source.server);
+    const deadline = try source.context.platformDeadline();
+    const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), request.operationId(), @import("antfly_platform").time.realtimeNs(), .{
+        .fanout_io = source.server.sharedApiIo(),
+        .external_deadline_ns = deadline.deadline_ns,
+    }) catch {
+        const refreshed = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
+        if (refreshed.graph_receipt) |receipt| {
+            try receipt.requireRequest(request, source.actor.principal(), source.database_id);
+            return try identifiedGraphOutcome(receipt.decision, receipt.participant_count);
+        }
+        return error.CommitDecisionUnknown;
+    };
+    if (recovered.phase != .retired or recovered.decision == null) return error.CommitDecisionUnknown;
+    return try identifiedGraphOutcome(recovered.decision.?, recovered.participants.len);
+}
+
+fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, request: registry.GraphRequest, context: local.api_operation.RequestContext) !@import("../../graph_request_claim.zig").Claim {
+    const catalog_mod = @import("../../table_catalog.zig");
+    const router_mod = @import("../../table_router.zig");
+    const catalog = server.catalogSource();
+    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+    var routing = (try catalog_mod.authoritativeTableRoutingSnapshot(a, catalog, table, deadline)) orelse return error.TopologyChanged;
+    defer routing.deinit(a);
+    const range = for (routing.ranges) |candidate| {
+        if (candidate.group_id == request.shard_group) break candidate;
+    } else return error.TopologyChanged;
+    const fence = routing.fenceForRoute(routing.routeForRange(range));
+    var fallback = router_mod.CatalogBackedGroupRouter.init(catalog, server.localSessionNodeId());
+    const router = (server.cfg.session_router orelse fallback.router()).withBudget(.{
+        .clock = catalog.budget(deadline),
+        .cancellation = context.cancellation,
+    });
+    var destination = (try router_mod.resolveCapturedGroupRoute(a, catalog, router, fence, .any_active)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
+    defer destination.deinit(a);
+    switch (destination) {
+        .local => return (server.cfg.graph_request_claim orelse return error.IdentifiedBatchUnsupported).claim(a, fence, table, batch, request.request_id, context),
+        .remote => |remote| {
+            var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+            _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
+            return client.claimGraphRequest(remote.base_uri, fence, table, batch, request.request_id, context);
+        },
+    }
+}
+
 /// Commit an already authorized public mutation through the DAG authority.
 pub fn commitGraphMutation(
     server: *http.ApiHttpServer,
@@ -1288,44 +1352,74 @@ pub fn commitGraphMutation(
     sync: local.storage_db_types.SyncLevel,
 ) !?distributed.CommitOutcome {
     if (tables.len == 0 or server.cfg.dag_preparation == null) return null;
-    const catalog_mod = @import("../../table_catalog.zig");
     const catalog = server.catalogSource();
-    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-    try context.ensureActive();
-    var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err| switch (err) {
-        error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => return error.PreDispatchDecisionAdmissionUnavailable,
-        else => return err,
-    };
-    defer routes.deinit();
-    var route_budget = catalog.budget(deadline);
-    route_budget.cancellation = context.cancellation;
-    var has_dag = false;
-    for (tables) |table| {
-        const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
-            error.TableNotFound => continue,
+    if (context.batch_identity == null) {
+        const catalog_mod = @import("../../table_catalog.zig");
+        const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+        try context.ensureActive();
+        var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err| switch (err) {
+            error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => return error.PreDispatchDecisionAdmissionUnavailable,
             else => return err,
         };
-        if (view.has_dag) {
-            has_dag = true;
-            break;
+        defer routes.deinit();
+        var route_budget = catalog.budget(deadline);
+        route_budget.cancellation = context.cancellation;
+        var has_dag = false;
+        for (tables) |table| {
+            const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
+                error.TableNotFound => continue,
+                else => return err,
+            };
+            if (view.has_dag) {
+                has_dag = true;
+                break;
+            }
         }
+        if (!has_dag) return null;
     }
-    if (!has_dag) return null;
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
+    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
     var id: [16]u8 = undefined;
-    try server.embedding_provider_runtime.io.randomSecure(&id);
+    const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
+        if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
+        var batch = @import("../../table_writes.zig").routedDocumentBatch(tables[0], sync);
+        batch.seed_report = null;
+        if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        const bytes = try @import("../../../data/raft_batch.zig").encodeIdentifiedRows(scratch, tables[0].table_name, batch);
+        const request: registry.GraphRequest = .{
+            .shard_group = key.group,
+            .request_id = key.id,
+            .fingerprint = @import("../../../replication/request_identity.zig").digest(bytes),
+        };
+        id = request.operationId();
+        const cut = try source.snapshot(scratch, .{ .graph_request = id });
+        if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
+        const claim = claimIdentifiedGraph(server, scratch, tables[0].table_name, batch, request, context) catch |err| return switch (err) {
+            error.RaftBatchWriteOutcomeUnknown => error.CommitDecisionUnknown,
+            else => err,
+        };
+        switch (claim) {
+            .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
+            .graph_reserved => {},
+        }
+        break :identified request;
+    } else unident: {
+        try server.embedding_provider_runtime.io.randomSecure(&id);
+        break :unident null;
+    };
     var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context));
     defer cohort.deinit(scratch);
     for (cohort.manifest) |part| {
         if (part.dag != null) break;
     } else return null;
 
-    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
-    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
-    const cut = try source.snapshot(scratch, .{ .operation = id });
+    const lookup: registry.Read = if (identified != null) .{ .graph_request = id } else .{ .operation = id };
+    const cut = try source.snapshot(scratch, lookup);
+    if (identified) |request| if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
     if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
     try source.bindPublication(scratch, cut, id, &cohort);
     for (cohort.manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
@@ -1335,6 +1429,7 @@ pub fn commitGraphMutation(
     const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
     const identity: registry.Identity = .{
         .kind = .graph_commit,
+        .graph_request = identified,
         .commit_sync_level = if (sync == .propose) .write else sync,
         .gid = "",
         .database_id = source.database_id,
@@ -1358,11 +1453,22 @@ pub fn commitGraphMutation(
         std.log.debug("DAG transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
-        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
+        const observed = source.snapshot(scratch, lookup) catch return error.CommitDecisionUnknown;
+        if (identified) |request| {
+            if (observed.graph_receipt != null) return try resumeIdentifiedGraph(&source, scratch, request, observed);
+            if (observed.records.len == 0) return err;
+            if (!(try observed.records[0].identity.owner(scratch)).eql(try identity.owner(scratch)))
+                return try resumeIdentifiedGraph(&source, scratch, request, observed);
+        }
+        if (observed.records.len != 1) return error.CommitDecisionUnknown;
+        const pending = observed.records[0];
         const expected_owner = identity.owner(scratch) catch return error.CommitDecisionUnknown;
         const pending_owner = pending.identity.owner(scratch) catch return error.CommitDecisionUnknown;
         if (pending.phase != .preparing or !pending_owner.eql(expected_owner)) return error.CommitDecisionUnknown;
-        const aborted = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
+        const version = try distributed.commitVersion(now);
+        const cycle = err == error.GraphCycle or err == error.TransactionPrepareAbortedGraphCycle;
+        const action: registry.Action = if (identified != null and cycle) .{ .reject_graph_cycle = version } else .{ .abort = version };
+        const aborted = Registry.advance(&source, scratch, pending, action) catch return error.CommitDecisionUnknown;
         if (aborted.decision == null or aborted.decision.?.status != .aborted) return error.CommitDecisionUnknown;
         // Release every provisional row intent before replying. A durable
         // abort alone leaves an immediately following reparent blocked until
@@ -1370,6 +1476,7 @@ pub fn commitGraphMutation(
         _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
             std.log.warn("DAG abort delivery deferred err={s}", .{@errorName(delivery_err)});
         };
+        if (identified != null) return try identifiedGraphOutcome(aborted.decision.?, aborted.participants.len);
         return switch (err) {
             error.IntentConflict => error.GraphConstraintBusy,
             // The participant may have durably prepared, but the catalog
@@ -1380,7 +1487,8 @@ pub fn commitGraphMutation(
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
         std.log.debug("DAG transaction delivery failed err={s}", .{@errorName(err)});
-        const observed = source.snapshot(scratch, .{ .operation = id }) catch return error.CommitDecisionUnknown;
+        const observed = source.snapshot(scratch, lookup) catch return error.CommitDecisionUnknown;
+        if (identified) |request| if (observed.graph_receipt != null) return try resumeIdentifiedGraph(&source, scratch, request, observed);
         Registry.checkRealm(observed, prepared.identity) catch return error.CommitDecisionUnknown;
         if (observed.records.len == 0) {
             // A prepared auto-commit record can only be removed by the

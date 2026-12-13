@@ -17208,10 +17208,14 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
-        if (request.batch_identity) |identity|
-            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
+        if (request.batch_identity) |identity| {
+            if (source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity)) |outcome| {
+                return outcome;
+            } else |err| if (err != error.IdentifiedGraphRequired) return err;
+        }
         const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
+        if (request.batch_identity != null) return error.GraphConstraintNotReady;
         return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
     }
 

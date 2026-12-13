@@ -1110,7 +1110,7 @@ pub const Record = struct {
                 if (decision.version <= self.identity.begin_timestamp) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and (!self.was_prepared or self.votes != all)) return error.InvalidCatalogRecord;
                 if (self.identity.autoCommit() and ((decision.status == .aborted and self.was_prepared) or (decision.status == .committed and decision.sync_level != self.identity.commit_sync_level))) return error.InvalidCatalogRecord;
-                if (decision.graph_cycle and (decision.status != .aborted or !self.hasGeneratedDagUpload())) return error.InvalidCatalogRecord;
+                if (decision.graph_cycle and (decision.status != .aborted or (self.identity.graph_request == null and !self.hasGeneratedDagUpload()))) return error.InvalidCatalogRecord;
                 if (decision.status == .aborted and (self.activations != 0 or self.phase == .active)) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and self.phase != .decided and self.activations != all) return error.InvalidCatalogRecord;
                 if ((self.phase == .resolved or self.phase == .retired) and self.resolutions != all) return error.InvalidCatalogRecord;
@@ -1310,7 +1310,8 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
         .abort, .reject_graph_cycle => |version| {
             if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.autoCommit() and record.phase == .prepared) or version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
             const graph_cycle = action == .reject_graph_cycle;
-            if (graph_cycle and (record.phase != .preparing or !record.hasGeneratedDagUpload()))
+            if (graph_cycle and (record.phase != .preparing or
+                (record.identity.graph_request == null and !record.hasGeneratedDagUpload())))
                 return error.InvalidPreparedTransactionPhase;
             next.decision = .{ .status = .aborted, .version = version, .graph_cycle = graph_cycle };
             next.phase = if (all == 0) .resolved else .decided;
@@ -2994,7 +2995,7 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
             const steps: []const Action = if (committed)
                 &.{ .prepare, .{ .commit = .{ .version = 30 } }, .{ .activate = 1 }, .{ .resolve = 1 } }
             else
-                &.{ .{ .abort = 30 }, .{ .resolve = 1 } };
+                &.{ .{ .reject_graph_cycle = 30 }, .{ .resolve = 1 } };
             var advance_command = admission;
             for (steps) |action| {
                 const record = (try readOperation(a, &txn, group, id)).?;
@@ -3033,6 +3034,7 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
         const receipt = (try readGraphReceipt(a, &txn, group, id)).?;
         try receipt.requireRequest(request, identity.principal, identity.database_id);
         try std.testing.expectEqual(committed, receipt.decision.status == .committed);
+        try std.testing.expectEqual(!committed, receipt.decision.graph_cycle);
         try std.testing.expectEqual(@as(u64, 30), receipt.decision.version);
         try std.testing.expectEqual(@as(u8, 1), receipt.participant_count);
         var changed = request;

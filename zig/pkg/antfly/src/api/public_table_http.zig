@@ -1961,7 +1961,11 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
             .status = 503,
             .body = try alloc.dupe(u8, "write committed locally; standby durability acknowledgment pending"),
         },
-        error.OutcomeUnknown => return .{
+        error.OutcomeUnknown => return if (api.request.batch_identity != null) .{
+            .status = 409,
+            .body = try alloc.dupe(u8, "{\"code\":\"transaction_outcome_unknown\",\"message\":\"The transaction outcome is unknown. Retry the same batch with the same Idempotency-Key.\",\"retryable\":true}"),
+            .json = true,
+        } else .{
             // An ambiguous commit is a stable, non-retryable application
             // outcome, not an internal server failure. Include the immutable
             // transaction identity for logs/support and reconciliation.

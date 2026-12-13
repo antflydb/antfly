@@ -23545,15 +23545,7 @@ pub const ProvisionedTableWriteSource = struct {
             return .{ .committed = .{ .participant_count = 0 } };
 
         const batcher = self.replicated_batcher orelse return null;
-        const req: db_mod.types.BatchRequest = .{
-            .source_producer = table_req.source_producer,
-            .seed_report = table_req.seed_report,
-            .commit_requires = table_req.commit_requires,
-            .writes = transactionWritesAsBatchWrites(table_req.writes),
-            .deletes = table_req.deletes,
-            .transforms = table_req.transforms,
-            .sync_level = sync_level,
-        };
+        const req = routedDocumentBatch(table_req, sync_level);
         const fence = routing.fenceForRoute(route);
         const result = if (identity) |identified| blk: {
             if (identified.group != route.group_id) return error.TopologyChanged;
@@ -33670,6 +33662,18 @@ fn cloneShardSnapshots(
 const resolveWritesForSchemaValidation = physical_local_write.resolveWritesForSchemaValidation;
 
 const transactionWritesToBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesToBatchWrites;
+
+pub fn routedDocumentBatch(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) db_mod.types.BatchRequest {
+    return .{
+        .source_producer = table.source_producer,
+        .seed_report = table.seed_report,
+        .commit_requires = table.commit_requires,
+        .writes = transactionWritesAsBatchWrites(table.writes),
+        .deletes = table.deletes,
+        .transforms = table.transforms,
+        .sync_level = sync_level,
+    };
+}
 
 const transactionWritesAsBatchWrites = @import("antfly_local_sources").api_local_table_writes.transactionWritesAsBatchWrites;
 

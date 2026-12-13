@@ -1155,19 +1155,17 @@ def test_identified_batch_replays_across_dag_index_activation(
             )
 
         _add_taxonomy_to_hosted_table(cluster, session, cluster.data_api_urls[0], table)
-        cluster.restart_cold_majority(metadata=True)
-        cluster.restart_cold_majority(metadata=False)
 
         base = cluster.data_api_urls[1]
 
-        def replay(amount, expected_status):
+        def replay(amount, expected_status, *, key=headers):
             last_response = None
 
             def attempt():
                 nonlocal last_response
                 response = session.post(
                     f"{base}{path}/batch",
-                    headers=headers,
+                    headers=key,
                     json=increment(amount),
                     timeout=10,
                 )
@@ -1199,21 +1197,51 @@ def test_identified_batch_replays_across_dag_index_activation(
         assert row.status_code == 200, row.text
         assert row.json() == {"counter": 1, "parents": ["target"]}, row.text
 
-        # A fresh identity must still go through admission. This reverse edge
-        # would form a cycle if receipt replay accidentally permitted a write.
-        rejected = session.post(
-            f"{base}{path}/batch",
-            headers={"Idempotency-Key": f"{group}:fresh-cycle"},
-            json={
-                "sync_level": "write",
-                "inserts": {"target": {"parents": ["source"]}},
-            },
+        dag_key = {"Idempotency-Key": f"{group}:increment-with-dag"}
+        with pytest.raises(LostReply):
+            session.post(
+                f"{base}{path}/batch",
+                headers=dag_key,
+                json=increment(5),
+                hooks={"response": discard_committed_reply},
+                timeout=30,
+            )
+        assert replay(5, 201, key=dag_key).json()["status"] == "committed"
+
+        cycle_key = {"Idempotency-Key": f"{group}:cycle"}
+        cycle = {
+            "sync_level": "write",
+            "inserts": {"target": {"parents": ["source"]}},
+        }
+
+        def reject_cycle():
+            response = session.post(
+                f"{base}{path}/batch", headers=cycle_key, json=cycle, timeout=20
+            )
+            assert response.status_code == 409, (response.text, cluster.debug_logs())
+            assert response.json()["code"] == "graph_cycle", response.text
+            return response.json()
+
+        rejection = reject_cycle()
+        deleted = session.delete(f"{base}{path}/indexes/taxonomy", timeout=30)
+        assert deleted.ok, (deleted.text, cluster.debug_logs())
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[2]
+        assert replay(1, 201).json()["status"] == "committed"
+        assert replay(5, 201, key=dag_key).json()["status"] == "committed"
+        assert (
+            replay(6, 409, key=dag_key).text
+            == "Idempotency-Key was already used for a different batch"
+        )
+        assert reject_cycle() == rejection
+        row = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
             timeout=10,
         )
-        assert rejected.status_code == 400 and "Idempotency-Key" in rejected.text, (
-            rejected.status_code,
-            rejected.text,
-        )
+        assert row.status_code == 200, row.text
+        assert row.json() == {"counter": 6, "parents": ["target"]}, row.text
         target = session.get(
             f"{base}{path}/documents/target",
             params={"consistency": "read_index"},
