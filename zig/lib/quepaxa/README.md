@@ -748,8 +748,11 @@ ownership after a voter reopens and verifies that it can resume the pinned
 scan while rejecting a former owner's release and a competing activation.
 It also checks that an identified row write applies after the protocol
 barrier enables timestamped history entries.
-For single-shard activation, the hosted scheduler carries its work token
-through the job checkpoint, scan, catalog publication, and source release.
+The hosted scheduler carries its QuePaxa work token through the job
+checkpoint, scan, catalog publication, and source release. Raft ties the
+same authority-shard proposals to the term and local replica incarnation
+captured by the worker. It also checks that authority before dispatching
+commands to other source shards.
 The shared graph test
 checks that an existing cycle produces a durable rejection on both engines
 and that both survivors report it after a cold data restart. An active

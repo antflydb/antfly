@@ -7702,7 +7702,10 @@ pub const DataServer = struct {
         var probe_dag = true;
         defer if (!server.background_jobs_shutdown.load(.acquire)) {
             if (probe_dag) {
-                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = .fromAtomic(&server.background_jobs_shutdown) }) catch |err|
+                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{
+                    .cancellation = .fromAtomic(&server.background_jobs_shutdown),
+                    .owner = .{ .raft = .{ .group = job.group_id, .authority = authority } },
+                }) catch |err|
                     std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
             } else _ = server.dag_activation_cursors.remove(job.group_id);
         };
@@ -7742,7 +7745,7 @@ pub const DataServer = struct {
         };
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
         if (activate) {
-            server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = cancellation, .token = token }) catch |err|
+            server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = cancellation, .owner = .{ .quepaxa = token } }) catch |err|
                 std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
         }
         if (!pending) return;
@@ -17737,24 +17740,51 @@ pub const DataServer = struct {
 
     const DagActivationWork = struct {
         cancellation: antfly.db.types.CancellationToken = .none,
-        token: ?@import("quepaxa_work.zig").Token = null,
+        owner: union(enum) {
+            caller,
+            raft: struct { group: u64, authority: RaftLocalWork },
+            quepaxa: @import("quepaxa_work.zig").Token,
+        } = .caller,
 
         fn requireRoutes(self: @This(), authority: DagActivationRoute, sources: []const DagActivationRoute) !void {
-            const token = self.token orelse return;
-            if (authority.fence.route.group_id != token.group or sources.len == 0)
+            const group = switch (self.owner) {
+                .caller => return,
+                .raft => |work| work.group,
+                .quepaxa => |token| token.group,
+            };
+            if (authority.fence.route.group_id != group or sources.len == 0)
                 return error.GraphConstraintNotReady;
         }
     };
 
     fn submitDagActivationBatch(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, work: DagActivationWork) !void {
-        const token = work.token orelse return self.replicatedBatcher().batchGroupRoutedWithCancellation(alloc, fence, table, req, work.cancellation);
-        if (fence.route.group_id != token.group)
-            return self.submitRemoteDagSourceFence(alloc, table, fence, req, work.cancellation);
-        const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
-        switch (host.route(token.group)) {
-            .mounted => |mounted| try mounted.batchOwned(alloc, fence, table, req, work.cancellation, token),
-            .raft, .unavailable => return error.ShardWorkChanged,
+        const group = fence.route.group_id;
+        switch (work.owner) {
+            .caller => {},
+            .raft => |local_work| {
+                if (group == local_work.group) {
+                    try fence.validate();
+                    if (fence.route.execution != .replicated) return error.TopologyChanged;
+                    return self.proposeRoutedRaftBatch(alloc, fence, table, req, work.cancellation, local_work.authority);
+                }
+                // A source shard has its own leader and checks the durable
+                // activation fence. Check the originating worker before
+                // dispatching, without holding the authority's Raft lock over IO.
+                lockAtomic(&self.data_raft_mutex);
+                defer self.data_raft_mutex.unlock();
+                try local_work.authority.requireCurrent(self.localRaftWorkLocked(local_work.group));
+            },
+            .quepaxa => |token| {
+                if (group != token.group)
+                    return self.submitRemoteDagSourceFence(alloc, table, fence, req, work.cancellation);
+                const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+                return switch (host.route(group)) {
+                    .mounted => |mounted| mounted.batchOwned(alloc, fence, table, req, work.cancellation, token),
+                    .raft, .unavailable => error.ShardWorkChanged,
+                };
+            },
         }
+        return self.replicatedBatcher().batchGroupRoutedWithCancellation(alloc, fence, table, req, work.cancellation);
     }
 
     fn submitRemoteDagSourceFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
@@ -19162,11 +19192,25 @@ pub const DataServer = struct {
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
             .raft => {},
         };
+        return self.proposeRoutedRaftBatch(alloc, fence, table_name, req, cancellation, null);
+    }
+
+    fn proposeRoutedRaftBatch(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        local_work: ?RaftLocalWork,
+    ) !void {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
             .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }),
             .discovery = .catalog,
+            .required_local_work = local_work,
+            .allow_remote_forward = local_work == null,
             .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
@@ -65861,6 +65905,17 @@ fn implementationTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(null));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 5, .replica_epoch = 6 }));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 4, .replica_epoch = 7 }));
+        }
+
+        test "raft DAG activation rejects source dispatch after losing its authority" {
+            var server: DataServer = undefined;
+            server.data_raft = null;
+            server.data_raft_mutex = .unlocked;
+            var fence: antfly.metadata_api.CatalogRouteFence = undefined;
+            fence.route.group_id = 2;
+            try std.testing.expectError(error.GroupLeaderUnavailable, server.submitDagActivationBatch(std.testing.allocator, fence, "docs", .{}, .{
+                .owner = .{ .raft = .{ .group = 1, .authority = .{ .term = 4, .replica_epoch = 6 } } },
+            }));
         }
 
         test "graph endpoint cleanup routing worker requires an attached replication owner and Raft generation protocol" {
