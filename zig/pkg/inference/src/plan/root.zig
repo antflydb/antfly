@@ -196,6 +196,7 @@ pub const Session = struct {
 pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     var options = optionsFor(&backend);
     options.guides = guides;
+    options.regions = .fallback;
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -209,6 +210,11 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
                 Forward.discard(context, result);
                 break :blk err;
             };
+            // A region the model relies on: its eager run keeps the fast path.
+            if (plan.usedUnsupported() != null) {
+                Forward.discard(context, result);
+                break :blk error.PlanUnsupportedOp;
+            }
             if (stats_requested()) logStats(plan);
             return result;
         };
@@ -233,6 +239,7 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
 pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?ops.CT {
     var options = optionsFor(&backend);
     options.guides = guides;
+    options.regions = .fallback;
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -246,6 +253,10 @@ pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, gu
                 forward.free(result);
                 break :blk err;
             };
+            if (plan.usedUnsupported() != null) {
+                forward.free(result);
+                break :blk error.PlanUnsupportedOp;
+            }
             const detached = plan.detach(result) catch |err| {
                 forward.free(result);
                 return err;
@@ -1108,6 +1119,54 @@ test "plan compute cache attention with grouped key heads matches causal attenti
         defer a.free(step_values);
         for (expected[row * heads * dim ..][0 .. heads * dim], step_values) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
     }
+}
+
+test "plan compute falls back to eager when a forward relies on a region" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    const Forward = struct {
+        input: []const f32,
+        ask_region: bool,
+        saw_region: *bool,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            // Model code that takes a fast path when the backend has a frame.
+            if (f.ask_region) if (cb.vtable.regions.commands.hasActiveFrame) |active| {
+                f.saw_region.* = true;
+                _ = active(cb.ptr);
+            };
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    var saw = false;
+    // A forward that never touches a region runs through the plan.
+    const planned = (try runOnce(a, capable, &guides, 11, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
+    defer a.free(planned);
+    try std.testing.expectEqualSlices(f32, expected, planned);
+    // One that relies on a region the backend has comes back for eager.
+    try std.testing.expect((try runOnce(a, capable, &guides, 12, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
+    try std.testing.expect(saw);
+    // Hidden regions (converted models): the same forward sees none.
+    saw = false;
+    const plan = try PlanCompute.create(a, capable, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    plan.begin(13);
+    const hidden = try Forward.run(.{ .input = &input, .ask_region = true, .saw_region = &saw }, &cb);
+    defer a.free(hidden);
+    try plan.end();
+    try std.testing.expect(!saw);
+    try std.testing.expect(plan.usedUnsupported() == null);
 }
 
 test "plan compute defers request structs and outlives the caller's copy" {

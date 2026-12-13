@@ -293,6 +293,13 @@ pub const Options = struct {
     /// default: then a tensor that is not the plan's is an error, which
     /// also catches tensors of a destroyed plan.
     adopt_foreign: bool = false,
+    /// What architecture code sees of the wrapped backend's
+    /// `VTable.regions`. `hidden`: nothing, so it takes its generic
+    /// fallbacks (for models converted to plans). `fallback`: the regions
+    /// the backend has, each of which marks the forward unsupported, so an
+    /// architecture that relies on one runs eagerly with its fast path
+    /// instead of silently losing it under the plan.
+    regions: enum { hidden, fallback } = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -408,7 +415,15 @@ pub const PlanCompute = struct {
             .arena = std.heap.ArenaAllocator.init(allocator),
             .scratch = std.heap.ArenaAllocator.init(allocator),
         };
+        if (options.regions == .fallback) self.vtable.regions = fallbackRegions(&inner.vtable.regions);
         return self;
+    }
+
+    /// The forward used an entry the plan cannot represent (a backend entry
+    /// or, with `Options.regions = .fallback`, a region): its result must
+    /// come from the wrapped backend instead.
+    pub fn usedUnsupported(self: *const PlanCompute) ?[]const u8 {
+        return self.unsupported;
     }
 
     pub fn destroy(self: *PlanCompute) void {
@@ -1512,6 +1527,157 @@ pub const unsupported_entries: []const []const u8 = blk: {
     }
     break :blk names;
 };
+
+/// Region entries for `Options.regions = .fallback`: each one the wrapped
+/// backend has records the forward as unsupported and answers neutrally (an
+/// error, null, false or zero). Entries whose result cannot be made up stay
+/// absent.
+fn fallbackRegions(inner: *const ComputeBackend.Regions) ComputeBackend.Regions {
+    @setEvalBranchQuota(400_000);
+    var out: ComputeBackend.Regions = .{};
+    const regions = @typeInfo(ComputeBackend.Regions).@"struct";
+    inline for (regions.field_names, regions.field_types) |region_name, Region| {
+        const fields = @typeInfo(Region).@"struct";
+        inline for (fields.field_names, fields.field_types) |entry_name, Entry| {
+            if (comptime FnOf(Entry)) |F| {
+                const Fallback = RegionFallback(F, "regions." ++ region_name ++ "." ++ entry_name);
+                if (comptime Fallback.supported) {
+                    if (@field(@field(inner.*, region_name), entry_name) != null)
+                        @field(@field(out, region_name), entry_name) = Fallback.entry;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn RegionFallback(comptime F: type, comptime name: []const u8) type {
+    const info = @typeInfo(F).@"fn";
+    const R = info.return_type.?;
+    return struct {
+        pub const supported = info.param_types.len >= 1 and info.param_types.len <= 16 and
+            info.param_types[0].? == *anyopaque and neutral(R);
+
+        fn neutral(comptime T: type) bool {
+            return switch (@typeInfo(T)) {
+                .error_union => |eu| eu.error_set == anyerror or neutral(eu.payload),
+                .void, .bool, .optional, .int, .float => true,
+                else => false,
+            };
+        }
+
+        fn zero() R {
+            return switch (@typeInfo(R)) {
+                .error_union => |eu| if (eu.error_set == anyerror) error.PlanUnsupportedOp else plainZero(eu.payload),
+                else => plainZero(R),
+            };
+        }
+
+        fn plainZero(comptime T: type) T {
+            return switch (@typeInfo(T)) {
+                .void => {},
+                .bool => false,
+                .optional => null,
+                .int, .float => 0,
+                else => unreachable,
+            };
+        }
+
+        fn P(comptime i: usize) type {
+            return info.param_types[i].?;
+        }
+
+        fn call(owner_ptr: *anyopaque) R {
+            const owner: *PlanCompute = @ptrCast(@alignCast(owner_ptr));
+            if (owner.unsupported == null) owner.unsupported = name;
+            return zero();
+        }
+
+        pub const entry: *const F = if (!supported) undefined else switch (info.param_types.len) {
+            1 => &struct {
+                fn f(p0: P(0)) R {
+                    return call(p0);
+                }
+            }.f,
+            2 => &struct {
+                fn f(p0: P(0), _: P(1)) R {
+                    return call(p0);
+                }
+            }.f,
+            3 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2)) R {
+                    return call(p0);
+                }
+            }.f,
+            4 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3)) R {
+                    return call(p0);
+                }
+            }.f,
+            5 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4)) R {
+                    return call(p0);
+                }
+            }.f,
+            6 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5)) R {
+                    return call(p0);
+                }
+            }.f,
+            7 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6)) R {
+                    return call(p0);
+                }
+            }.f,
+            8 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7)) R {
+                    return call(p0);
+                }
+            }.f,
+            9 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8)) R {
+                    return call(p0);
+                }
+            }.f,
+            10 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9)) R {
+                    return call(p0);
+                }
+            }.f,
+            11 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10)) R {
+                    return call(p0);
+                }
+            }.f,
+            12 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10), _: P(11)) R {
+                    return call(p0);
+                }
+            }.f,
+            13 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10), _: P(11), _: P(12)) R {
+                    return call(p0);
+                }
+            }.f,
+            14 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10), _: P(11), _: P(12), _: P(13)) R {
+                    return call(p0);
+                }
+            }.f,
+            15 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10), _: P(11), _: P(12), _: P(13), _: P(14)) R {
+                    return call(p0);
+                }
+            }.f,
+            16 => &struct {
+                fn f(p0: P(0), _: P(1), _: P(2), _: P(3), _: P(4), _: P(5), _: P(6), _: P(7), _: P(8), _: P(9), _: P(10), _: P(11), _: P(12), _: P(13), _: P(14), _: P(15)) R {
+                    return call(p0);
+                }
+            }.f,
+            else => unreachable,
+        };
+    };
+}
 
 /// The plan backend's vtable for a wrapped backend. Optional entries the
 /// wrapped backend lacks, or that the plan layer cannot represent, stay
