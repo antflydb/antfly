@@ -1380,6 +1380,17 @@ private CA. The strict standby test verified ML-DSA-87 issuer rollover.
 [Standby TLS test](e2e/antfly/test_standby.py)
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
+The stripped macOS arm64 CLI `3441d63ba31b` staged an AES-256-GCM
+portable archive through an S3 proxy using `require_mlkem1024_mldsa87`
+with a private ML-DSA-87 CA. The proxy recorded SecP384r1MLKEM1024 for
+the shard uploads and the recovery reads. The same certificate on a
+P-384-only endpoint failed the handshake, and a plaintext endpoint was
+rejected. Neither failure published a destination object or table. The
+strict endpoint recovered all three shards and their rows survived a cold
+restart of all data voters. The proxy terminated TLS on loopback and
+forwarded to MinIO on encrypted APFS.
+[S3 TLS qualification](e2e/antfly/README.md#objectstore-integration)
+
 For Amazon S3, record CloudTrail data events for a backup and recovery
 drill using a fresh object key and a small single-request upload. Verify
 the `PutObject` and `GetObject` event IDs from the Antfly writer and

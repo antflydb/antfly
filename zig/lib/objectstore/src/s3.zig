@@ -37,8 +37,23 @@ pub const S3Path = s3_compat.S3Path;
 
 const KeyExchangePolicy = httpx.tls.KeyExchangePolicy;
 
-fn s3KeyExchangePolicy(configured: KeyExchangePolicy) !KeyExchangePolicy {
-    return applyS3KeyExchangeMinimum(configured, @import("antfly_platform").env.getenvSlice("ANTFLY_S3_TLS_KEY_EXCHANGE"));
+fn s3TlsConfig(configured: httpx.ClientConfig, use_ssl: bool) !httpx.ClientConfig {
+    const env = @import("antfly_platform").env;
+    return configureS3Tls(configured, use_ssl, env.getenvSlice("ANTFLY_S3_TLS_KEY_EXCHANGE"), env.getenvSlice("ANTFLY_S3_TLS_CA_FILE"));
+}
+
+fn configureS3Tls(configured: httpx.ClientConfig, use_ssl: bool, minimum: ?[]const u8, ca_file: ?[]const u8) !httpx.ClientConfig {
+    var result = configured;
+    result.tls_key_exchange = try applyS3KeyExchangeMinimum(configured.tls_key_exchange, minimum);
+    result.tls_ca_file = configured.tls_ca_file orelse ca_file;
+    if (result.tls_ca_file) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
+    }
+    if (result.tls_key_exchange != .compatible or result.tls_ca_file != null) {
+        if (!use_ssl) return error.S3TlsRequired;
+        if (!result.verify_ssl) return error.S3CertificateVerificationRequired;
+    }
+    return result;
 }
 
 fn applyS3KeyExchangeMinimum(configured: KeyExchangePolicy, env_value: ?[]const u8) !KeyExchangePolicy {
@@ -216,6 +231,7 @@ const HttpxTransport = struct {
         shared_io: ?std.Io,
         address_filter: ?httpx.AddressFilter,
         key_exchange: KeyExchangePolicy,
+        use_ssl: bool,
     ) !HttpxTransport {
         const io_impl: ?*std.Io.Threaded = if (shared_io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
@@ -243,6 +259,7 @@ const HttpxTransport = struct {
         client_config.max_error_response_size = max_error_response_bytes;
         client_config.address_filter = address_filter;
         client_config.tls_key_exchange = key_exchange;
+        client_config = try s3TlsConfig(client_config, use_ssl);
         return .{
             .alloc = alloc,
             .io_impl = io_impl,
@@ -558,17 +575,44 @@ test "S3 transport selects the strongest configured key exchange" {
     try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, scoped.owned_context_httpx.?.client.config.tls_key_exchange);
 }
 
+test "S3 transport refuses plaintext when a hybrid minimum is configured" {
+    const cfg: Config = .{
+        .credentials = .{ .endpoint = &.{}, .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{}, .use_ssl = false },
+        .io = std.testing.io,
+    };
+    var required = cfg;
+    required.tls_key_exchange = .require_hybrid;
+    try std.testing.expectError(error.S3TlsRequired, Client.init(std.testing.allocator, required));
+    try std.testing.expectError(error.S3TlsRequired, Client.initWithHttpContext(std.testing.allocator, cfg, .{
+        .io = std.testing.io,
+        .client_config = .{ .tls_key_exchange = .require_mlkem1024 },
+    }));
+    try std.testing.expectError(error.S3TlsRequired, configureS3Tls(.{}, false, "require_hybrid", null));
+    try std.testing.expectEqual(KeyExchangePolicy.compatible, (try configureS3Tls(.{}, false, null, null)).tls_key_exchange);
+}
+
+test "S3 transport accepts a private CA file only with verified HTTPS" {
+    const env_ca = "/run/keys/s3-ca.pem";
+    const caller_ca = "/etc/antfly/s3-ca.pem";
+    try std.testing.expectEqualStrings(env_ca, (try configureS3Tls(.{}, true, "require_hybrid", env_ca)).tls_ca_file.?);
+    try std.testing.expectEqualStrings(caller_ca, (try configureS3Tls(.{ .tls_ca_file = caller_ca }, true, null, env_ca)).tls_ca_file.?);
+    try std.testing.expectError(error.InvalidCaFilePath, configureS3Tls(.{}, true, null, "ca.pem"));
+    try std.testing.expectError(error.S3TlsRequired, configureS3Tls(.{}, false, null, env_ca));
+    try std.testing.expectError(error.S3CertificateVerificationRequired, configureS3Tls(.{ .verify_ssl = false }, true, null, env_ca));
+    try std.testing.expectError(error.S3CertificateVerificationRequired, configureS3Tls(.{ .verify_ssl = false }, true, "require_mlkem1024_mldsa87", null));
+}
+
 test "s3 http transport borrows a shared io runtime" {
     const alloc = std.testing.allocator;
     var shared = std.Io.Threaded.init(alloc, .{});
     defer shared.deinit();
-    var transport = try HttpxTransport.init(alloc, null, shared.io(), null, .compatible);
+    var transport = try HttpxTransport.init(alloc, null, shared.io(), null, .compatible, true);
     defer transport.deinit();
     try std.testing.expect(transport.io_impl == null);
     try std.testing.expect(!transport.client.config.redirect_policy.follow_redirects);
     try std.testing.expect(!transport.client.config.cookies_enabled);
 
-    var fallback = try HttpxTransport.init(alloc, null, null, null, .compatible);
+    var fallback = try HttpxTransport.init(alloc, null, null, null, .compatible, true);
     defer fallback.deinit();
     try std.testing.expect(fallback.io_impl != null);
     try std.testing.expect(fallback.client.io.userdata == @as(?*anyopaque, @ptrCast(fallback.io_impl.?)));
@@ -728,7 +772,7 @@ pub const Client = struct {
     pub fn init(alloc: Allocator, cfg: Config) !Client {
         const transport = try alloc.create(HttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter, try s3KeyExchangePolicy(cfg.tls_key_exchange));
+        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter, cfg.tls_key_exchange, cfg.credentials.use_ssl);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -748,7 +792,8 @@ pub const Client = struct {
         errdefer alloc.destroy(transport);
         var effective = context;
         const configured: KeyExchangePolicy = @fromBackingInt(@max(@backingInt(cfg.tls_key_exchange), @backingInt(effective.client_config.tls_key_exchange)));
-        effective.client_config.tls_key_exchange = try s3KeyExchangePolicy(configured);
+        effective.client_config.tls_key_exchange = configured;
+        effective.client_config = try s3TlsConfig(effective.client_config, cfg.credentials.use_ssl);
         transport.* = ContextHttpxTransport.init(alloc, effective);
         return .{
             .alloc = alloc,
@@ -3517,7 +3562,7 @@ test "s3 client round-trips against env-configured endpoint" {
 
 test "s3 error envelope caps preserve owned and context transport settings" {
     const allocator = std.testing.allocator;
-    var owned = try HttpxTransport.init(allocator, 1234, std.testing.io, null, .compatible);
+    var owned = try HttpxTransport.init(allocator, 1234, std.testing.io, null, .compatible, true);
     defer owned.deinit();
     try std.testing.expectEqual(@as(?usize, 4096), owned.client.config.max_error_response_size);
     try std.testing.expectEqual(@as(u64, 1234), owned.client.config.timeouts.request_ms);

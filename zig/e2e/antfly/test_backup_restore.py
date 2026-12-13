@@ -5780,7 +5780,10 @@ def test_scratchless_portable_bundle_restore_to_s3(
         pytest.skip("requires AWS CLI to verify staged objects")
     endpoint = os.environ.get("AWS_ENDPOINT_URL")
     s3_endpoint = urlsplit(endpoint or "")
-    aws_prefix = [aws, "--endpoint-url", endpoint] if endpoint else [aws]
+    control_endpoint = os.environ.get("ANTFLY_S3_TEST_CONTROL_ENDPOINT", endpoint)
+    aws_prefix = (
+        [aws, "--endpoint-url", control_endpoint] if control_endpoint else [aws]
+    )
 
     def s3(*args):
         result = subprocess.run(
@@ -5920,6 +5923,28 @@ def test_scratchless_portable_bundle_restore_to_s3(
         assert objects() == []
         for url in target.data_api_urls:
             assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
+        if classical := os.environ.get("ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT"):
+            rejected_endpoints = [classical]
+            if control_endpoint and urlsplit(control_endpoint).scheme == "http":
+                rejected_endpoints.append(control_endpoint)
+            for rejected_endpoint in rejected_endpoints:
+                with monkeypatch.context() as failure_env:
+                    failure_env.setenv("AWS_ENDPOINT_URL", rejected_endpoint)
+                    rejected = recovery_cli(binary)(
+                        tmp_path,
+                        *restore,
+                        "--input",
+                        archive,
+                        check=False,
+                        timeout=timeout,
+                    )
+                assert rejected.returncode != 0, rejected.stdout
+                assert objects() == []
+                for url in target.data_api_urls:
+                    assert (
+                        requests.get(f"{url}/tables/recovered", timeout=5).status_code
+                        == 404
+                    )
         if (
             multipart
             and s3_endpoint.hostname == "127.0.0.1"

@@ -233,6 +233,30 @@ export GOOGLE_CLOUD_PROJECT=my-project
 
 When these envs are absent, the remote backup tests skip cleanly.
 
+For strict post-quantum S3 recovery, run the loopback MinIO fixture through
+two instances of the [TLS proxy](../fixtures/s3_tls_proxy/main.go). Build
+it with Go 1.27 or later. Give both instances the same ML-DSA-87 server
+certificate and private key. The certificate must cover `localhost` and
+chain to the test CA. Use a seed-only PKCS#8 ML-DSA private key with Go.
+Run these commands from the repository root.
+
+```sh
+go build -o zig/zig-out/s3-tls-proxy zig/e2e/fixtures/s3_tls_proxy/main.go
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY"
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY" --classical
+```
+
+Start the proxies in separate terminals. Set `AWS_ENDPOINT_URL` and
+`ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT` to the URLs they print. Set
+`ANTFLY_S3_TEST_CONTROL_ENDPOINT` to the direct MinIO URL for AWS CLI
+verification. Start the restore test with
+`ANTFLY_S3_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87` and
+`ANTFLY_S3_TLS_CA_FILE` pointing to the CA PEM file. Select
+`test_scratchless_portable_bundle_restore_to_s3[afe]`. The test requires
+the plaintext and classical endpoints to leave the destination
+unpublished before the strict endpoint recovers the table. The proxies
+log the TLS group for each request that reaches HTTP.
+
 ## Extension Runtime Qualification
 
 The default extension tests check package lifecycle and routes. Set
