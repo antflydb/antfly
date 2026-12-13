@@ -658,8 +658,11 @@ whole archive.
 `scripts/bench/cluster_portable_backup.py` captures one synthetic backup
 across three shards with three replicas each. It alternates plaintext and
 AES-256-GCM exports from the same retained snapshot. Each sample restores
-into a fresh cluster, checks all document values, and checks that the archive
-digest stays stable. The plaintext restore uses an empty scratch directory.
+into a fresh cluster, verifies the durable restore job and archive digest,
+and removes the input archive, its key when present, and the staging
+repository before reopening the stopped data voters. It verifies every
+document directly on all three voters using group-local reads. The plaintext
+restore uses an empty scratch directory.
 The AFE restore receives a regular file as its scratch path so the run verifies
 that the portable reader can restore without a scratch directory. Pass
 `--scratchless-plaintext` to enforce the same condition for plaintext.
@@ -673,9 +676,10 @@ zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
   --backend raft --rows 384 --value-bytes 32768 --trials 2
 ```
 
-The JSON separates snapshot creation, local archive export, and restore.
-Cluster startup, replica verification, and document validation run outside
-the timed restore. The CLI peak RSS comes from the operating system. The
+The JSON separates snapshot creation, local archive export, restore, and
+cold data-voter recovery. The cold recovery timer ends when the original
+restored topology is present again. Document validation runs outside both
+timers. The CLI peak RSS comes from the operating system. The
 server RSS figure sums samples from all six server processes every 250 ms
 and can miss shorter spikes. It may count shared pages in multiple processes.
 
@@ -699,6 +703,32 @@ The same package passed one QuePaxa pair using `--backend quepaxa`, with
 36 documents and 16 KiB of seeded input per document. The benchmark waits
 for the metadata restore owner before starting the timer. Both restores
 verified every document across the three shards.
+
+The stripped macOS arm64 Debug package `8acb14f61b12` passed one cold
+recovery pair per backend on encrypted APFS with scratch unavailable for
+both formats. Each shard held 12 documents with 16 KiB of seeded input
+per document. Each restore checked all 108 replica rows after removing
+the input and staging files. Other builds ran on the host.
+
+| Backend | Archive | Bytes | Export | Restore | Cold reopen | Sampled peak server RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | Plaintext | 820,556 | 0.02 s | 13.64 s | 4.13 s | 1,830 MiB |
+| Raft | AES-256-GCM AFE | 821,007 | 0.03 s | 11.43 s | 5.21 s | 1,832 MiB |
+| QuePaxa | Plaintext | 820,567 | 0.02 s | 5.25 s | 1.08 s | 2,409 MiB |
+| QuePaxa | AES-256-GCM AFE | 821,018 | 0.03 s | 6.63 s | 1.07 s | 2,555 MiB |
+
+Larger trials used 64 KiB of seeded input per document. The 768-document
+Raft fixture hit a write deadline while seeding. The 384-document
+QuePaxa snapshot stopped on an ambiguous backup-freeze response. The
+768-document QuePaxa plaintext restore lost a data voter after a
+store-status reporting deadline. These attempts produced no paired timing
+results. The data runtime now backs off and retries an expired store
+report, preserving the pending observation while the data voter stays
+online. A VoprIo regression verifies the backoff and pending report.
+The stripped package `80149587b027` also passed the restore CLI timeout
+and resume test, a mixed-table QuePaxa restore through coordinator and
+data-voter crashes, and encrypted portable document recovery in both
+directions between Raft and QuePaxa.
 
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored

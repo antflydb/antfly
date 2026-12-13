@@ -21,12 +21,14 @@ import base64
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Event
 
@@ -40,6 +42,7 @@ from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
 from test_backup_restore import (  # noqa: E402
     BACKUP_CONNECTION,
     ThreeByThreeBackupCluster,
+    _assert_group_local_rows,
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
 )
@@ -79,14 +82,18 @@ def coordinator_url(cluster, *, restore=False):
     return cluster.metadata_admin_urls[leader - 1]
 
 
-def measure_cli(binary, *args):
+def measure_cli(binary, *args, stdout=subprocess.DEVNULL):
     env = {
         **os.environ,
         "ANTFLY_USERNAME": "admin",
         "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
     }
     env.pop("ANTFLY_TOKEN", None)
-    return measure([binary, "--no-agent", *map(str, args)], env=env)
+    return measure(
+        [binary, "--no-agent", "--output", "json", *map(str, args)],
+        env=env,
+        stdout=stdout,
+    )
 
 
 @contextmanager
@@ -119,7 +126,7 @@ def sample_server_rss(cluster):
         finally:
             done.set()
             worker.result()
-            cluster.assert_processes_alive()
+    cluster.assert_processes_alive()
 
 
 def run(args, root):
@@ -134,7 +141,6 @@ def run(args, root):
     }
     repository = root / "snapshot"
     repository.mkdir()
-    recovery_key = keyring(root / "archive-key.json", "wrapping")
     staging = root / "scratch-unavailable"
     staging.write_bytes(b"reserved")
 
@@ -170,12 +176,28 @@ def run(args, root):
         print(
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
-        for keys in shard_keys.values():
-            for offset in range(0, len(keys), 16):
-                batch = {key: documents[key] for key in keys[offset : offset + 16]}
-                _seed_cluster_docs_when_writable(
-                    cluster, session, source, batch, timeout_s=120
+        batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
+        for group, keys in shard_keys.items():
+            api_url = None
+            if args.backend == "raft":
+                replicated(cluster, source)
+                (leader_store,) = (
+                    status["leader_store_id"]
+                    for status in cluster.last_metadata_snapshots[0][
+                        "merged_group_statuses"
+                    ]
+                    if status["group_id"] == group
                 )
+                assert 4 <= leader_store <= 6, leader_store
+                api_url = cluster.data_api_urls[leader_store - 4]
+            for offset in range(0, len(keys), batch_rows):
+                batch = {
+                    key: documents[key] for key in keys[offset : offset + batch_rows]
+                }
+                _seed_cluster_docs_when_writable(
+                    cluster, session, source, batch, timeout_s=120, api_url=api_url
+                )
+        _assert_group_local_rows(cluster, replicated(cluster, source), documents)
         snapshot = measure_cli(
             args.binary,
             "backup",
@@ -203,6 +225,11 @@ def run(args, root):
             with tempfile.TemporaryDirectory(dir=root) as directory:
                 sample_root = Path(directory)
                 archive = sample_root / f"snapshot.{mode}"
+                recovery_key = (
+                    keyring(sample_root / "archive-key.json", "wrapping")
+                    if mode == "afe"
+                    else None
+                )
                 key_args = ["--keyring", recovery_key] if mode == "afe" else []
                 if mode == "afb" and not args.scratchless_plaintext:
                     scratch = sample_root / "scratch"
@@ -225,9 +252,13 @@ def run(args, root):
                 # The multi-shard bundle encloses its manifest in either format.
                 size = archive.stat().st_size
                 digest = archive_sha256(archive)
+                restore_repository = sample_root / "restored"
                 with running_cluster(args.binary, sample_root, args.backend) as cluster:
                     url = coordinator_url(cluster, restore=True)
-                    with sample_server_rss(cluster) as server_rss:
+                    with (
+                        tempfile.TemporaryFile(dir=sample_root) as receipt,
+                        sample_server_rss(cluster) as server_rss,
+                    ):
                         restore = measure_cli(
                             args.binary,
                             "restore",
@@ -238,7 +269,7 @@ def run(args, root):
                             "--connection",
                             BACKUP_CONNECTION,
                             "--location",
-                            (sample_root / "restored").as_uri(),
+                            restore_repository.as_uri(),
                             "--table",
                             restored,
                             "--url",
@@ -247,24 +278,39 @@ def run(args, root):
                             "--wait-timeout",
                             "300",
                             *key_args,
+                            stdout=receipt,
                         )
-                    replicated(cluster, restored)
-                    with requests.Session() as session:
-                        for name, expected in documents.items():
-                            response = session.get(
-                                f"{cluster.data_api_urls[0]}/tables/{restored}/documents/{name}",
-                                timeout=15,
-                            )
-                            response.raise_for_status()
-                            assert response.json() == expected, name
-                assert staging.read_bytes() == b"reserved"
-                assert scratch == staging or not any(scratch.iterdir()), scratch
-                assert archive_sha256(archive) == digest
+                        receipt.seek(0)
+                        job = json.load(receipt)
+                    assert job["phase"] == "succeeded", job
+                    assert job["published_table_count"] == 1, job
+                    assert job["completed_table_count"] == 1, job
+                    assert job["durability_pending_table_count"] == 0, job
+                    topology = replicated(cluster, restored)
+                    assert staging.read_bytes() == b"reserved"
+                    assert scratch == staging or not any(scratch.iterdir()), scratch
+                    assert archive_sha256(archive) == digest
+                    for process in cluster.data_procs:
+                        process.kill()
+                    for process in cluster.data_procs:
+                        process.wait(timeout=30)
+                    archive.unlink()
+                    if recovery_key is not None:
+                        recovery_key.unlink()
+                    shutil.rmtree(restore_repository)
+                    started = time.monotonic()
+                    cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+                    assert replicated(cluster, restored) == topology
+                    cold_recovery_seconds = time.monotonic() - started
+                    _assert_group_local_rows(cluster, topology, documents)
+                    verified_replica_rows = len(documents) * len(cluster.data_procs)
                 samples[mode].append(
                     {
                         "archive_bytes": size,
                         "export": export,
                         "restore": restore | server_rss,
+                        "cold_recovery_seconds": cold_recovery_seconds,
+                        "verified_replica_rows": verified_replica_rows,
                     }
                 )
     return {
@@ -306,7 +352,9 @@ def main():
         dir=args.work_dir.resolve(strict=True)
     ) as directory:
         os.environ["TMPDIR"] = directory
-        print(json.dumps(run(args, Path(directory)), indent=2))
+        with redirect_stdout(sys.stderr):
+            report = run(args, Path(directory))
+        print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

@@ -719,6 +719,7 @@ def _seed_cluster_docs_when_writable(
     *,
     timeout_s=30.0,
     sync_level="write",
+    api_url: str | None = None,
 ) -> dict | None:
     return _batch_cluster_docs_when_writable(
         cluster,
@@ -727,6 +728,7 @@ def _seed_cluster_docs_when_writable(
         inserts=docs,
         timeout_s=timeout_s,
         sync_level=sync_level,
+        api_url=api_url,
     )
 
 
@@ -955,6 +957,7 @@ def _batch_cluster_docs_when_writable(
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
     sync_level="write",
+    api_url: str | None = None,
 ) -> dict | None:
     # Replication status is an observation, not a lease on the data leader or
     # its routing catalog. Mutate through the write API's admission contract.
@@ -965,6 +968,7 @@ def _batch_cluster_docs_when_writable(
     assert docs or deletes, "expected a nonempty batch"
     assert not docs.keys() & set(deletes), "ambiguous insert/delete expectation"
     mutation = {"sync_level": sync_level}
+    base = api_url if api_url is not None else cluster.data_api_urls[0]
     if docs:
         mutation["inserts"] = docs
     if deletes:
@@ -977,7 +981,7 @@ def _batch_cluster_docs_when_writable(
         cluster.assert_processes_alive()
         try:
             last_response = session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table_name}/batch",
+                f"{base}/tables/{table_name}/batch",
                 json=mutation,
                 timeout=max(0.001, deadline - time.monotonic()),
             )
@@ -1001,6 +1005,8 @@ def _batch_cluster_docs_when_writable(
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
         if last_response.status_code == 409:
+            if last_response.text.strip() == "write outcome unknown":
+                return {"code": "transaction_outcome_unknown"}
             try:
                 payload = last_response.json()
             except ValueError:
@@ -1031,7 +1037,7 @@ def _batch_cluster_docs_when_writable(
                         return False
                     actual = _lookup_doc_from_url(
                         session,
-                        cluster.data_api_urls[0],
+                        base,
                         table_name,
                         key,
                         timeout_s=min(10.0, remaining),
@@ -1044,7 +1050,7 @@ def _batch_cluster_docs_when_writable(
                         return False
                     try:
                         response = session.get(
-                            f"{cluster.data_api_urls[0]}/tables/{table_name}/documents/{key}",
+                            f"{base}/tables/{table_name}/documents/{key}",
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
@@ -2811,6 +2817,42 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
             timeout_s=0.05,
         )
     assert len(calls) == 1
+
+
+def test_setup_batch_observes_ambiguous_raft_write_without_replaying(monkeypatch):
+    from types import SimpleNamespace
+
+    docs = {"a": {"value": 1}, "b": {"value": 2}}
+    response = requests.Response()
+    response.status_code = 409
+    response._content = b"write outcome unknown"
+    posts = []
+    reads = []
+
+    def post(url, **kwargs):
+        posts.append((url, kwargs["json"]))
+        return response
+
+    def lookup(_session, base, _table, key, **_kwargs):
+        reads.append((base, key))
+        return docs[key]
+
+    monkeypatch.setitem(globals(), "_lookup_doc_from_url", lookup)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None, data_api_urls=["http://fixture"]
+    )
+    result = _batch_cluster_docs_when_writable(
+        cluster,
+        SimpleNamespace(post=post),
+        "rows",
+        inserts=docs,
+        api_url="http://leader",
+    )
+    assert result is None
+    assert posts == [
+        ("http://leader/tables/rows/batch", {"sync_level": "write", "inserts": docs})
+    ]
+    assert reads == [("http://leader", key) for key in docs]
 
 
 @pytest.mark.parametrize("count", [0, 1, 8, 9, 35, 36])
