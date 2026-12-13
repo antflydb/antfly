@@ -921,6 +921,16 @@ job was queued with `RestoreValidationPending` and zero published or
 completed tables. Logs recorded owner-routing and apply availability
 errors. Large protected-replica restore qualification remains open.
 
+After merging the QuePaxa cold-quorum and split recovery work, the
+stripped macOS arm64 Debug binary `1a70676f3bcc` passed ten packaged cases
+in 235 seconds. The cases covered automatic split and first cross-shard
+write after a cold restart on Raft and QuePaxa, five-voter encrypted
+QuePaxa restore, encrypted QuePaxa restore after index creation, and
+DAG handoff and document recovery across Raft and QuePaxa quorums. A
+focused native test checked that the restore path retries application of
+the same committed slot through writer and owner contention, verifies
+its exact receipt, and preserves a deterministic rejection.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
