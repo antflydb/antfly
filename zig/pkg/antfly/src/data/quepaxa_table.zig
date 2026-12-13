@@ -659,7 +659,10 @@ pub const TableHost = struct {
     pub fn applyParentGeneration(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
-        return entry.parent_generation(entry.work.ptr, a, fence, table, command, cancellation);
+        return entry.parent_generation(entry.work.ptr, a, fence, table, command, cancellation) catch |err| switch (err) {
+            error.ApplicationDecoderUnavailable => error.TableTopologyProtocolUpgradeRequired,
+            else => err,
+        };
     }
 
     /// Bounded quorum read or conditional durable apply for a child that

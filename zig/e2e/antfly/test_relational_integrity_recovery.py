@@ -594,11 +594,16 @@ def _schema(parent=None):
 
 
 @pytest.mark.parametrize(
-    "owner_link_fault,local_admission",
+    "owner_link_fault,offline_mode",
     [
-        pytest.param("initial_fk_parent_receipt", True, id="provisioned"),
-        pytest.param("initial_fk_child_provision", True, id="unprovisioned"),
-        pytest.param("initial_fk_child_provision", False, id="missing-local-root"),
+        pytest.param("initial_fk_parent_receipt", "active_decoder", id="provisioned"),
+        pytest.param("initial_fk_child_provision", "lagging", id="unprovisioned"),
+        pytest.param(
+            "initial_fk_child_provision", "missing_root", id="missing-local-root"
+        ),
+        pytest.param(
+            "initial_fk_child_provision", "missing_decoder", id="decoder-offline"
+        ),
     ],
     indirect=["owner_link_fault"],
 )
@@ -608,7 +613,7 @@ def _schema(parent=None):
     indirect=True,
 )
 def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
-    owner_link_fault, three_by_three_backup_cluster, local_admission
+    owner_link_fault, three_by_three_backup_cluster, offline_mode
 ):
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
@@ -649,7 +654,10 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             )
 
         def publication_at(phase):
-            observed = catalog_call({"fk_initial_create_status": child})
+            try:
+                observed = catalog_call({"fk_initial_create_status": child})
+            except (requests.ConnectionError, requests.Timeout):
+                return None
             if observed.status_code in (503, 504):
                 return None
             publication = backups._check_response(observed)
@@ -678,7 +686,7 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         ), cluster.debug_logs()
 
         offline = len(roots) - 1
-        if phase == "provisioning_child":
+        if offline_mode in ("lagging", "missing_root"):
             # Initial decoder activation needs every voter. Keep this voter
             # available for the probe while isolating its application history.
             owner_link_fault.hold_initial_fk_voter(
@@ -700,21 +708,51 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             admin=True,
         )
         backups._check_response(canceled)
+        if offline_mode == "missing_decoder":
+            assert wait_until(lambda: publication_at("canceling"), timeout_s=15), (
+                cluster.debug_logs()
+            )
+            (parent,) = staged["plan"]["parents"]
+            (parent_range,) = parent["ranges"]
+            parent_group = parent_range["group_id"]
+            parent_name = parent["table"]["name"]
+            unavailable = session.post(
+                f"{cluster.data_urls[0]}/internal/v1/groups/{parent_group}/tables/{parent_name}/fk-generation-parent",
+                headers=internal_service_headers(),
+                json={
+                    "plan_id": staged["plan"]["id"],
+                    "parent_table_id": parent["table"]["table_id"],
+                    "parent_group_id": parent_group,
+                    "child_table_id": child,
+                    "child_table_name": staged["plan"]["child"]["name"],
+                    "action": "cancel",
+                },
+                timeout=25,
+            )
+            assert unavailable.status_code == 503, unavailable.text
+            assert unavailable.text == "FK generation parent decoder unavailable"
+            assert wait_until(lambda: publication_at("canceling"), timeout_s=15), (
+                cluster.debug_logs()
+            )
+            cluster.restart_crashed_node(metadata=False, index=offline)
+
         assert wait_until(lambda: publication_at("canceled"), timeout_s=60), (
             cluster.debug_logs()
         )
-        if phase == "provisioning_child":
+        if offline_mode in ("lagging", "missing_root"):
             assert owner_link_fault.initial_fk_peer_blocked.is_set()
             cluster.data_procs[offline].kill()
             cluster.data_procs[offline].wait(timeout=10)
-        assert group_dirs[offline].is_dir()
-        if not local_admission:
+        if offline_mode != "missing_decoder":
+            assert group_dirs[offline].is_dir()
+        if offline_mode == "missing_root":
             # Preserve the exact cold image outside the registered store.
             # This exercises absent local storage after terminal cancellation
             # without fabricating a decoder response for an unopened voter.
             isolated_path = cluster.root / "isolated-child-image"
             group_dirs[offline].rename(isolated_path)
-        cluster.restart_crashed_node(metadata=False, index=offline)
+        if offline_mode != "missing_decoder":
+            cluster.restart_crashed_node(metadata=False, index=offline)
         owner_link_fault.resume_initial_fk_retirement()
 
         def retirement_acknowledged():
@@ -728,7 +766,7 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
             )
 
         assert wait_until(retirement_acknowledged, timeout_s=75), cluster.debug_logs()
-        if not local_admission:
+        if offline_mode == "missing_root":
             assert isolated_path.is_dir()
         assert (
             session.get(writer + "/tables/cancel_child", timeout=5).status_code == 404

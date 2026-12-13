@@ -3711,6 +3711,7 @@ pub const AntflyApiHandler = struct {
         const port = self.api_server.cfg.fk_generation_parent orelse return textResponse(ctx, 503, "FK generation parent unavailable");
         const receipt = port.execute(ctx.allocator, params.table_name, params.group_id, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.GenerationAdmissionChanged, error.IntegrityTopologyChanged, error.IdentityNamespaceMismatch, error.InvalidGenerationPublication => textResponse(ctx, 409, "FK generation parent plan or owner changed"),
+            error.TableTopologyProtocolUpgradeRequired => textResponse(ctx, 503, "FK generation parent decoder unavailable"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "FK generation parent canceled"),
             else => textResponse(ctx, 503, "FK generation parent must be retried"),
         };
