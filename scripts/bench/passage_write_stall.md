@@ -3769,3 +3769,56 @@ the last two matched the frozen split vector count. The first trial
 missed the 500 ms write p95 gate and the last missed the two-second
 targeted visibility gate. These observations support a lock contention
 diagnosis, not a controlled estimate of a speedup or full qualification.
+
+### Checkpoint admission profile
+
+With stall tracing enabled, the Python write-stall receipt records
+`checkpoint_profile` for the first server lifetime, including preload.
+For retained runs, call `passage_write_stall.checkpoint_profile` with
+the lines of each pre-restart profile log separately. Lock identifiers
+can repeat after restart. Check the admission count, checkpoint count
+and incomplete records before interpreting zeroes.
+
+The report pairs queued and acquired events by lock and operation and
+takes the union of overlapping shared flush intervals on that lock.
+It counts waits of at least 100 ms and the subset with strictly more
+than 90% overlap. The timing measures overlap with logged flushes.
+It cannot identify an uninstrumented holder or prove causality.
+The three time distributions for staging, publication and the whole
+checkpoint describe different intervals. A long checkpoint can spend
+most of its time outside admission.
+
+#### Bounded HTTP replay after file staging
+
+Wolfspider ran v0.3.x commit `89f0db3d6b` with ReleaseFast aarch64
+Linux server SHA-256
+`e0850f4049ecf0a3f4ec36d5d7d3734b05a2a3d8aaf30ad9fe772dac33500ca6`.
+Each run used the previous retained plan and acknowledged 32 batches
+of 32 supplied vectors. All four reached 9110/9110 in the original
+process and returned the last vector at rank one. All 1,032
+post-readiness tenant and absence checks passed across both consistency
+modes. No startup handoff was observed.
+
+| Sharing | Split vectors | Rows/s | Write p95 / max ms | Served / scheduled | Read p95 ms | Targeted / caught up / rank one s | Restart document s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disabled | 1,335 | 202 | 337 / 349 | 14/14 | 151 | 1.628 / 2.045 / 2.332 | 1.519 |
+| Enabled | 1,335 | 143 | 642 / 926 | 19/19 | 141 | 1.855 / 2.513 / 1.966 | 1.723 |
+| Enabled | 1,335 | 220 | 193 / 360 | 13/13 | 153 | 1.774 / 1.921 / 1.944 | 1.934 |
+| Disabled | 1,493 | 167 | 427 / 1,248 | 15/16 | 155 | 1.816 / 1.872 / 1.884 | 1.993 |
+
+The first enabled run missed the 500 ms write p95 gate. The last
+disabled run skipped one late client arrival. Completed reads had
+zero errors and no scope mismatches. Read p99 and maximum equal read p95 in these short
+windows. Write p99 equals the write maximum. None matched the frozen 1,334-vector split
+workload. These observations cannot establish a sharing speedup.
+
+All 84 logged checkpoints installed staged files. The longest
+publication was 78.4 ms and the longest whole checkpoint was 970.2 ms.
+Of 127 complete admission pairs, four waited at least 100 ms. None
+overlapped a logged shared flush for over 90% of the wait. Interleaved
+log messages obscured one pair. The 715 ms and 230 ms waits began with
+one reader present. The logs did not identify that reader. Exclusive
+holds overlapped 330 ms and 108 ms waits. The caller at 0x6b16528
+returns from the text merge scheduler's runOnceTask in this binary.
+The longest write included 784 ms between LSM append open and write,
+which covers opening the file, checking its size and seeking.
