@@ -617,6 +617,15 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
             opening.ctx = retry.ctx;
             reader.mutex.unlock();
         }
+        // These requests require the activated owner. They must wait on
+        // recovery without consuming a borrower or retrying the callback.
+        for ([_]db_types.LookupOptions{ .{ .include_primary_digest = true }, .{ .fields = &.{"_embeddings.vec"} } }) |options| {
+            var full = options;
+            full.execution_deadline_ns = platform_time.monotonicNs() +| 25 * std.time.ns_per_ms;
+            try std.testing.expectError(error.Timeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "last", full, .stale));
+            try std.testing.expectEqual(@as(usize, 0), retry.attempts);
+            try std.testing.expect(!reader.cold_open.hasPendingRechecks());
+        }
         try std.testing.expectError(error.OpeningPointReadCompleted, reader.acquireDescriptorAfterTransition(
             2,
             "docs",
@@ -3241,13 +3250,31 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer self.mutex.unlock();
         if (self.quiescing) return error.Canceled;
         if (self.publicationPendingLocked(group, table)) return error.StorageReadTemporarilyUnavailable;
+        try self.addNativeInitializerLocked(group);
+    }
+
+    fn enrollReplacement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8) !void {
+        lock(&self.mutex.state);
+        defer self.mutex.unlock();
+        if (self.quiescing) return error.Canceled;
+        std.debug.assert(self.publicationPendingLocked(group, table));
+        if (self.mutex.reservations.forGroup(group) != null) return error.StorageReadTemporarilyUnavailable;
+        self.addNativeInitializerLocked(group) catch |err| switch (err) {
+            error.ResourceBudgetExceeded => return error.SqlProgramLimitExceeded,
+            else => return err,
+        };
+    }
+
+    fn addNativeInitializerLocked(self: *ProvisionedKernelOwnerSource, group: u64) !void {
         const slot = try self.native_initializers.getOrPut(self.alloc, group);
         if (!slot.found_existing) slot.value_ptr.* = 0;
         slot.value_ptr.* = std.math.add(u32, slot.value_ptr.*, 1) catch return error.ResourceBudgetExceeded;
     }
 
     fn endNativeInitialization(self: *ProvisionedKernelOwnerSource, group: u64) void {
-        lock(&self.mutex);
+        // Only the pin count changes here. Waiting for a peer's recovery
+        // would prevent an already registered publication from draining.
+        lock(&self.mutex.state);
         defer self.mutex.unlock();
         const count = self.native_initializers.getPtr(group) orelse unreachable;
         std.debug.assert(count.* != 0);
@@ -4383,23 +4410,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         const normalized = try platformDeadlineContext(context);
         var publication = try self.snapshotSource().beginPublication(.{ .group_id = group, .table_name = table, .io = io, .drain_timeout_ns = 5 * std.time.ns_per_s, .cancellation = normalized.cancellation });
         defer publication.deinit();
-        // Enroll this producer only AFTER the publication drain, otherwise it
-        // would wait on its own count. Shutdown must still join this disk work.
-        lock(&self.mutex);
-        if (self.quiescing) {
-            self.mutex.unlock();
-            return error.Canceled;
-        }
-        const slot = self.native_initializers.getOrPut(self.alloc, group) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        if (!slot.found_existing) slot.value_ptr.* = 0;
-        slot.value_ptr.* = std.math.add(u32, slot.value_ptr.*, 1) catch {
-            self.mutex.unlock();
-            return error.SqlProgramLimitExceeded;
-        };
-        self.mutex.unlock();
+        // The publication already drained this root. Enroll afterward so
+        // the producer never waits for its own pin.
+        try self.enrollReplacement(group, table);
         defer self.endNativeInitialization(group);
         const observed = try self.catalog.sqlRelationBinding(a, .{ .node = expected_boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation_scope }, normalized.deadline_ns);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
@@ -6373,6 +6386,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const OpeningPointRequest = struct {
+        primary_eligible: bool = true,
         initial_wait: ?anyerror = null,
         last_wait: ?anyerror = null,
         saturated: usize = 0,
@@ -6437,6 +6451,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         apply_open: ?*const ApplyOpen = null,
         prepare_graph_indexes: bool = false,
         allow_deferred_catalog: bool = false,
+
+        fn primaryRequest(self: *const ReadControls) ?*OpeningPointRequest {
+            const point = self.point_request orelse return null;
+            return if (point.primary_eligible) point else null;
+        }
 
         fn forLookup(opts: db_types.LookupOptions) ReadControls {
             var controls = from(opts);
@@ -10233,7 +10252,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         var reason = initial_error;
         if (controls.point_request) |point| point.initial_wait = initial_error;
-        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.point_request != null };
+        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.primaryRequest() != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
         if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
@@ -10603,7 +10622,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
         if (self.mutex.reservations.forGroup(group_id)) |slot| {
-            if (controls.point_request) |point| if (slot.lookup) |opening| {
+            if (controls.primaryRequest()) |point| if (slot.lookup) |opening| {
                 const current = self.catalog_observations.get(group_id);
                 if (current != null and opening.observation.eql(current.?) and
                     !self.publicationPendingLocked(group_id, table_name) and
@@ -12319,7 +12338,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(request_json);
         var controls = ReadControls.forLookup(opts);
         controls.durable_catalog = opts.row_policy_receipt != null or raft_lock_resolution;
-        var point: OpeningPointRequest = .{ .json = request_json, .consistency = consistency };
+        var point: OpeningPointRequest = .{
+            .json = request_json,
+            .consistency = consistency,
+            .primary_eligible = @import("antfly_local_sources").storage_db_query_projection.supportsOpeningLookup(key, opts),
+        };
         if (controls.recovery == .join and !controls.durable_catalog) controls.point_request = &point;
         // Closed receipt reads observe the persisted Raft cut, just like the
         // other durable-only controls. The CABI requires historical authority
@@ -17019,7 +17042,38 @@ test "SQL relation lifetime root publication drains initialization before fresh 
     source.endNativeInitialization(7);
     try std.testing.expect(!source.publicationDrained(publication));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.beginNativeInitialization(7, "rows"));
-    source.endNativeInitialization(7);
+    {
+        // A disjoint cold open can start after enrollment. The last producer
+        // must be able to release its pin before that recovery completes.
+        const Producer = struct {
+            fn finish(src: *ProvisionedKernelOwnerSource, done: *std.Io.Event, failure: *?anyerror) void {
+                defer done.set(std.testing.io);
+                src.endNativeInitialization(7);
+                src.enrollReplacement(7, "rows") catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                src.endNativeInitialization(7);
+            }
+        };
+        var done: std.Io.Event = .unset;
+        source.mutex.reservations.openings[0] = .{ .group = 8, .path = "peer", .background_inspection = true };
+        var thread: ?std.Thread = null;
+        var failure: ?anyerror = null;
+        errdefer ProvisionedKernelOwnerSource.endPublication(&source, publication);
+        defer {
+            ProvisionedKernelOwnerSource.lock(&source.mutex.state);
+            source.mutex.reservations.openings[0] = null;
+            source.mutex.unlock();
+            if (thread) |worker| worker.join() else source.endNativeInitialization(7);
+        }
+        thread = try std.Thread.spawn(.{}, Producer.finish, .{ &source, &done, &failure });
+        try done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+        if (failure) |err| return err;
+        try std.testing.expect(source.publicationDrained(publication));
+        source.mutex.reservations.openings[0].?.group = 7;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.enrollReplacement(7, "rows"));
+    }
     try std.testing.expect(source.publicationDrained(publication));
     ProvisionedKernelOwnerSource.endPublication(&source, publication);
     // No permanent tombstone is necessary: fresh initialization must now get

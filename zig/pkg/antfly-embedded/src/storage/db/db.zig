@@ -771,33 +771,14 @@ pub const PrimaryOpenObserver = struct {
 
         fn lookup(ptr: *anyopaque, alloc: Allocator, key: []const u8, opts: types.LookupOptions) anyerror!?types.LookupResult {
             const db: *DB = @ptrCast(@alignCast(ptr));
-            if (key.len == 0 or internal_keys.isInternalUserKey(key) or internal_keys.isControlRecordKey(key) or
+            if (!db_query_projection.supportsOpeningLookup(key, opts) or
                 !db.core.byteRange().contains(key) or db.local_execution.restore_staging_required.load(.acquire) or
                 db.local_execution.initial_child_hidden.load(.acquire)) return error.StorageReadTemporarilyUnavailable;
-            // The ordinary owner handles private controls and derived fields
-            // after activation. A point read may project primary fields only.
-            inline for (comptime std.meta.fieldNames(types.LookupOptions)) |name| {
-                if (comptime !(std.mem.eql(u8, name, "fields") or std.mem.eql(u8, name, "include_all_fields") or
-                    std.mem.eql(u8, name, "output_exact") or std.mem.eql(u8, name, "privacy_policy_version") or
-                    std.mem.eql(u8, name, "row_policy_database") or std.mem.eql(u8, name, "row_policy_principal_proof") or
-                    std.mem.eql(u8, name, "execution_io") or std.mem.eql(u8, name, "execution_deadline_ns") or std.mem.eql(u8, name, "cancellation")))
-                {
-                    const value = @field(opts, name);
-                    switch (@typeInfo(@TypeOf(value))) {
-                        .optional => if (value != null) return error.StorageReadTemporarilyUnavailable,
-                        .pointer => if (value.len != 0) return error.StorageReadTemporarilyUnavailable,
-                        else => if (value != @field(types.LookupOptions{}, name)) return error.StorageReadTemporarilyUnavailable,
-                    }
-                }
-            }
-            const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
-            if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.StorageReadTemporarilyUnavailable;
             try checkLookupOptionsActive(opts);
             var view = db.core.acquireSchemaView();
             defer if (view) |*v| v.release();
             var read = try db.core.store.beginProbeTxn();
             defer read.abort();
-            if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.StorageReadTemporarilyUnavailable;
             switch (db.local_execution.row_policy_gate.currentPhase()) {
                 .active, .disabled => {},
                 else => return error.StorageReadTemporarilyUnavailable,
