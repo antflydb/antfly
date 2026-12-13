@@ -2284,6 +2284,16 @@ more bytes. Both warm configurations showed comparable run-to-run
 variation. This experiment measures the isolated DB path on a single
 serving shard without concurrent recovery or HTTP.
 
+The sparse control repeated the same off/on/on/off schedule with
+`ANTFLY_SEARCH_WIDTH_MID_CAP=96` and a separate reference ranking
+for that width. All four waves selected at most 96 leaves and recorded
+zero ordered planner calls. The respective cold waves took 9.71, 8.39,
+8.42 and 8.38 s with 2,431, 2,495, 2,520 and 2,440 reads (64.8–65.2 MB).
+All 4,000 warm results matched with zero physical reads. Warm p95 was
+8.37, 12.21, 8.51 and 8.82 ms. The sparse path bypassed the planner
+in both configurations. These timings show variation even on that same
+path and do not establish a sparse speedup.
+
 ### Whole-section and selective checks on the same scheduled queries
 
 The ABBA trial used the same VM, 4-bit reference and shared exact
@@ -2548,11 +2558,12 @@ traffic from 12 KiB at 4 KiB to 512 KiB at 256 KiB.
 
 #### Generation-scoped ordered read path
 
-On Linux set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` before
-opening the generation. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
-and `ANTFLY_BENCH_DB_POSTING_LIMIT` to exercise the same setup used
-outside the benchmark. The experiment defaults off. It changes neither
-the posting format nor the decision to refine or rerank a candidate.
+Linux enables ordered reads by default for mapped generations supporting
+positional reads. Set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0`
+before opening the generation for the original control or to isolate other
+posting experiments. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
+and `ANTFLY_BENCH_DB_POSTING_LIMIT` for production behavior.
+Posting format and refinement and reranking decisions are unchanged.
 
 Each enabled mapped directory reserves a claim per slot at open, up to
 1,048,576 slots. Allocation failure or a larger directory keeps the

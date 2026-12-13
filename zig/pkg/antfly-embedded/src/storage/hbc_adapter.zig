@@ -13147,9 +13147,12 @@ pub const HBCIndex = struct {
             if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
             if (quantized_directory) |*directory| {
                 directory.mapped_checksum_reads = true;
-                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS")) {
+                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
+                    // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
-                    directory.enableOrderedReads() catch {};
+                    if (opened.segments[0].borrowMapping()) |mapping| {
+                        if (mapping.try_read_into != null) directory.enableOrderedReads() catch {};
+                    }
                 }
             }
         }
