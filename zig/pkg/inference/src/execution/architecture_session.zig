@@ -5536,7 +5536,9 @@ pub const WhisperNativeDecoder = struct {
         };
         var forward = plan.backend();
         forward.execution_control = self.cb.backend.execution_control;
-        plan.begin(plan_mod.key("whisper-step", &.{ tokens.len, self.cache.positions }));
+        // One plan per step width: the cache position and live length vary
+        // from step to step as inputs, not as part of the key.
+        plan.beginDynamic(plan_mod.key("whisper-step", &.{tokens.len}), &.{ self.cache.positions, self.cache.positions + tokens.len });
         const result = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, output, workspace) catch |err| {
             plan.abandon();
             if (err == error.PlanUnsupportedOp or err == error.PlanDiverged) {

@@ -1029,6 +1029,43 @@ test "plan compute takes the wrapped backend's tensors with adopt_foreign" {
     }
 }
 
+test "plan compute guides decode steps whose position is a dynamic input" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const capacity = 16;
+    const zeros: [capacity * 4]f32 = @splat(0);
+    const eager_k = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(eager_k);
+    const eager_v = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(eager_v);
+    const k_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(k_cache);
+    const v_cache = try native.cb.fromFloat32Shape(&zeros, &.{ capacity, 4 });
+    defer native.cb.free(v_cache);
+    const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Positions past the step's own widths (1, 2 and 4), so no unrelated
+    // operand equals a dynamic value.
+    for (0..12) |step| {
+        const want = try decodeStep(&native.cb, a, eager_k, eager_v, step);
+        defer a.free(want);
+        if (step < 5) {
+            plan.begin(key("prefix", &.{step}));
+        } else {
+            plan.beginDynamic(key("decode", &.{1}), &.{ step, step + 1 });
+        }
+        const got = try decodeStep(&cb, a, k_cache, v_cache, step);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+    // Steps 6 to 11 follow the plan step 5 recorded under one key.
+    try std.testing.expectEqual(@as(u64, 6), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+}
+
 test "plan compute defers request structs and outlives the caller's copy" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);

@@ -369,6 +369,9 @@ pub const PlanCompute = struct {
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
+    /// Scalars of this forward that change under its key (`beginDynamic`).
+    dynamic: [4]u64 = undefined,
+    dynamic_len: u8 = 0,
     /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
     /// address; never freed by the plan.
     foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
@@ -452,7 +455,36 @@ pub const PlanCompute = struct {
 
     /// Start a forward. `key` identifies the model and input shape; forwards
     /// with one key are expected to make the same calls.
+    /// `begin` for a forward whose calls depend on a few scalars that change
+    /// between forwards under one key, such as a decode step's cache
+    /// position and live length. A scalar operand equal to one of
+    /// `dynamic` enters call signatures as that slot, not its value, and
+    /// host slices (token and position ids) by their length, so one
+    /// recorded plan guides every step. A step where an unrelated operand
+    /// happens to equal a dynamic value only runs unguided.
+    pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
+        self.begin(key);
+        const count = @min(dynamic.len, self.dynamic.len);
+        @memcpy(self.dynamic[0..count], dynamic[0..count]);
+        self.dynamic_len = @intCast(count);
+    }
+
+    fn hashScalar(self: *const PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
+        if (comptime @typeInfo(@TypeOf(value)) == .int) {
+            if (std.math.cast(u64, value)) |unsigned| {
+                for (self.dynamic[0..self.dynamic_len], 0..) |dynamic, slot| {
+                    if (dynamic == unsigned) {
+                        hasher.update(&.{ 0xd7, @intCast(slot) });
+                        return;
+                    }
+                }
+            }
+        }
+        hashPlain(hasher, value);
+    }
+
     pub fn begin(self: *PlanCompute, key: u64) void {
+        self.dynamic_len = 0;
         self.key = key;
         self.trace.clearRetainingCapacity();
         self.guide = self.getPlan(key);
@@ -1288,9 +1320,11 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .plain => hashPlain(hasher, value),
-        .slice => hashSlice(hasher, value),
-        .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
+        .plain => self.hashScalar(hasher, value),
+        // In a forward with dynamic inputs, host data (a step's token and
+        // position ids) is input too: only its length must match.
+        .slice => if (self.dynamic_len != 0) hasher.update(std.mem.asBytes(&value.len)) else hashSlice(hasher, value),
+        .opt_slice => if (value) |slice| (if (self.dynamic_len != 0) hasher.update(std.mem.asBytes(&slice.len)) else hashSlice(hasher, slice)) else hasher.update(&.{0}),
         .request => {
             const S = @typeInfo(T).pointer.child;
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));

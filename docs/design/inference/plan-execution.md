@@ -272,6 +272,14 @@ and Metal the dense schedule is already a recorded single-token replay. On
 the synthetic decoder, planned steps match eager logits on native and
 Metal, and Whisper tiny transcribes identically.
 
+A decode step is one keyed forward per step width, with the KV length as an
+input (`PlanCompute.beginDynamic`). The cache position and live length are
+dynamic scalars: an operand equal to one enters call signatures as its
+slot, and host slices (token and position ids) by length. So a step
+follows the plan an earlier step recorded, and a step where an unrelated
+operand equals a dynamic value only runs unguided. On CUDA, Whisper tiny
+guides 8 of its 14 steps; decode time is even with eager (51 ms).
+
 | Model | Forwards | Switch |
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
@@ -360,9 +368,11 @@ On host backends the gain is memory:
   in place: cache writes, attention over a cache, device argmax, implicit
   adoption, and per-request plans with shared guides. Each decoder still has
   to be rewritten onto them, its region and `kind()` paths replaced by
-  rewrite rules, with the decode step replayed as one keyed forward with the
-  KV length as an input rather than part of the key. That replaces
-  `regions.replay` and `regions.decoder`.
+  rewrite rules, with the decode step as one keyed forward
+  (`beginDynamic`). That replaces `regions.replay` and `regions.decoder`.
+- **Decode-step graphs.** Guided Whisper steps on CUDA don't run as graphs
+  yet: the cache slices grow every step, so the device arena's recorded
+  sizes don't hold from one step to the next.
 - **TDT.** Parakeet's TDT loop makes a host decision per step: token and
   duration argmax, the LSTM gates and dictionary biasing.
 - **Plan-safe architectures.** None yet on the shared path; each needs its

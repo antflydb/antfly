@@ -2527,11 +2527,12 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
     const plan = try plan_mod.PlanCompute.create(a, cb, options);
     defer plan.destroy();
     const forward = plan.backend();
-    const steps = [_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3}, &.{1} };
+    const steps = [_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3}, &.{1}, &.{0}, &.{2} };
     for (steps) |tokens| {
         const want = try decoderStepCachedLogits(&cb, a, config, tokens, &eager_cache);
         defer a.free(want);
-        plan.begin(plan_mod.key("whisper-step", &.{ tokens.len, planned_cache.positions }));
+        const position = planned_cache.positions;
+        plan.beginDynamic(plan_mod.key("whisper-step", &.{tokens.len}), &.{ position, position + tokens.len });
         const got = try decoderStepCachedLogits(&forward, a, config, tokens, &planned_cache);
         defer a.free(got);
         try plan.end();
@@ -2541,8 +2542,12 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
     try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
     // The cache writes stayed inside the segments: one segment per step,
     // ending at the logits readback.
-    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
-    std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, steps.len });
+    // Steps of one width share a key, the position being an input, so a
+    // step follows the plan an earlier one recorded. Positions equal to the
+    // fixture's own widths (2 and 4) collide with the dynamic values; such a
+    // step runs unguided and records afresh.
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
+    std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls, {d} guided over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.guided_forwards, steps.len });
 }
 
 test "incremental canonical cache geometry bounds full encoder constructor and rejects overflow" {
