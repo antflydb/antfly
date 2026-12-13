@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const passage_io = @import("passage_io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -566,7 +567,7 @@ fn loadNodeReadHandleWithCachePolicy(
     return .{ .owned = loaded };
 }
 
-fn loadMutationNodeReadHandle(
+pub fn loadMutationNodeReadHandle(
     self: anytype,
     txn: anytype,
     node_id: u64,
@@ -607,6 +608,15 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
     if (comptime @hasDecl(childType(@TypeOf(self)), "loadNativeLeafScanViewFromHandle")) {
         if (probe.native_scan_resolved) {
             const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
+            var hint = if (comptime @hasDecl(childType(@TypeOf(self)), "adviseNativeLeafProbe"))
+                self.adviseNativeLeafProbe(txn, probe)
+            else
+                @as(@import("mapped_checksum_read.zig").Hint, .{});
+            defer hint.release();
+            if (hint.bytes != 0) {
+                profile.native_adjacent_leaf_hints += 1;
+                profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
+            }
             return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
@@ -2824,6 +2834,7 @@ fn searchProfiledRequestAttempt(
     // the compact generation-owned centroid directory. Once the immutable
     // frontier is known, the adapter sums its authenticated per-posting costs
     // and obtains scan bandwidth before any candidate payload is touched.
+    var ordered_lookup_ns: u64 = 0;
     var prepared_flat_selection: ?spfresh_index.FlatCentroidSelection = null;
     const use_flat_routing = spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, published_snapshot.active_count);
     if (use_flat_routing) {
@@ -2858,12 +2869,31 @@ fn searchProfiledRequestAttempt(
             if (comptime @hasDecl(Index, "noteSearchAdmissionProfile")) {
                 self.noteSearchAdmissionProfile(&search_admission, &profile);
             }
+            // Cold reads are storage work. Exclude them from admission and
+            // setup, and never prefetch the missing-posting slack or future
+            // adaptive probe waves. Ordinary scoring owns any later reads.
+            if (comptime @hasDecl(Index, "readAdmittedFlatPostings")) {
+                if (search_admission.ordered_flat_reads) {
+                    const frontier = prepared_flat_selection.?.probes;
+                    const initial = if (self.config.flat_centroid_probe_count != 0)
+                        @min(search_width_usize, self.config.flat_centroid_probe_count)
+                    else
+                        search_width_usize;
+                    const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    const lookup_start = now_fn_u64();
+                    try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
+                    ordered_lookup_ns = elapsed_fn_u64(lookup_start);
+                    profile.native_leaf_lookup_ns += ordered_lookup_ns;
+                }
+            }
         }
     }
 
     hbc_runtime.beginSearchEpoch(self);
     defer hbc_runtime.endSearchEpoch(self);
-    if (use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
+    // Flat routing already selected its posting frontier. Warming the HBC
+    // routing tree here would read and verify nodes outside that frontier.
+    if (!use_flat_routing and use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
         try self.pinUpperTreeCache(&txn);
     }
     var filter_state = try search_types.RequestFilterState.init(self.alloc, req);
@@ -2875,7 +2905,7 @@ fn searchProfiledRequestAttempt(
     else
         try search_results.ApproxSearchResults.initCapacity(self.alloc, req.k, candidate_limit, candidate_limit);
     errdefer approx_results.deinit();
-    profile.setup_ns += elapsed_fn_u64(setup_start);
+    profile.setup_ns += elapsed_fn_u64(setup_start) -| ordered_lookup_ns;
 
     if (use_flat_routing) {
         const configured_probe_count = if (self.config.flat_centroid_probe_count != 0)
@@ -3990,6 +4020,10 @@ const SubgroupScoreSink = struct {
     }
 };
 
+// Test-only physical row trace. The DB fixture scopes this to one frozen
+// query on its worker thread. No vector data or document keys are logged.
+pub threadlocal var refinement_trace_ordinal: ?usize = null;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4022,12 +4056,14 @@ const ExRefine = struct {
     all: bool,
     margin: f32 = 2,
     refined: u64 = 0,
+    trace_leaf: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     /// Returns null when the index is 1-bit or the set has no extended codes
     /// (older payloads keep scoring 1-bit).
-    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32) !?ExRefine {
+    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32, leaf_id: u64) !?ExRefine {
         if (self.config.quantization_bits <= 1 or !set.hasEx()) return null;
         return .{
+            .trace_leaf = if (builtin.is_test) leaf_id else {},
             .alloc = alloc,
             .query = approx_query,
             .set = set,
@@ -4054,6 +4090,9 @@ const ExRefine = struct {
         distance.* = e.distance;
         bound.* = e.bound;
         self.refined += 1;
+        if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+            std.debug.print("passage_refine ordinal={d} posting={d} row={d}\n", .{ ordinal, self.trace_leaf, index });
+        };
     }
 };
 
@@ -4639,6 +4678,24 @@ fn scoreLeafMemberIds(
             filtered_count = selected;
         }
     }
+    // Record physical positions only after all ID, prefix and key predicates.
+    // Emit empty leaves too. Logical keys and vector values stay out of the trace.
+    if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+        var pos: usize = 0;
+        var begin: usize = 0;
+        while (begin < member_ids.len) : (begin += 64) {
+            const end = @min(member_ids.len, begin + 64);
+            var mask: u64 = 0;
+            while (pos < filtered_count) : (pos += 1) {
+                const physical = if (direct_native_scoring) pos else scratch.positions[pos];
+                if (physical >= end) break;
+                if (physical < begin) return error.InvalidPhysicalRowOrder;
+                mask |= @as(u64, 1) << @intCast(physical - begin);
+            }
+            std.debug.print("passage_eligible ordinal={d} posting={d} start={d} mask={x}\n", .{ ordinal, leaf_id, begin, mask });
+        }
+        if (pos != filtered_count) return error.InvalidPhysicalRowOrder;
+    };
     if (filtered_count == 0) return;
     profile.traversal_eligible_vectors += @intCast(filtered_count);
     const scoring_member_ids = if (direct_native_scoring) member_ids else scratch.member_ids[0..filtered_count];
@@ -4646,7 +4703,7 @@ fn scoreLeafMemberIds(
     if (direct_no_copy) {
         try validateQuantizedSet(self, native_quantized.?, member_ids.len);
         var ex_stack: ExRefine.Stack = .{};
-        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
         defer if (refine) |*r| {
             profile.ex_refined_vectors += r.refined;
             r.deinit();
@@ -4685,7 +4742,7 @@ fn scoreLeafMemberIds(
                 const count = member_ids.len;
                 try validateQuantizedSet(self, native_quantized.?, count);
                 var ex_stack: ExRefine.Stack = .{};
-                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
                 defer if (refine) |*r| {
                     profile.ex_refined_vectors += r.refined;
                     r.deinit();
@@ -4818,7 +4875,7 @@ fn scoreLeafMemberIds(
             };
             if (std.meta.activeTag(quantized_set.*) == .rabit) {
                 var ex_stack: ExRefine.Stack = .{};
-                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query)) |refine_init| {
+                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query, leaf_id)) |refine_init| {
                     // The heap does not change during this pass, so the cutoff
                     // is conservative: it can only refine more, never less.
                     var refine = refine_init;
@@ -5196,6 +5253,8 @@ fn rerankResultsWithCachePolicy(
     elapsed_fn_u64: fn (u64) u64,
 ) !search_results.SearchResults {
     const start = now_fn_u64();
+    const io_stage = passage_io.enter(.rerank);
+    defer _ = passage_io.enter(io_stage);
     defer profile.rerank_ns += elapsed_fn_u64(start);
     const coverage_policy = search_types.coveragePolicy(req);
     const ranked_items = approx_results.items.items;
@@ -9453,8 +9512,10 @@ fn rebuildOversizedLeafAsSubtree(
     defer self.alloc.free(key_views);
     const values = try self.alloc.alloc(?[]const u8, count);
     defer self.alloc.free(values);
+    const metadata_start = now_fn();
     try getMetadataManySortedInTxnWithScratch(self, txn, leaf.members, metadata, lookups, key_views, values);
 
+    self.write_profile.bulk_leaf_metadata_lookup_ns += elapsed_fn(metadata_start);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, count);
     defer self.alloc.free(inputs);
     for (leaf.members, 0..) |member_id, i| {
@@ -9486,7 +9547,9 @@ fn rebuildOversizedLeafAsSubtree(
         .partitioned_indexes = partitioned_indexes,
     };
 
+    const subtree_start = now_fn();
     var built = try buildBulkSubtreeRecursive(self, txn, inputs, indexes, &scratch, leaf.parent, leaf.level);
+    self.write_profile.bulk_leaf_subtree_build_ns += elapsed_fn(subtree_start);
     defer built.deinit(self.alloc);
 
     const finalize_start = now_fn();
@@ -10130,6 +10193,8 @@ const BatchRouteProfile = struct {
     leaf_groups: u64 = 0,
     routed_items: u64 = 0,
     quantized_nodes: u64 = 0,
+    quantized_handle_loads: u64 = 0,
+    child_handle_loads: u64 = 0,
     exact_child_scores: u64 = 0,
     fallback_nodes: u64 = 0,
 };
@@ -10207,7 +10272,7 @@ fn queryMeasureForMetric(metric: vec.DistanceMetric, query: []const f32) f32 {
 fn chooseInsertChildForVector(
     self: anytype,
     child_ids: []const u64,
-    child_nodes: []const *const types.Node,
+    child_handles: []const CachedNodeReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     profile: *BatchRouteProfile,
@@ -10215,7 +10280,7 @@ fn chooseInsertChildForVector(
     var best_child: u64 = 0;
     var best_dist: f32 = std.math.inf(f32);
     for (child_ids, 0..) |child_id, child_index| {
-        const child = child_nodes[child_index];
+        const child = child_handles[child_index].ptr();
         if (child.centroid.len != query.len) continue;
         profile.exact_child_scores += 1;
         const dist = vec.distanceToQuery(query, query_measure, child.centroid, self.config.metric);
@@ -10233,6 +10298,7 @@ fn chooseInsertChildForVectorQuantized(
     txn: anytype,
     node: *const types.Node,
     child_ids: []const u64,
+    retained: *?CachedQuantizedReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     allow_quantized: bool,
@@ -10246,22 +10312,20 @@ fn chooseInsertChildForVectorQuantized(
     }
     if (scratch.distances.len < child_ids.len or scratch.error_bounds.len < child_ids.len) return null;
 
-    var quantized_handle = (try loadQuantizedReadHandle(
-        self,
-        txn,
-        node.id,
-        usesNonQuantizedPayload(node),
-        child_ids.len,
-        isNotFoundGeneric,
-    )) orelse {
+    if (retained.* == null) {
+        profile.quantized_handle_loads += 1;
+        retained.* = try loadQuantizedReadHandle(self, txn, node.id, usesNonQuantizedPayload(node), child_ids.len, isNotFoundGeneric);
+    }
+    const quantized_handle = if (retained.*) |*handle| handle else {
         profile.fallback_nodes += 1;
         return null;
     };
-    defer quantized_handle.deinit(self.alloc);
 
     const distances = scratch.distances[0..child_ids.len];
     const error_bounds = scratch.error_bounds[0..child_ids.len];
     self.estimateQuantizedDistances(quantized_handle.ptr(), query, query_measure, distances, error_bounds, &scratch.estimate) catch {
+        quantized_handle.deinit(self.alloc);
+        retained.* = null;
         self.invalidateQuantizedCache(node.id);
         profile.fallback_nodes += 1;
         return null;
@@ -10313,46 +10377,47 @@ fn routeBatchNodeToLeaves(
     const child_ids = try self.alloc.dupe(u64, node.children);
     defer self.alloc.free(child_ids);
 
-    const NodeReadHandle = CachedNodeReadHandle(@TypeOf(self));
-    const child_handles = try self.alloc.alloc(NodeReadHandle, child_ids.len);
-    defer self.alloc.free(child_handles);
-    var child_handle_count: usize = 0;
-    defer {
-        for (child_handles[0..child_handle_count]) |*handle| {
-            handle.deinit(self.alloc);
+    {
+        // Quantized routing uses the parent's child scores. Fetch child
+        // centroids only when exact routing is required at this node.
+        var quantized: ?CachedQuantizedReadHandle(@TypeOf(self)) = null;
+        defer if (quantized) |*handle| handle.deinit(self.alloc);
+        var child_handles: std.ArrayList(CachedNodeReadHandle(@TypeOf(self))) = .empty;
+        defer {
+            for (child_handles.items) |*handle| handle.deinit(self.alloc);
+            child_handles.deinit(self.alloc);
         }
-    }
-
-    const child_nodes = try self.alloc.alloc(*const types.Node, child_ids.len);
-    defer self.alloc.free(child_nodes);
-    for (child_ids, 0..) |child_id, child_index| {
-        child_handles[child_index] = try loadMutationNodeReadHandle(self, txn, child_id);
-        child_handle_count += 1;
-        child_nodes[child_index] = child_handles[child_index].ptr();
-    }
-
-    const dims: usize = @intCast(self.config.dims);
-    for (current_item_indexes, 0..) |item_index, local_index| {
-        const transformed = transformed_data[item_index * dims ..][0..dims];
-        const child_id = (try chooseInsertChildForVectorQuantized(
-            self,
-            txn,
-            node,
-            child_ids,
-            transformed,
-            query_measures[item_index],
-            allow_quantized,
-            scratch,
-            profile,
-        )) orelse try chooseInsertChildForVector(
-            self,
-            child_ids,
-            child_nodes,
-            transformed,
-            query_measures[item_index],
-            profile,
-        );
-        choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        const dims: usize = @intCast(self.config.dims);
+        for (current_item_indexes, 0..) |item_index, local_index| {
+            const transformed = transformed_data[item_index * dims ..][0..dims];
+            const child_id = (try chooseInsertChildForVectorQuantized(
+                self,
+                txn,
+                node,
+                child_ids,
+                &quantized,
+                transformed,
+                query_measures[item_index],
+                allow_quantized,
+                scratch,
+                profile,
+            )) orelse exact: {
+                if (child_handles.items.len == 0) {
+                    try child_handles.ensureTotalCapacityPrecise(self.alloc, child_ids.len);
+                    for (child_ids) |id| child_handles.appendAssumeCapacity(try loadMutationNodeReadHandle(self, txn, id));
+                    profile.child_handle_loads += @intCast(child_ids.len);
+                }
+                break :exact try chooseInsertChildForVector(
+                    self,
+                    child_ids,
+                    child_handles.items,
+                    transformed,
+                    query_measures[item_index],
+                    profile,
+                );
+            };
+            choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        }
     }
 
     const starts = try self.alloc.alloc(usize, child_ids.len);
@@ -10767,6 +10832,8 @@ fn batchInsertAssumeAbsentGroupedTxnOptions(
     self.write_profile.batch_route_leaf_groups += route_profile.leaf_groups;
     self.write_profile.batch_route_items += route_profile.routed_items;
     self.write_profile.batch_route_quantized_nodes += route_profile.quantized_nodes;
+    self.write_profile.batch_route_quantized_handle_loads += route_profile.quantized_handle_loads;
+    self.write_profile.batch_route_child_handle_loads += route_profile.child_handle_loads;
     self.write_profile.batch_route_exact_child_scores += route_profile.exact_child_scores;
     self.write_profile.batch_route_fallback_nodes += route_profile.fallback_nodes;
     self.write_profile.grouped_leaf_groups += @intCast(grouped_leaf_groups);

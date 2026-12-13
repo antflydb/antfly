@@ -39,6 +39,7 @@ PROFILE_FIELDS = (
     "hbc_runtime_txn_ns",
     "hbc_admission_wait_ns",
     "hbc_scan_admission_wait_ns",
+    "hbc_scan_bandwidth_queue_ns",
     "hbc_rerank_admission_wait_ns",
     "hbc_native_leaf_lookup_ns",
     "hbc_subgroup_routing_ns",

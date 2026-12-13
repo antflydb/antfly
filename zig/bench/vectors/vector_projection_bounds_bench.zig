@@ -38,7 +38,100 @@ fn parseArgs(proc_args: std.process.Args) !Config {
     return cfg;
 }
 
+/// Count the exact reads that a posting-local fp16 certificate could eliminate.
+/// This analysis reads every source vector to validate the bound. It measures
+/// the potential page footprint, excluding I/O for fetching the certificates.
+fn inspectRetained(init: std.process.Init, plan_path: []const u8, packed_path: []const u8) !void {
+    const Row = struct { id: u64, file: usize, offset: u64, packed_offset: u64 };
+    const Query = struct { ordinal: usize, vector: [768]f32, rows: []Row };
+    const Plan = struct { queries: []Query };
+    const Range = struct { exact: f32, lower: f64, upper: f64 };
+    const Page = struct { file: usize, page: u64 };
+    const alloc = init.arena.allocator();
+    const packed_file = try std.Io.Dir.cwd().openFile(init.io, packed_path, .{});
+    defer packed_file.close(init.io);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(init.io, plan_path, alloc, .limited(64 * 1024 * 1024));
+    const plan = try std.json.parseFromSliceLeaky(Plan, alloc, raw, .{ .ignore_unknown_fields = true });
+    var all_pages = std.AutoHashMap(Page, void).init(alloc);
+    var selected_pages = std.AutoHashMap(Page, void).init(alloc);
+    // Model a separate flat projection file using the captured packed row
+    // order. Each record contains fp16 coordinates and three float32 fields.
+    const projection_stride = 768 * @sizeOf(f16) + 3 * @sizeOf(f32);
+    var projection_pages = std.AutoHashMap(u64, void).init(alloc);
+    var candidates: usize = 0;
+    var kept: usize = 0;
+    for (plan.queries) |q| {
+        if (q.rows.len == 0) return error.EmptyShortlist;
+        const k = @min(100, q.rows.len);
+        const measure = vector.norm(&q.vector);
+        const norm_upper = vector.projectionQueryNormUpper(&q.vector);
+        const ranges = try alloc.alloc(Range, q.rows.len);
+        const upper = try alloc.alloc(f64, q.rows.len);
+        const exact = try alloc.alloc(f32, q.rows.len);
+        for (q.rows, ranges, upper, exact) |r, *range, *u, *d| {
+            var bytes: [768 * 4]u8 = undefined;
+            if (try packed_file.readPositionalAll(init.io, &bytes, r.packed_offset) != bytes.len) return error.ShortRead;
+            var source: [768]f32 = undefined;
+            for (&source, 0..) |*x, j| x.* = @bitCast(std.mem.readInt(u32, bytes[4 * j ..][0..4], .little));
+            var half: [768]f16 = undefined;
+            const enc = try vector_block.encodeVectorIntoWithStats(.float16, &source, std.mem.asBytes(&half));
+            const bound = vector.certifiedDistanceToQueryF16(&q.vector, measure, norm_upper, &half, enc.scale, enc.quantization.error_norm, enc.quantization.decoded_norm_lower_bound, .cosine);
+            d.* = vector.distanceToQuery(&q.vector, measure, &source, .cosine);
+            const distance: f64 = bound.distance;
+            range.* = .{ .exact = d.*, .lower = distance - bound.error_bound, .upper = distance + bound.error_bound };
+            if (!std.math.isFinite(d.*) or !(range.lower <= d.* and d.* <= range.upper)) return error.UnsoundDistanceBound;
+            u.* = range.upper;
+        }
+        std.mem.sort(f64, upper, {}, std.sort.asc(f64));
+        std.mem.sort(f32, exact, {}, std.sort.asc(f32));
+        var selected: usize = 0;
+        for (q.rows, ranges) |r, range| {
+            const retain = range.lower <= upper[k - 1];
+            // Check every true top-k member, including all ties at the cutoff.
+            if (!retain and range.exact <= exact[k - 1]) return error.LostTopKMember;
+            selected += @intFromBool(retain);
+            if (r.packed_offset % (768 * 4) != 0) return error.UnalignedPackedRow;
+            const projection = try std.math.mul(u64, r.packed_offset / (768 * 4), projection_stride);
+            const projection_end = try std.math.add(u64, projection, projection_stride - 1);
+            for (projection / 4096..projection_end / 4096 + 1) |page| try projection_pages.put(page, {});
+            const end = try std.math.add(u64, r.offset, 768 * 4 - 1);
+            for (r.offset / 4096..end / 4096 + 1) |page| {
+                const key = Page{ .file = r.file, .page = page };
+                try all_pages.put(key, {});
+                if (retain) try selected_pages.put(key, {});
+            }
+        }
+        std.debug.print("bounded_shortlist ordinal={d} candidates={d} retained={d}\n", .{ q.ordinal, q.rows.len, selected });
+        kept += selected;
+        candidates += q.rows.len;
+    }
+    if (candidates == 0) return error.EmptyShortlist;
+    std.debug.print("bounded_shortlist_total candidates={d} retained={d} native_pages={d} retained_native_pages={d} flat_projection_pages={d}\n", .{ candidates, kept, all_pages.count(), selected_pages.count(), projection_pages.count() });
+}
+
 pub fn main(init: std.process.Init) !void {
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    const posting = @import("retained_projection.zig");
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--synthetic-posting-directory")) {
+        if (argv.len != 4) return error.InvalidArgument;
+        return posting.buildSynthetic(init, argv[2], argv[3]);
+    }
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--build-posting-plane")) {
+        if (argv.len != 6) return error.InvalidArgument;
+        return posting.build(init, argv[2], argv[3], argv[4], argv[5]);
+    }
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--measure-posting-plane")) {
+        if (argv.len != 9) return error.InvalidArgument;
+        return posting.measure(init, argv[2], argv[3], argv[4], argv[5], try std.fmt.parseInt(usize, argv[6], 10), std.meta.stringToEnum(posting.Placement, argv[7]) orelse return error.InvalidPlacement, std.meta.stringToEnum(posting.Advice, argv[8]) orelse return error.InvalidAdvice);
+    }
+    var args = std.process.Args.Iterator.init(init.minimal.args);
+    _ = args.skip();
+    if (args.next()) |arg| if (std.mem.eql(u8, arg, "--retained")) {
+        const plan = args.next() orelse return error.InvalidArgument;
+        const packed_file = args.next() orelse return error.InvalidArgument;
+        if (args.next() != null) return error.InvalidArgument;
+        return inspectRetained(init, plan, packed_file);
+    };
     const alloc = std.heap.c_allocator;
     const cfg = try parseArgs(init.minimal.args);
     const component_count = try std.math.mul(usize, cfg.vectors, cfg.dims);

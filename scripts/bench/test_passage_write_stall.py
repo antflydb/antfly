@@ -21,7 +21,7 @@ import json
 import threading
 import time
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from concurrent.futures import Future
 from unittest.mock import patch
@@ -33,10 +33,69 @@ from passage_write_stall import (
     run,
     await_ack,
     check_budgets,
+    checkpoint_profile,
     probe_restart,
+    prepare,
     verify_replacement,
     write_trace,
 )
+
+
+class CheckpointProfileTest(unittest.TestCase):
+    def test_monotonic_join_and_partial_logs(self):
+        profile = checkpoint_profile(
+            [
+                "antfly_stall_apply lock=1 op=2 operation=batch event=queued at_ns=0",
+                "antfly_stall_apply lock=1 op=2 operation=batch event=acquired at_ns=100000000",
+                "antfly_stall_apply lock=2 op=2 operation=batch event=queued at_ns=0",
+                "antfly_stall_apply lock=2 op=2 operation=batch event=acquired at_ns=100000000",
+                "antfly_stall_apply lock=3 op=2 operation=batch event=queued at_ns=1",
+                "antfly_stall_reader lock=1 operation=flushPendingAppliedSequencesLocked start_ns=0 end_ns=95000000",
+                "antfly_stall_reader lock=2 operation=flushPendingAppliedSequencesLocked start_ns=0 end_ns=60000000",
+                "antfly_stall_reader lock=2 operation=flushPendingAppliedSequencesLocked start_ns=10000000 end_ns=90000000",
+                "antfly_stall_checkpoint total_ns=123000000 publish_ns=3000000 file_ns=1000000 status_ns=1000000 stage_file_ns=120000000 installed=true",
+                "antfly_stall_checkpoint total_ns=broken",
+                "antfly_stall_apply lock=4 op=1 operation=batch event=queued antfly_stall_dense at_ns=1",
+            ]
+        )
+        self.assertEqual(profile["incomplete"], 3)
+        self.assertEqual(profile["waits_at_least_100ms"], 2)
+        self.assertEqual(profile["slow_over_90pct_flush_overlap"], 1)
+        self.assertEqual(profile["checkpoint_ms"]["stage_file"]["max"], 120)
+        self.assertEqual(profile["installed"], 1)
+
+
+class DistributionTest(unittest.TestCase):
+    def test_payload_distribution_only_changes_non_witness_vectors(self):
+        def rows(distribution):
+            with TemporaryDirectory() as directory:
+                paths = prepare(
+                    Path(directory), "build_vec", 1024, 32, 64, 721, True, distribution
+                )
+                return [
+                    r
+                    for path in paths
+                    for r in json.loads(path.read_bytes())["inserts"].values()
+                ]
+
+        original = rows("unique")
+        for shape, lo, hi in (
+            ("unique", 1024, 1024),
+            ("mixed", 800, 900),
+            ("duplicate", 96, 100),
+        ):
+            sample = rows(shape)
+            self.assertEqual(original[:32], sample[:32])
+            self.assertEqual(original[-1], sample[-1])
+            self.assertEqual(len({r["label"] for r in sample}), 1024)
+            groups = {}
+            for row in sample:
+                groups.setdefault(tuple(row["_embeddings"]["build_vec"]), set()).add(
+                    row["cohort"]
+                )
+            self.assertTrue(lo <= len(groups) <= hi)
+            if shape != "unique":
+                self.assertTrue(any(len(cohorts) == 2 for cohorts in groups.values()))
 
 
 class ReplacementTest(unittest.TestCase):
@@ -76,6 +135,61 @@ class ReplacementTest(unittest.TestCase):
 
 
 class LatencyBudgetTest(unittest.TestCase):
+    def test_publication_and_last_reader_follow_the_correct_apply_wait(self):
+        lines = [
+            "antfly_stall_apply event=acquired lock=2 op=70 at_ns=1",
+            "antfly_stall_apply event=queued lock=2 batch=12 at_ns=5",
+            "antfly_stall_apply event=released lock=2 op=70 at_ns=120",
+            "antfly_stall_apply event=acquired lock=2 batch=12 at_ns=125",
+            "antfly_stall_text_publish lock=2 op=70 commit_ns=95",
+            "antfly_stall_text_publish lock=1 op=70 commit_ns=1",
+            "antfly_stall_text_publish lock=2 op=71 commit_ns=2",
+            "antfly_stall_apply event=queued lock=3 batch=12 at_ns=200",
+            "antfly_stall_apply event=acquired lock=3 batch=12 at_ns=300",
+            "antfly_stall_last_reader lock=3 activity=storage caller=0xff at_ns=299",
+            "antfly_stall_last_reader lock=3 activity=storage caller=0xaa at_ns=301",
+            "antfly_stall_last_reader lock=2 activity=storage caller=0xbb at_ns=299",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertCountEqual(write_trace(path, 12), lines[:5] + lines[7:10])
+
+    def test_merge_commit_gap_is_outside_both_apply_holds(self):
+        publication = "antfly_stall_text_publish lock=2 op=70 finish_op=72 commit_ns=95"
+        lines = [
+            "antfly_stall_apply event=acquired lock=2 op=70 at_ns=1",
+            "antfly_stall_apply event=released lock=2 op=70 at_ns=5",
+            "antfly_stall_apply event=queued lock=2 batch=12 at_ns=7",
+            "antfly_stall_apply event=acquired lock=2 batch=12 at_ns=8",
+            "antfly_stall_apply event=released lock=2 batch=12 at_ns=10",
+            "antfly_stall_apply event=acquired lock=2 op=72 at_ns=100",
+            "antfly_stall_apply event=queued lock=2 batch=13 at_ns=102",
+            "antfly_stall_apply event=released lock=2 op=72 at_ns=104",
+            "antfly_stall_apply event=acquired lock=2 batch=13 at_ns=105",
+            publication,
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertNotIn(publication, write_trace(path, 12))
+            self.assertEqual(write_trace(path, 13).count(publication), 1)
+
+    def test_reader_overlap_uses_lock_and_interval_even_if_logged_late(self):
+        lines = [
+            "antfly_stall_reader lock=2 operation=early start_ns=1 end_ns=5",
+            "antfly_stall_apply event=queued lock=2 batch=12 at_ns=5",
+            "antfly_stall_apply event=acquired lock=2 batch=12 at_ns=620",
+            "antfly_stall_reader lock=2 operation=flush start_ns=1 end_ns=619",
+            "antfly_stall_reader lock=3 operation=unrelated start_ns=3 end_ns=619",
+            "antfly_stall_reader lock=2 operation=after start_ns=620 end_ns=680",
+            "antfly_stall_reader lock=2 operation=broken start_ns=info: end_ns=12",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), lines[1:4])
+
     def test_apply_wait_includes_prior_holder_and_exact_capacity_wake(self):
         lines = [
             "antfly_stall_apply event=acquired lock=2 batch=70 operation=derived_worker",
@@ -206,6 +320,23 @@ class OutstandingWriteTest(unittest.TestCase):
 
 
 class ServerRequestTest(unittest.TestCase):
+    def test_interleaved_split_trace_keeps_reading(self):
+        server = Server(SimpleNamespace(port=19836))
+        server.sequence_floor = 10
+        prefix = "info: antfly_bench_derived_worker_hbc index=build_vec "
+        lines = (
+            prefix
+            + "sequence=133info: antfly_stall_dense query=102\n"
+            + prefix
+            + "sequence=12 split_leaf_calls=7 nonroot_split_leaf_calls=2\n"
+        )
+        with TemporaryDirectory() as root:
+            path = Path(root) / "server.log"
+            server.logs(StringIO(lines), path)
+            self.assertEqual(len(path.read_text().splitlines()), 2)
+        self.assertEqual(server.incomplete_split_logs, 1)
+        self.assertEqual((server.leaf_splits, server.splits), (7, 2))
+
     def test_http_error_uses_the_stable_code_or_legacy_error(self):
         server = Server(SimpleNamespace(port=19836, timeout=2))
         for body in (
