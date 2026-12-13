@@ -931,6 +931,17 @@ focused native test checked that the restore path retries application of
 the same committed slot through writer and owner contention, verifies
 its exact receipt, and preserves a deterministic rejection.
 
+The 768-document Debug retry with both source and restore voters encrypted
+was stopped during source seeding after sustained writer contention on
+the first shard. Use `--protect-quepaxa-restore-replicas` to exercise the
+same destination checks with a source provisioned on an encrypted volume.
+The harness reports source and destination engine protection separately.
+On `1a70676f3bcc`, the destination-only 768-document run captured the
+source and exported a 67,315,333-byte AFE archive. It advanced through
+two shard imports and applied pages on the third. The ten-minute wait
+expired with attempt 27 queued under `RestoreValidationPending` and zero
+published or completed tables. The paired AFB trial did not start.
+
 On the stripped macOS arm64 Debug CLI `2ea111038b36`, both formats passed
 with `--scratchless-plaintext` on encrypted APFS. The Raft run restored
 192 documents with 64 KiB of seeded input each, and each shard crossed
