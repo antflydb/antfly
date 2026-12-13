@@ -16766,7 +16766,7 @@ test "owner recovery bulk callback preserves bounded identities and uncertain st
         calls: usize = 0,
         failure: ?anyerror = null,
         fn options(_: *anyopaque) transaction_recovery_source.Options {
-            return .{};
+            return .{ .enabled = true, .replicated_metadata = true };
         }
         fn owns(_: *anyopaque, _: []const u8) bool {
             return true;
@@ -16788,17 +16788,20 @@ test "owner recovery bulk callback preserves bounded identities and uncertain st
         }
     };
     var recorder: Recorder = .{};
-    var owner: ProvisionedKernelOwnerSource = undefined;
+    var owner = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
+    defer owner.deinit();
     owner.transaction_recovery_source = .{ .ptr = &recorder, .vtable = &.{ .options = Recorder.options, .owns = Recorder.owns, .resolve = Recorder.resolve, .acknowledge = Recorder.single, .acknowledge_many = Recorder.many, .cleanup = Recorder.cleanup } };
+    const config = owner.transactionRecoveryConfig();
+    const acknowledge = config.acknowledge_participants_fn orelse return error.MissingBulkCallback;
     const txn: abi.TxnId = .{ .bytes = @splat(4) };
     const participants = [_]abi.BorrowedBytes{ .fromSlice("first"), .fromSlice("second") };
-    try std.testing.expectEqual(abi.Status.ok, ProvisionedKernelOwnerSource.transactionRecoveryAcknowledgeMany(&owner, &txn, .fromSlice("owner"), &participants, participants.len));
+    try std.testing.expectEqual(abi.Status.ok, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), &participants, participants.len));
     for ([_]anyerror{ error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion, error.RaftBatchWriteOutcomeUnknown }) |err| {
         recorder.failure = err;
-        try std.testing.expectEqual(kernel_error_identity.statusFromError(err), ProvisionedKernelOwnerSource.transactionRecoveryAcknowledgeMany(&owner, &txn, .fromSlice("owner"), &participants, participants.len));
+        try std.testing.expectEqual(kernel_error_identity.statusFromError(err), acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), &participants, participants.len));
     }
-    try std.testing.expectEqual(abi.Status.invalid_argument, ProvisionedKernelOwnerSource.transactionRecoveryAcknowledgeMany(&owner, &txn, .fromSlice("owner"), &participants, 65));
-    try std.testing.expectEqual(abi.Status.invalid_argument, ProvisionedKernelOwnerSource.transactionRecoveryAcknowledgeMany(&owner, &txn, .fromSlice("owner"), null, 2));
+    try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), &participants, 65));
+    try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), null, 2));
     try std.testing.expectEqual(@as(usize, 4), recorder.calls);
 }
 
