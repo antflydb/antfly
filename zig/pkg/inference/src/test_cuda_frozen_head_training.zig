@@ -20,6 +20,10 @@ const cuda = @import("ops/cuda/buffer.zig");
 const training = @import("finetune/frozen_head_lora_cuda.zig");
 const Loss = @import("ops/cuda/softcapped_cross_entropy.zig").Module;
 
+comptime {
+    _ = @import("qwen4_train.zig");
+}
+
 const hidden = 16;
 const vocab = 16;
 const rank = 2;
@@ -35,7 +39,7 @@ fn bf16(value: u16) f64 {
     return @as(f32, @bitCast(bits));
 }
 
-fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, targets: []const u32) f64 {
+fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, targets: []const u32, softcap: bool) f64 {
     var loss: f64 = 0;
     for (targets, 0..) |target, row| {
         var logits: [vocab]f64 = undefined;
@@ -47,7 +51,7 @@ fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, ta
             var base: f64 = 0;
             for (0..hidden) |i| base += bf16(head[label * hidden + i]) * bf16(input[row * hidden + i]);
             for (z, 0..) |value, r| base += value * b[label * rank + r];
-            logit.* = cap * std.math.tanh(base / cap);
+            logit.* = if (softcap) cap * std.math.tanh(base / cap) else base;
         }
         var total: f64 = 0;
         for (logits) |logit| total += @exp(logit);
@@ -57,6 +61,11 @@ fn nll(input: []const u16, head: []const u16, a: []const f32, b: []const f32, ta
 }
 
 test "CUDA frozen vocabulary LoRA gradients match finite differences" {
+    try checkGradients(true);
+    try checkGradients(false);
+}
+
+fn checkGradients(softcap: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -78,7 +87,13 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
     const targets = [_]u32{ 1, 4, 9 };
     var batch = try training.Batch.init(&ctx, &loss, device_input, &targets, hidden, vocab);
     defer batch.deinit(&ctx);
-    var trainer = try training.Trainer.init(allocator, &ctx, &blas, device_head, hidden, vocab, rank, rows, cap, 7);
+    var widened: cuda.DeviceBuffer = .{};
+    defer widened.free(&ctx);
+    if (!softcap) {
+        widened = try cuda.DeviceBuffer.alloc(&ctx, head.len * 4);
+        try loss.convertBf16(&ctx, widened, device_head, head.len);
+    }
+    var trainer = try training.Trainer.initWithProjection(allocator, &ctx, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
     defer trainer.deinit();
 
     var a: [rank * hidden]f32 = undefined;
@@ -89,7 +104,7 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
     try std.testing.expectError(error.InvalidOptimizerState, trainer.train(batch, 1, 1e-100));
     try std.testing.expectError(error.InvalidOptimizerState, trainer.train(batch, 1, 1e100));
     const result = try trainer.train(batch, 1, 0.01);
-    try std.testing.expectApproxEqAbs(nll(&input, &head, &a, &b, &targets), result.loss, 0.000002);
+    try std.testing.expectApproxEqAbs(nll(&input, &head, &a, &b, &targets, softcap), result.loss, 0.000002);
 
     var grad_a: @TypeOf(a) = undefined;
     var grad_b: @TypeOf(b) = undefined;
@@ -101,9 +116,9 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
             const saved = entry.*;
             const eps = 0.001;
             entry.* = saved + eps;
-            const high = nll(&input, &head, &a, &b, &targets);
+            const high = nll(&input, &head, &a, &b, &targets, softcap);
             entry.* = saved - eps;
-            const low = nll(&input, &head, &a, &b, &targets);
+            const low = nll(&input, &head, &a, &b, &targets, softcap);
             entry.* = saved;
             try std.testing.expectApproxEqAbs((high - low) / (2 * eps), @as(f64, actual), 0.00001);
         }
@@ -214,4 +229,20 @@ test "CUDA frozen vocabulary LoRA FP32 AdamW reproduces fused optimizer weights 
             try std.testing.expectEqualSlices(u32, &expected, &actual);
         }
     }
+}
+
+test "CUDA frozen vocabulary LoRA merge applies scaled row-major factors and rounds to BF16" {
+    const merge = @import("finetune/lora_merge_cuda.zig");
+    var rt: merge.Runtime = undefined;
+    try rt.init();
+    defer rt.deinit();
+    const factor_a = [_]f32{ 1, 2, 3, -1, 0, 2 };
+    const factor_b = [_]f32{ 0.5, 1.0, 2.0, -2.0 };
+    var projection = try merge.Projection.init(&rt, std.mem.asBytes(&factor_a), 2, 3, 512);
+    defer projection.deinit();
+    const base = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0 };
+    var out: [6]u16 = undefined;
+    try projection.merge(std.mem.asBytes(&out), std.mem.asBytes(&base), std.mem.asBytes(&factor_b), 2, 3, 2, 0.5);
+    const expected = [_]f32{ 0.75, 2.5, 4.75, 6, 7, 7 };
+    for (out, expected) |bits, want| try std.testing.expectEqual(@as(f64, want), bf16(bits));
 }
