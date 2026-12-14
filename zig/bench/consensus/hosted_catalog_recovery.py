@@ -4439,12 +4439,29 @@ def assert_initial_placement(
                 intent["record"]["local_node_id"]
                 for intent in catalog_snapshot()["placement_intents"]
             } == set(predecessor)
+            if voter_replacement == "single":
+                # The witness is still in the reserved roster, but the other
+                # two physical roots have already staged the sealed cut.
+                witness_shutdown = f"/internal/v1/nodes/{witness}/shutdown"
+                status, body = request(
+                    cluster, node, "PUT", witness_shutdown, {"type": "remove"}
+                )
+                assert status == 202, (status, body)
+                status, body = request(cluster, node, "GET", witness_shutdown)
+                assert status == 200 and group in json.loads(body)["pending_groups"], (
+                    status,
+                    body,
+                )
             processes[witness].kill()
             processes[witness].wait(timeout=15)
             if bootstrap_compacted:
                 processes[fresh_joiner].kill()
                 processes[fresh_joiner].wait(timeout=15)
             activate_replacement(ready, receipts)
+            if voter_replacement == "single":
+                status, body = request(cluster, node, "DELETE", witness_shutdown)
+                assert status == 202, (status, body)
+                print("Activated the sealed cut while a successor voter was draining")
         if not automatic_replacement and voter_replacement != "coordinator":
             assert (
                 catalog_call(cluster, node, {"activate_quepaxa_successor": ready})

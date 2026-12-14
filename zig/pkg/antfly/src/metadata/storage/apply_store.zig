@@ -55548,7 +55548,7 @@ pub const ApplyStore = struct {
             .successor = next,
         };
         try plan.validate();
-        if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan) == null) return null;
+        if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan, .reserve) == null) return null;
         return plan;
     }
 
@@ -55643,7 +55643,7 @@ pub const ApplyStore = struct {
             const parsed = try successor_plan.Plan.decode(a, row.value);
             const plan = parsed.value;
             if (try self.quepaxaSuccessorActiveCutTxn(&txn, metadata_group, plan.group, plan.predecessor_epoch) != null) continue;
-            if (try self.successorPlacementVersionsTxn(&txn, metadata_group, plan) == null) continue;
+            if (try self.successorPlacementVersionsTxn(&txn, metadata_group, plan, .reserved) == null) continue;
             page = .{ .after = row.key, .plan = plan };
             break;
         }
@@ -55705,11 +55705,11 @@ pub const ApplyStore = struct {
         var reservation_buf: [192]u8 = undefined;
         const reservation = try quepaxaSuccessorPlanKey(&reservation_buf, metadata_group, plan.group, plan.predecessor_epoch);
         if (try stagingGet(txn, reservation) != null) return;
-        if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan) == null) return;
+        if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan, .reserve) == null) return;
         try txn.put(reservation, bytes);
     }
 
-    fn successorPlacementVersionsTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, plan: successor_plan.Plan) !?[255]u64 {
+    fn successorPlacementVersionsTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, plan: successor_plan.Plan, phase: enum { reserve, reserved }) !?[255]u64 {
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, plan.group)) != null) return null;
         var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, plan.group)) orelse return null;
@@ -55765,12 +55765,15 @@ pub const ApplyStore = struct {
             defer metadata_table_manager.freeNode(self.alloc, node);
             const store = (try self.loadStoreHeaderTxn(txn, metadata_group, member.store_id)) orelse return null;
             defer metadata_table_manager.freeStore(self.alloc, store);
-            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or
-                !store.live or store.node_id != member.node_id or store.drain_requested or
-                store.raft_url.len == 0 or store.api_url.len == 0 or
+            if (store.node_id != member.node_id or
                 !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role) or
                 store.replica_root_incarnation != member.root_incarnation or
                 !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key)) return null;
+            // A reservation can already have sealed its predecessor. Keep
+            // that plan discoverable through outages and subsequent drains.
+            // Activation separately verifies a signed majority for this cut.
+            if (phase == .reserve and (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or
+                !store.live or store.drain_requested or store.raft_url.len == 0 or store.api_url.len == 0)) return null;
         }
         return versions;
     }
@@ -55794,7 +55797,7 @@ pub const ApplyStore = struct {
         const plan = parsed.value;
         if (plan.metadata_group != metadata_group or
             !try metadataIncarnationMatchesTxn(txn, metadata_group, plan.metadata_incarnation)) return;
-        const versions = (try self.successorPlacementVersionsTxn(txn, metadata_group, plan)) orelse return;
+        const versions = (try self.successorPlacementVersionsTxn(txn, metadata_group, plan, .reserved)) orelse return;
         if (try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, plan.group)) |prior| {
             if (cut.cut.index <= prior.cut.index) return;
         }

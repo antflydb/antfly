@@ -1103,6 +1103,12 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try source.cancelNodeShutdown(roots[2].node_id);
     try std.testing.expectEqualStrings(candidate, try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup));
 
+    // This retained voter begins draining after reservation. The other two
+    // successor roots can still install the checkpoint and prove a majority.
+    try source.requestNodeShutdown(roots[1].node_id);
+    const draining = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
+    try std.testing.expectEqual(digest, try (draining.plan orelse return error.MissingSuccessorPlan).digest());
+
     const readiness = metadata.quepaxa_successor;
     const ready = try readiness.ReadyCut.init(plan, .{ .index = 55, .hash = @splat(7) });
     const first = try readiness.ReadyReceipt.sign(ready, roots[0], signers[0]);
@@ -1162,6 +1168,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(ready, admitted.successor.?.ready);
     try std.testing.expectEqualSlices(u64, &.{ 11, 12, 14 }, admitted.intent.peer_node_ids);
     try std.testing.expect(admitted.intent.record.metadata_version > 1);
+    try source.cancelNodeShutdown(roots[1].node_id);
 
     var next = plan;
     next.predecessor_epoch = 2;
@@ -3094,7 +3101,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     };
     const donor_id: [16]u8 = .{ 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 };
     const Donor = @typeInfo(@FieldType(RestoreAuthorityRequest, "rewrite_donor")).optional.child;
-    const donor_scope: @FieldType(Donor, "scope") = .{
+    const donor_scope: @typeInfo(@FieldType(Donor, "scope")).optional.child = .{
         .fence = .{
             .role = .rewrite_source,
             .transition_id = 8,
@@ -3167,7 +3174,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer unsigned_donor.deinit(a);
     try std.testing.expectEqual(403, unsigned_donor.status);
     var invalid_donor = donor_authority;
-    invalid_donor.rewrite_donor.?.scope.fence.catalog_digest[0] ^= 1;
+    invalid_donor.rewrite_donor.?.scope.?.fence.catalog_digest[0] ^= 1;
     try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, invalid_donor, null));
     invalid_donor = donor_authority;
     invalid_donor.rewrite_donor.?.placement_version += 1;
