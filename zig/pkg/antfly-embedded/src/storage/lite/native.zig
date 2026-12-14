@@ -20105,6 +20105,53 @@ pub const NativeFile = struct {
     }
 
     pub fn copyStableSnapshotControlled(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
+        return self.exportSnapshot(dest_path, replace, limit, cancel, false);
+    }
+
+    pub fn copyQuerySnapshot(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: *const maintenance.CancelToken) !StableSnapshotReport {
+        return self.exportSnapshot(dest_path, replace, limit, cancel, true);
+    }
+
+    // Clone the pinned descriptor, never the live pathname (vacuum may have
+    // replaced it). A private inode also gives each cut independent redo locks.
+    fn cloneQueryImage(self: *NativeFile, io: std.Io, path: []const u8) !?std.Io.File {
+        switch (builtin.os.tag) {
+            .macos => {
+                const Darwin = struct {
+                    extern "c" fn fclonefileat(src: c_int, dir: c_int, name: [*:0]const u8, flags: u32) c_int;
+                };
+                const name = try std.posix.toPosixPath(path);
+                if (Darwin.fclonefileat(self.file.handle, std.c.AT.FDCWD, &name, 0) != 0) return null;
+                return try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+            },
+            .linux => {
+                const linux = std.os.linux;
+                const out = try createSnapshotFile(io, path);
+                const ficlone = linux.IOCTL.IOW(0x94, 9, c_int);
+                if (linux.ioctl(out.handle, ficlone, @intCast(self.file.handle)) == 0) return out;
+                out.close(io);
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn punchSnapshotReservation(file: std.Io.File, start: u64, length: u64) bool {
+        switch (builtin.os.tag) {
+            .macos => {
+                const Hole = extern struct { flags: u32 = 0, reserved: u32 = 0, offset: i64, length: i64 };
+                const hole: Hole = .{ .offset = @intCast(start), .length = @intCast(length) };
+                return std.c.fcntl(file.handle, std.c.F.PUNCHHOLE, &hole) == 0;
+            },
+            .linux => {
+                const linux = std.os.linux;
+                return linux.fallocate(file.handle, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, @intCast(start), @intCast(length)) == 0;
+            },
+            else => return false,
+        }
+    }
+
+    fn exportSnapshot(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken, allow_clone: bool) !StableSnapshotReport {
         if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {
@@ -20139,7 +20186,8 @@ pub const NativeFile = struct {
         errdefer deleteFilePath(io, tmp_path) catch {};
 
         const copied = raw_copy: {
-            var out_file = try createSnapshotFile(io, tmp_path);
+            const clone = if (allow_clone) try self.cloneQueryImage(io, tmp_path) else null;
+            var out_file = clone orelse try createSnapshotFile(io, tmp_path);
             defer out_file.close(io);
 
             const chunk_size: usize = 1024 * 1024;
@@ -20162,7 +20210,21 @@ pub const NativeFile = struct {
                 }
                 const log_start = self.header.redo_log_offset;
                 const reservation_start = if (self.header.protected_redo) redoFrontierSlots(self.header).offsets[0] else log_start;
-                try self.copySnapshotRange(out_file, buffer, 0, reservation_start, cancel);
+                if (clone != null) {
+                    // Discard every cloned frontier and log byte before replaying
+                    // the verified prefix. The writer may be ahead of this pin.
+                    const end = log_start + self.header.redoReservation();
+                    if (!punchSnapshotReservation(out_file, reservation_start, end - reservation_start)) {
+                        @memset(buffer, 0);
+                        var offset = reservation_start;
+                        while (offset < end) {
+                            if (cancel) |token| try token.check();
+                            const len: usize = @intCast(@min(end - offset, buffer.len));
+                            try out_file.writePositionalAll(io, buffer[0..len], offset);
+                            offset += len;
+                        }
+                    }
+                } else try self.copySnapshotRange(out_file, buffer, 0, reservation_start, cancel);
                 if (sequence <= folded) {
                     exported_frontier = .{ .generation = 0, .sequence = folded, .end_offset = 0 };
                 } else {
@@ -20174,8 +20236,8 @@ pub const NativeFile = struct {
                     output.interface.flush() catch |err| return output.err orelse err;
                     exported_frontier = .{ .generation = scan.generation.?, .sequence = sequence, .end_offset = scan.valid_bytes };
                 }
-                try self.copySnapshotRange(out_file, buffer, log_start + self.header.redoReservation(), snapshot_size, cancel);
-            } else {
+                if (clone == null) try self.copySnapshotRange(out_file, buffer, log_start + self.header.redoReservation(), snapshot_size, cancel);
+            } else if (clone == null) {
                 try self.copySnapshotRange(out_file, buffer, 0, snapshot_size, cancel);
             }
             var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
