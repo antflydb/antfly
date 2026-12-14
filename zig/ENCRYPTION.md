@@ -2900,9 +2900,21 @@ All 19 standby tests passed on encrypted APFS with stripped Debug CLI
 for the two unchanged publications and traversed an edge from the
 streamed document to the seeded one. Readers with a source row filter
 or without source access received HTTP 403 for both queries before
-and after promotion. A broader search returned four hits on the
-primary and two on the promoted node while regeneration was offline.
-Search convergence for changed sources and embedding promotion
+and after promotion.
+
+The same package also recovered a replacement publication made before
+the generator stopped. The test checks both dependency versions for the
+replaced artifact and one for each other artifact. A query for the new
+term must find exactly the replaced artifact and highlight the term
+before and after promotion.
+
+A separate drill with the generator offline changed two source rows.
+The admin saw four hits on the primary and two after promotion over
+45 polls per server. Both indexes reported failed regeneration for
+the changed rows after six attempts. Traversal still returned their
+edges. A control that wrote unrelated rows recovered all four hits.
+A caught-up replay counter alone does not establish that projections
+agree. Convergence during generator outages and embedding promotion
 remain unqualified.
 [Standby authorization](e2e/antfly/test_standby.py)
 
@@ -3148,7 +3160,7 @@ The packaged macOS ARM64 server passed all three clustered authorization
 cases. They exercised replicated source-row capture, suppression after an
 unprojected field changed, restoration of point access after republication,
 and privacy of row digests in public reports. The packaged standby test covers suppression
-after a source change. Promotion after republication remains open. [Cluster authorization](e2e/antfly/test_context_sources_auth.py)
+after a source change and promotion after successful republication. [Cluster authorization](e2e/antfly/test_context_sources_auth.py)
 
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer

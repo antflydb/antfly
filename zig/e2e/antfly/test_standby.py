@@ -2357,9 +2357,9 @@ def test_standby_promotion_preserves_artifact_source_access(
     source = {"org": "permitted", "title": "protected title", "layout": 1}
     documents = ("seeded", "current", "stale", "denied")
 
-    # Only unchanged publications have a stable search audience while
-    # invalidation is pending and the generator is offline.
-    unchanged = ("seeded", "current")
+    # These publications have current sources throughout the outage.
+    # The other two sources will change after the generator stops.
+    searchable = ("seeded", "current")
 
     def publish(keys, *, replicated):
         for table, rows in (
@@ -2367,7 +2367,7 @@ def test_standby_promotion_preserves_artifact_source_access(
                 "inputs",
                 {
                     key: {**source, "title": "protected title evergreen"}
-                    if key in unchanged
+                    if key in searchable
                     else source
                     for key in keys
                 },
@@ -2413,26 +2413,44 @@ def test_standby_promotion_preserves_artifact_source_access(
         "limit": 10,
     }
 
+    refreshed = {
+        **ranked,
+        "full_text_search": {"field": "statement", "match": "refreshed"},
+    }
+
     def derived_ready(client):
         response = client.request_raw("POST", "/tables/outputs/query", json=ranked)
         if response.status_code == 503:
             return False
         assert response.status_code == 200, response.text
         hits = response.json()["responses"][0]["hits"]["hits"]
-        if len(hits) != len(unchanged):
+        if len(hits) != len(searchable):
             return False
 
         def part(value):
             return base64.urlsafe_b64encode(value.encode()).rstrip(b"=").decode()
 
-        assert {hit["_id"] for hit in hits} == {
-            f"af1:asset:{part(key)}:{part('brief')}" for key in unchanged
-        }
+        ids = {key: f"af1:asset:{part(key)}:{part('brief')}" for key in searchable}
+        assert {hit["_id"] for hit in hits} == set(ids.values())
         for hit in hits:
             assert any(
                 "evergreen" in fragment["text"].lower()
                 for fragment in hit["_highlights"]["statement"]
             )
+        # Query the replacement term itself. Hydrating a stale posting from
+        # the latest document could also return the updated source text.
+        response = client.request_raw("POST", "/tables/outputs/query", json=refreshed)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        replacements = response.json()["responses"][0]["hits"]["hits"]
+        if not replacements:
+            return False
+        assert [hit["_id"] for hit in replacements] == [ids["current"]]
+        assert any(
+            "refreshed" in fragment["text"].lower()
+            for fragment in replacements[0]["_highlights"]["statement"]
+        )
         response = client.request_raw("POST", "/tables/outputs/query", json=traversal)
         if response.status_code == 503:
             return False
@@ -2441,7 +2459,7 @@ def test_standby_promotion_preserves_artifact_source_access(
         return {node["key"] for node in walk["nodes"]} == {"seeded"}
 
     def denied_derived(client):
-        for query in (ranked, traversal):
+        for query in (ranked, refreshed, traversal):
             response = client.request_raw("POST", "/tables/outputs/query", json=query)
             assert response.status_code == 403, response.text
             assert "protected" not in response.text and '"seeded"' not in response.text
@@ -2454,7 +2472,8 @@ def test_standby_promotion_preserves_artifact_source_access(
             report = client.get(
                 f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
             )
-            assert len(report["versions"]) == 1, report
+            expected_versions = 2 if key == "current" else 1
+            assert len(report["versions"]) == expected_versions, report
         _as(client, "filtered", "filtered")
         denied_derived(client)
         for key in ("seeded", "current"):
@@ -2491,6 +2510,26 @@ def test_standby_promotion_preserves_artifact_source_access(
     for key in documents:
         assert "protected title" in json.dumps(accepted[key]), key
         assert projection(api, key) == accepted[key], key
+
+    # Replace one streamed publication before the outage. The artifact ID
+    # stays the same, so also check the indexed contents after promotion.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    updated = {**source, "title": "protected title evergreen refreshed"}
+    update = api.request_raw(
+        "POST",
+        "/tables/inputs/batch",
+        json={"inserts": {"current": updated}, "sync_level": "write"},
+        timeout=60,
+    )
+    _wait_for_batch_durability(cluster, update)
+    assert _wait_until(
+        lambda: "refreshed" in (_statement(api, "outputs", "current", "brief") or ""),
+        timeout=30,
+    )
+    assert _wait_until(lambda: derived_ready(api), timeout=30)
+    accepted["current"] = projection(api, "current")
+    _as(api, "filtered", "filtered")
+    assert projection(api, "current") == accepted["current"]
 
     # Invalidation may schedule fresh work for changed source fingerprints.
     # Take the provider offline so it cannot recreate missing standby output.
