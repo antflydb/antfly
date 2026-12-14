@@ -1648,6 +1648,13 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
     original = f"before_checkpoint_{uuid.uuid4().hex[:8]}"
     latest = f"after_checkpoint_{uuid.uuid4().hex[:8]}"
     base = cluster.data_api_urls[0]
+    source_root = cluster.root / "metadata-1-replicas"
+    source_selector = source_root / "quepaxa-voter-wal.v1"
+
+    def checkpoint_index(selection):
+        # QWG1 encodes the catalog snapshot index at bytes 60 through 67.
+        assert selection[:4] == b"QWG1"
+        return int.from_bytes(selection[60:68], "little")
 
     with requests.Session() as session:
 
@@ -1659,31 +1666,57 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
             return int(response.json()["table_id"])
 
         first = create_table(original)
-        assert any(
-            int(row["table_id"]) == first
-            for row in cluster.metadata_snapshot(2)["tables"]
+
+        def live_checkpoint():
+            cluster.assert_processes_alive()
+            snapshots = cluster.metadata_snapshots(request_timeout_s=3)
+            if any(
+                snapshot is None
+                or not any(int(row["table_id"]) == first for row in snapshot["tables"])
+                for snapshot in snapshots
+            ):
+                return None
+            try:
+                selection = source_selector.read_bytes()
+            except FileNotFoundError:
+                return None
+            if (
+                checkpoint_index(selection) < first_observed_index
+                or (source_root / "wal").exists()
+            ):
+                return None
+            return selection
+
+        first_observed_index = int(
+            cluster.metadata_snapshot(0)["status"]["metadata_epoch"]
         )
+        original_pid = cluster.metadata_procs[0].pid
+        live_selection = wait_until(live_checkpoint, timeout_s=45)
+        assert live_selection is not None, cluster.debug_logs()
+        assert cluster.metadata_procs[0].pid == original_pid
         cluster.metadata_procs[2].kill()
         cluster.metadata_procs[2].wait(timeout=10)
         recent = create_table(latest)
-        assert any(
-            int(row["table_id"]) == recent
-            for row in cluster.metadata_snapshot(0)["tables"]
-        )
+        recent_snapshot = cluster.metadata_snapshot(0)
+        assert any(int(row["table_id"]) == recent for row in recent_snapshot["tables"])
+        recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+        assert checkpoint_index(source_selector.read_bytes()) < recent_index
         cluster.metadata_procs[0].kill()
         cluster.metadata_procs[0].wait(timeout=10)
         cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
-        source_selector = cluster.root / "metadata-1-replicas/quepaxa-voter-wal.v1"
-        assert source_selector.read_bytes()[:4] == b"QWG1"
+        cold_selection = source_selector.read_bytes()
+        assert checkpoint_index(cold_selection) >= recent_index
 
+        # Recover with only the compacted donor available. The missing
+        # voter cannot replay the pruned entries from another history.
+        cluster.metadata_procs[1].kill()
+        cluster.metadata_procs[1].wait(timeout=10)
         cluster.restart_crashed_node(metadata=True, index=2, startup_timeout_s=45)
         receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
         assert receiver_selector.read_bytes()[:4] == b"QWG2"
         snapshot = cluster.metadata_snapshot(2)
         assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
 
-        cluster.metadata_procs[1].kill()
-        cluster.metadata_procs[1].wait(timeout=10)
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
         assert any(
             int(row["table_id"]) == later

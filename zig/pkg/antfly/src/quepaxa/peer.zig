@@ -1328,6 +1328,13 @@ pub fn Peer(comptime Log: type) type {
             try self.checkMaintenanceQuorum();
         }
 
+        pub fn endMaintenanceDrain(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            std.debug.assert(self.maintenance_draining);
+            self.maintenance_draining = false;
+        }
+
         /// A staging hint only. Cutover obtains a new proof after marking.
         pub fn checkMaintenanceQuorum(self: *Self) !void {
             var others: [n - 1]u64 = undefined;

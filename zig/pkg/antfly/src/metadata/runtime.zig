@@ -1587,10 +1587,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const admin_uri = try server.baseUri(alloc);
     defer alloc.free(admin_uri);
     std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-    return runCatalog(server, io, supervisor, signals, options.allocation, options.api.extension_package_store_dir orelse unreachable);
+    return runCatalog(server, io, supervisor, signals, options);
 }
 
-fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config, package_store_path: []const u8) !void {
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions) !void {
     const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
@@ -1606,7 +1606,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
-            server.activateWithExtensionPackages(io, package_store_path) catch |err| switch (err) {
+            server.activateWithExtensionPackages(io, options.api.extension_package_store_dir orelse unreachable) catch |err| switch (err) {
                 error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending, error.MetadataSnapshotUnavailable, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.NotLeader => {
                     try std.Io.sleep(io, .fromSeconds(1), .awake);
                     continue;
@@ -1615,10 +1615,12 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             };
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
+            if (server.host.profile.compact_after_entries) |threshold|
+                try workers.concurrent(io, Runtime.runCatalogCompaction, .{ server, io, options.root, options.key, threshold });
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {
-                try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, allocation });
+                try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, options.allocation });
                 try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
             }
             try supervisor.publishReady();

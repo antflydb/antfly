@@ -133,6 +133,7 @@ pub fn Server(comptime voters: usize) type {
         peer_listener: transport.HttpxRuntime,
         service_auth: ServiceAuth,
         ready: std.atomic.Value(bool) = .init(false),
+        wal_recovery_required: std.atomic.Value(bool) = .init(false),
         schema_reconciliation: schema_coordinator.Coordinator = .{},
         scope_retirement_cursor: u64 = 0,
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
@@ -214,7 +215,30 @@ pub fn Server(comptime voters: usize) type {
         }
 
         pub fn runtimeFailure(self: *Self) ?anyerror {
+            if (self.wal_recovery_required.load(.acquire)) return error.RecoveryRequired;
             return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
+        }
+
+        pub fn runCatalogCompaction(self: *Self, io: std.Io, root: []const u8, key: [32]u8, threshold: u64) void {
+            var last_error: ?anyerror = null;
+            while (true) {
+                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+                _ = self.host.compactLiveCatalog(root, key, threshold) catch |err| {
+                    switch (err) {
+                        error.Canceled => return,
+                        error.CatalogWalSelectionUncertain => {
+                            self.wal_recovery_required.store(true, .release);
+                            return;
+                        },
+                        else => {},
+                    }
+                    if (err != error.ApplicationDecoderUnavailable and (last_error == null or last_error.? != err))
+                        std.log.warn("QuePaxa catalog compaction deferred err={s}", .{@errorName(err)});
+                    last_error = err;
+                    continue;
+                };
+                last_error = null;
+            }
         }
 
         pub fn reconcileSchema(self: *Self, now_ns: u64) !void {

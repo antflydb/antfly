@@ -1415,6 +1415,16 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     try std.testing.expectEqual(source.committed, prepared.log.committed);
     try std.testing.expectError(error.ExistingReplicaLog, prepared.finish(&source));
 
+    try prepared.log.confirmCompactedApplication(compaction.snapshot);
+    source.exchangeVoterHistory(&prepared.log);
+    try std.testing.expectEqual(config, source.config);
+    try std.testing.expectEqual(&destination, source.store.wal);
+    try std.testing.expectEqual(&source_wal, prepared.log.store.wal);
+    try std.testing.expectEqual(5, try source.readUpperBound());
+    try std.testing.expectEqualDeep(reply, try source.record(vote));
+    try std.testing.expectEqual(@as(?u64, 1), try source.receipt(1, reused));
+    try std.testing.expectEqual(@as(?u64, 4), try source.receipt(3, fresh));
+
     var reopened = try Log.recoverCompactedVoter(a, &destination, config, pinned.cut, compaction);
     defer reopened.deinit();
     try reopened.confirmCompactedApplication(compaction.snapshot);

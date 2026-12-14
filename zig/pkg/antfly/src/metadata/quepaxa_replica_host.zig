@@ -194,6 +194,109 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             try self.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
         }
 
+        /// Stage an online checkpoint from the applied catalog cut. Live
+        /// pruning requires every other voter to have learned that cut, so
+        /// a serving voter never needs to restart to cross the new floor.
+        pub fn compactLiveCatalog(self: *Self, root: []const u8, key: [32]u8, threshold: u64) !bool {
+            const io = self.genesis.io;
+            const peer = &self.voter.peer;
+            const cfg = self.log.config;
+            {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                const applied = try self.voter.catalog.appliedIndex(cfg.group);
+                const previous = if (self.log.compacted_snapshot) |snapshot| snapshot.index else 0;
+                if (applied -| previous < threshold) return false;
+            }
+            try peer.checkMaintenanceQuorum();
+            const snapshot = try self.voter.catalog.exportSnapshot(self.a);
+            defer self.a.free(snapshot);
+            if (snapshot.len > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
+            const signing_key = cfg.peerKey(key);
+            const image = try metadata_snapshot.Snapshot.open(snapshot, cfg.group, signing_key);
+            const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = image.index, .hash = image.prefix };
+            const pinned, const value = cut: {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                if (!std.meta.eql(try self.log.prefixHash(anchor.index), anchor.hash)) return error.WrongApplicationHistory;
+                const prior: ?Log.Compaction = if (self.log.compacted_snapshot) |selected|
+                    .{ .snapshot = selected, .key = signing_key }
+                else
+                    null;
+                if (anchor.index -| (if (prior) |previous| previous.snapshot.index else 0) < threshold) return false;
+                const decision = (try self.log.decision(try self.log.slot(anchor.index))) orelse return error.WrongApplicationHistory;
+                break :cut .{ try self.log.pinVoterRewrite(prior), decision };
+            };
+            for (cfg.members) |node| {
+                if (node == cfg.node) continue;
+                const donor = try peer.voterHistoryClient(node, anchor.index, .{
+                    .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s,
+                });
+                const entry = donor.compactedVoterHistoryEntry(self.a, anchor.index) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return false,
+                };
+                defer entry.deinit(self.a);
+                if (entry.value != value or entry.slot.configuration != cfg.epoch) return error.WrongApplicationHistory;
+            }
+            const root_dir = self.genesis.dir;
+            const generation = try voter_wal.Generation.stage(io, root_dir, pinned.cut, anchor);
+            var publishing = false;
+            var installed = false;
+            defer if (installed) {
+                voter_wal.Generation.reclaimSuperseded(generation, io, root_dir) catch |err|
+                    std.log.warn("QuePaxa catalog WAL cleanup deferred err={s}", .{@errorName(err)});
+            } else if (!publishing) {
+                root_dir.deleteTree(io, &generation.name()) catch {};
+            };
+            const dir = try generation.openDir(io, root_dir);
+            defer if (!installed) dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                defer file.close(io);
+                try file.writeStreamingAll(io, snapshot);
+                try file.sync(io);
+            }
+            // Verify the staged file before it can replace the recovery root.
+            self.a.free(try self.loadCatalogCheckpoint(dir, generation, key));
+            const path = try generation.walPath(self.a, root);
+            defer self.a.free(path);
+            var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            defer candidate.close();
+            var rewrite = try pinned.prepare(self.a, &candidate, .{ .snapshot = anchor, .key = signing_key });
+            defer rewrite.deinit();
+            try peer.beginMaintenanceDrain();
+            defer peer.endMaintenanceDrain();
+
+            const previous_dir = swap: {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                try rewrite.finish(&self.log);
+                const applied = try self.voter.catalog.appliedIndex(cfg.group);
+                try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
+                try candidate.sync(true);
+                publishing = true;
+                generation.publish(io, root_dir) catch |err| {
+                    // Rename may have succeeded. Keep both generations and
+                    // stop voting until recovery opens the durable selection.
+                    std.log.err("QuePaxa catalog WAL selection failed err={s}", .{@errorName(err)});
+                    self.log.store.poisoned = true;
+                    return error.CatalogWalSelectionUncertain;
+                };
+                std.mem.swap(wal.WAL, &self.journal, &candidate);
+                self.log.exchangeVoterHistory(&rewrite.log);
+                self.log.store.wal = &self.journal;
+                rewrite.log.store.wal = &candidate;
+                const previous = self.snapshot_dir;
+                self.snapshot_dir = dir;
+                peer.voter_snapshot_dir = dir;
+                installed = true;
+                break :swap previous;
+            };
+            if (previous_dir) |old| old.close(io);
+            return true;
+        }
+
         fn prepareStartupCatalogCheckpoint(self: *Self, root: []const u8, key: [32]u8, threshold: u64) !?voter_wal.Generation {
             const group = self.log.config.group;
             // The replica has not registered its peer or public routes. A

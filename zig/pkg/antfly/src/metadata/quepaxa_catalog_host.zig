@@ -29,8 +29,9 @@ pub const Profile = struct {
     /// Enable after the data voters run executables with five-voter shard hosting.
     five_voter_shards: bool = false,
     reconcile_successors: bool = false,
-    /// On a coordinated restart, replace covered command payloads with an
-    /// authenticated application checkpoint after this many new entries.
+    /// Replace covered command payloads with an authenticated checkpoint
+    /// after this many new applied entries. Live compaction waits for every
+    /// voter to learn the cut. Restart can also install a donor checkpoint.
     compact_after_entries: ?u64 = null,
     /// Discover and reserve replacements for committed drain/offline records.
     repair_placements: bool = false,

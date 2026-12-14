@@ -850,6 +850,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.* = undefined;
         }
 
+        /// Swap the recovered state of two replicas of the same local voter.
+        /// The host excludes every mutable history reader during publication.
+        /// Identity stays at its original address for callers using it off-lock.
+        pub fn exchangeVoterHistory(self: *Self, replacement: *Self) void {
+            std.debug.assert(std.meta.eql(self.config, replacement.config));
+            std.debug.assert(self.local == replacement.local);
+            inline for (comptime std.meta.fieldNames(Self)) |name| {
+                if (!std.mem.eql(u8, name, "config") and !std.mem.eql(u8, name, "local"))
+                    std.mem.swap(@FieldType(Self, name), &@field(self, name), &@field(replacement, name));
+            }
+        }
+
         pub fn slot(self: *const Self, index: u64) !qp.SlotId {
             if (index == 0) return error.InvalidSlot;
             return .{ .group = self.config.group, .configuration = self.config.epoch, .index = index };
