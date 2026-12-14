@@ -1171,6 +1171,12 @@ pub const Context = struct {
         switch (node.*) {
             .comparison => |comparison| {
                 const column = try table_def.column(comparison.field);
+                // Managed bytea operands stay inside the coordinator. The
+                // typed residual runs after decryption and before pagination.
+                if (table_def.managed_relational != null and column.type == .bytea) {
+                    output.complete = false;
+                    return;
+                }
                 // Native condition values cannot carry typed arrays or exact
                 // NUMERIC limbs. Keep these comparisons in the typed residual
                 // instead of interpreting their JSON placeholder as SQL NULL.
@@ -1256,6 +1262,12 @@ pub const Context = struct {
             },
             .is_null => |test_null| {
                 const column = try table_def.column(test_null.field);
+                // Managed bytea operands stay inside the coordinator. The
+                // typed residual runs after decryption and before pagination.
+                if (table_def.managed_relational != null and column.type == .bytea) {
+                    output.complete = false;
+                    return;
+                }
                 if (table_def.isDocumentVersion(column.name)) {
                     if (!test_null.negated) output.empty = true;
                     return;

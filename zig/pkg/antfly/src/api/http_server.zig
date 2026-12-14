@@ -45388,6 +45388,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             }
 
             for ([_][]const u8{
+                "SELECT visits FROM research.records WHERE notes IS NOT NULL",
+                "SELECT visits AS notes FROM research.records WHERE notes IS NOT NULL",
                 "SELECT count(*), sum(visits) FROM research.records WHERE visits > 0 GROUP BY notes",
                 "SELECT notes, count(*) FROM research.records GROUP BY notes",
                 "SELECT count(*) FROM research.records GROUP BY notes",
@@ -45978,6 +45980,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
     }) |statement| {
         const calls_before = fixture.delivered;
+        if (statement.predicate) fixture.route.sql_authority.?.roles = &.{reader};
         req.statement = statement.sql;
         if (pg_backend.vtable.execute(pg_backend.context, ra, login, req)) |unexpected| {
             var result = unexpected;
@@ -45991,6 +45994,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         }
         try std.testing.expectEqual(calls_before, fixture.delivered);
     }
+    fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
     req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row' ORDER BY notes";
     {
         var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
@@ -46001,6 +46005,20 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqualStrings("notes\x00\xff", (try result.cell(ra, 0, 0)).bytea.?);
         try std.testing.expectEqual(@as(i64, 3), (try result.cell(ra, 0, 1)).value.integer);
         try std.testing.expectEqual(before + 1, fixture.decrypted);
+    }
+    for ([_][]const u8{ "notes\x00\xff", "notes\x00\xfe" }, 0..) |input, index| {
+        const datum = @import("antfly_local_sources").sql_scalar;
+        const value: datum.ByteaValue = .{ .bytes = input };
+        var filtered = req;
+        filtered.statement = "SELECT visits FROM research.records WHERE _id = 'row' AND notes = $1";
+        filtered.parameters = &.{.null};
+        filtered.parameter_cells = &.{datum.Datum.typedBytes(&value)};
+        filtered.parameter_types = &.{.bytea};
+        filtered.parameter_descriptors = &.{.{ .kind = .bytea }};
+        filtered.parameter_oids = &.{17};
+        var result = try pg_backend.vtable.execute(pg_backend.context, ra, login, filtered);
+        defer result.deinit();
+        try std.testing.expectEqual(1 - index, result.rowCount());
     }
     {
         const live = (try pg_backend.vtable.open_stream.?(pg_backend.context, ra, login, req)).?;

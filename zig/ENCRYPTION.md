@@ -3726,14 +3726,17 @@ empty values. Both point reads require the table's read role and at least one
 matching decrypt role when decryption is requested. In pgwire, an
 exact-key query with explicit protected projections requires the
 corresponding role for every protected column it selects. The ordinary
-table write role still governs writes. Public SQL projections can combine
-an exact-key predicate with comparisons or null tests on public columns.
-The coordinator evaluates these conditions on the authorized row returned
-by the same replica read. It rejects predicates on protected columns during
-table binding, before requesting plaintext. Six-process tests on the macOS
-arm64 package with SHA-256 prefix `a13d48b78249` checked prepared public
-comparisons before and after data leader replacement, and rejected private
-comparisons and null tests under shared and separate decrypt roles.
+table write role still governs writes. A direct SQL read can combine
+comparisons and null tests with `AND`. Every protected filter input needs
+its own decrypt grant, including inputs omitted from the result or used
+only to compute `count(*)`. The coordinator checks those grants before
+requesting rows and evaluates binary conditions on the decrypted row.
+It keeps protected operands out of native scan conditions and applies
+the residual filter before pagination. An output alias cannot hide a
+protected input in `WHERE`. Stripped Debug CLI `e9889d44f781` passed
+four clustered pgwire cases, including prepared binary matches and misses
+under shared and separate grants, hidden join and count filters, pagination,
+leader replacement and revocation.
 
 The native relational owner exposes a primary-key range cursor with an
 explicit private-column projection. Its pages share one ordinal-row
@@ -3814,7 +3817,7 @@ grant stopped capture before the first shard read.
 The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
-release. Residual predicates must use public columns. Protected joins
+release. Qualify protected filter inputs by relation in joins. Protected joins
 exclude held cursors and arbitrary expressions.
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Qualify input columns in joins. Sorting on a protected
@@ -4269,8 +4272,7 @@ that voter, and verifies that a live decrypt-role revocation blocks both
 literal and prepared private reads while public reads still succeed.
 [Relational enrollment test](e2e/antfly/test_managed_enrollment.py)
 
-Protected predicates and expressions and range and multi-source snapshots
-remain open. The current SQL write implementation handles autocommit
+Arbitrary expressions on protected inputs remain open. The current SQL write implementation handles autocommit
 single-row `INSERT` with an explicit `_id`, and exact-`_id` `UPDATE` and
 `DELETE`. A six-process cluster test passed for prepared writes, uniqueness
 and version conflicts, a leadership change, cold reopen and live role
@@ -4289,9 +4291,8 @@ private value replacement, and reading the previous value requires a
 decrypt grant.
 Public point reads project only the public columns from the packed row.
 Pgwire can also project a permitted protected column when an exact `_id`
-predicate is narrowed by conjunctive public scalar filters. The filters
-and the projection use the same returned row. Conditions on protected
-columns remain unavailable through this path.
+predicate is narrowed by conjunctive scalar filters. The filters and the
+projection use the same returned row.
 Public update preimages read that projection and the optimistic version in
 one snapshot. They can do so while the field key provider is unavailable.
 The conditional Raft encoding distinguishes insert-if-absent, a write or
@@ -5132,6 +5133,14 @@ including fixture creation and read verification, was 332–385 MiB and
 copy-phase memory in further benchmarks before attributing the RSS
 difference to the lookup change.
 
+The stripped Debug SDK `ac40831fa9ef` passed a migration of 2,049
+documents with 4 KiB notes and independent grants on two nested fields.
+The test restarts after the first 128 documents and verifies recovery
+from both the predecessor and successor archives. It also passed with
+129 documents and 32 KiB notes. The default 129-document, 4 KiB case
+exercises a mixed redo commit where a metadata flush used to count a
+later document's external value page twice.
+
 Five Python SDK cases using the macOS arm64 library with SHA-256 prefix
 `ad62b54ed90b` restored a rekeyed document or relational table after removing
 the predecessor wrappers. They removed the successor archive and its
@@ -5231,6 +5240,8 @@ or damaged checksum and invalid header arrays.
 supported algorithms are MD5, MD5-SHA1, SM3, RIPEMD-160, SHA-1, SHA-224,
 SHA-256, SHA-384, SHA-512,
 SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
+Except for MD5-SHA1, these algorithms also accept canonical numeric
+ASN.1 object identifiers such as `2.16.840.1.101.3.4.2.1` for SHA-256.
 HMAC takes a key of the same SQL type as the input. The six SHA-2
 variants also accept `SHA2-224`, `SHA2-256`, `SHA2-384`, `SHA2-512`,
 `SHA2-512/224` and `SHA2-512/256`. Stripped Debug CLI `34be4b8a727a`

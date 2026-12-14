@@ -3652,8 +3652,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert (
                 select(reader_conn, point_select + " AND visits < 7").fetchall() == []
             )
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                select(reader_conn, point_select + " AND notes IS NOT NULL")
+            assert select(
+                reader_conn, point_select + " AND notes IS NOT NULL"
+            ).fetchall() == [(7,)]
             assert select(reader_conn, private_query, prepare=True).fetchall() == [
                 (notes,)
             ]
@@ -3723,6 +3724,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 == "REVOKE ROLE"
             )
             assert select(reader_conn, public_query).fetchall() == [(8,)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, point_select + " AND notes IS NOT NULL")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -4924,6 +4927,12 @@ def test_clustered_relational_column_replacement(
             for condition in composite_conditions:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     composite_rows(condition)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                reads.execute(
+                    "SELECT attachment FROM column_records WHERE _id = %s AND notes = %s",
+                    (row_key, notes_marker),
+                    prepare=True,
+                )
             for statement in (notes_select, readback):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     reads.execute(statement, (row_key,), prepare=True)
@@ -4958,18 +4967,20 @@ def test_clustered_relational_column_replacement(
         assert (
             reads.execute(readback_filter, (row_key, 3), prepare=True).fetchall() == []
         )
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            reads.execute(
-                "SELECT notes FROM column_records WHERE _id = %s AND notes = %s",
-                (row_key, notes_marker),
-                prepare=True,
+        for value, expected in ((notes_marker, [(notes_marker,)]), (b"miss", [])):
+            assert (
+                reads.execute(
+                    "SELECT notes FROM column_records WHERE _id = %s AND notes = %s",
+                    (row_key, value),
+                    prepare=True,
+                ).fetchall()
+                == expected
             )
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            reads.execute(
-                "SELECT notes FROM column_records WHERE _id = %s AND notes IS NOT NULL",
-                (row_key,),
-                prepare=True,
-            )
+        assert reads.execute(
+            "SELECT notes FROM column_records WHERE _id = %s AND notes IS NOT NULL",
+            (row_key,),
+            prepare=True,
+        ).fetchall() == [(notes_marker,)]
         secondary = reads.execute(
             "SELECT attachment FROM column_records WHERE _id = %s",
             (row_key,),
@@ -5420,6 +5431,37 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchone()
 
+        def filtered_labels():
+            return reads.execute(
+                "SELECT visits FROM range_labels WHERE notes = %s ORDER BY visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def filtered_join():
+            return reads.execute(
+                "SELECT r._id FROM range_records r JOIN range_labels l "
+                "ON r._id = l._id WHERE l.notes = %s",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def filtered_count():
+            return reads.execute(
+                "SELECT count(*) FROM range_labels WHERE notes = %s",
+                (label_marker,),
+                prepare=True,
+            ).fetchone()
+
+        def wide_groups():
+            # Each protected key is unique and omitted from the result. The
+            # sum identifies exactly which input row contributed to a group.
+            return reads.execute(
+                "SELECT count(*), sum(visits) FROM range_labels "
+                "WHERE visits < 0 GROUP BY notes",
+                prepare=True,
+            ).fetchall()
+
         def grouped_visits():
             return sorted(
                 reads.execute(
@@ -5453,6 +5495,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             )
             assert distinct_visits() == [(9,), (15,), (42,)]
             assert count_matches() == (len(expected_matches),)
+            assert filtered_labels() == [(13,), (42,)]
+            assert filtered_count() == (2,)
+            assert filtered_join() == [("0-lower",)]
+            assert reads.execute(
+                "SELECT visits FROM range_labels WHERE notes = %s "
+                "ORDER BY visits LIMIT 1 OFFSET 1",
+                (label_marker,),
+                prepare=True,
+            ).fetchall() == [(42,)]
             assert grouped_visits() == [(1, 9), (1, 15), (2, 55)]
             assert grouped_join() == [(1, 13), (1, 15)]
             assert distinct_count() == (3,)
@@ -5498,6 +5549,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             distinct_visits,
             distinct_joined,
             count_matches,
+            filtered_labels,
+            filtered_count,
+            filtered_join,
             grouped_visits,
             grouped_join,
             distinct_count,
@@ -5552,6 +5606,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             distinct_visits,
             distinct_joined,
             count_matches,
+            filtered_labels,
+            filtered_count,
+            filtered_join,
             grouped_visits,
             grouped_join,
             distinct_count,
@@ -5906,6 +5963,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     assert result.result() == expected_matches
                 assert observed, "wide managed join did not create a spill directory"
                 assert not list(spill_root.iterdir())
+                expected_groups = [(1, -i) for i in range(load_rows, 0, -1)]
+                assert sorted(wide_groups()) == expected_groups
+                assert not list(spill_root.iterdir())
                 if repetitions:
                     # The observed run warms the prepared statement. Time only
                     # Pgwire execution and fetch, excluding Python validation.
@@ -5928,6 +5988,25 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                             }
                         )
                     )
+                    group_samples = []
+                    for _ in range(repetitions):
+                        start = time.perf_counter_ns()
+                        groups = wide_groups()
+                        group_samples.append(time.perf_counter_ns() - start)
+                        assert sorted(groups) == expected_groups
+                        assert not list(spill_root.iterdir())
+                    print(
+                        "Managed grouping benchmark "
+                        + json.dumps(
+                            {
+                                "input_rows": load_rows,
+                                "input_bytes": load_rows * len(payload),
+                                "groups": len(expected_groups),
+                                "samples_ns": group_samples,
+                                "median_ns": statistics.median(group_samples),
+                            }
+                        )
+                    )
                     # Repeated probes can outlast the idle administrative
                     # session. Keep the reader and its prepared plan intact.
                     control.close()
@@ -5935,6 +6014,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     matched_ids()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    wide_groups()
                 assert not list(spill_root.iterdir())
 
             load_marker = payload[:33]
@@ -5989,6 +6070,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         check_distinct()
+        if wide_join:
+            assert sorted(wide_groups()) == expected_groups
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()

@@ -27,23 +27,24 @@ const protected = local.storage_lite_protected_documents;
 const row_log = @import("../../../data/managed_row_log.zig");
 const range_wire = @import("../../managed_range_operations.zig");
 
-/// Direct projections in a top-level SELECT can request plaintext.
-/// Public scalar predicates can narrow the retained read.
+/// Direct projections and filter operands in a top-level SELECT request
+/// plaintext independently. Even count(*) can consume a private input.
 pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
     if (configureJoinedRead(root, statement)) return;
-    const projections = plaintextProjections(statement);
-    root.managed_plaintext_projections = projections;
-    root.managed_group_keys = if (projections.len != 0) statement.select.group_by else &.{};
-    root.managed_distinct_keys = if (projections.len != 0) statement.select.distinct else null;
-    root.managed_plaintext_order = if (projections.len != 0) statement.select.order_by else &.{};
-    root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
+    if (!directRead(statement)) return;
+    const select = statement.select;
+    root.managed_plaintext_projections = select.columns;
+    root.managed_group_keys = select.group_by;
+    root.managed_distinct_keys = select.distinct;
+    root.managed_plaintext_order = select.order_by;
+    root.managed_plaintext_predicate = select.predicate;
 }
 
 /// Blocking plans may decline pull execution. Bind their managed inputs
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
-    if (statement == .select and (statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
+    if (statement == .select and (statement.select.count_all or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
         configurePlaintextRead(root, statement);
     } else {
         _ = configureJoinedRead(root, statement);
@@ -244,21 +245,21 @@ fn selectInputKey(root: *const Adapter, target: domain.Target, names: []const []
     selected.set(ordinal);
 }
 
-fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
-    if (statement != .select) return &.{};
+fn directRead(statement: local.sql_ast.Statement) bool {
+    if (statement != .select) return false;
     const select = statement.select;
     if (select.table == null or select.source != null or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        select.count_all or !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
-        select.locking != null) return &.{};
-    if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return &.{};
+        (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
+        select.locking != null) return false;
+    if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
-        if (column.wildcard) return &.{};
+        if (column.wildcard) return false;
         if (column.expression) |expr| {
-            if (!directAggregate(expr)) return &.{};
-        } else if (column.field.len == 0) return &.{};
+            if (!directAggregate(expr)) return false;
+        } else if (column.field.len == 0) return false;
     }
-    return select.columns;
+    return true;
 }
 
 fn isManagedScalarFilter(predicate: *const local.sql_ast.Predicate, budget: usize) bool {
@@ -275,14 +276,12 @@ fn unqualified(field: []const u8) []const u8 {
     return field[at + 1 ..];
 }
 
-fn requirePublicPredicate(predicate: *const local.sql_ast.Predicate, protected_names: []const []const u8) !void {
+fn selectFilterKeys(root: *const Adapter, target: domain.Target, predicate: *const local.sql_ast.Predicate, names: []const []const u8, selected: *PrivateColumns) !void {
     switch (predicate.*) {
-        inline .comparison, .is_null => |condition| {
-            if (columnOrdinal(protected_names, unqualified(condition.field)) != null) return error.Forbidden;
-        },
+        inline .comparison, .is_null => |condition| try selectInputKey(root, target, names, condition.field, selected),
         .conjunction => |both| {
-            try requirePublicPredicate(both.left, protected_names);
-            try requirePublicPredicate(both.right, protected_names);
+            try selectFilterKeys(root, target, both.left, names, selected);
+            try selectFilterKeys(root, target, both.right, names, selected);
         },
         else => return error.Forbidden,
     }
@@ -591,16 +590,14 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     const protected_names = definition.protected_columns orelse &legacy_column;
     if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
         return error.InvalidSqlBackendResponse;
-    // Residual SQL filters can also see projected values. Check the bound
-    // table's policy before making any private projection available to SQL.
-    if (action == .read) if (root.managed_plaintext_predicate) |predicate|
-        try requirePublicPredicate(predicate, protected_names);
     const separate_roles = definition.column_decryptors;
     if (separate_roles) |roles| {
         if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
             return error.InvalidSqlBackendResponse;
     }
     var selected: PrivateColumns = .empty;
+    if (action == .read) if (root.managed_plaintext_predicate) |predicate|
+        try selectFilterKeys(root, target, predicate, protected_names, &selected);
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
