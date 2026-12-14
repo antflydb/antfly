@@ -14099,6 +14099,170 @@ fn checkEmeansLeafSplit(alloc: Allocator, identical: bool) !void {
     if (identical) try std.testing.expectEqual(@as(u64, 1), mock.write_profile.emeans_leaf_split_rebalances);
 }
 
+// Diagnostic only. Isolate the routing loss of one split from ANN scoring.
+// A query visits one child and reranks its members exactly; the oracle
+// scores the entire unsplit leaf. All arms share data, queries and RNG.
+test "four bit split routing against exhaustive cosine" {
+    const a = std.testing.allocator;
+    const d = 768;
+    const n = 512;
+    const av = @import("antfly_vector");
+    const codec = try av.rabitq_ex.Codec.init(d, 4, .cosine);
+    const original = try a.alloc(f32, n * d);
+    defer a.free(original);
+    const decoded = try a.alloc(f32, n * d);
+    defer a.free(decoded);
+    const mixed = try a.alloc(f32, n * d);
+    defer a.free(mixed);
+    const code = try a.alloc(u8, codec.rowBytes());
+    defer a.free(code);
+    const Item = struct {
+        row: usize,
+        score: f32,
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return if (x.score == y.score) x.row < y.row else x.score < y.score;
+        }
+    };
+    var ids: [n]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i;
+    var prng = std.Random.DefaultPrng.init(8135);
+    const random = prng.random();
+    for ([_]f32{ 0, 0.12, 0.4 }) |signal| {
+        var axis: [d]f32 = undefined;
+        var origin: [d]f32 = undefined;
+        for (&axis, &origin) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        _ = vec.normalize(&axis);
+        _ = vec.normalize(&origin);
+        var residual_error: [n]f32 = undefined;
+        var decoded_norm: [n]f32 = undefined;
+        var origin_dot: [n]f32 = undefined;
+        for (0..n) |i| {
+            const row = original[i * d ..][0..d];
+            const approx = decoded[i * d ..][0..d];
+            const side = if (i % 2 == 0) signal else -signal;
+            for (row, axis, origin) |*x, b, c| x.* = random.floatNorm(f32) * 0.036 + c + side * b;
+            _ = vec.normalize(row);
+            try codec.encodeAlloc(a, &origin, row, code);
+            codec.decode(&origin, code, approx);
+            const factors = code[codec.codeBytes()..];
+            const cosine: f32 = @bitCast(std.mem.readInt(u32, factors[8..12], .little));
+            origin_dot[i] = @bitCast(std.mem.readInt(u32, factors[12..16], .little));
+            residual_error[i] = codec.rowResidualNorm(code) * @sqrt(@max(0, 2 - 2 * cosine));
+            decoded_norm[i] = vec.norm(approx);
+            _ = vec.normalize(approx);
+        }
+        var queries: [64][d]f32 = undefined;
+        for (&queries, 0..) |*q, i| {
+            for (q, axis, origin) |*x, b, c| x.* = random.floatNorm(f32) * 0.036 + c + (if (i % 2 == 0) signal else -signal) * b;
+            _ = vec.normalize(q);
+        }
+        for ([_]u64{ 17, 31, 83 }) |seed| {
+            var control: [n]bool = undefined;
+            var margin: [n]Item = undefined;
+            for ([_]usize{ n, 0, 64, 128 }) |exact| {
+                @memcpy(mixed, decoded);
+                if (exact == n) @memcpy(mixed, original) else for (margin[0..exact]) |item| {
+                    const start = item.row * d;
+                    @memcpy(mixed[start..][0..d], original[start..][0..d]);
+                }
+                var index = .{ .alloc = a, .config = types.HBCConfig{ .metric = .cosine, .dims = d }, .rng = av.go_rand.GoPcg.init(seed, 42) };
+                const split = try splitVectorSetKmeans(&index, &.{ .dims = d, .count = n, .data = mixed }, &ids);
+                defer a.free(split.c1);
+                defer a.free(split.c2);
+                defer a.free(split.g1);
+                defer a.free(split.g2);
+                var left: [n]bool = @splat(false);
+                for (split.g1) |id| left[id] = true;
+                if (exact == n) control = left;
+                var changed: usize = 0;
+                for (0..n) |i| {
+                    changed += @intFromBool(left[i] != control[i]);
+                    if (exact == 0) {
+                        const v = decoded[i * d ..][0..d];
+                        margin[i] = .{ .row = i, .score = @abs(vec.dot(v, split.c1) - vec.dot(v, split.c2)) };
+                    }
+                }
+                if (exact == 0) std.mem.sort(Item, &margin, {}, Item.less);
+                // Never publish a radius measured on reconstructions. Count
+                // original rows that would fall outside that pruning bound.
+                var outside: usize = 0;
+                var radius_fetches: usize = 0;
+                for ([_][]const u64{ split.g1, split.g2 }, [_][]const f32{ split.c1, split.c2 }) |group, center| {
+                    // Synthetic unit-vector experiment only. The origin dot
+                    // is stored exactly up to rounding. Only the component
+                    // perpendicular to the origin incurs reconstruction error.
+                    // This slack is empirical, not a production error proof.
+                    if (exact == 0) {
+                        const along = vec.dot(center, &origin);
+                        var perp: [d]f32 = undefined;
+                        for (&perp, center, origin) |*p, c, o| p.* = c - along * o;
+                        const length = vec.norm(&perp);
+                        var bounds: [n]Item = undefined;
+                        for (group, 0..) |id, j| {
+                            const i: usize = @intCast(id);
+                            const approx = decoded[i * d ..][0..d];
+                            const lower = along * origin_dot[i] + decoded_norm[i] * vec.dot(approx, &perp) - length * residual_error[i] - 0.0001;
+                            bounds[j] = .{ .row = i, .score = lower };
+                        }
+                        std.mem.sort(Item, bounds[0..group.len], {}, Item.less);
+                        var worst = std.math.inf(f32);
+                        for (bounds[0..group.len]) |candidate| {
+                            if (candidate.score >= worst) break;
+                            const i = candidate.row;
+                            worst = @min(worst, vec.dot(center, original[i * d ..][0..d]));
+                            radius_fetches += 1;
+                        }
+                        for (group) |id| {
+                            const off = @as(usize, @intCast(id)) * d;
+                            try std.testing.expect(vec.dot(center, original[off..][0..d]) >= worst);
+                        }
+                    }
+                    const child = try a.alloc(f32, group.len * d);
+                    defer a.free(child);
+                    for (group, 0..) |id, j| {
+                        const off = @as(usize, @intCast(id)) * d;
+                        @memcpy(child[j * d ..][0..d], mixed[off..][0..d]);
+                    }
+                    const radius = coveringRadiusForMatrix(.cosine, center, child, group.len);
+                    for (group) |id| {
+                        const off = @as(usize, @intCast(id)) * d;
+                        const row = original[off..][0..d];
+                        var dot: f64 = 0;
+                        var xx: f64 = 0;
+                        var cc: f64 = 0;
+                        for (row, center) |x, c| {
+                            dot += @as(f64, x) * c;
+                            xx += @as(f64, x) * x;
+                            cc += @as(f64, c) * c;
+                        }
+                        if (2 - 2 * dot / @sqrt(xx * cc) > @as(f64, radius) * radius) outside += 1;
+                    }
+                }
+                if (exact == n) try std.testing.expectEqual(0, outside);
+                if (exact == 0) std.debug.print("split_radius signal={d:.2} seed={} fetches={} total={}\n", .{ signal, seed, radius_fetches, n });
+                var hits: usize = 0;
+                var hits10: usize = 0;
+                for (&queries) |*q| {
+                    var rank: [n]Item = undefined;
+                    for (&rank, 0..) |*r, i| r.* = .{ .row = i, .score = -vec.dot(q, original[i * d ..][0..d]) };
+                    std.mem.sort(Item, &rank, {}, Item.less);
+                    const go_left = vec.dot(q, split.c1) >= vec.dot(q, split.c2);
+                    for (rank[0..100], 0..) |item, j| {
+                        if (left[item.row] == go_left) {
+                            hits += 1;
+                            hits10 += @intFromBool(j < 10);
+                        }
+                    }
+                }
+                std.debug.print("split_route signal={d:.2} seed={} exact={} changed={} hits10={} hits100={} outside={}\n", .{ signal, seed, exact, @min(changed, n - changed), hits10, hits, outside });
+            }
+        }
+    }
+}
+
 test "e-means leaf split preserves balance members and exact means" {
     try checkEmeansLeafSplit(std.testing.allocator, true);
     try checkEmeansLeafSplit(std.testing.allocator, false);

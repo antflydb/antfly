@@ -5694,7 +5694,7 @@ with the same policy. Do not use this series to claim a restart benefit.
 
 Subsequent builds of the same opt-in experiment retain 72 bytes per
 eligible row instead of constructing another serialized metadata image.
-For 1,112,064 rows this is 80,068,608 bytes before page rounding and
+For 1,109,120 live rows this is 79,856,640 bytes before page rounding and
 lease accounting. Record actual admitted blocks and bytes from
 `source_vector_open_profile`. Do not infer admission from the flag.
 The aggregate and per-catalog budgets still apply. A partial directory
@@ -5709,3 +5709,54 @@ export, old-lease lifetime, payload corruption and budget fallback.
 For timing, repeat the default and resident arms with no writer image,
 compare the first open and child reopen separately and verify both
 roles report four bits.
+
+### Four-bit leaf split routing diagnostic
+
+From `zig/`, run the production two-way k-means partitioner and the
+RaBitQ codec without building the server.
+
+```sh
+zig test --test-filter 'four bit split routing' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_index.zig -Mantfly_vector=lib/vector/src/mod.zig
+zig test --test-filter 'posting row selection' --dep antfly_vector -Mroot=lib/vectorindex/src/hbc_runtime.zig --dep protobuf -Mantfly_vector=lib/vector/src/mod.zig -Mprotobuf=lib/protobuf/src/root.zig
+```
+
+Each distribution uses 512 synthetic unit vectors in 768 dimensions,
+64 independent queries and three initialization seeds. The query visits
+the nearer child only. Compare membership of the exhaustive cosine top
+100 with that child. This isolates routing loss. It excludes posting
+scoring, production traversal, tenant filters, disk traffic and updates.
+All arms use the same generated inputs and initial RNG state per seed.
+
+| Signal | Exact routing recall@100 | Decoded routing recall@100 | Members changing sides | Exact rows inspected for radius |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 56.38% | 56.60% | 9.64% | 5–7 |
+| 0.12 | 73.15% | 73.13% | 0.07% | 24 |
+| 0.40 | 100% | 100% | 0% | 106 |
+
+Measuring cosine radius directly on the normalized reconstructions
+excluded 14 original rows across nine splits. Replacing the 128 rows
+closest to the partition boundary with exact values and repartitioning
+still excluded six. Routing ambiguity and radius uncertainty differ.
+
+For the decoded partition, project the child center onto the unit
+coding origin and its orthogonal complement. The stored origin dot
+supplies the first term. Bound the second using the residual length
+times sqrt(2 - 2 cos), where cos measures alignment of the unit residual
+with its decoded direction. Visit the lowest possible dot first and
+stop when no remaining row can lower the observed minimum. All nine
+minima matched exhaustive float32 dot products. The numeric slack is
+experimental. Production would need conservative rounding, non-unit
+origin handling and a safe fallback when a bound cannot be certified.
+The row counts exclude the oracle and describe logical payload requests.
+
+The current splitter needs the matrix again for the radii and to
+encode both children. To avoid that load, retain the original scoring
+origin and select complete, version-matched rows in membership order.
+Keep the routing centroids separate. Require an exact fallback for
+missing or stale codes and verify append, split, restore and recall
+on retained leaves before considering a production change.
+
+`passage_replay_progress` records observed sequence changes, longest
+interval without observed advancement and successful continuing reads
+through the last observed change. Sampling can combine multiple commits.
+The benchmark still reports missed deadlines independently of catch-up.

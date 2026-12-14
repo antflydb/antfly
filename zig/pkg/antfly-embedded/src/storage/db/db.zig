@@ -122956,6 +122956,13 @@ test "passage replacement times final acknowledgement through autonomous dense c
             db: *DB,
             query: Fixture.Query,
             projection: ?*Fixture.ProjectionReceipt = null,
+            progress_reader: ?*Reader = null,
+            baseline_reads: usize = 0,
+            last_sequence: u64 = 0,
+            last_advance_ns: u64 = 0,
+            longest_plateau_ns: u64 = 0,
+            advances: usize = 0,
+            reads_at_advance: usize = 0,
             ack_ns: u64,
             target_sequence: u64,
             kind: enum { targeted_read, applied_sequence, broad_read },
@@ -122971,7 +122978,19 @@ test "passage replacement times final acknowledgement through autonomous dense c
             fn observe(self: *@This()) !bool {
                 return switch (self.kind) {
                     .targeted_read => try Fixture.lookup(self.db, self.query, true, null),
-                    .applied_sequence => (self.db.executor.appliedSequence("vec") orelse 0) >= self.target_sequence,
+                    .applied_sequence => blk: {
+                        const seq = self.db.executor.appliedSequence("vec") orelse break :blk false;
+                        if (seq < self.last_sequence) return error.ReplacementSequenceRegressed;
+                        if (seq > self.last_sequence) {
+                            const elapsed = monotonicTimeNs() - self.ack_ns;
+                            self.longest_plateau_ns = @max(self.longest_plateau_ns, elapsed - self.last_advance_ns);
+                            self.last_advance_ns = elapsed;
+                            self.last_sequence = seq;
+                            self.advances += 1;
+                            self.reads_at_advance = self.progress_reader.?.successes.load(.acquire) - self.baseline_reads;
+                        }
+                        break :blk seq >= self.target_sequence;
+                    },
                     .broad_read => try Fixture.lookup(self.db, self.query, false, self.projection),
                 };
             }
@@ -123003,7 +123022,16 @@ test "passage replacement times final acknowledgement through autonomous dense c
         var projection: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
         var probes = [_]Probe{
             .{ .db = &replacement, .query = query, .ack_ns = ack, .target_sequence = target, .kind = .targeted_read },
-            .{ .db = &replacement, .query = query, .ack_ns = ack, .target_sequence = target, .kind = .applied_sequence },
+            .{
+                .db = &replacement,
+                .query = query,
+                .ack_ns = ack,
+                .target_sequence = target,
+                .kind = .applied_sequence,
+                .last_sequence = applied_at_ack,
+                .progress_reader = &reader,
+                .baseline_reads = reader.successes.load(.acquire),
+            },
             .{ .db = &replacement, .query = query, .ack_ns = ack, .target_sequence = target, .kind = .broad_read, .projection = &projection },
         };
         var threads: [probes.len]std.Thread = undefined;
@@ -123016,6 +123044,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 spawned += 1;
             }
         }
+        const progress = probes[1];
+        const observed_end = progress.first_ns orelse progress.last_miss_ns orelse 0;
+        std.debug.print("passage_replay_progress initial={} last={} target={} advances={} longest_plateau_ns={} active_reads_to_last_advance={} observed_ns={}\n", .{
+            applied_at_ack,                                                              progress.last_sequence,    target,       progress.advances,
+            @max(progress.longest_plateau_ns, observed_end -| progress.last_advance_ns), progress.reads_at_advance, observed_end,
+        });
         for (probes) |probe| if (probe.err) |err| return err;
         for (probes) |probe| {
             std.debug.print("passage_freshness_probe kind={s} attempts={d} first_dispatch_ns={d} first_service_ns={d} max_service_ns={d} last_miss_ns={?d} first_match_ns={?d}\n", .{
