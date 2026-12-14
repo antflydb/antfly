@@ -4126,8 +4126,11 @@ const DistributedEdgeReader = struct {
             budget.remaining_physical_edges
         else
             graph_pattern_mod.default_max_explored_edges;
-        if (remaining_physical_rows == 0 and (self.prefetched == null or !self.prefetched.?.hasKey(table orelse self.source_table, key))) return error.GraphExploredEdgesBudgetExceeded;
         const table_name = table orelse self.source_table;
+        const routed = direction == .in and if (self.prefetched) |batch| batch.incomingRoute(table_name, 0, key) != null else false;
+        // A complete negative route needs no page, even when other keys
+        // consumed the last scan. getEdgesFromGroup still gates every read.
+        if (remaining_physical_rows == 0 and !routed and (self.prefetched == null or !self.prefetched.?.hasKey(table_name, key))) return error.GraphExploredEdgesBudgetExceeded;
         const table_state = try self.admission.ensureTable(table_name);
         if (!table_state.allowed) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
         if (std.mem.eql(u8, self.index_name, hierarchy_graph_index_name)) {
@@ -4175,7 +4178,6 @@ const DistributedEdgeReader = struct {
         var positive = GraphExpandBatches.empty;
         defer freeFrontierBatches(a, &positive);
         var probe_budget = graph_pattern_mod.WorkBudget.init(graph_pattern_mod.default_max_explored_nodes, remaining_physical_rows);
-        const routed = direction == .in and if (self.prefetched) |batch| batch.incomingRoute(table_name, 0, key) != null else false;
         if (direction == .in and !routed) try appendIncomingProbeBatches(
             a,
             self.worker,
@@ -20519,13 +20521,20 @@ test "distributed traversal qualifies incoming direct edges with identical targe
             .query_type = .traverse,
             .index_name = "graph_idx",
             .start_nodes = .{ .identities = &.{ .{ .key = "missing", .table = table }, .{ .key = "shared", .table = table } } },
-            .params = .{ .direction = .in, .max_depth = 1, .edge_types = &.{"FRIEND"} },
+            .params = .{ .direction = .in, .max_depth = 1, .max_results = 0, .edge_types = &.{"FRIEND"} },
         } };
         var budget = graph_work_budget.WorkBudget.initWithLimits(.{});
+        // Prefetch consumes both physical rows for shared. The negative
+        // directory entry for missing must still be usable without a scan.
+        if (std.mem.eql(u8, table, "docs")) budget.remaining_physical_edges = 2;
         var result = try executeDistributedTraverse(a, catalog, worker, "docs", req, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, &.{}, query, .read_index, &admission, &budget);
         defer result.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), result.nodes.len);
         try std.testing.expectEqualStrings(expected, result.nodes[0].key);
+        if (std.mem.eql(u8, table, "docs")) {
+            try std.testing.expectEqual(@as(usize, 1), state.page_calls);
+            try std.testing.expectEqual(@as(usize, 0), budget.remaining_physical_edges);
+        }
     }
 }
 

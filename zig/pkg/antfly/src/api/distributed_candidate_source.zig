@@ -464,7 +464,7 @@ pub const DistributedCandidateSource = struct {
             .include_all_fields = query.fields.len == 0,
             .filter_prefix = query.key_prefix,
         };
-        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return;
+        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return error.TableNotFound;
         defer resp.deinit(allocator);
         try consumeQueryHits(allocator, resp.json, ctx, consume);
     }
@@ -738,6 +738,11 @@ test "DistributedCandidateSource nearest parses query hits into candidates" {
     var ctx = CollectCtx{ .alloc = alloc };
     defer ctx.deinit();
     const embedding = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+    try testing.expectError(error.TableNotFound, src.nearest(alloc, "missing", .{
+        .index_name = "name_embedding",
+        .embedding = &embedding,
+        .k = 25,
+    }, &ctx, CollectCtx.consume));
     try src.nearest(alloc, "entities", .{
         .index_name = "name_embedding",
         .embedding = &embedding,

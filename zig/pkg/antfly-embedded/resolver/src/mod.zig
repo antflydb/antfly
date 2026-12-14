@@ -2459,7 +2459,7 @@ pub const ResolutionStage = struct {
                 if (reused[i] != null) continue;
                 work[i].embedding = entity.embedding;
                 if (alias_mask[i]) continue;
-                if (self.require_embedding and entity.embedding == null and entity.text.len != 0) return error.MissingMentionEmbedding;
+                if (self.require_embedding and entity.embedding == null) return error.MissingMentionEmbedding;
                 if (self.candidate_dependency) |dep| work[i].candidate_dependency = try fingerprint(a, .{ dep, entity });
                 if (prior[i]) |entry| {
                     if (sameDependency(entry.candidate_dependency, work[i].candidate_dependency) and !hasCrossTableRedirect(entry.candidates)) {

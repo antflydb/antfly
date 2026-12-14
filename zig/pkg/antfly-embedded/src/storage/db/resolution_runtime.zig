@@ -579,7 +579,9 @@ fn processChangedExtractionWithConfigOptions(
     // Name-embedding backfill: when the resolver declares a `name_embedding`
     // model and the runtime has an embedder, mentions without a vector get one
     // from their text so cosine/ann blocking has a query vector.
+    const require_embedding = provider == null and batch_source != null and std.mem.eql(u8, effective_strategy, "ann");
     var mention_embedder = DenseMentionEmbedder{
+        .required = require_embedding,
         .embedder = embedder,
         .source = batch_source,
         .table = cfg.table,
@@ -656,7 +658,7 @@ fn processChangedExtractionWithConfigOptions(
         .embedding_dependency = if (revisions.embedding) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.name_embedding_dims }) else null,
         .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, cfg.key_template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), cfg.candidate_key_prefix, vector_fields }) else null,
         .embedder = stage_embedder,
-        .require_embedding = provider == null and batch_source != null and cfg.name_embedding.len > 0 and std.mem.eql(u8, effective_strategy, "ann"),
+        .require_embedding = require_embedding,
         .embedding_cache = if (batch_source) |source| if (source.vtable.embedding_cache_get != null and source.vtable.embedding_cache_put != null) .{ .ptr = source.ptr, .get = source.vtable.embedding_cache_get.?, .put = source.vtable.embedding_cache_put.? } else null else null,
         .vector_loader = if (batch_source) |source| if (source.vtable.load_vector) |load| .{ .ptr = source.ptr, .load = load } else null else null,
         .overrides = stage_overrides,
@@ -1037,6 +1039,7 @@ const AdjudicationCandidateValidator = struct {
 };
 
 const DenseMentionEmbedder = struct {
+    required: bool,
     embedder: ?embedder_mod.DenseEmbedder,
     source: ?CandidateSource = null,
     table: []const u8 = "",
@@ -1052,17 +1055,24 @@ const DenseMentionEmbedder = struct {
         const vectors = if (self.source != null and self.source.?.vtable.embed_mentions != null)
             try self.source.?.embedMentions(a, self.table, self.embedding_name, texts, self.dims)
         else if (self.source != null and self.source.?.vtable.embed_mention != null) {
-            for (texts, result) |text, *vector| vector.* = self.source.?.embedMention(a, self.table, self.embedding_name, text, self.dims) catch null;
+            for (texts, result) |text, *vector| {
+                const values = self.source.?.embedMention(a, self.table, self.embedding_name, text, self.dims) catch |err| {
+                    if (self.required) return err;
+                    vector.* = null;
+                    continue;
+                };
+                vector.* = self.validVector(values);
+            }
             return result;
         } else try (self.embedder orelse return error.MissingMentionEmbedder).embedDenseBatch(a, self.embedding_name, texts, self.dims);
         if (vectors.len != texts.len) return error.InvalidArgument;
-        for (vectors, result) |vector, *out| {
-            out.* = if (vector.len == self.dims) vector else null;
-            for (vector) |value| if (!std.math.isFinite(value)) {
-                out.* = null;
-            };
-        }
+        for (vectors, result) |vector, *out| out.* = self.validVector(vector);
         return result;
+    }
+    fn validVector(self: *const DenseMentionEmbedder, vector: []const f32) ?[]const f32 {
+        if (vector.len != self.dims) return null;
+        for (vector) |value| if (!std.math.isFinite(value)) return null;
+        return vector;
     }
     fn embed(ptr: *anyopaque, alloc: std.mem.Allocator, text: []const u8) anyerror!?[]const f32 {
         const self: *DenseMentionEmbedder = @ptrCast(@alignCast(ptr));
@@ -5412,6 +5422,9 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
 
     const Embed = struct {
         var batches: usize = 0;
+        fn unavailableSingle(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: u32) ![]f32 {
+            return error.ResourceTemporarilyUnavailable;
+        }
         fn unavailable(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8, _: u32) ![]const []const f32 {
             return error.ResourceTemporarilyUnavailable;
         }
@@ -5436,6 +5449,14 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
     vtable.embed_mentions = Embed.unavailable;
     const source: CandidateSource = .{ .ptr = &remote, .vtable = &vtable };
     try testing.expectError(error.ResourceTemporarilyUnavailable, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    vtable.embed_mentions = null;
+    vtable.embed_mention = Embed.unavailableSingle;
+    try testing.expectError(error.ResourceTemporarilyUnavailable, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    var supplied_only = resolvers;
+    supplied_only[0].name_embedding = "";
+    supplied_only[0].name_embedding_dims = 0;
+    try testing.expectError(error.MissingMentionEmbedding, processChangedExtraction(alloc, &supplied_only, store, null, extraction_key, source, null));
+    vtable.embed_mention = null;
     vtable.embed_mentions = Embed.batch;
     vtable.nearest = null;
     try testing.expectError(error.NearestUnsupported, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));

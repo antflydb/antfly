@@ -135,11 +135,14 @@ def test_incoming_direct_edges_keep_target_table(stateful_api, num_shards):
         sync_level="full_index",
     )
     for table, expected in (
+        (None, {"local"}),
         (tasks, {"local"}),
         (people, {"qualified", "tagged", "legacy"}),
     ):
         walk = {
-            "start": {"identities": [{"key": key, "table": table}]},
+            "start": {"identities": [{"key": key, "table": table}]}
+            if table
+            else {"keys": [key]},
             "direction": "in",
             "max_depth": 1,
         }
