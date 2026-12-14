@@ -251,6 +251,35 @@ pub const GraphHydrateResponse = struct {
 };
 
 pub const GraphEdgesRequest = struct {
+    /// A coordinator borrows these names for synchronous fanout. A worker
+    /// decoding the internal wire owns the copies until expansion completes.
+    pub const ArtifactScope = struct {
+        audience: db_mod.types.RecordedContextAudience,
+        incarnation: u64,
+
+        pub fn validate(self: @This()) !void {
+            if (self.incarnation == 0) return error.InvalidQueryRequest;
+            try self.audience.validate();
+        }
+
+        fn clone(self: @This(), alloc: std.mem.Allocator) !@This() {
+            try self.validate();
+            const artifacts = try dupConstStrings(alloc, self.audience.artifacts);
+            errdefer freeConstStrings(alloc, artifacts);
+            return .{ .incarnation = self.incarnation, .audience = .{
+                .artifacts = artifacts,
+                .allowed_source_ids = try dupConstStrings(alloc, self.audience.allowed_source_ids),
+            } };
+        }
+
+        fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+            freeConstStrings(alloc, self.audience.artifacts);
+            freeConstStrings(alloc, self.audience.allowed_source_ids);
+        }
+    };
+
+    artifact_scope: ?ArtifactScope = null,
+    artifact_scope_owned: bool = false,
     index_name: []u8,
     key: []u8,
     keys: [][]const u8 = &.{},
@@ -278,6 +307,7 @@ pub const GraphEdgesRequest = struct {
     cancellation: ?CancellationToken = null,
 
     pub fn deinit(self: *GraphEdgesRequest, alloc: std.mem.Allocator) void {
+        if (self.artifact_scope_owned) self.artifact_scope.?.deinit(alloc);
         alloc.free(self.index_name);
         alloc.free(self.key);
         freeConstStrings(alloc, self.keys);
@@ -443,6 +473,7 @@ pub const GraphHydrateResponseJson = struct {
 };
 
 pub const GraphEdgesRequestJson = struct {
+    _artifact_scope: ?GraphEdgesRequest.ArtifactScope = null,
     index_name: []const u8,
     key: []const u8,
     keys: ?[]const []const u8 = null,
@@ -609,8 +640,15 @@ pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !Graph
     errdefer freeConstStrings(alloc, keys);
     if (keys.len > 64 or (keys.len != 0 and !std.mem.eql(u8, key, keys[0]))) return error.InvalidQueryRequest;
     if (parsed.value.resume_cursor != null and (keys.len != 1 or !parsed.value.allow_partial_keys)) return error.InvalidQueryRequest;
+    const scope: ?GraphEdgesRequest.ArtifactScope = if (parsed.value._artifact_scope) |scope| blk: {
+        if (parsed.value.ttl_now_ns == null or parsed.value.max_scanned_rows == null) return error.InvalidQueryRequest;
+        break :blk try scope.clone(alloc);
+    } else null;
+    errdefer if (scope) |owned| owned.deinit(alloc);
     const continuation = if (parsed.value.resume_cursor) |cursor| try cursor.clone(alloc) else null;
     return .{
+        .artifact_scope = scope,
+        .artifact_scope_owned = scope != null,
         .index_name = index_name,
         .key = key,
         .keys = keys,

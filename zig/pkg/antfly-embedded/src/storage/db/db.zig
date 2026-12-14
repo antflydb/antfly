@@ -40981,6 +40981,14 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
+        // Read the recorded producer audience and the canonical edge winner
+        // under one apply lease, including batch continuations.
+        if (request.artifact_scope) |scope| {
+            try scope.validate();
+            const active = self.core.index_manager.coverageGenerationForIndex(request.index_name) orelse return error.CatalogGenerationChanged;
+            if (active != scope.incarnation) return error.CatalogGenerationChanged;
+            try self.requireRecordedContextAudience(scope.audience);
+        }
         _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
         if (hierarchy_graph.isIndex(request.index_name)) {
             var result = try self.hierarchyEdgesForInternalRead(alloc, request);
@@ -182259,6 +182267,24 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
         defer lease.release();
         try std.testing.expectError(error.Forbidden, lease.search(alloc, scoped));
     }
+    // No adjacency or empty result may be returned before the owner checks
+    // the active generation and the latest durable source membership.
+    try db.addIndex(.{ .name = "derived_edges", .kind = .graph, .config_json = "{}" });
+    const edge_generation = db.core.index_manager.coverageGenerationForIndex("derived_edges").?;
+    var edge_request: @import("../../api/graph.zig").GraphEdgesRequest = .{
+        .index_name = @constCast("derived_edges"),
+        .key = @constCast("doc:a"),
+        .direction = .out,
+        .artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? },
+    };
+    try std.testing.expectError(error.Forbidden, db.graphEdgesForInternalRead(alloc, edge_request));
+    edge_request.artifact_scope.?.audience.allowed_source_ids = recorded_tables.value;
+    var admitted_edges = try db.graphEdgesForInternalRead(alloc, edge_request);
+    defer admitted_edges.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), admitted_edges.edges.len);
+    edge_request.artifact_scope.?.incarnation = if (edge_generation == 1) 2 else 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, db.graphEdgesForInternalRead(alloc, edge_request));
+
     scoped.recorded_context_audience.?.allowed_source_ids = recorded_tables.value;
     var admitted = try db.search(alloc, scoped);
     defer admitted.deinit();

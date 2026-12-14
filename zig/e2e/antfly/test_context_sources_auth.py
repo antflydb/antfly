@@ -1430,7 +1430,23 @@ def test_artifact_vector_search_requires_source_access(
 
     def assert_search_denied():
         assert_projections(allowed=False)
-        for query in (search, semantic, count):
+        similar = {
+            "query": {
+                "bool": {
+                    "filter": [
+                        {
+                            "similar": {
+                                "index": "semantic",
+                                "vector": [1.0, 0.0, 0.0],
+                                "max_distance": 0.5,
+                            }
+                        }
+                    ]
+                }
+            },
+            "limit": 10,
+        }
+        for query in (search, semantic, count, similar):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert '"generated"' not in response.text
@@ -1808,3 +1824,183 @@ def test_context_sources_honor_auth_and_row_policies(
         "GET", "/tables/people/documents/person%3A1/artifacts/brief/dependencies"
     )
     assert anonymous.status_code == 401, anonymous.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+def test_generated_graph_and_ranked_index_recheck_source_grants(
+    derived_artifact_auth_api,
+    echo_generator,
+    num_shards,  # noqa: F811 - imported pytest fixture
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("edge_inputs", "edge_outputs"):
+        api.create_table(table, {"num_shards": num_shards})
+    api.batch_write(
+        "edge_inputs",
+        {
+            "inserts": {
+                "source": {"title": "classified comet", "org": "allowed"},
+                "target": {"title": "public", "org": "allowed"},
+            }
+        },
+    )
+    api.put(
+        "/tables/edge_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "edge_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.post(
+        "/tables/edge_outputs/indexes/relations",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "cites"}],
+            "source": {
+                "artifact": "brief",
+                "path": "$",
+                "nodes": {"source": "{{ _doc.key }}", "target": "{{ _item.kind }}"},
+                "edge": {"type": "cites", "edge_id": "{{ _doc.key }}"},
+            },
+        },
+    )
+    api.post(
+        "/tables/edge_outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    reader = "generated_reader"
+    _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
+    api.batch_write(
+        "edge_outputs",
+        {
+            "inserts": {
+                "origin": {"body": "public document", "source": "source"},
+                "fact": {"body": "public target", "source": "target"},
+            },
+            "sync_level": "enrichments",
+        },
+    )
+    query_path = "/tables/edge_outputs/query"
+    path = "/tables/edge_outputs/documents/origin?fields=body,_artifacts"
+    graph = {
+        "graph_queries": {
+            "walk": {
+                "index": "relations",
+                "traverse": {
+                    "start": {"keys": ["origin"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    search = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "comet"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 10,
+    }
+    count = {**search, "count": True, "limit": 0}
+
+    reachable = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "reachable": {
+                            "index": "relations",
+                            "start": {"keys": ["origin"]},
+                            "edge_types": ["cites"],
+                            "max_depth": 1,
+                        }
+                    }
+                ]
+            }
+        },
+        "limit": 10,
+    }
+    fused = {
+        "retrievers": {
+            "text": {
+                "text": {"query": {"match": {"field": "body", "text": "document"}}}
+            },
+            "near": {
+                "traverse": {
+                    "index": "relations",
+                    "start": {"result_ref": "$retrievers.text", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                }
+            },
+        },
+        "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+        "limit": 10,
+    }
+
+    def edge_published():
+        response = api.request_raw("POST", query_path, json=reachable)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return response.json()["responses"][0]["hits"]["hits"]
+
+    def visible():
+        _as(api, reader, reader)
+        assert "classified comet" in str(api.get(path)["_artifacts"]["brief"])
+        # Graph contributors publish asynchronously after the generator responds.
+        hits = _wait_until(edge_published, timeout=30)
+        assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
+        walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
+        assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
+        result = api.post(query_path, fused)["responses"][0]
+        assert {hit["_id"] for hit in result["hits"]["hits"]} == {"origin", "fact"}, (
+            result
+        )
+        result = api.post(query_path, search)
+        _assert_artifact_highlight(result, "origin", "brief", "classified")
+        assert (
+            api.post(query_path, count)["responses"][0]["hits"]["total"]["value"] == 1
+        )
+
+    def denied():
+        _as(api, reader, reader)
+        for query in (graph, search, count, reachable, fused):
+            response = api.request_raw("POST", query_path, json=query)
+            assert response.status_code == 403, (query, response.text)
+            assert "classified" not in response.text and '"fact"' not in response.text
+        assert api.get(path)["body"] == "public document"
+
+    visible()
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    removed = api.request_raw(
+        "DELETE", permissions + "?resource=edge_inputs&resourceType=table"
+    )
+    assert removed.status_code == 204, removed.text
+    denied()
+    assert "brief" not in api.get(path).get("_artifacts", {})
+    api._server.restart()
+    denied()
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.post(
+        permissions,
+        {"resource": "edge_inputs", "resource_type": "table", "type": "read"},
+    )
+    visible()
+
+    # Matching the one recorded row cannot authorize a whole corpus or adjacency.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    policy = f"/auth/v1/users/{reader}/row-filters/edge_inputs"
+    api.put(policy, {"term": {"org": "allowed"}})
+    denied()
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    assert api.request_raw("DELETE", policy).status_code == 204
+    visible()

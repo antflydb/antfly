@@ -2032,6 +2032,15 @@ Historical policy retains the classical grant format. Non-cohort
 transfers without verifier pins still use Ed25519.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
+The stripped Debug CLI `95ec08ab3359` passed the local strict-PQ
+relational checkpoint transfer test with HAProxy 3.2.9, encrypted APFS
+and AES-256-GCM primaries. After 4,160 writes, a lagging voter caught up
+from a compacted checkpoint. The drill checked the reopened checkpoint,
+the retained policy and recovery of the encrypted primary. It observed
+peer setup, batches and snapshot capability requests through the proxy.
+Deployed proxy and provider connections require separate verification.
+[Cluster checkpoint test](e2e/antfly/test_managed_enrollment.py)
+
 Authorize strict mode with an approval from every voter in the
 committed cohort. Each approval binds the current leader term,
 catalog revision, activation nonce, physical root and reporter
@@ -2721,6 +2730,32 @@ neither highlights nor counts through the alias or the physical name.
 Both selectors enforced the same rules after restart and returned the
 artifact highlight to a reader with unrestricted source access.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
+
+For an index built from a generated artifact, the coordinator rechecks
+the caller’s current source-table access. Outgoing graph traversal
+carries the authorized source IDs and index incarnation to the storage
+owner. That owner checks both under the same read lease as the edge.
+An older worker cannot serve this request by dropping those checks.
+Upgrade the private storage engine to descriptor 96 before using
+these queries.
+
+Stripped Debug package `d1af0986a8b9` passed one- and three-shard
+tests on directories and encrypted APFS. The tests exercised outgoing
+traversal, reachable membership, ranked text and graph fusion, highlights
+and counts. Revocation and restart denied access. Restoring the grant
+enabled these reads again. A source row filter that matches the recorded
+row still cannot authorize a whole adjacency list or ranked corpus.
+Vector membership through `similar` also requires source authorization.
+All 16 source-authorization cases passed with a dedicated encrypted APFS
+temporary directory. Two earlier suite runs stopped the missing-reference
+case during a write with HTTP 409 and 503 respectively. That case passed
+alone. The cause of the intermittent write failures remains unresolved.
+
+For protected graph indexes, incoming and bidirectional traversal,
+patterns, shortest paths, graph metrics, multiple named graph queries
+and combined graph queries with a separate retrieval lane remain
+unsupported. Fused traversal retrievers use a separate execution path.
+[Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
 source tables and the sources in retained manifests. They also check the

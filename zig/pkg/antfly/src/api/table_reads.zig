@@ -3284,6 +3284,7 @@ pub const BoundTableReadSource = struct {
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (req.topology_epoch != 0) return error.TopologyChanged;
         try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
+        if (req.artifact_scope != null) return try scopedGraphEdges(alloc, self.db, req);
         var raw_graph = try self.db.beginRawGraphReadLease();
         defer raw_graph.release();
         const graph_entry = self.db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
@@ -5651,7 +5652,10 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
+            if (req.recorded_context_audience != null) {
+                if (graphRequestHasRetrievalLane(req)) return error.UnsupportedQueryRequest;
+                try distributed_graph.requireArtifactTraversal(req);
+            }
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -8476,7 +8480,10 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
+            if (req.recorded_context_audience != null) {
+                if (graphRequestHasRetrievalLane(req)) return error.UnsupportedQueryRequest;
+                try distributed_graph.requireArtifactTraversal(req);
+            }
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -13302,6 +13309,7 @@ fn executeProvisionedGraphGetEdgesAttempt(
     );
     defer db_owner.deinit();
     _ = try currentIdentityReadGenerationForDb(req.identity_read_generation, db_owner.db());
+    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, db_owner.db(), req);
     var raw_graph = try db_owner.db().beginRawGraphReadLease();
     defer raw_graph.release();
     const graph_entry = db_owner.db().core.graphIndex(req.index_name) orelse return error.IndexNotFound;
@@ -13329,6 +13337,14 @@ fn executeHostedGraphGetEdges(
     };
 }
 
+// Routing and the Raft barrier have already validated topology. Use the
+// owner path to bind producer admission to the same lease as the edge read.
+fn scopedGraphEdges(alloc: std.mem.Allocator, db: *db_mod.DB, req: distributed_graph.GraphEdgesRequest) !distributed_graph.GraphEdgesResponse {
+    var local = req;
+    local.topology_epoch = 0;
+    return executeStorageKernelGraphEdges(alloc, db, local);
+}
+
 fn graphGetEdgesLocal(
     alloc: std.mem.Allocator,
     replica_root_dir: []const u8,
@@ -13353,6 +13369,7 @@ fn graphGetEdgesLocal(
     const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareLookupWithConsistency(group_id, req.key, .{}, consistency);
 
+    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, &db, req);
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
     const graph_entry = db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;

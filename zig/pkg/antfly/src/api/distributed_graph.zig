@@ -123,6 +123,11 @@ pub const WorkCostPort = struct {
 };
 
 pub const Worker = struct {
+    artifact_source: ?struct {
+        table: []const u8,
+        index: []const u8,
+        scope: GraphEdgesRequest.ArtifactScope,
+    } = null,
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in the worker's fanout clock (native when absent).
@@ -186,6 +191,7 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .expand, req.frontier.len);
         try self.ensureActive();
         var controlled = req;
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_expand(self.ptr, alloc, group_id, table_name, controlled, consistency);
@@ -214,6 +220,15 @@ pub const Worker = struct {
         return response;
     }
 
+    fn scopeEdges(self: Worker, table_name: []const u8, controlled: *GraphEdgesRequest) !void {
+        if (self.artifact_source) |source| {
+            if (!std.mem.eql(u8, source.table, table_name) or !std.mem.eql(u8, source.index, controlled.index_name))
+                return error.UnsupportedQueryRequest;
+            controlled.artifact_scope = source.scope;
+            controlled.allow_legacy_wire_fallback = false;
+        }
+    }
+
     pub fn executeGraphGetEdges(
         self: Worker,
         alloc: std.mem.Allocator,
@@ -227,6 +242,7 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .get_edges, 1);
         try self.ensureActive();
         var controlled = req;
+        try self.scopeEdges(table_name, &controlled);
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try func(self.ptr, alloc, group_id, table_name, controlled, consistency);
@@ -241,6 +257,7 @@ pub const Worker = struct {
         const func = self.vtable.execute_graph_get_edges_batch orelse return error.GraphEdgesBatchUnsupported;
         if (self.work_cost_port) |port| try port.charge(group_id, .get_edges, 1);
         var controlled = req;
+        try self.scopeEdges(table_name, &controlled);
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         // Uninstrumented workers remain safe: never infer zero from an error
@@ -1957,6 +1974,32 @@ pub fn executeCrossRangeWithMatchAnchors(
     );
 }
 
+/// Only outgoing traversal uses the scoped edge RPC for every adjacency
+/// read. Incoming probes, noncanonical expansion and metric hydration have their own
+/// contracts and must not implicitly inherit an unfenced read.
+pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
+    const audience = req.recorded_context_audience orelse return;
+    try audience.validate();
+    if (req.graph_queries.len != 1 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
+        return error.UnsupportedQueryRequest;
+    const query = req.graph_queries[0].query;
+    if ((query.query_type != .traverse and query.query_type != .neighbors) or
+        query.params.direction != .out or query.start_nodes == .result_ref or
+        query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
+        return error.UnsupportedQueryRequest;
+    if (query.start_nodes == .identities) {
+        for (query.start_nodes.identities) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+    }
+    _ = try artifactIndexIncarnation(req, query.index_name);
+}
+
+fn artifactIndexIncarnation(req: db_mod.types.SearchRequest, index: []const u8) !u64 {
+    for (req.index_alias_fences) |fence| {
+        if (std.mem.eql(u8, fence.name, index) and fence.incarnation != 0) return fence.incarnation;
+    }
+    return error.UnsupportedQueryRequest;
+}
+
 fn executeCrossRangeWithMatchAnchorsLifecycle(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -1985,6 +2028,15 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
     };
 
     var request_worker = worker;
+    if (req.recorded_context_audience) |audience| {
+        try requireArtifactTraversal(req);
+        const index = req.graph_queries[0].query.index_name;
+        request_worker.artifact_source = .{
+            .table = table_name,
+            .index = index,
+            .scope = .{ .audience = audience, .incarnation = try artifactIndexIncarnation(req, index) },
+        };
+    }
     request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
     request_worker.cancellation = req.cancellation;
     try request_worker.ensureActive();
@@ -10349,6 +10401,7 @@ pub fn encodeGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest)
 }
 
 pub fn encodeLegacyGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
+    if (req.artifact_scope != null) return error.UnsupportedQueryRequest;
     if (req.keys.len != 0) return error.GraphEdgesBatchUnsupported;
     if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
         return error.GraphExploredEdgesBudgetExceeded;
@@ -10360,7 +10413,9 @@ fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdges
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
     const tensor_path = req.tensor_access_path orelse return error.InvalidQueryRequest;
     const tensor_program = req.tensor_program orelse return error.InvalidQueryRequest;
+    if (req.artifact_scope) |scope| try scope.validate();
     return try jsonStringifyAlloc(alloc, .{
+        ._artifact_scope = req.artifact_scope,
         .index_name = req.index_name,
         .key = req.key,
         .keys = if (req.keys.len == 0) null else req.keys,
@@ -14643,6 +14698,48 @@ test "distributed graph expansion charges physical rows with no visible nodes" {
     var legacy_budget = graph_pattern_mod.WorkBudget.init(10, graph_pattern_mod.default_max_explored_edges);
     try consumeDistributedExpansionWork(&legacy_budget, legacy);
     try std.testing.expectEqual(@as(usize, 0), legacy_budget.remaining_physical_edges);
+}
+
+test "artifact graph expansion binds audience and incarnation through the worker wire" {
+    const alloc = std.testing.allocator;
+    const named: db_mod.types.NamedGraphQuery = .{
+        .name = "walk",
+        .query = .{ .query_type = .traverse, .index_name = "relations", .start_nodes = .{ .keys = &.{"origin"} } },
+    };
+    const audience: db_mod.types.RecordedContextAudience = .{
+        .artifacts = &.{"brief"},
+        .allowed_source_ids = &.{ "t:1", "t:2" },
+    };
+    var source = db_mod.types.SearchRequest{ .graph_queries = &.{named}, .recorded_context_audience = audience };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    source.index_alias_fences = &.{.{ .name = "other", .incarnation = 47 }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    source.index_alias_fences = &.{.{ .name = "relations", .incarnation = 47 }};
+    try requireArtifactTraversal(source);
+    var req = GraphEdgesRequest{
+        .index_name = try alloc.dupe(u8, "relations"),
+        .key = try alloc.dupe(u8, "origin"),
+        .direction = .out,
+        .tensor_access_path = try cloneGraphTensorAccessPathAlloc(alloc, algebraic_ir.graphEdgeAccessPath("relations")),
+        .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations"),
+    };
+    defer req.deinit(alloc);
+    req.allow_legacy_wire_fallback = true;
+    req.artifact_scope = .{ .audience = audience, .incarnation = 47 };
+    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphEdgesRequest(alloc, req));
+    var parsed = blk: {
+        const wire = try encodeGraphEdgesRequest(alloc, req);
+        defer alloc.free(wire);
+        break :blk try parseGraphEdgesRequest(alloc, wire);
+    };
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(req.artifact_scope, parsed.artifact_scope);
+    try std.testing.expectEqualStrings("relations", parsed.index_name);
+    req.artifact_scope.?.incarnation = 0;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
+    req.artifact_scope.?.incarnation = 47;
+    req.artifact_scope.?.audience.allowed_source_ids = &.{ "t:2", "t:1" };
+    try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
 }
 
 test "legacy graph expansion wire omits new controls and remains budget fenced" {

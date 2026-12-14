@@ -699,7 +699,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 89 adds encrypted positional portable import into an unpublished generation.
 /// Version 94 adds optional, combined LSM status sampling.
 /// Version 95 adds the stored write-version option to retained relational reads.
-pub const descriptor_version: u32 = 95;
+/// Version 96 carries a recorded producer audience on graph edge reads.
+pub const descriptor_version: u32 = 96;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

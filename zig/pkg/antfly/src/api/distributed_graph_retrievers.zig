@@ -159,6 +159,7 @@ fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.typ
         .query = req.query,
         .index_name = req.index_name,
         .index_alias_fences = req.index_alias_fences,
+        .recorded_context_audience = req.recorded_context_audience,
         .privacy_policy_version = req.privacy_policy_version,
         .prepared_read_table_id = req.prepared_read_table_id,
         .remote_snapshot = req.remote_snapshot,

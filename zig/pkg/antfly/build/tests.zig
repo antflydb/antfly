@@ -3551,6 +3551,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
     const artifact_http_filters = &.{
+        "artifact graph expansion",
         "artifact repair body",
         "artifact repair query params",
         "document artifact routes declare",

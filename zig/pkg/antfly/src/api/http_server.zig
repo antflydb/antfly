@@ -19979,7 +19979,7 @@ pub const ApiHttpServer = struct {
         const logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys());
         for (logical) |source_table| {
             try request.ensureActive();
-            if (!permissionsAllow(caller.permissions, .table, source_table, .read)) return error.Forbidden;
+            if (!try tablePermissionCurrentlyAllowed(caller, source_table, .read)) return error.Forbidden;
             // Corpus scoring and counts have no per-candidate lineage
             // admission. A filtered reader has no unrestricted audience.
             if (try resolveEffectiveRowFilterJson(a, caller, source_table) != null) return error.Forbidden;

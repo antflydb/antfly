@@ -52,12 +52,53 @@ fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value
         .graph => blk: {
             if (request.query == .graph and same(name, request.query.graph.index_name)) break :blk true;
             for (request.graph_queries) |search| if (same(name, search.query.index_name)) break :blk true;
+            for (request.graph_retrievers) |search| if (same(name, search.query.index_name)) break :blk true;
             for (request.graph_metric_queries) |search| if (same(name, search.query.index_name)) break :blk true;
             if (request.graph_metric_rerank) |search| if (same(name, search.index_name)) break :blk true;
             break :blk false;
         },
         .algebraic, .relational => false,
     };
+}
+
+const FilterIndexes = std.StringHashMapUnmanaged(void);
+
+/// Membership predicates can observe graph and vector indexes without a
+/// named retrieval list. Walk the normalized filter grammar once per
+/// request, including per-list filters and exclusion predicates.
+fn collectMembershipIndexes(a: Allocator, selected: *FilterIndexes, json: []const u8) !void {
+    if (std.mem.indexOf(u8, json, "\\u") == null and
+        std.mem.indexOf(u8, json, "\"reachable\"") == null and
+        std.mem.indexOf(u8, json, "\"similar\"") == null) return;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err|
+        return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
+    try collectMembershipNode(a, selected, value, 0);
+}
+
+fn collectMembershipNode(a: Allocator, selected: *FilterIndexes, value: std.json.Value, depth: usize) !void {
+    if (depth > 64) return error.InvalidQueryRequest;
+    switch (value) {
+        .array => |array| for (array.items) |item| try collectMembershipNode(a, selected, item, depth + 1),
+        .object => |object| {
+            inline for (.{ "reachable", "similar" }) |key| {
+                if (object.get(key)) |predicate| {
+                    if (predicate != .object) return error.InvalidQueryRequest;
+                    const index = predicate.object.get("index") orelse return error.InvalidQueryRequest;
+                    if (index != .string or index.string.len == 0) return error.InvalidQueryRequest;
+                    try selected.put(a, index.string, {});
+                }
+            }
+            inline for (.{ "conjuncts", "disjuncts" }) |key| {
+                if (object.get(key)) |children| try collectMembershipNode(a, selected, children, depth + 1);
+            }
+            if (object.get("bool")) |branches| if (branches == .object) {
+                inline for (.{ "filter", "must", "should", "must_not" }) |key| {
+                    if (branches.object.get(key)) |children| try collectMembershipNode(a, selected, children, depth + 1);
+                }
+            };
+        },
+        else => {},
+    }
 }
 
 pub const Selection = struct {
@@ -74,11 +115,16 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
+    var membership: FilterIndexes = .empty;
+    try collectMembershipIndexes(a, &membership, request.filter_query_json);
+    try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
+    for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
+    for (request.list_filters) |entry| try collectMembershipIndexes(a, &membership, entry.filter_query_json);
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
-        if (!usesIndex(request, name, config)) continue;
+        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
         const kind = indexes.inferIndexType(name, config) orelse continue;
         var names: [64][]const u8 = undefined;
         const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
@@ -282,4 +328,30 @@ test "auth row filter search scopes retain historical producer names on upstream
     try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
     try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
+}
+
+test "auth row filter search scopes select retriever and nested membership sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"edges":{"type":"graph","source":{"artifact":"brief"}},"vectors":{"type":"embeddings","sources":[{"artifact":"dense"}]}}
+    ;
+    const selected = try selectAlloc(a, catalog, .{
+        .graph_retrievers = &.{.{
+            .name = "neighbors",
+            .start_set = "text",
+            .query = .{ .query_type = .traverse, .index_name = "edges", .start_nodes = .{ .keys = &.{"a"} } },
+        }},
+    });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"brief"}), selected.roots);
+    const filtered = try selectAlloc(a, catalog, .{
+        .list_filters = &.{.{ .list = "text", .filter_query_json =
+        \\{"bool":{"must_not":[{"rea\u0063hable":{"index":"edges","start":{"keys":["origin"]}}}]}}
+        }},
+        .exclusion_query_json =
+        \\{"conjuncts":[{"similar":{"index":"vectors","vector":[1,0],"max_distance":0.5}}]}
+        ,
+    });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), filtered.roots);
 }

@@ -144,6 +144,8 @@ pub fn resolve(
 
     const graph_req: types.SearchRequest = .{
         .graph_queries = graph_queries,
+        .recorded_context_audience = req.recorded_context_audience,
+        .index_alias_fences = req.index_alias_fences,
         .graph_execution_limits = req.graph_execution_limits,
         .identity_read_generation = req.identity_read_generation,
         .execution_deadline_ns = req.execution_deadline_ns,
