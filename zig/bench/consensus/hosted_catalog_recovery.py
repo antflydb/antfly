@@ -2544,19 +2544,7 @@ def assert_public_sql_recovery(
     read([])
 
 
-def verify_protected_voter(
-    cli,
-    root,
-    voter,
-    group,
-    epoch,
-    application,
-    incarnation,
-    keyrings,
-    *,
-    excluded_keyrings=None,
-):
-    """Authenticate the local envelopes against the catalog and data-root identity."""
+def voter_directory_owners(root, voter, group, epoch, application, incarnation):
     root = root / f"data-{voter}" / "data" / "replicas"
     identity = (root / "root_identity.checkpoint").read_bytes()
     assert len(identity) == 32 and identity.startswith(b"AFROOTI1"), root
@@ -2575,7 +2563,7 @@ def verify_protected_voter(
     change_owner = hashlib.sha256(
         b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
     ).hexdigest()
-    stores = (
+    return (
         (journal, journal_owner, "WAL"),
         (root / "data-apply-store", projection_owner + "/root", "DATA"),
         (
@@ -2586,6 +2574,22 @@ def verify_protected_voter(
         (group_root / "table-db", primary_owner, "PRIMARY"),
         (group_root / "table-db" / "change_journal", change_owner, "PRIMARY"),
     )
+
+
+def verify_protected_voter(
+    cli,
+    root,
+    voter,
+    group,
+    epoch,
+    application,
+    incarnation,
+    keyrings,
+    *,
+    excluded_keyrings=None,
+):
+    """Authenticate the local envelopes against the catalog and data-root identity."""
+    stores = voter_directory_owners(root, voter, group, epoch, application, incarnation)
     envelopes = {}
     for path, owner, keyring_kind in stores:
         keyring = keyrings[keyring_kind]
@@ -2598,6 +2602,7 @@ def verify_protected_voter(
         ]
         result = subprocess.run(
             [*command, str(keyring)],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,
@@ -2607,6 +2612,7 @@ def verify_protected_voter(
         if excluded_keyrings is not None:
             denied = subprocess.run(
                 [*command, str(excluded_keyrings[keyring_kind])],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -3042,28 +3048,32 @@ def assert_initial_placement(
     def protected_voter(voter):
         return not plaintext_predecessors or voter not in ids
 
+    def new_keyrings(voter, purpose):
+        rings = {}
+        for kind in ("WAL", "DATA", "PRIMARY"):
+            path = cluster.root / f"{purpose}-{voter}-{kind.lower()}.json"
+            key_id = f"{purpose}-{voter}-{kind.lower()}-{secrets.token_hex(8)}"
+            path.touch(mode=0o600)
+            path.write_text(
+                json.dumps(
+                    {
+                        "active": key_id,
+                        "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            rings[kind] = path
+        return rings
+
     def voter_keyrings(voter):
+        if voter in replacement_keyrings:
+            return replacement_keyrings[voter]
         if voter in ids:
             return {
                 kind: Path(os.environ[f"ANTFLY_QUEPAXA_{kind}_KEYRING"])
                 for kind in ("WAL", "DATA", "PRIMARY")
             }
-        if voter not in replacement_keyrings:
-            rings = {}
-            for kind in ("WAL", "DATA", "PRIMARY"):
-                path = cluster.root / f"replacement-{voter}-{kind.lower()}.json"
-                key_id = f"replacement-{voter}-{kind.lower()}-{secrets.token_hex(8)}"
-                path.touch(mode=0o600)
-                path.write_text(
-                    json.dumps(
-                        {
-                            "active": key_id,
-                            "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
-                        }
-                    )
-                )
-                rings[kind] = path
-            replacement_keyrings[voter] = rings
+        replacement_keyrings[voter] = new_keyrings(voter, "replacement")
         return replacement_keyrings[voter]
 
     metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
@@ -3615,7 +3625,17 @@ def assert_initial_placement(
                     contents = file.read_bytes()
                     assert all(value not in contents for value in markers), file
 
-    def verify_archive(voter, group, epoch, application, incarnation, cut):
+    def verify_archive(
+        voter,
+        group,
+        epoch,
+        application,
+        incarnation,
+        cut,
+        *,
+        recovery_ring=None,
+        excluded_ring=None,
+    ):
         home = cluster.root / f"data-{voter}"
         (manifest,) = (
             path
@@ -3626,15 +3646,28 @@ def assert_initial_placement(
         journal = manifest.parent / "wal"
         assert (journal / "wal.protection").is_file(), journal
         owner = f"quepaxa-history-archive/{incarnation.encode().hex()}/{application}/{group}/{epoch}/{voter}"
+        command = [
+            verify_encrypted_replacement,
+            "storage",
+            "verify-directory-key",
+            journal / "directory.key",
+            owner,
+        ]
+        if excluded_ring:
+            denied = subprocess.run(
+                [*command, excluded_ring],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert (
+                denied.returncode != 0
+                and "Unavailable" in denied.stderr
+                and not denied.stdout
+            ), journal
         result = subprocess.run(
-            [
-                verify_encrypted_replacement,
-                "storage",
-                "verify-directory-key",
-                journal / "directory.key",
-                owner,
-                voter_keyrings(voter)["WAL"],
-            ],
+            [*command, recovery_ring or voter_keyrings(voter)["WAL"]],
             capture_output=True,
             text=True,
             timeout=10,
@@ -3997,12 +4030,17 @@ def assert_initial_placement(
                 f"/internal/v1/groups/{group}/tables/{physical_name}/documents/"
             )
 
-            def verify_successors(voters, endpoints):
+            def verify_successors(voters, endpoints, expected=updated, extra_absent=()):
                 envelopes = {}
                 for voter in voters:
                     endpoint = endpoints[voter]["api_url"]
                     assert_mixed_document(
-                        endpoint, "first", 2, True, cold=True, label=updated["label"]
+                        endpoint,
+                        "first",
+                        expected["count"],
+                        True,
+                        cold=True,
+                        label=expected["label"],
                     )
                     local_headers = {
                         "X-Antfly-Trusted-Principal": service_token(cluster.credentials)
@@ -4018,7 +4056,7 @@ def assert_initial_placement(
                         )
                         if status == 200:
                             row = json.loads(body)
-                            if all(row.get(k) == v for k, v in updated.items()):
+                            if all(row.get(k) == v for k, v in expected.items()):
                                 break
                         assert (
                             status in (200, 404, 409, 503)
@@ -4042,8 +4080,8 @@ def assert_initial_placement(
                         group,
                         voter,
                         endpoint,
-                        {"first": updated},
-                        absent_labels=(first["label"], removed["label"]),
+                        {"first": expected},
+                        absent_labels=(first["label"], removed["label"], *extra_absent),
                     )
                     envelopes.update(verify_member(voter, 2))
                 return envelopes
@@ -4095,13 +4133,145 @@ def assert_initial_placement(
                             voter, group, 1, application, incarnation, ready["cut"]
                         )
                     )
-            assert archived
+            # Only the voter that was already down at replacement can
+            # still have its epoch-one WAL outside an archive.
+            assert len(archived) == len(ids) - int(not live_drain), archived.keys()
             archive_ids = {entry["store_id"] for entry in archived.values()}
             assert len(archive_ids) == len(archived) and store_ids.isdisjoint(
                 archive_ids
             )
             require_encrypted_contents(
                 reopened | archived, first["label"], updated["label"], removed["label"]
+            )
+            # Rotate one successor at a time. A restarted process receives
+            # only the new keys. Archives keep their historical recovery keys.
+            previous = {v: voter_keyrings(v) for v in predecessor + [spare]}
+            rotated_envelopes = {}
+            for voter in successor:
+                processes[voter].kill()
+                processes[voter].wait(timeout=15)
+                survivor = next(v for v in successor if v != voter)
+                assert_mixed_document(
+                    restarted[survivor]["api_url"],
+                    "first",
+                    2,
+                    True,
+                    cold=True,
+                    label=updated["label"],
+                )
+                fresh = new_keyrings(voter, "rotated")
+                for path, owner, kind in voter_directory_owners(
+                    cluster.root, voter, group, 2, application, incarnation
+                ):
+                    command = [
+                        verify_encrypted_replacement,
+                        "storage",
+                        "rewrap-directory-primary",
+                        path,
+                        owner,
+                        previous[voter][kind],
+                        fresh[kind],
+                    ]
+                    # Retry after a simulated lost response. The first
+                    # rewrap must remain durable and byte-identical.
+                    subprocess.run(command, capture_output=True, check=True, timeout=15)
+                    envelope = (path / "directory.key").read_bytes()
+                    subprocess.run(command, capture_output=True, check=True, timeout=15)
+                    assert (path / "directory.key").read_bytes() == envelope, path
+                replacement_keyrings[voter] = fresh
+                checked = verify_protected_voter(
+                    verify_encrypted_replacement,
+                    cluster.root,
+                    voter,
+                    group,
+                    2,
+                    application,
+                    incarnation,
+                    fresh,
+                    excluded_keyrings=previous[voter],
+                )
+                for path, after in checked.items():
+                    before = reopened[path]
+                    for field in ("store_id", "index_format", "required_wal_cipher"):
+                        assert before[field] == after[field], (path, field)
+                    assert before["sha256"] != after["sha256"], path
+                rotated_envelopes.update(checked)
+                start_data(voter)
+                restarted = await_data_restarts(restarted, (voter,), read_path, 2)
+                assert verify_successors((voter,), restarted) == checked
+
+            # Exercise fresh writes under the new keys. After the full
+            # restart the old receipt must still describe its original write.
+            latest = {"count": 4, "label": secrets.token_hex(24)}
+            status, body = json_request(
+                restarted[spare]["api_url"] + batch_path,
+                "POST",
+                {"inserts": {"first": latest}, "sync_level": "write"},
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            restarted = cold_open_data_majority(
+                restarted, successor, read_path, expected_count=4
+            )
+            status, body = json_request(
+                restarted[spare]["api_url"] + batch_path,
+                "POST",
+                payload,
+                headers=headers,
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body) == original, (status, body)
+            final = verify_successors(successor, restarted, latest, (updated["label"],))
+            assert final == rotated_envelopes
+            assert rotated_envelopes.keys() == reopened.keys()
+            historical = {}
+            for voter in ids:
+                if any((cluster.root / f"data-{voter}").rglob(archive_path)):
+                    historical.update(
+                        verify_archive(
+                            voter,
+                            group,
+                            1,
+                            application,
+                            incarnation,
+                            ready["cut"],
+                            recovery_ring=previous[voter]["WAL"],
+                            excluded_ring=voter_keyrings(spare)["WAL"]
+                            if voter == retired
+                            else voter_keyrings(voter)["WAL"],
+                        )
+                    )
+            assert historical == archived
+            if not live_drain:
+                # A failed voter's original disk remains a key dependency.
+                # Never infer that all copies are covered by the new roster.
+                offline = verify_protected_voter(
+                    verify_encrypted_replacement,
+                    cluster.root,
+                    retired,
+                    group,
+                    1,
+                    application,
+                    incarnation,
+                    previous[retired],
+                    excluded_keyrings=voter_keyrings(spare),
+                )
+                assert offline == predecessor_envelopes
+                require_encrypted_contents(offline, first["label"], removed["label"])
+            require_encrypted_contents(
+                rotated_envelopes | historical,
+                first["label"],
+                updated["label"],
+                removed["label"],
+                latest["label"],
+            )
+            print(
+                f"Rewrapped {len(rotated_envelopes)} live envelopes and authenticated "
+                f"{len(historical)} archived journals with historical keys.",
+                flush=True,
             )
             print(
                 f"Authenticated {len(reopened)} five-voter successor envelopes and recovered "

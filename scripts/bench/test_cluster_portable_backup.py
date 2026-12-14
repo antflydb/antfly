@@ -171,3 +171,30 @@ def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
     monkeypatch.setattr(requests, "get", get)
     assert bench.coordinator_url(cluster, restore=True) == "http://admin-b"
     assert get.call_count == 2
+
+
+def test_verified_store_counts_cover_each_voter_and_group():
+    groups = {71, 72, 73}
+    voters = (4, 5, 6)
+    stores = {f"directory-{n}": n for n in range(30)}
+    for group in groups:
+        for voter in voters:
+            stores[f"quepaxa-wal/abcd/12/{group}/1/{voter}"] = len(stores)
+    assert bench.verified_store_counts(stores, groups, voters) == {
+        "consensus_wal": 9,
+        "other_directories": 30,
+    }
+    with pytest.raises(ValueError, match="duplicate protected"):
+        bench.verified_store_counts(stores | {"directory-1": 0}, groups, voters)
+    del stores["directory-1"]
+    with pytest.raises(ValueError, match="incomplete"):
+        bench.verified_store_counts(stores, groups, voters)
+    stores["directory-1"] = 1
+    del stores["quepaxa-wal/abcd/12/71/1/4"]
+    with pytest.raises(ValueError, match="missing consensus"):
+        bench.verified_store_counts(stores | {"other": 30}, groups, voters)
+    for wrong in ("71/2/4", "71/1/5", "74/1/4", "71/1/7"):
+        with pytest.raises(ValueError, match="unexpected or duplicate"):
+            bench.verified_store_counts(
+                stores | {f"quepaxa-wal/abcd/13/{wrong}": 30}, groups, voters
+            )

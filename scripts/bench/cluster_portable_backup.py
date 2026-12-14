@@ -75,6 +75,33 @@ def running_cluster(args, root, *, protect_replicas):
         cluster.stop()
 
 
+def verified_store_counts(stores, groups, voters):
+    """Count authenticated owners without exporting any key or store material."""
+    if len(set(groups)) != 3 or len(set(voters)) != 3:
+        raise ValueError("expected three protected shards and three voters")
+    expected = {(str(group), str(voter)) for group in groups for voter in voters}
+    remaining = expected.copy()
+    for owner in stores:
+        if not owner.startswith("quepaxa-wal/"):
+            continue
+        _, _, _, group, epoch, voter = owner.split("/")
+        if epoch != "1" or (group, voter) not in remaining:
+            raise ValueError("unexpected or duplicate consensus WAL owner")
+        remaining.remove((group, voter))
+    if remaining:
+        raise ValueError("missing consensus WAL owner")
+    # One root projection per voter. Each shard replica adds one group
+    # projection, one table primary, a change journal and a consensus WAL.
+    if len(stores) != len(voters) + 4 * len(expected):
+        raise ValueError("incomplete protected directory inventory")
+    if len(set(stores.values())) != len(stores):
+        raise ValueError("duplicate protected directory store ID")
+    return {
+        "consensus_wal": len(expected),
+        "other_directories": len(stores) - len(expected),
+    }
+
+
 def coordinator_url(cluster, *, restore=False, non_owner=False):
     if cluster.backend == "quepaxa":
         if not restore:
@@ -518,6 +545,9 @@ def run(args, root, report):
             stop_data_voters(cluster)
             source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
             seen_store_ids.update(source_stores.values())
+            report["source_verified_store_counts"] = verified_store_counts(
+                source_stores, groups, cluster.data_node_ids
+            )
             report["source_verified_directory_stores"] = len(source_stores)
 
     samples = {"afb": [], "afe": []}
@@ -623,6 +653,9 @@ def run(args, root, report):
                         restored_stores = _assert_quepaxa_table_protection(
                             cluster, topology[1], markers
                         )
+                        verified_store_counts(
+                            restored_stores, topology[1], cluster.data_node_ids
+                        )
                         assert seen_store_ids.isdisjoint(restored_stores.values()), (
                             "portable restore reused a previous directory store ID"
                         )
@@ -654,6 +687,11 @@ def run(args, root, report):
                     "verified_replica_rows": verified_replica_rows,
                 }
                 if protect_restore:
+                    sample["verified_store_counts_after_restart"] = (
+                        verified_store_counts(
+                            cold_stores, topology[1], cluster.data_node_ids
+                        )
+                    )
                     sample["verified_directory_stores_after_restart"] = len(cold_stores)
                 samples[mode].append(sample)
                 del report["incomplete_sample"]

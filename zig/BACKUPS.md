@@ -775,15 +775,20 @@ standard error. A timed-out sample still fails qualification.
 
 With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
 engine-level storage encryption on the source and destination voters. The
-benchmark authenticates the primary, change-journal, and projection
-envelopes and checks the stopped data roots for a plaintext value canary
-per shard. It checks the journal's enrollment files and verifies every
+benchmark authenticates primary, change-journal, projection and consensus
+WAL envelopes and checks the stopped data roots for a plaintext value
+canary per shard. Each WAL owner binds the catalog incarnation, application,
+group, original membership epoch and voter. The benchmark verifies every
 restored row after cold reopen. It then stops the data voters and repeats
 the envelope and canary checks. For each authenticated owner, the store
 ID must match the one observed before restart. Every portable restore must
 use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
-material. These checks establish store identity and successful key unwrap.
+material. The totals include WALs. The `source_verified_store_counts`
+and `verified_store_counts_after_restart` fields separate consensus WALs
+from other directories. The audit requires one WAL per voter and shard,
+three root projections and three additional directories per replica.
+These checks establish store identity and successful key unwrap.
 They do not compare raw data keys. The audits run outside the timers.
 For larger snapshots, `--backup-deadline-seconds` passes an explicit
 deadline to the backup CLI and server. The CLI allows the usual socket
@@ -1257,6 +1262,14 @@ restores passed all 108 cold replica reads and the second stopped-store
 audit. All 90 store IDs were distinct across those clusters. The
 consensus WAL enrollment files were checked separately and are excluded
 from the ID count.
+
+After the verifier began authenticating WAL envelopes, a 36-document
+correctness run on encrypted APFS with stripped Debug CLI `50092dc24119`
+checked 39 distinct stores per cluster. The source and both cold restore
+clusters had nine consensus WALs and 30 other directories each. All 117
+store IDs were distinct across clusters. The AFB and AFE restores each
+retried once after an intentional owner rejection and passed 108 local
+replica reads with recovery inputs removed and scratch unavailable.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem

@@ -5828,6 +5828,23 @@ predecessor history into local stores under its own wrapping keys. Keep
 the retained quorum's keys available until the new roster can reopen and
 serve from the committed successor cut.
 
+Stripped Debug CLI `50092dc24119` passed five-voter live-drain and
+outage replacement for document and indexed relational tables on
+encrypted APFS. After replacement, the drill stopped one successor
+at a time and rewrapped its active consensus WAL, root and group
+projections, table primary and change journal. Repeating each command
+preserved the new envelope bytes. All 25 live envelopes retained their
+store IDs and rejected the old keys. With only the new local keyrings,
+the voters accepted a fresh indexed write and recovered it after a
+full restart and replay of the original receipt.
+
+The historical WAL key remained necessary for five predecessor archives
+after live drain and four after outage. In the outage case the original
+disk of the stopped voter retained all five of its old envelopes. Account
+for both archives and offline disks before retiring any key. This drill
+checks envelope authentication and live recovery. It does not restore a
+cluster from the predecessor archives or rotate the underlying data keys.
+
 Stripped Debug CLI `446138dab685` passed all four five-voter replacement
 drills on encrypted APFS. After the replacement accepted an indexed write,
 a second cold majority recovered without it. Only one voter belonged to
