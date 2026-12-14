@@ -4288,6 +4288,7 @@ fn writeCapacityDomainMetrics(
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_reserved_bytes", "gauge", "Bytes currently claimed in a storage capacity domain");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_available_bytes", "gauge", "Last observed available bytes in a storage capacity domain; zero when unknown");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_observation_known", "gauge", "Whether the storage capacity domain has a usable available-byte observation");
+    try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_floor_shortfall_bytes", "gauge", "Bytes needed to restore the safety floor after current reservations");
     try health_metrics.appendPromMetricHeader(writer, "antfly_resource_disk_domain_safety_floor_bytes", "gauge", "Bytes protected from background growth in a storage capacity domain");
     for (domains) |domain| {
         var domain_buf: [32]u8 = undefined;
@@ -4296,6 +4297,7 @@ fn writeCapacityDomainMetrics(
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_reserved_bytes", &labels, domain.reserved_bytes);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_available_bytes", &labels, domain.last_available_bytes orelse 0);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_observation_known", &labels, @intFromBool(domain.last_available_bytes != null));
+        try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_floor_shortfall_bytes", &labels, domain.floor_shortfall_bytes orelse 0);
         try health_metrics.appendPromSampleLabeled(writer, "antfly_resource_disk_domain_safety_floor_bytes", &labels, domain.last_safety_floor_bytes);
     }
 }
@@ -41149,6 +41151,8 @@ fn runtimeIndexStatusReportFromLocalIndex(
         .backfill_progress_millis = progressMillis(index.backfill_progress),
         .replay_applied_sequence = index.replay_applied_sequence,
         .replay_target_sequence = index.replay_target_sequence,
+        .capacity_blocked = index.capacity_blocked,
+        .floor_shortfall_bytes = index.floor_shortfall_bytes,
         .replay_catch_up_required = index.replay_catch_up_required,
         .dense_vector_projection_pending = index.dense_vector_projection_pending,
         .dense_native_storage_phase = index.dense_native_storage_phase,

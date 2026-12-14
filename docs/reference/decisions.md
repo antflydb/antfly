@@ -11,6 +11,13 @@ for provider and method restrictions. Native trained/embedding decisions and the
 browser surface retain their text restrictions. Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
 
+**Choose a stable, descriptive question name.** GLiNER2.5-Decide receives
+`name` as its classification task and `instructions` as its prompt. Changing
+either can change the answer and probabilities. For “How did this member
+vote?”, use `vote`. A name like `voted_against` suggests a different question.
+Keep tracking IDs in the caller and map them to question names. Recheck
+thresholds on representative data whenever you rename a task.
+
 `/extract` retains entities, relations, attributes, structured records and
 ordinary classification. Standalone GLiDE, Laya, OpenDecider and EmbeddingGemma
 workflows use `/decisions`. The unreleased extraction decision output and

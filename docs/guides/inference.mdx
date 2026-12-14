@@ -357,6 +357,19 @@ Embedded inference suits a single machine and models that fit comfortably beside
 
 Query-over-backfill priority applies within one database process. Admission and memory limits apply within one inference process.
 
+## Reading native layout and naming decisions
+
+For born-digital PDFs, `antfly/native-document` groups compatible glyphs on
+the same line. Regions include a bounding box and, when available, `font_size`,
+`bold` and `italic`. Heading and list labels are heuristics. Paragraph labels
+can cover a single line. The reader also accepts UTF-8 `text/html` as one page.
+It extracts text from headings, paragraphs, lists and table cells without
+loading external content or evaluating CSS or JavaScript.
+
+With GLiNER2.5-Decide, the question name is part of the model input. Use
+a short descriptive name consistent with the instructions and keep it stable
+when comparing scores. See [Decisions](../reference/decisions.md).
+
 ## When Enrichment Falls Behind
 
 An embeddings index reports its own backlog. Inspect it while enrichment is pending:
