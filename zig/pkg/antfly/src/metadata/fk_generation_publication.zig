@@ -1224,7 +1224,7 @@ pub const InitialCommand = struct {
     plan_id: Id,
     child_table_id: u64,
     expected_revision: u64,
-    action: enum { begin, seal_support, child_provisioned, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, child_canceled, parent_canceled },
+    action: enum { begin, seal_support, child_provisioned, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
     plan: ?InitialCreatePlan = null,
     child_receipt: ?@import("../api/relational_fk_generation_publication.zig").InitialChildReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
@@ -1243,7 +1243,7 @@ pub const InitialCommand = struct {
                 !std.mem.eql(u8, &self.plan_id, &self.plan.?.id) or self.child_table_id != self.plan.?.child.table_id) return error.InvalidGenerationPublication,
             .child_provisioned, .child_released, .child_canceled => if (self.expected_revision == 0 or self.plan != null or self.child_receipt == null or self.parent_receipt != null) return error.InvalidGenerationPublication,
             .parent_staged, .parent_activated, .parent_acknowledged, .parent_canceled => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt == null) return error.InvalidGenerationPublication,
-            .publish_child, .partition_reconcile, .cancel, .cancel_unpublished => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
+            .publish_child, .partition_reconcile, .cancel, .cancel_unpublished, .cancel_native_unpublished, .cancel_native_lost => if (self.expected_revision == 0 or self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
         }
     }
 };
@@ -1266,11 +1266,12 @@ pub const InitialPublication = struct {
     partition_journal: ?@import("schema_validation/read.zig").Lookup = null,
     partition_ready: bool = false,
     unpublished_cancellation: bool = false,
+    native_unpublished_cancellation: bool = false,
 
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else true;
+            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else if (comptime std.mem.eql(u8, field, "native_unpublished_cancellation")) self.native_unpublished_cancellation else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1341,12 +1342,32 @@ pub const InitialPublication = struct {
         return self.phase == .provisioning_child and self.canRetireUnpublished();
     }
 
-    fn canRetireUnpublished(self: InitialPublication) bool {
+    pub fn canCancelNativeUnpublished(self: InitialPublication) bool {
+        if (!self.canRetireNativeUnpublished()) return false;
+        return switch (self.phase) {
+            .preparing_support, .provisioning_child => true,
+            // A self-only plan has no external parent effects to unwind,
+            // even if the exact physical release has already been recorded.
+            .published_hidden, .publishing_child => self.plan.parents.len == 0,
+            else => false,
+        };
+    }
+
+    fn canRetireNativeUnpublished(self: InitialPublication) bool {
+        const native = self.plan.child.sql_persistence orelse return false;
+        return native.kind == .unlogged and self.plan.child_ranges.len == 1 and self.hasNoCompletedParentWork() and
+            (self.child_released.len == 0 or self.plan.parents.len == 0);
+    }
+
+    fn hasNoCompletedParentWork(self: InitialPublication) bool {
         return self.plan.retirement_scope == .hosted_store and
             self.plan.partition_birth == null and self.partition_journal == null and
             self.parent_staged.len == 0 and self.parent_activated.len == 0 and
-            self.parent_acknowledged.len == 0 and self.parent_canceled.len == 0 and
-            self.child_released.len == 0 and self.child_canceled.len == 0;
+            self.parent_acknowledged.len == 0 and self.parent_canceled.len == 0 and self.child_canceled.len == 0;
+    }
+
+    fn canRetireUnpublished(self: InitialPublication) bool {
+        return self.hasNoCompletedParentWork() and self.child_released.len == 0;
     }
 
     pub fn apply(self: InitialPublication, alloc: std.mem.Allocator, command: InitialCommand) !InitialPublication {
@@ -1480,6 +1501,12 @@ pub const InitialPublication = struct {
                 if (self.phase != .publishing_child or (self.plan.partition_birth != null and !self.partition_ready)) return error.GenerationPublicationChanged;
                 next.phase = .published;
             },
+            .cancel_native_unpublished, .cancel_native_lost => {
+                if (!self.canCancelNativeUnpublished()) return error.GenerationPublicationChanged;
+                next.phase = .canceled;
+                next.unpublished_cancellation = true;
+                next.native_unpublished_cancellation = true;
+            },
             .cancel_unpublished => {
                 if (!self.canCancelUnpublished()) return error.GenerationPublicationChanged;
                 next.phase = .canceled;
@@ -1551,9 +1578,12 @@ pub const InitialPublication = struct {
             .acknowledging_parents => if (self.parent_activated.len != parent_groups.items.len or self.child_released.len != 0) return error.InvalidGenerationPublication,
             .published_hidden, .publishing_child => if (self.parent_acknowledged.len != parent_groups.items.len or self.child_provisioned.len != self.plan.child_ranges.len) return error.InvalidGenerationPublication,
             .published => if (self.child_released.len != self.plan.child_ranges.len) return error.InvalidGenerationPublication,
-            .canceling, .canceled => if (self.parent_activated.len != 0 or self.parent_acknowledged.len != 0 or self.child_released.len != 0) return error.InvalidGenerationPublication,
+            .canceling, .canceled => if (self.parent_activated.len != 0 or self.parent_acknowledged.len != 0 or (self.child_released.len != 0 and !self.native_unpublished_cancellation)) return error.InvalidGenerationPublication,
         }
-        if (self.unpublished_cancellation and (self.phase != .canceled or !self.canRetireUnpublished()))
+        if (self.native_unpublished_cancellation and
+            (!self.unpublished_cancellation or !self.canRetireNativeUnpublished()))
+            return error.InvalidGenerationPublication;
+        if (self.unpublished_cancellation and (self.phase != .canceled or (!self.native_unpublished_cancellation and !self.canRetireUnpublished())))
             return error.InvalidGenerationPublication;
         if (self.phase == .canceled and !self.unpublished_cancellation) {
             if (self.plan.support_pending) {
@@ -1624,6 +1654,7 @@ pub const InitialWork = struct {
 
     pub const Target = union(enum) {
         seal_support,
+        cancel_native_lost,
         partition: enum { prepare, reconcile },
         child: struct { group_id: u64, action: @import("../api/relational_fk_generation_publication.zig").InitialChildAction },
         parent: struct { table_name: []const u8, table_id: u64, group_id: u64, action: @import("../api/relational_fk_generation_publication.zig").Action },

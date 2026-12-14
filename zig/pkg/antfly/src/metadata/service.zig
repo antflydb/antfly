@@ -3891,21 +3891,26 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         },
         .apply_fk_initial_create => |bytes| {
             const Parent = struct { support_after: ?struct { schema_json: []const u8 } = null };
-            const Header = struct { plan: ?struct {
+            const Header = struct { action: []const u8 = "", plan: ?struct {
                 expected_incarnation: ?[32]u8 = null,
                 command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
                 support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
                 parents: []const Parent = &.{},
+                child: ?struct { sql_persistence: ?struct {} = null } = null,
             } = null, child_receipt: ?struct { native_attestation: ?struct {} = null } = null };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (std.mem.eql(u8, parsed.value.action, "cancel_native_unpublished") or std.mem.eql(u8, parsed.value.action, "cancel_native_lost"))
+                required = @max(required, metadata_topology_protocol.native_initial_fk_cancel_version);
             if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation != null) {
                 required = @max(required, metadata_topology_protocol.native_initial_fk_receipt_version);
             };
             if (parsed.value.plan) |plan| {
+                if (plan.child != null and plan.child.?.sql_persistence != null)
+                    required = @max(required, metadata_topology_protocol.native_initial_fk_cancel_version);
                 if (plan.expected_incarnation != null) required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
                 if (plan.command_fence != null) required = @max(required, metadata_topology_protocol.fenced_initial_create_version);
                 if (plan.support_schema_format != null or fk_generation_publication.hasStampedSupport(plan.parents))

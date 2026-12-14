@@ -7507,6 +7507,7 @@ pub const ApiHttpServer = struct {
             .action = undefined,
         };
         switch (value.target) {
+            .cancel_native_lost => command.action = .cancel_native_lost,
             .seal_support => {
                 command.action = .seal_support;
                 command.plan = try @import("fk_initial_create_plan_builder.zig").sealSupport(self, alloc, context, value.child_table_id);

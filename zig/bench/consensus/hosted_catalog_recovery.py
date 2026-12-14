@@ -1742,7 +1742,7 @@ def assert_native_owner_recovery(
     after = ready_boot(catalog_voter(), before["generation"], temporary_retired=True)
     assert after["unclean_restart"], after
 
-    def current_sql_endpoint():
+    def current_sql_endpoint(data_node=node):
         status, payload = request(
             cluster,
             catalog_voter(),
@@ -1754,7 +1754,7 @@ def assert_native_owner_recovery(
         return next(
             store["api_url"] + "/db/v1/sql"
             for store in json.loads(payload)["stores"]
-            if store["node_id"] == node and store["store_id"] == node
+            if store["node_id"] == data_node and store["store_id"] == data_node
         )
 
     def native_sql(endpoint, statement):
@@ -1906,6 +1906,77 @@ def assert_native_owner_recovery(
         )
     status, result = native_sql(endpoint, "DELETE FROM unlogged_recovery WHERE id = 2")
     assert status != 200 and result["code"] == "23503", (status, result)
+
+    # Native FK creation is currently admitted by the Raft catalog.
+    if metadata_backend == "raft":
+        status, body = read_catalog(catalog_voter(), {"sql_relation_boot_read": {}})
+        assert status == 200, (status, body)
+        owner = json.loads(body)["record"]
+        owner_node = owner["node_id"]
+        gateway = current_sql_endpoint(
+            next(node for node in processes if node != owner_node)
+        )
+        stopped = processes[owner_node]
+        stopped.send_signal(signal.SIGSTOP)
+        try:
+            create_lost = (
+                "CREATE UNLOGGED TABLE lost_fk "
+                "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES lost_fk(id))"
+            )
+            deadline = time.monotonic() + 10
+            while True:
+                status, outcome = native_sql(gateway, create_lost)
+                if status in (200, 202):
+                    break
+                assert (
+                    ddl_not_admitted(status, outcome) and time.monotonic() < deadline
+                ), (
+                    status,
+                    outcome,
+                )
+                time.sleep(0.15)
+            lost_id = int(outcome["ddl_receipt"]["table_id"])
+            status_query = {"fk_initial_create_status": lost_id}
+            pending = catalog_call(
+                cluster, catalog_voter(), status_query, retryable=True
+            )
+            assert pending["phase"] == "provisioning_child", pending
+            assert (
+                pending["plan"]["child"]["sql_persistence"]["owner_node_id"]
+                == owner_node
+            ), pending
+            retired_group = int(pending["plan"]["child_ranges"][0]["group_id"])
+        except BaseException:
+            stopped.send_signal(signal.SIGCONT)
+            raise
+        stopped.kill()
+        assert stopped.wait(timeout=15) == -signal.SIGKILL
+        start_data(owner_node)
+        deadline = time.monotonic() + 45
+        while True:
+            publication = catalog_call(
+                cluster, catalog_voter(), status_query, retryable=True
+            )
+            if publication["phase"] == "canceled":
+                assert publication["native_unpublished_cancellation"], publication
+                break
+            assert time.monotonic() < deadline, publication
+            time.sleep(0.25)
+        status, body = read_catalog(
+            catalog_voter(),
+            {"sql_relation_boot_read": {"retired_group": retired_group}},
+        )
+        proof = json.loads(body)
+        assert (
+            status == 200
+            and proof["native_retired_image"]["namespace"]["table_id"] == lost_id
+        ), (
+            status,
+            proof,
+        )
+        status, outcome = native_sql(gateway, "SELECT id FROM lost_fk")
+        assert status != 200 and outcome["code"] == "42P01", (status, outcome)
+        print("Canceled hidden native FK creation after replacing its lost owner.")
 
 
 def assert_grouped_source_publication(cluster, shards):

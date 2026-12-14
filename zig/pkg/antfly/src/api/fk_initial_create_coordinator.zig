@@ -32,6 +32,7 @@ pub fn next(value: publication.InitialPublication) !?Target {
     const work = (try value.nextWork()) orelse return null;
     return switch (work.target) {
         .seal_support => .seal_support,
+        .cancel_native_lost => unreachable, // The standalone work adapter never observes hosted boots.
         .child => |child| .{ .child = .{ .table_name = work.child_table_name, .group_id = child.group_id, .action = child.action } },
         .parent => |parent| .{ .parent = .{ .table_name = parent.table_name, .table_id = parent.table_id, .group_id = parent.group_id, .action = parent.action } },
         .publish_child => .publish_child,

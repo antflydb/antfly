@@ -2768,18 +2768,38 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
     return reads.project(store, a, svc.metadata_group_id, null, context, input);
 }
 
-pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand, allow_unpublished_cancel: bool) ![]u8 {
-    if (command.action == .cancel_unpublished and !allow_unpublished_cancel) return error.UnsupportedOperation;
+pub fn selectNativeInitialFkCancel(store: anytype, alloc: std.mem.Allocator, metadata_group: u64, request: fk_publication.InitialCommand) !fk_publication.InitialCommand {
+    if (request.action != .cancel) return request;
+    const state = try store.fkInitialCreateStatusJson(alloc, metadata_group, request.child_table_id);
+    defer alloc.free(state);
+    const parsed = try std.json.parseFromSlice(fk_publication.InitialPublication, alloc, state, .{});
+    defer parsed.deinit();
+    if (parsed.value.plan.child.sql_persistence == null) return request;
+    if (!parsed.value.canCancelNativeUnpublished()) return error.GenerationPublicationChanged;
+    var selected = request;
+    selected.action = .cancel_native_unpublished;
+    return selected;
+}
+
+pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, requested: fk_publication.InitialCommand, allow_unpublished_cancel: bool) ![]u8 {
+    if (requested.action == .cancel_unpublished and !allow_unpublished_cancel) return error.UnsupportedOperation;
     if (!context.fk_generation_publication_authority) return error.Forbidden;
-    try command.validateShape();
+    try requested.validateShape();
     try context.ensureActive();
+    const command = if (requested.action == .cancel) command: {
+        try svc.ensureLinearizableReadWithContext(context);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        break :command try selectNativeInitialFkCancel(store, alloc, svc.metadata_group_id, requested);
+    } else requested;
     const naming = if (command.plan) |plan| plan.constraint_name_admission != null else false;
     const ordinary_minimum = if (command.catalog_coverage == .checks_v1) protocol.initial_fk_checks_catalog_version else if (naming) @max(protocol.fk_initial_create_version, protocol.constraint_occupancy_version) else protocol.fk_initial_create_version;
     const owner_minimum: u16 = if (command.plan) |plan| (if (plan.sql_owner != null) protocol.sql_authorization_version else 0) else 0;
     const guarded_minimum: u16 = if (command.plan) |plan| (if (plan.expected_incarnation != null) protocol.guarded_generation_admission_version else if (plan.support_schema_format != .legacy or fk_publication.hasStampedSupport(plan.parents)) protocol.guarded_publication_version else 0) else 0;
     const fence_minimum: u16 = if (command.plan != null and command.plan.?.command_fence != null) protocol.fenced_initial_create_version else 0;
     const receipt_minimum: u16 = if (command.child_receipt != null and command.child_receipt.?.native_attestation != null) protocol.native_initial_fk_receipt_version else 0;
-    const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, receipt_minimum);
+    const cancel_minimum: u16 = if (command.action == .cancel_native_unpublished or command.action == .cancel_native_lost) protocol.native_initial_fk_cancel_version else 0;
+    const native_begin_minimum: u16 = if (command.plan) |plan| (if (plan.child.sql_persistence != null) protocol.native_initial_fk_cancel_version else 0) else 0;
+    const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, receipt_minimum, cancel_minimum, native_begin_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
