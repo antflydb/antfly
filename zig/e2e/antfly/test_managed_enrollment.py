@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -5056,6 +5057,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     if wide_join:
         assert load_rows >= 256, "set ANTFLY_MANAGED_RANGE_LOAD_ROWS=256 or higher"
         spill_root = Path(os.environ["ANTFLY_SQL_SPILL_DIR"])
+        repetitions = int(os.environ.get("ANTFLY_MANAGED_JOIN_SAMPLES", "0"))
+        assert repetitions >= 0
+        dense_join = os.environ.get("ANTFLY_MANAGED_JOIN_DENSE") == "1"
     pause_seconds = int(os.environ.get("ANTFLY_MANAGED_RANGE_PAUSE_SECONDS", "0"))
     cluster = managed_enrollment_cluster
     origin = cluster.current_metadata_leader()
@@ -5522,11 +5526,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             def load_value(index, table=target):
                 if not wide_join:
                     return payload
-                # Keep all keys distinct within a side. Only the final pair
-                # compares equal, even though the two row IDs differ.
+                # Distinct keys per side. Dense runs match every added key,
+                # sparse runs only the last one. The two row IDs always differ.
                 body = (
                     payload
-                    if table == target or index == load_rows - 1
+                    if table == target or dense_join or index == load_rows - 1
                     else label_payload
                 )
                 return body[:33] + index.to_bytes(8, "big") + body[41:]
@@ -5616,9 +5620,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ]
                 assert len({route["range"]["group_id"] for route in label_routes}) == 2
                 seed_table(other, label_routes)
-                expected_matches.append(
-                    (load_key(load_rows - 1), load_key(load_rows - 1, other))
+                expected_matches.extend(
+                    (load_key(index), load_key(index, other))
+                    for index in range(0 if dense_join else load_rows - 1, load_rows)
                 )
+                expected_matches.sort()
 
             # Setup can outlast the Pgwire idle timeout.
             reads = refreshed.enter_context(connect(reader))
@@ -5696,6 +5702,32 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     assert result.result() == expected_matches
                 assert observed, "wide managed join did not create a spill directory"
                 assert not list(spill_root.iterdir())
+                if repetitions:
+                    # The observed run warms the prepared statement. Time only
+                    # Pgwire execution and fetch, excluding Python validation.
+                    samples = []
+                    for _ in range(repetitions):
+                        start = time.perf_counter_ns()
+                        matches = reads.execute(hidden_keys, prepare=True).fetchall()
+                        samples.append(time.perf_counter_ns() - start)
+                        assert sorted(matches) == expected_matches
+                        assert not list(spill_root.iterdir())
+                    print(
+                        "Managed join benchmark "
+                        + json.dumps(
+                            {
+                                "added_rows_per_side": load_rows,
+                                "added_bytes_per_side": load_rows * len(payload),
+                                "matched_pairs": len(expected_matches),
+                                "samples_ns": samples,
+                                "median_ns": statistics.median(samples),
+                            }
+                        )
+                    )
+                    # Repeated probes can outlast the idle administrative
+                    # session. Keep the reader and its prepared plan intact.
+                    control.close()
+                    control = refreshed.enter_context(connect(admin))
                 control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     matched_ids()

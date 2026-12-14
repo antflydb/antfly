@@ -149,6 +149,16 @@ ID. Both scans checked the full replica roots for sampled raw and
 Base64-encoded prefixes from indexed columns and payloads. This covers
 files present at either stop. It cannot detect a temporary file already
 removed before the scan.
+On encrypted APFS, stripped Debug CLI `2b57ce57838f` passed four
+QuePaxa split and merge cases. Three- and five-voter document merges
+recovered full-text search after two cold restarts. The drills checked
+the protected segment footers, authenticated seven envelopes per voter
+for the two surviving ranges and root, and confirmed that rewritten
+documents stopped matching their previous terms. After a five-voter
+split, a second cold majority recovered updates and deletions with just
+one voter in common with the committing majority. Direct local reads
+checked the updated rows on both formerly lagging voters. These tests
+use different majorities of the same membership.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.
@@ -3724,8 +3734,30 @@ build side and streamed the probe side. The test observed the temporary
 directory during execution, checked cleanup and revocation, and verified
 both matching ID pairs again after leader replacement. Focused tests
 checked ciphertext, page substitution, truncation, replay, and the zero
-spill allowance. These are correctness checks. Throughput with encrypted
-spill still needs a stripped ReleaseFast benchmark.
+spill allowance. Inner joins now skip writing match flags. A focused
+test observed 32 fewer file writes across a 32-row probe page. A full
+outer join still tracks matches after evaluating the complete predicate.
+
+On macOS arm64 with encrypted APFS, stripped ReleaseFast CLI
+`a9a34a00d841` executed the same prepared join with
+`ANTFLY_MANAGED_JOIN_SAMPLES=5`. Set `ANTFLY_MANAGED_JOIN_DENSE=1` to
+match every added key. Each run used one warmup and five timed Pgwire
+executions including result fetch. The rate divides 30 MiB of added
+logical key bytes by median latency. It excludes setup and client-side
+validation. Physical disk throughput and peak process memory were not
+measured.
+
+| Matches | ID pairs | Median | Sample range | Logical input rate |
+|---|---:|---:|---:|---:|
+| Sparse | 2 | 2.050 s | 1.881–2.173 s | 14.63 MiB/s |
+| Dense | 257 | 2.354 s | 2.274–3.073 s | 12.75 MiB/s |
+
+Both runs checked spill cleanup, revocation and recovery after leader
+replacement. An earlier sparse run completed the timed reads but the
+administrative session reported SQLSTATE 40001 at revocation. The test
+now opens a fresh administrative connection after timing while retaining
+the reader's prepared statement. Local disk space was low and sample
+latencies varied across runs. Treat these measurements as local baselines.
 
 The focused Pgwire test joined two scans of one managed table with two
 shards. It checked that all four captures preceded the confirmations and
@@ -5172,6 +5204,19 @@ predecessor history into local stores under its own wrapping keys. Keep
 the retained quorum's keys available until the new roster can reopen and
 serve from the committed successor cut.
 
+On encrypted APFS, stripped Debug CLI `2b57ce57838f` passed live drain
+and outage replacement on five-voter groups for both document and
+relational tables. Each drill verified 15 envelopes on a cold successor
+quorum and 25 after restarting all five successors. The incoming voter
+rejected its predecessor’s keys. Checks covered replay of the original
+receipt, rejection of a conflicting retry, a new write, index reads and
+the archived predecessor WAL. Both three-voter live-drain controls also
+passed. To repeat the five-voter drills, use `--five-voter-replacement`
+or `--five-voter-outage-replacement` in place of
+`--automatic-voter-replacement` below. Keep
+`--verify-encrypted-replacement` and add `--relational-replacement`
+for the secondary-index variant.
+
 The stripped macOS arm64 CLI `eece12805835` passed manual replacement,
 automatic replacement, consecutive replacements, and an automatic
 replacement followed by an online split. The replacement used independent
@@ -5694,6 +5739,14 @@ Cold-open the destination with only its own keyring. Verify row contents,
 constraints and index lookups before cutover. Retire the plaintext export
 according to the volume retention policy. This route does not require
 the current Lite reader to open a format 7 file.
+On encrypted APFS, stripped ReleaseFast CLI `a9a34a00d841` and stripped
+Debug SDK `fe49ab1d967c` passed 13 v0.3.10 upgrade cases. For a plaintext
+directory and a released Lite export, the CLI rejected a truncated archive
+without publishing a destination. Retrying a restore to an existing path
+preserved the published store. After rewrapping only the root, recovery
+required both recipients. Rewrapping the two named tables preserved the
+store IDs and allowed cold document and SQL reads with only the replacement
+keyring. These were offline cutovers.
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
 Keyring mounts for embedded databases and managed QuePaxa table directories require
@@ -5835,9 +5888,20 @@ active key, the retry authenticates the live mode marker and syncs its directory
 This takes one unwrap by the replacement provider and preserves the envelope
 bytes. If publication did not complete, the source key is still required.
 
-Named table primaries have separate envelopes. Retain access to their current
-key versions when rotating the root, and include them and every retained
-checkpoint in retirement planning. A mounted native writer can also call
+Named table primaries have separate envelopes. For each stopped named
+primary, supply the root owner and the stable numeric table ID from the
+trusted catalog. A rename leaves that ID unchanged. For table 2, run
+
+```sh
+antfly storage rewrap-directory-primary patients/embedded/tables/2 cluster-83 /keys/current.json /keys/next.json --table-id 2
+antfly storage verify-directory-key patients/embedded/tables/2/directory.key cluster-83 /keys/next.json --table-id 2
+```
+
+Keep both recipients available during a partial rollout. A root envelope
+check alone cannot establish that all named tables can reopen. Verify the
+store IDs against the original inventory and cold-open every table using
+only the replacement keyring. Account separately for retained checkpoints
+and backups before retiring the old key. A mounted native writer can also call
 `Backend.rewrapDirectoryKey` directly. Enrollment of an existing plaintext
 primary requires migration. Continue to use encrypted volumes for secondary
 indexes, generated files and every deployment that writes plaintext logs,
@@ -6893,8 +6957,13 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-The retirement evidence command binds local, EBS, AWS Backup, S3 and GCS audit
-reports to an independently maintained inventory and audit window. It
+For fleet retirement use a version 3 plan with independent inventory files
+for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
+inventory and reconciles its retained resources against the report within
+the audit window. An omitted copy fails reconciliation even when the report
+repeats the expected digest. Version 2 checks fleet keys but relies on
+the auditor for inventory coverage. Neither version discovers missing
+scopes or initiates key destruction. The verifier
 preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation
 recomputes key and cipher dependencies from the reported components.
