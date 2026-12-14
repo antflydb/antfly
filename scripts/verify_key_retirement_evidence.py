@@ -421,7 +421,9 @@ def raft_binding(copy):
         identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
         if fmt == "raft_cohort_selection":
             identity["phase"] = copy["phase"]
-        wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
+        wrappers = {
+            w["role"]: (w["wrapping_key_id"], w["cipher"]) for w in copy["wrappers"]
+        }
     return fmt, identity, wrappers
 
 
@@ -444,6 +446,9 @@ def retained_bindings(entry, report, scan):
                 digest = wrapper["content_sha256"]
                 members[wrapper["path"]] = (digest, wrapper["stream_id"])
                 yield digest, ("afe", wrapper["wrapping_key_id"], ())
+                yield ("stream", digest), wrapper["stream_id"]
+                if "archive_cipher" in wrapper:
+                    yield ("cipher", digest), wrapper["archive_cipher"]
             yield copy["expected_sha256"], (fmt, members)
             continue
         if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
@@ -472,6 +477,17 @@ def retained_bindings(entry, report, scan):
             )
         digest = copy["expected_sha256" if local else "sha256"]
         yield digest, (fmt, copy["wrapping_key_id"], inner)
+        # Rewrapping may retain the stream ID while changing the digest.
+        # Only compare observations of identical ciphertext.
+        if fmt != "aflite":
+            yield ("stream", digest), copy["object_id"]
+        cipher_field = "archive_cipher" if local else "cipher"
+        if cipher_field in copy:
+            yield ("cipher", digest), copy[cipher_field]
+        if fmt == "managed_afe":
+            for table in tables:
+                if "file_cipher" in table:
+                    yield ("file_cipher", digest, table["table"]), table["file_cipher"]
 
 
 def fleet_status(targets, reports, results):
@@ -814,6 +830,8 @@ def match_local_artifact(item, row):
         return
     if fmt in RAFT_ARTIFACT_FIELDS:
         fields = RAFT_ARTIFACT_FIELDS[fmt]
+        if any(w.get("cipher") not in ARCHIVE_CIPHERS for w in row["wrappers"]):
+            raise ValueError("invalid Raft wrapper cipher")
         if fmt == "raft_cohort_selection" and row.get("phase") not in (
             "selected",
             "fenced",
@@ -909,10 +927,13 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
         if destroyed:
             continue
         match_local_artifact(item, row)
-        if item["format"] == "aflite" and not re.fullmatch(
-            "[0-9a-f]{32}", row["object_id"]
-        ):
-            raise ValueError("invalid Lite file identity")
+        if item["format"] in (
+            "aflite",
+            "afe",
+            "managed_afe",
+            NATIVE_PRIMARY_AFE_FORMAT,
+        ) and not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+            raise ValueError("invalid archive or Lite file identity")
         if directory_paths is not None and item["format"] == "directory_key":
             directory_paths[item["ref"]] = item["path"]
         if item["format"] == "directory_index_control" or "control_ref" in item:
@@ -1059,6 +1080,8 @@ def match_inventory(entry, report, raw, directory_paths=None):
             identity = row["object_key"], row["version_id"]
             if identity not in expected or type(row["size_bytes"]) is not int:
                 raise ValueError("unexpected S3 version evidence")
+            if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+                raise ValueError("invalid S3 archive stream identity")
             actual[identity] = {field: row[field] for field in expected[identity]}
             for field in ("format", "ordinary_tables"):
                 if field in row and field not in expected[identity]:

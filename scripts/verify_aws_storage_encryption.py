@@ -1323,8 +1323,11 @@ def verify_s3_retirement(audit, recover, args):
                 )
             wrapping_key = protection["wrapping_key_id"]
             cipher = protection["cipher"]
+            stream = protection.get("stream_id")
             if (
-                not isinstance(wrapping_key, str)
+                not isinstance(stream, str)
+                or not re.fullmatch("[0-9a-f]{32}", stream)
+                or not isinstance(wrapping_key, str)
                 or not wrapping_key
                 or cipher not in ARCHIVE_CIPHERS
             ):
@@ -1372,6 +1375,7 @@ def verify_s3_retirement(audit, recover, args):
                     **managed_evidence,
                     "wrapping_key_id": wrapping_key,
                     "cipher": cipher,
+                    "object_id": stream,
                     "required_retiring_keys": required_keys,
                     "uses_retiring_archive_cipher": uses_cipher,
                 }

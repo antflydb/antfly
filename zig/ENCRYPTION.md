@@ -7561,9 +7561,13 @@ for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
 repeats the expected digest. For byte-identical local and S3 archives,
-the format, outer wrapping key and managed table key assignments must
-agree. Local native primary archives must also agree on each group's
-wrapping key. Identical retained Lite files must report the same file
+the format, stream ID, outer wrapping key, managed table key assignments
+and reported archive and table ciphers must agree. The verifier compares
+stream IDs and reported ciphers for shared native repository blobs across
+different manifests and independently audited archive copies. Rerun older
+S3 audits that lack the authenticated stream ID in `object_id` before
+using them in version 3 or 4 plans. Local native primary archives must
+also agree on each group's wrapping key. Identical retained Lite files must report the same file
 ID and wrapping key. Conflicting evidence blocks clearance across the fleet
 while preserving reported dependencies. S3 storage keys can differ
 between copies. Version 2 checks fleet keys but relies on
@@ -7588,7 +7592,11 @@ keys differ. Both drills then exercised independent retirement decisions.
 Rewrapping the archive preserved its stream ID and inner primary
 evidence. After replacing the test copy and cold-opening all three
 voters, version 4 reconciliation cleared the old transport key in that
-inventory and still blocked the table key. A clear result applies only
+inventory and still blocked the table key. Both drills passed again
+with stripped Debug CLI `248ef94e5279` on encrypted APFS after enabling
+stream ID reconciliation. The S3 tests used simulated AWS transfers
+and the packaged CLI to authenticate downloaded archives.
+A clear result applies only
 to the inventoried copies and cannot cover unreported cloud versions.
 The verifier preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation

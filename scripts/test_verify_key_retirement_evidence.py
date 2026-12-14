@@ -644,7 +644,11 @@ def inventories(retirement, tmp_path):
     s3.update(bucket_key_arn=key, bucket_default_uses_retiring_key=False)
     archive = s3["copies"][0]
     archive.update(
-        size_bytes=64, sha256="ab" * 32, kms_key_arn=key, recovery_profile="cold"
+        size_bytes=64,
+        sha256="ab" * 32,
+        kms_key_arn=key,
+        recovery_profile="cold",
+        object_id="af" * 16,
     )
     local = reports["local"]["copies"][0]
     local.update(expected_sha256="cc" * 32, object_id="dd" * 16)
@@ -736,6 +740,7 @@ def inventories(retirement, tmp_path):
                         "required_retiring_keys",
                         "uses_retiring_archive_cipher",
                         "managed_tables",
+                        "object_id",
                         "cipher",
                         "wrapping_key_id",
                     }
@@ -871,7 +876,7 @@ def test_local_inventory_binds_components_and_destruction(
     identity = dict(ref="retained", format=fmt)
     expected = dict(**identity, sha256="aa" * 32, path="copy", **planned)
     raw = json.dumps(dict(version=1, copies=[expected])).encode()
-    row = dict(**identity, expected_sha256=expected["sha256"])
+    row = dict(**identity, expected_sha256=expected["sha256"], object_id="ef" * 16)
     row.update(status="verified_other_key")
     row.update(actual)
     evidence.match_local_inventory(raw, {"copies": [row]})
@@ -1046,6 +1051,10 @@ def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
         dict(version=1, copies=[dict(**identity, path="copy", sha256="ab" * 32)])
     ).encode()
     row = dict(**identity, status="verified_other_key", expected_sha256="ab" * 32)
+    row["wrappers"] = [
+        dict(role=role, wrapping_key_id="current", cipher="aes256-gcm")
+        for role in evidence.RAFT_WRAPPER_ROLES[fmt]
+    ]
     if fmt == "raft_cohort_selection":
         row["phase"] = "selected"
     evidence.match_local_inventory(raw, {"copies": [row]})
@@ -1381,7 +1390,17 @@ def test_voter_requires_complete_audited_root(voter_plan):
 
 
 @pytest.mark.parametrize(
-    "change", ["outer", "file", "field", "missing-layer", "different-bytes"]
+    "change",
+    [
+        "outer",
+        "file",
+        "field",
+        "missing-layer",
+        "different-bytes",
+        "stream",
+        "cipher",
+        "table-cipher",
+    ],
 )
 def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     plan, reports, write, now = inventories
@@ -1393,6 +1412,8 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         ref="offline",
         format="managed_afe",
         expected_sha256=remote["sha256"],
+        object_id=remote["object_id"],
+        archive_cipher=remote["cipher"],
         wrapping_key_id=remote["wrapping_key_id"],
         ordinary_tables=remote["ordinary_tables"],
         tables=[dict(t) for t in reversed(remote["managed_tables"])],
@@ -1418,7 +1439,13 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
 
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
-    if change == "missing-layer":
+    if change == "stream":
+        local["object_id"] = "ee" * 16
+    elif change == "cipher":
+        local["archive_cipher"] = "xchacha20-poly1305"
+    elif change == "table-cipher":
+        local["tables"][0]["file_cipher"] = "xchacha20-poly1305"
+    elif change == "missing-layer":
         for row in (local, item):
             row.update(format="afe")
             del row["tables"], row["ordinary_tables"]
@@ -1465,6 +1492,7 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
                 expected_sha256="ef" * 32,
                 status="verified_other_key",
                 wrapping_key_id="outer",
+                object_id="ea" * 16,
                 native_primaries=[
                     dict(
                         group_id=g,
@@ -1528,6 +1556,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
     "fmt,change",
     [
         ("raft_cohort_snapshot", "role"),
+        ("raft_cohort_snapshot", "cipher"),
         ("raft_cohort_selection", "phase"),
         ("raft_rotation_capture", "sequence"),
         ("raft_managed_primary", "role"),
@@ -1624,7 +1653,9 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         item["descriptor"]["snapshots"].reverse()
     pin()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    if change == "phase":
+    if change == "cipher":
+        row["wrappers"][0]["cipher"] = "xchacha20-poly1305"
+    elif change == "phase":
         row["phase"] = "fenced"
     elif change == "sequence":
         row["sequence"] = item["sequence"] = 2
@@ -1655,7 +1686,17 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
 
 
 @pytest.mark.parametrize(
-    "change", ["manifest", "catalog", "digest", "stream", "key", "duplicate"]
+    "change",
+    [
+        "manifest",
+        "catalog",
+        "digest",
+        "stream",
+        "key",
+        "duplicate",
+        "blob-stream",
+        "blob-cipher",
+    ],
 )
 def test_native_repository_blobs_reconcile_with_independent_afe(
     inventories, tmp_path, change
@@ -1670,6 +1711,7 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         role="encrypted_shard",
         content_sha256="bb" * 32,
         stream_id="ab" * 16,
+        archive_cipher="aes256-gcm",
         wrapping_key_id="current",
     )
     catalog = dict(
@@ -1711,6 +1753,8 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         dict(
             **blob,
             expected_sha256=shard["content_sha256"],
+            object_id=shard["stream_id"],
+            archive_cipher=shard["archive_cipher"],
             wrapping_key_id=shard["wrapping_key_id"],
             status="verified_other_key",
         )
@@ -1728,6 +1772,10 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         shard["content_sha256"] = "ba" * 32
     elif change == "duplicate":
         shard["content_sha256"] = catalog["content_sha256"]
+    elif change == "blob-stream":
+        rows[-1]["object_id"] = "fe" * 16
+    elif change == "blob-cipher":
+        rows[-1]["archive_cipher"] = "xchacha20-poly1305"
     elif change == "stream":
         shard["stream_id"] = "ad" * 16
     else:
@@ -1772,6 +1820,7 @@ def test_native_primary_binding_survives_archive_reencryption(
                 **identity,
                 expected_sha256=digest * 32,
                 wrapping_key_id=ref,
+                object_id="eb" * 16,
                 status="verified_other_key",
                 native_primaries=[
                     dict(
@@ -1897,7 +1946,16 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
 
 @pytest.mark.parametrize(
     "change",
-    ["manifest", "blob", "bool", "omission", "unlisted", "wrong-root", "detached"],
+    [
+        "manifest",
+        "blob",
+        "bool",
+        "omission",
+        "unlisted",
+        "wrong-root",
+        "detached",
+        "shared-stream",
+    ],
 )
 def test_replay_native_repository_coverage(inventories, tmp_path, change):
     plan, reports, write, now = inventories
@@ -1962,6 +2020,7 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
             ref="orphan",
             format="afe",
             expected_sha256=orphan,
+            object_id="de" * 16,
             wrapping_key_id="current",
             status="verified_other_key",
         )
@@ -1985,6 +2044,8 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
         del coverage["blob_count"]
     elif change == "unlisted":
         coverage["unlisted_blob_count"] = 1
+    elif change == "shared-stream":
+        report["copies"][-2]["wrappers"][0] = dict(catalog, stream_id="fe" * 16)
     elif change == "wrong-root":
         document["copies"][1]["path"] = "elsewhere"
     else:
@@ -1993,3 +2054,16 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
     assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("value", [None, "", "ab" * 15, "EF" * 16, 42])
+def test_s3_stream_identity_required_for_retirement(inventories, value):
+    _, reports, write, now = inventories
+    archive = reports["s3"]["copies"][0]
+    if value is None:
+        del archive["object_id"]
+    else:
+        archive["object_id"] = value
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["s3"]

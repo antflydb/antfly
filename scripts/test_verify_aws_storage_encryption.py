@@ -1608,6 +1608,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 old_bytes=retained,
                 final_identity=identity,
                 payload_override=None,
+                omit_stream=False,
             ):
                 inventory.write_text(
                     json.dumps(
@@ -1687,6 +1688,8 @@ class AwsEncryptionTest(unittest.TestCase):
 
                 def check_archive(*args):
                     report = verify_recovery_archive(*args)
+                    if omit_stream:
+                        del report["stream_id"]
                     if payload_override is not None:
                         report["payload_format"] = payload_override
                     return report
@@ -1709,6 +1712,8 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
             self.assertEqual(downloads, ["v/1+", "v2"])
             self.assertEqual(report["delete_marker_count"], 1)
+            for copy in report["copies"]:
+                self.assertRegex(copy["object_id"], r"^[0-9a-f]{32}$")
             self.assertEqual(
                 report["copies"][0]["required_retiring_keys"], [historical_key]
             )
@@ -1746,6 +1751,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 {"old_bytes": damaged},
                 {"payload_override": "managed_embedded"},
                 {"payload_override": "unknown_embedded"},
+                {"omit_stream": True},
                 {"final_identity": {**identity, "UserId": f"{role_id}:other-session"}},
             ):
                 with self.subTest(options=tuple(options)):

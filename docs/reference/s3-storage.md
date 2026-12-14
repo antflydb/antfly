@@ -511,8 +511,17 @@ identity and the wrapping key assigned to each role and snapshot path.
 Reordering the entries is safe. Swapping keys between roles blocks
 retirement even when the set of key IDs stays the same. Copies of a
 native repository manifest must also agree on each member's path,
-content digest and stream ID. The verifier checks each encrypted blob's
-wrapping key across manifests and independent local and S3 archive copies.
+content digest and stream ID. Across different manifests and independent
+local and S3 copies, identical encrypted blobs must agree on the stream
+ID, wrapping key and reported cipher. For managed archives this includes
+each table's reported file cipher. The verifier compares the cipher for
+each role in a standalone Raft artifact as well.
+
+Version 3 and 4 plans require local and S3 archive reports to include
+the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
+digits. Rerun audits that predate this field and use the updated reports.
+Rewrapping can preserve the stream ID while changing the ciphertext.
+Keep both generations in the inventory as long as both are retained.
 
 For a version 3 or 4 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
