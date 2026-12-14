@@ -2755,9 +2755,12 @@ const LocalStandaloneMetadata = struct {
         }
         try self.requireNativeIndexLease();
         const enrollment = try self.data_server.?.prepareNativeRootEnrollment(prepared.request);
-        const enrollment_bytes = try std.json.Stringify.valueAlloc(self.alloc, enrollment, .{});
-        defer self.alloc.free(enrollment_bytes);
-        {
+        // Recheck the local physical root above on every restart, but enroll
+        // only a new root. A legacy enrollment cannot replace a pinned ML-DSA
+        // verifier. The observation below revalidates the retained pin.
+        if (!prepared.observation.root_enrolled) {
+            const enrollment_bytes = try std.json.Stringify.valueAlloc(self.alloc, enrollment, .{});
+            defer self.alloc.free(enrollment_bytes);
             var locked = try self.lockMutation();
             defer locked.deinit();
             try context.ensureActive();

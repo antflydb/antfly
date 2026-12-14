@@ -25437,9 +25437,9 @@ pub const ApplyStore = struct {
         return public;
     }
 
-    fn stageSqlBindingProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, request: *const sql_relation_boot_wire.Request) !void {
+    fn stageSqlBindingProofTxn(txn: *docstore.DocStore.Txn, request: *const sql_relation_boot_wire.Request, verifier: ?*const StoreRootSigning.PqPublicKey) !void {
         const proof = request.bindingProof() orelse return;
-        const public = (try self.sqlBindingVerifierTxn(txn, group, proof.identity)) orelse {
+        const public = verifier orelse {
             if (proof.version != 1) return error.TableTopologyProtocolUpgradeRequired;
             return;
         };
@@ -25450,8 +25450,6 @@ pub const ApplyStore = struct {
         if (try stagingGet(txn, key)) |old| {
             if (!std.mem.eql(u8, old, &signature)) return error.InvalidSqlRelationPersistence;
         } else try txn.put(key, &signature);
-        const marker = try sql_binding_auth.floorKey(&buf, group, proof.identity.store_id);
-        if (try stagingGet(txn, marker) == null) try txn.put(marker, &.{2});
     }
 
     fn requireSqlRelationRegistrationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, registration: sql_relation_boots.Registration) !void {
@@ -26335,7 +26333,12 @@ pub const ApplyStore = struct {
         if (request.metadata_group_id != group) return error.SqlRelationOwnerChanged;
         const registration: sql_relation_boots.Registration = .{ .identity = request.identity, .reporter_incarnation = request.reporter_incarnation, .instance = request.native_instance };
         try self.requireSqlRelationRegistrationTxn(txn, group, registration);
-        try self.stageSqlBindingProofTxn(txn, group, &request);
+        const verifier = try self.sqlBindingVerifierTxn(txn, group, request.identity);
+        // A first claim has no current boot from which to observe enrollment.
+        // Challenge before proposal, and reject a raced legacy claim on apply.
+        if (request.command == .claim and verifier != null and request.boot_mldsa87 == null) return error.Forbidden;
+        try request.verifyBootPq(verifier);
+        try stageSqlBindingProofTxn(txn, &request, verifier);
         switch (request.command) {
             .group_report => try self.stageSqlRelationGroupReportTxn(txn, group, request),
             .initialized => |proof| try self.stageSqlRelationInitializedBindingTxn(txn, group, proof),
@@ -26376,6 +26379,11 @@ pub const ApplyStore = struct {
                 };
                 _ = try sql_relation_boots.finishDrain(self.alloc, txn, group, value, Proof{ .native_instance = request.native_instance, .clean_digest = request.clean_digest });
             },
+        }
+        if (verifier != null) {
+            var buf: [160]u8 = undefined;
+            const marker = try sql_binding_auth.floorKey(&buf, group, request.identity.store_id);
+            if (try stagingGet(txn, marker) == null) try txn.put(marker, &.{2});
         }
     }
 
@@ -47268,7 +47276,7 @@ pub const ApplyStore = struct {
                 // The signed control can lose its Boot/table CAS after its
                 // preflight and before ordered application. This is a rejected
                 // control, not storage damage that poisons Raft replay.
-                error.InvalidSqlRelationPersistence, error.SqlRelationOwnerChanged, error.SqlRelationOwnerUnavailable, error.SqlRelationRecoveryIncomplete, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.UnknownStore, error.IdentityNamespaceMismatch => {},
+                error.Forbidden, error.InvalidSqlRelationPersistence, error.SqlRelationOwnerChanged, error.SqlRelationOwnerUnavailable, error.SqlRelationRecoveryIncomplete, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.UnknownStore, error.IdentityNamespaceMismatch => {},
                 else => return err,
             },
             .apply_table_retirement => |bytes| try self.applyTableRetirementTxn(txn, group_id, bytes),
@@ -94701,10 +94709,17 @@ test "SQL native runtime reports preserve catalog projection and publication pro
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, stripped.sign(signer));
                 var damaged = input;
                 damaged.sql_binding_mldsa87.?[0] = if (damaged.sql_binding_mldsa87.?[0] == 'A') 'B' else 'A';
-                const wrong = try std.json.Stringify.valueAlloc(alloc, try damaged.sign(signer), .{});
+                damaged = try damaged.sign(signer);
+                try damaged.countersignBoot(signing_key);
+                const wrong = try std.json.Stringify.valueAlloc(alloc, damaged, .{});
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, wrong));
             }
-            const request = try input.sign(signer);
+            var request = try input.sign(signer);
+            if (pq) |signing_key| {
+                const stripped = try std.json.Stringify.valueAlloc(alloc, request, .{});
+                try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, stripped));
+                try request.countersignBoot(signing_key);
+            }
             const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
             const command: TransitionCommand = .{ .apply_sql_relation_boot = bytes };
             // These writes retain the stronger namespace/source-scan fence;
@@ -94855,10 +94870,39 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     var cold_adoption = try std.json.parseFromSlice(sql_relation_boots.Observation, a, observed_adoption, .{});
     defer cold_adoption.deinit();
     try std.testing.expectEqualSlices(u8, &try adopted.digest(), &try cold_adoption.value.initialized.?.digest());
-    const claim = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .claim = .{ .node_id = 1, .instance = boot.instance, .expected_generation = boot.generation, .expected_instance = boot.instance } } }).sign(root);
-    try std.testing.expect(!store.relationProofNeutralCommand(.{ .apply_sql_relation_boot = try std.json.Stringify.valueAlloc(a, claim, .{}) }));
+    const claim = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = successor.identity, .reporter_incarnation = successor.reporter_incarnation, .native_instance = @splat(11), .command = .{ .claim = .{ .node_id = 1, .instance = @splat(11), .expected_generation = successor.generation, .expected_instance = successor.instance } } }).sign(root);
+    const legacy_claim = try std.json.Stringify.valueAlloc(a, claim, .{});
+    const decoder = @import("../schema_reader_wire.zig").sqlRelationBootDecoderVersion;
+    try std.testing.expectEqual(topology_protocol.sql_relation_persistence_version, decoder(legacy_claim));
+    try std.testing.expect(std.mem.indexOf(u8, legacy_claim, "boot_mldsa87") == null);
+    try std.testing.expectError(error.Forbidden, store.sqlRelationBootPreflightJson(a, group, legacy_claim));
+    var drain = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = successor.identity, .reporter_incarnation = successor.reporter_incarnation, .native_instance = successor.instance, .command = .{ .begin_drain = .{ .node_id = successor.node_id, .instance = successor.instance } } }).sign(root);
+    const legacy_drain = try std.json.Stringify.valueAlloc(a, drain, .{});
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootPreflightJson(a, group, legacy_drain));
+    try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = legacy_drain });
+    const unchanged = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
+    try std.testing.expectEqual(.ready, unchanged.record.?.phase);
+    try drain.countersignBoot(&pq);
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, drain.verifyBootPq(null));
+    var spliced = claim;
+    spliced.boot_mldsa87 = drain.boot_mldsa87;
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootPreflightJson(a, group, try std.json.Stringify.valueAlloc(a, spliced, .{})));
+    const signed_drain = try std.json.Stringify.valueAlloc(a, drain, .{});
+    _ = try store.sqlRelationBootPreflightJson(a, group, signed_drain);
+    try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = signed_drain });
+    const drained = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
+    try std.testing.expectEqual(.draining, drained.record.?.phase);
+    var retry = claim;
+    try retry.countersignBoot(&pq);
+    const signed_claim = try std.json.Stringify.valueAlloc(a, retry, .{});
+    try std.testing.expectEqual(topology_protocol.sql_binding_pq_version, decoder(signed_claim));
+    _ = try store.sqlRelationBootPreflightJson(a, group, signed_claim);
+    try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = signed_claim });
+    const restarted = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
+    try std.testing.expectEqual(.recovering, (try retry.requireApplied(restarted)).phase);
+    try std.testing.expect(!store.relationProofNeutralCommand(.{ .apply_sql_relation_boot = signed_claim }));
     try std.testing.expect(!store.relationProofNeutralCommand(.{ .apply_sql_relation_boot = "{invalid" }));
-    try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral(try std.json.Stringify.valueAlloc(a, claim, .{})));
+    try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral(signed_claim));
     try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral("{invalid"));
 }
 

@@ -2890,6 +2890,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         if (!std.mem.eql(u8, &actual, &try self.nativeExecutionInstance())) return error.SqlRelationOwnerChanged;
         const proof = try @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{
+            // Local adoption validates the predecessor floor before the
+            // runtime attaches the detached ML-DSA proof for submission.
+            .version = before.version,
             .kind = .adopted,
             .metadata_group_id = metadata_group,
             .boot_generation = boot.generation,

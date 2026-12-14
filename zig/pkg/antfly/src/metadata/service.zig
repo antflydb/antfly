@@ -4196,6 +4196,8 @@ test "SQL relation persistence decoder leaves incarnation bootstrap unguarded an
     for ([_][]const u8{
         "{\"sql_binding_mldsa87\":{}}",
         "{\"sql_binding_mldsa87\":null}",
+        "{\"boot_mldsa87\":null}",
+        "{\"boot_mldsa87\":\"proof\"}",
         "{\"sql_binding_mldsa\\u00387\":{}}",
         "{",
     }) |bytes| {

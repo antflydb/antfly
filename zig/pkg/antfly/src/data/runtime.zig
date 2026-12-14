@@ -11170,10 +11170,12 @@ pub const DataServer = struct {
     }
 
     fn attestNativeBinding(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request {
-        const proof = request.bindingProof() orelse return source.attestRelationBoot(request, root);
+        try context.ensureActive();
+        if (request.command == .claim) return source.attestRelationBoot(request, root);
+        const proof = request.bindingProof();
         const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = request.identity.node_id }, context.deadline_ns);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
-        if (!observed.registration_current or boot.generation != proof.boot_generation or
+        if (!observed.registration_current or (proof != null and boot.generation != proof.?.boot_generation) or
             boot.reporter_incarnation != request.reporter_incarnation or !std.meta.eql(boot.identity, request.identity) or
             !std.mem.eql(u8, &boot.instance, &request.native_instance)) return error.SqlRelationOwnerChanged;
         var outgoing = request;
@@ -11184,14 +11186,35 @@ pub const DataServer = struct {
             var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
             defer std.crypto.secureZero(u8, &pq.seed);
             if (!std.mem.eql(u8, &id, &pq.key_id)) return error.StoreRootEnrollmentChanged;
-            try outgoing.countersign(root, &pq);
+            if (proof != null) try outgoing.countersign(root, &pq);
+            try context.ensureActive();
+            var signed = try source.attestRelationBoot(outgoing, root);
+            try signed.countersignBoot(&pq);
+            return signed;
         }
         try context.ensureActive();
         return source.attestRelationBoot(outgoing, root);
     }
 
     fn submitNativeRelationBoot(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
-        const signed = try self.attestNativeBinding(a, source, request, root, context);
+        var signed = try self.attestNativeBinding(a, source, request, root, context);
+        return self.sendNativeRelationBoot(a, signed, context) catch |err| {
+            // There is no current registration to query on the first claim.
+            // Retry only an explicit preflight denial, never an unknown outcome.
+            if (request.command != .claim or err != error.Forbidden) return err;
+            try context.ensureActive();
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try signed.countersignBoot(&pq);
+            return self.sendNativeRelationBoot(a, signed, context);
+        };
+    }
+
+    fn sendNativeRelationBoot(self: *DataServer, a: std.mem.Allocator, signed: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+        try context.ensureActive();
         const encoded = try std.json.Stringify.valueAlloc(a, signed, .{});
         defer a.free(encoded);
         const bytes = try self.status_source.systemCatalog(a, .{ .setting_admin = true, .deadline_ns = context.deadline_ns, .deadline_io = context.deadline_io, .cancellation = context.cancellation }, .{ .sql_relation_boot_submit = encoded });
@@ -34312,20 +34335,13 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        const request = try source.attestRelationBoot(.{
+        _ = try self.submitNativeRelationBoot(a, source, .{
             .metadata_group_id = proof.metadata_group_id,
             .identity = proof.boot.identity,
             .reporter_incarnation = proof.boot.reporter_incarnation,
             .native_instance = proof.boot.instance,
             .command = .{ .group_report = .{ .boot_generation = proof.boot.generation, .instance = proof.boot.instance, .report = report } },
-        }, root);
-        const request_json = try std.json.Stringify.valueAlloc(a, request, .{});
-        defer a.free(request_json);
-        const encoded = try self.status_source.systemCatalog(a, .{ .setting_admin = true, .deadline_ns = context.deadline_ns, .deadline_io = context.deadline_io, .cancellation = context.cancellation }, .{ .sql_relation_boot_submit = request_json });
-        defer a.free(encoded);
-        var response = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, a, encoded, .{});
-        defer response.deinit();
-        _ = try request.requireApplied(response.value);
+        }, root, context);
     }
 
     fn publishNativeOwnerGroupAlloc(self: *DataServer, a: std.mem.Allocator, sink: NativeOwnerReportPort, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {

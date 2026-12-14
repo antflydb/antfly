@@ -124,9 +124,42 @@ pub const Request = struct {
     signature: [64]u8 = @splat(0),
 
     sql_binding_mldsa87: ?EncodedSignature = null,
+    // The retained binding and the enclosing process action have different
+    // lifetimes. Sign the action even when there is no image to retain.
+    boot_mldsa87: ?EncodedSignature = null,
+
+    const boot_context = "antfly/sql-relation-boot/mldsa87/v1";
+
+    fn bootMessage(self: *const Request, key_id: [32]u8) ![128]u8 {
+        return (try self.digest()) ++ self.signature ++ key_id;
+    }
+
+    pub fn countersignBoot(self: *Request, pq: *const signing.PqIdentity) !void {
+        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        try self.verify();
+        const signature = try pq.sign(&try self.bootMessage(pq.key_id), boot_context);
+        var encoded: EncodedSignature = undefined;
+        _ = base64.Encoder.encode(&encoded, &signature);
+        self.boot_mldsa87 = encoded;
+    }
+
+    /// Called after parse has verified the classical signature. Only the
+    /// verifier selected by the metadata transaction determines the policy.
+    pub fn verifyBootPq(self: *const Request, public: ?*const signing.PqPublicKey) !void {
+        const verifier = public orelse {
+            if (self.boot_mldsa87 != null) return error.InvalidSqlRelationPersistence;
+            return;
+        };
+        const encoded = &(self.boot_mldsa87 orelse return error.InvalidSqlRelationPersistence);
+        var raw: signing.PqSignature = undefined;
+        base64.Decoder.decode(&raw, encoded) catch return error.InvalidSqlRelationPersistence;
+        const message = try self.bootMessage(signing.pqKeyId(verifier));
+        signing.verifyPq(verifier, &message, boot_context, &raw) catch return error.InvalidSqlRelationPersistence;
+    }
 
     pub fn nativeJsonSkipField(self: *const Request, comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "sql_binding_mldsa87") and self.sql_binding_mldsa87 == null;
+        return (std.mem.eql(u8, name, "sql_binding_mldsa87") and self.sql_binding_mldsa87 == null) or
+            (std.mem.eql(u8, name, "boot_mldsa87") and self.boot_mldsa87 == null);
     }
 
     pub fn jsonStringify(self: Request, writer: anytype) @TypeOf(writer.*).Error!void {
