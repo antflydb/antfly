@@ -222,6 +222,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_backup_bundle;
     _ = @import("antfly_local_sources").storage_backup_bundle_io;
     _ = @import("backup_repository.zig");
+    _ = @import("antfly_local_sources").storage_control_field_defaults;
     _ = @import("antfly_local_sources").storage_coverage_identity;
     _ = @import("data_raft_projection_wire.zig");
     _ = @import("db_split_vopr.zig");

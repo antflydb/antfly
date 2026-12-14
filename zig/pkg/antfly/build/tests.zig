@@ -9817,6 +9817,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.backup_codec.",
             "storage.backup_restore.",
             "storage.backup_repository.",
+            "storage.control_field_defaults.",
             "storage.coverage_identity.",
             "storage.data_raft_projection_wire.",
             "storage.db_split_vopr.",
