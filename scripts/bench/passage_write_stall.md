@@ -4984,3 +4984,66 @@ catch-up and 1.98 s broad rank one. Acknowledgement p95 / maximum were
 with 149 / 2,627 ms. Scheduling improved the maximum in this pair while
 raising p95. Both verified 100 projected hits. One pair is insufficient
 to establish a distributional improvement.
+
+#### Replaying large replacement splits independently
+
+Capture a single completed HBC apply with `ANTFLY_BENCH_METRICS=1` and
+`ANTFLY_BENCH_SPLIT_CAPTURE=1`. Keep the capture, table and plan private.
+Extract just that apply's member lines in order. Read the expected
+load and member totals from its `antfly_bench_dense_matrix_load` summary.
+Require zero rejected loads and zero fallback vectors. Use the stopped
+pre-apply table when all requested keys belong to that snapshot.
+For the first 97-record apply on the populated 4-bit shard, run
+
+```sh
+python3 scripts/bench/passage_split_capture.py "$TABLE" "$CAPTURE" "$PLAN" \
+  --loads 76 --members 11717
+cd zig
+zig build install-retained-split-bench --release=fast
+export ANTFLY_BENCH_SPLIT_TABLE="$TABLE" ANTFLY_BENCH_SPLIT_PLAN="$PLAN"
+export ANTFLY_BENCH_SPLIT_LOADS=76 ANTFLY_BENCH_SPLIT_MEMBERS=11717
+export ANTFLY_BENCH_SPLIT_MEMBERSHIP=admission ANTFLY_BENCH_SPLIT_PREFETCH=adaptive
+export ANTFLY_BENCH_WAVE_RSS=1 ANTFLY_BENCH_DENSE_IO_DEVICE="$DEVICE"
+./zig-out/bin/retained-split-bench \
+  --suite-filter 'retained split matrix native lookup benchmark' \
+  --skip-test-filter 'benchmark ' --require-no-skips
+```
+
+Use absolute paths and supply the Linux device major and minor as
+`DEVICE` (for example `253:16`). Run on a read-only mount with the
+VM's read cap applied. The decoder counts requested 4 KiB file pages
+and excludes WAL vectors. The timed fixture samples actual device I/O,
+including location lookup, and verifies all decoded coordinates after
+each wave. Eviction covers the native immutable mappings. WAL state,
+admitted membership filters and any compact checkpoint images can
+remain resident.
+
+Repeat with `ANTFLY_BENCH_SPLIT_NORMAL_REFS=1` to allow kernel read-ahead
+only on artifact reference blocks. Leave the flag unset for the control.
+To compare checkpoint representatives with full reference resolution,
+set `ANTFLY_BENCH_SPLIT_PREFETCH=writer_lookup_series` and leave
+`ANTFLY_BENCH_SPLIT_LOCATIONS_READY` unset. Both arms use the same
+temporary compact images. Only the two middle cold/warm pairs redirect
+identical payloads. The offline image scan measures the writer's
+coverage and has a separate preparation cost. It cannot establish
+live checkpoint overhead or public query latency.
+
+The 76-load capture on the 1,112,064-row shard had 4,263 distinct
+payload hashes. Excluding 30 WAL rows, the original locations touched
+20,313 distinct 4 KiB payload pages across 20,479 page references.
+On the 4-vCPU, 8-GiB Linux VM capped at 300 read IOPS, the isolated
+replay ran in control, normal reference advice, normal reference
+advice, control order. Each arm verified every digest cold and warm.
+
+| Reference advice | Cold seconds | Device reads | Bytes | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| Random | 202.73 | 60,807 | 282,779,648 | 33.56 |
+| Normal | 127.03 | 38,137 | 335,147,008 | 32.70 |
+| Normal | 127.08 | 38,137 | 335,147,008 | 32.53 |
+| Random | 202.59 | 60,807 | 282,779,648 | 32.00 |
+
+All warm passes issued zero reads. Normal advice reduced location time
+from 163–164 s to 88–89 s at the cost of 18.5% more bytes. The full
+apply that supplied these keys already had some pages resident and
+also ran concurrent probes. These forced-eviction times measure storage
+behavior independently of that scheduling.

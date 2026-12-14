@@ -9196,14 +9196,14 @@ const SplitOracleRow = struct {
     load: usize = 0,
 };
 
-fn splitOracleWidths(rows: []const SplitOracleRow, widths: *[8]usize) ![]const usize {
-    if (rows.len == 834) {
+fn splitOracleWidths(rows: []const SplitOracleRow, widths: []usize, expected: usize) ![]const usize {
+    if (rows.len == 834 and expected == 1334 and widths.len == 8) {
         for (rows) |row| if (row.load != 0) return error.InvalidPlan;
         return &.{ 166, 167, 167, 167, 167 };
     }
-    // The 1,024-write trace contains eight matrix loads. The order in
-    // the receipt is already the production shard/hash/key order.
-    if (rows.len != 1334) return error.InvalidPlan;
+    // The caller supplies independent totals from the completed apply.
+    // Preserve each load boundary and the production shard/hash/key order.
+    if (rows.len != expected or widths.len == 0 or widths.len > expected) return error.InvalidPlan;
     @memset(widths, 0);
     var current: usize = 0;
     for (rows) |row| {
@@ -9219,13 +9219,19 @@ test "retained split matrix native lookup benchmark rejects discontinuous captur
     var rows: [1334]SplitOracleRow = undefined;
     for (&rows, 0..) |*row, i| row.* = .{ .load = i / 167 + 1, .key = "", .sha256 = "" };
     var widths: [8]usize = undefined;
-    try std.testing.expectEqualSlices(usize, &.{ 167, 167, 167, 167, 167, 167, 167, 165 }, try splitOracleWidths(&rows, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 167, 167, 167, 167, 167, 167, 167, 165 }, try splitOracleWidths(&rows, &widths, 1334));
+    var many: [76]usize = undefined;
+    var full: [76]SplitOracleRow = undefined;
+    for (&full, 1..) |*row, load| row.* = .{ .load = load, .key = "", .sha256 = "" };
+    try std.testing.expectEqual(76, (try splitOracleWidths(&full, &many, full.len)).len);
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(full[0..75], &many, full.len));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&full, many[0..75], full.len));
     rows[167].load = 3;
-    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths, 1334));
     rows[167].load = 2;
     rows[168].load = 1;
-    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths));
-    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(rows[0..834], &widths));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths, 1334));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(rows[0..834], &widths, 1334));
 }
 
 test "retained split matrix native lookup benchmark" {
@@ -9239,13 +9245,20 @@ test "retained split matrix native lookup benchmark" {
     defer file.close(io);
     var read_buf: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &read_buf);
-    const json = try reader.interface.allocRemaining(alloc, .limited(4 * 1024 * 1024));
+    const json = try reader.interface.allocRemaining(alloc, .limited(16 * 1024 * 1024));
     defer alloc.free(json);
     const parsed = try std.json.parseFromSlice([]SplitOracleRow, alloc, json, .{});
     defer parsed.deinit();
     const rows = parsed.value;
-    var widths: [8]usize = undefined;
-    const loads = try splitOracleWidths(rows, &widths);
+    const count_arg = std.c.getenv("ANTFLY_BENCH_SPLIT_LOADS");
+    const members_arg = std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERS");
+    if ((count_arg == null) != (members_arg == null)) return error.InvalidPlan;
+    const count_arg_value = if (count_arg) |s| try std.fmt.parseInt(usize, std.mem.span(s), 10) else 8;
+    const expected_members = if (members_arg) |s| try std.fmt.parseInt(usize, std.mem.span(s), 10) else 1334;
+    if (count_arg_value > 4096 or rows.len > 65536 or (members_arg != null and rows.len != expected_members)) return error.InvalidPlan;
+    const widths = try alloc.alloc(usize, count_arg_value);
+    defer alloc.free(widths);
+    const loads = try splitOracleWidths(rows, widths, expected_members);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     for (rows) |*row| {
@@ -9262,7 +9275,8 @@ test "retained split matrix native lookup benchmark" {
     var refs = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), refs_path);
     defer refs.deinit();
     const prefetch_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH")) |raw| std.mem.span(raw) else "";
-    const writer_series = std.mem.eql(u8, prefetch_mode, "writer_series");
+    const writer_lookup_series = std.mem.eql(u8, prefetch_mode, "writer_lookup_series");
+    const writer_series = writer_lookup_series or std.mem.eql(u8, prefetch_mode, "writer_series");
     const checkpoint_series = writer_series or std.mem.eql(u8, prefetch_mode, "checkpoint_series");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9352,6 +9366,11 @@ test "retained split matrix native lookup benchmark" {
     const prefetch = std.mem.eql(u8, prefetch_mode, "1");
     if (prefetch_mode.len != 0 and !adaptive and !prefetch) return error.InvalidPrefetchMode;
     const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
+    const normal_refs = std.c.getenv("ANTFLY_BENCH_SPLIT_NORMAL_REFS") != null;
+    if (normal_refs) {
+        if (refs.readers.len == 0) return error.ExpectedMappedFixture;
+        for (refs.readers) |r| if (r.encoding != .artifact_reference) return error.InvalidBenchmarkCombination;
+    }
     const Directory = @import("source_location_directory.zig").Directory;
     const hinted = std.c.getenv("ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY") != null;
     var directory: ?*Directory = null;
@@ -9384,8 +9403,10 @@ test "retained split matrix native lookup benchmark" {
     // Pin the immutable locations before eviction to isolate cold payload I/O
     // from the page faults incurred while resolving metadata.
     const payload_only = std.c.getenv("ANTFLY_BENCH_SPLIT_LOCATIONS_READY") != null;
-    if (payload_only and (require_control or cold_build)) return error.InvalidBenchmarkCombination;
-    if (series and !payload_only) return error.InvalidBenchmarkCombination;
+    if (payload_only and (require_control or cold_build or normal_refs)) return error.InvalidBenchmarkCombination;
+    if (normal_refs and require_control) return error.InvalidBenchmarkCombination;
+    if (normal_refs) std.debug.print("split_normal_refs blocks={d}\n", .{refs.readers.len});
+    if (series and payload_only == writer_lookup_series) return error.InvalidBenchmarkCombination;
     const locations = if (payload_only) try alloc.alloc(LocatedValue, rows.len) else null;
     defer if (locations) |values| alloc.free(values);
     if (locations) |values| {
@@ -9468,6 +9489,7 @@ test "retained split matrix native lookup benchmark" {
                     defer f.close(io);
                     const map = block.shared.payload.mapped.bytes;
                     pages += try bench.evictMappedFile(alloc, f, map);
+                    if (normal_refs and opened == &refs) try std.posix.madvise(map.ptr, map.len, std.posix.MADV.NORMAL);
                     if (sparse_payload and opened == &source) try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
                 }
             }
@@ -9502,7 +9524,14 @@ test "retained split matrix native lookup benchmark" {
                         r.* = .{ .located = located, .slot = w.slot };
                         continue;
                     }
-                    const found = try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null);
+                    // Both lookup arms retain the same compact image. Bind
+                    // each reference at its original place in the trace.
+                    const found = if (!writer_lookup_series)
+                        try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null)
+                    else if (checkpoint)
+                        try refs.locateMatrixPayload(rows[w.slot].key, w.hash, &redirected)
+                    else
+                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null);
                     if (found != .vector) return error.MissingOracleMember;
                     r.* = .{ .located = found.vector, .slot = w.slot };
                 }
