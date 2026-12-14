@@ -6527,7 +6527,13 @@ pub const DB = struct {
         self.embedding_activity.clear(self.alloc);
     }
 
+    fn traceClose(comptime phase: []const u8) void {
+        if (builtin.is_test and types.write_stall_trace.enabled())
+            std.log.info("antfly_close phase={s} at_ns={d}", .{ phase, monotonicTimeNs() });
+    }
+
     fn deinitWrapperState(self: *DB, executor_ready: bool) void {
+        traceClose("begin");
         if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
         self.last_run_until_idle_no_progress = null;
         // Stop background workers before tearing down stores, runtimes, and
@@ -6543,7 +6549,9 @@ pub const DB = struct {
             }
         }
         self.local_execution.schema_reconcile.stop();
+        traceClose("repair_stop");
         self.stopArtifactRepairMetadataWorker();
+        traceClose("repair_stopped");
         self.clearGraphReplacementManager();
         self.artifact_producer_scheduler.deinit(self.alloc);
         self.stopPortableActivationRetryWorker();
@@ -6563,7 +6571,9 @@ pub const DB = struct {
         // optional runtimes or index state have started tearing down.
         self.setQueryVisibilityHook(null);
         self.async_context.background_closing.store(true, .release);
+        traceClose("projection_stop");
         stopNativeProjectionMaintenance(self.async_context);
+        traceClose("projection_stopped");
         self.document_authority_repairs.deinit(self.alloc);
         self.async_context.enrichment_desired_running.store(false, .release);
         if (self.algebraic_hll_owner_id != 0) {
@@ -6613,7 +6623,9 @@ pub const DB = struct {
         // worker too because its tasks borrow inline index generations.
         if (executor_ready) self.executor.beginShutdown();
         if (self.text_merge_runtime) |runtime| _ = runtime.stop();
+        traceClose("executor_deinit");
         if (executor_ready) self.executor.deinit(self.runtime_alloc);
+        traceClose("executor_stopped");
         self.runtime_alloc.destroy(self.executor);
         self.async_context.text_merge_runtime = null;
         self.text_merge_owner.deinit(self.runtime_alloc);
@@ -6629,12 +6641,15 @@ pub const DB = struct {
             // human-facing lifecycle/status view once at graceful shutdown;
             // a failure cannot invalidate the authoritative posting WAL and
             // will be repaired from it on the next open.
+            traceClose("status_save");
             self.saveAllLiveIndexStatusSnapshots(self.alloc) catch |err| {
                 std.log.warn("index status snapshot persistence deferred during close err={s}", .{@errorName(err)});
             };
+            traceClose("status_sync");
             self.core.syncStore(true) catch |err| {
                 std.log.warn("index status snapshot sync deferred during close err={s}", .{@errorName(err)});
             };
+            traceClose("status_synced");
         }
         // Async capture leases are capabilities owned by the live index
         // manager. The executor is stopped above, so no worker can install a
@@ -6647,7 +6662,9 @@ pub const DB = struct {
         // Workers are stopped; release it before core destroys that backend.
         if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
         const core = self.core;
+        traceClose("core_deinit");
         core.deinit();
+        traceClose("core_stopped");
         self.alloc.destroy(core);
         if (self.local_execution.source_vectors.load(.acquire)) |source| {
             source.deinit();
@@ -122759,6 +122776,18 @@ test "passage replacement times final acknowledgement through autonomous dense c
     if (accumulate and !paused) return error.MissingReplacementWorker;
     const min_replay_reads = readEnvUsize("ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS", 0);
     if (min_replay_reads != 0 and !paused) return error.ReplayIoSignatureRequiresPausedWorker;
+    // Inspect the opened generation after any cold reopen. A new default
+    // cannot change a retained shard's persisted quantizer.
+    const expected_bits = if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_QUANTIZATION_BITS")) |raw|
+        try std.fmt.parseInt(u8, raw, 10)
+    else
+        4;
+    for ([_]*DB{ &active, &replacement }, [_][]const u8{ "active", "replacement" }) |db, role| {
+        const entry = db.core.denseIndex("vec") orelse return error.IndexNotFound;
+        const bits = entry.index.config.quantization_bits;
+        if (timing) std.debug.print("passage_replacement_quantization role={s} bits={d}\n", .{ role, bits });
+        if (bits != expected_bits) return error.UnexpectedQuantizationBits;
+    }
     try Fixture.verifyActiveTenantScopes(&active, &marker_vector);
     const before = replacement.executor.appliedSequence("vec") orelse 0;
     var reader: Reader = .{ .db = &active, .probe = .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = &marker_vector } };

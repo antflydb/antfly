@@ -8373,6 +8373,9 @@ pub const Backend = struct {
         var pressure = self.snapshotL0PressureLocked();
         if (!pressure.overHardLimit(hard_runs, hard_bytes)) return;
 
+        const trace_pressure = builtin.is_test and @import("db/write_stall_trace.zig").enabled();
+        if (trace_pressure) std.log.info("antfly_l0_pressure begin runs={d} bytes={d} at_ns={d}", .{ pressure.runs, pressure.bytes, platform.time.monotonicNs() });
+        defer if (trace_pressure) std.log.info("antfly_l0_pressure end runs={d} bytes={d} at_ns={d}", .{ pressure.runs, pressure.bytes, platform.time.monotonicNs() });
         const start_ns = self.writeStatsNowNs();
         self.write_stats.write_pressure_events += 1;
         self.write_stats.write_pressure_l0_run_debt +|= pressure.runDebt(hard_runs);

@@ -5341,3 +5341,20 @@ a replacement between two batches, checks both original distances,
 checks lease release, and exercises the replacement and deletion in a
 new session. A lookup proven safe for just one key cannot establish
 this lease.
+
+### Check generation width and separate close from catch-up
+
+The standalone passage replacement benchmark checks both opened HBC
+indexes after the optional cold reopen and before timed dispatch. With
+`ANTFLY_BENCH_METRICS=1`, retain both `passage_replacement_quantization`
+lines. Qualification requires `bits=4` for both roles. To check that a
+fresh 4-bit fixture rejects an incompatible expectation, set
+`ANTFLY_BENCH_REQUIRE_QUANTIZATION_BITS=1` and require
+`UnexpectedQuantizationBits` before any timed writes. This override
+only changes the assertion. It cannot convert a retained generation.
+
+With `ANTFLY_BENCH_WRITE_STALL_TRACE=1`, correlate `antfly_close` phases
+with `antfly_l0_pressure` intervals on the monotonic clock. The latter
+record hard-limit pressure only. A long interval before a checkpoint
+handoff alone does not establish that checkpoint installation blocked.
+Keep close time separate from the deadline for observing rank one.
