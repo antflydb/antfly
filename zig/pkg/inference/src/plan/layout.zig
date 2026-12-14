@@ -104,6 +104,56 @@ pub const Planner = struct {
         self.* = undefined;
     }
 
+    /// Everything `place` and `release` answer from: the forward, the
+    /// buffer, the next allocation and what is live. Two equal states give
+    /// the same answers to the same calls.
+    pub fn state(self: *const Planner) u64 {
+        var hasher = std.hash.Wyhash.init(@backingInt(self.mode));
+        hasher.update(std.mem.asBytes(&self.key));
+        hasher.update(std.mem.asBytes(&self.base));
+        hasher.update(std.mem.asBytes(&self.capacity));
+        hasher.update(std.mem.asBytes(&self.cursor));
+        hasher.update(std.mem.asBytes(&self.slots.ptr));
+        // The live list's order depends on its removal history; its set
+        // does not.
+        var live: u64 = 0;
+        for (self.live.items) |item| live +%= std.hash.Wyhash.hash(0x6c697665, std.mem.asBytes(&item));
+        hasher.update(std.mem.asBytes(&live));
+        return hasher.final();
+    }
+
+    /// A replaying planner's position: what `place` and `release` change.
+    pub const Checkpoint = struct {
+        cursor: usize,
+        mismatches: usize,
+        stats: Stats,
+        live: []Live,
+    };
+
+    pub fn checkpoint(self: *const Planner) !Checkpoint {
+        return .{
+            .cursor = self.cursor,
+            .mismatches = self.mismatches,
+            .stats = self.stats,
+            .live = try self.allocator.dupe(Live, self.live.items),
+        };
+    }
+
+    /// Go back to `saved`, taken from this planner in the same forward.
+    pub fn restore(self: *Planner, saved: Checkpoint) void {
+        self.cursor = saved.cursor;
+        self.mismatches = saved.mismatches;
+        self.stats = saved.stats;
+        // The list held `saved.live` then, so it has room for it now.
+        self.live.clearRetainingCapacity();
+        self.live.appendSliceAssumeCapacity(saved.live);
+        self.drop(saved);
+    }
+
+    pub fn drop(self: *Planner, saved: Checkpoint) void {
+        self.allocator.free(saved.live);
+    }
+
     pub fn idle(self: *const Planner) bool {
         return self.mode == .idle;
     }
@@ -342,5 +392,41 @@ test "layout planner places addresses it does not own" {
     // The result escaped the recording, so the owner allocates it.
     try std.testing.expectEqual(@as(?u64, null), placed[sizes.len - 1]);
     try std.testing.expectEqual(@as(u64, 3), planner.stats.hits);
+    try std.testing.expect(!planner.busy());
+}
+
+test "layout planner restores a checkpoint taken mid forward" {
+    var planner = Planner.init(std.testing.allocator, 256);
+    defer planner.deinit();
+    var owner: TestOwner = .{ .base = 1 << 40 };
+
+    planner.begin(5, &owner);
+    const sizes = [_]usize{ 512, 2048, 2048, 512 };
+    var previous: ?u64 = null;
+    for (sizes, 0..) |size, i| {
+        const address: u64 = 0x2000_0000 + i * 0x10_0000;
+        planner.record(address, size, 256);
+        if (previous) |p| try std.testing.expect(!planner.release(p));
+        previous = address;
+    }
+    try std.testing.expect(!planner.release(previous.?));
+    planner.end(true);
+
+    planner.begin(5, &owner);
+    const first = planner.place(sizes[0], 256).?;
+    const before = planner.state();
+    const saved = try planner.checkpoint();
+    const second = planner.place(sizes[1], 256).?;
+    try std.testing.expect(planner.release(first));
+    try std.testing.expect(planner.state() != before);
+    planner.restore(saved);
+    try std.testing.expectEqual(before, planner.state());
+    // The same calls get the same answers again.
+    try std.testing.expectEqual(second, planner.place(sizes[1], 256).?);
+    try std.testing.expect(planner.release(first));
+    const kept = try planner.checkpoint();
+    planner.drop(kept);
+    try std.testing.expect(planner.release(second));
+    planner.end(true);
     try std.testing.expect(!planner.busy());
 }

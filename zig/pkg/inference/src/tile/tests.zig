@@ -319,6 +319,66 @@ test "tile attention matches the f64 reference (self, causal, cross)" {
     }
 }
 
+test "tile grouped-query attention reads a cache's live rows in place" {
+    var prng = std.Random.DefaultPrng.init(0x6a4);
+    const rng = prng.random();
+    const alloc = std.testing.allocator;
+    // SmolLM2's grouping (9 query heads, 3 key heads) and a group of 2.
+    inline for (.{ .{ 9, 3 }, .{ 4, 2 } }) |shape| {
+        const heads = shape[0];
+        const kv_heads = shape[1];
+        const att = attention.Attention{ .name = "gqa", .head_dim = 64, .kv_group = heads / kv_heads };
+        // A decode step over 21 live rows of a 32-row cache, and a prefill.
+        const CacheCase = struct { tq: usize, tk: usize, q_offset: usize };
+        for ([_]CacheCase{ .{ .tq = 1, .tk = 21, .q_offset = 20 }, .{ .tq = 6, .tk = 6, .q_offset = 0 } }) |c| {
+            const capacity = 32;
+            const ld_q = heads * 64;
+            const ld_kv = kv_heads * 64;
+            const q = try alloc.alloc(f32, c.tq * ld_q);
+            defer alloc.free(q);
+            const kk = try alloc.alloc(f32, capacity * ld_kv);
+            defer alloc.free(kk);
+            const v = try alloc.alloc(f32, capacity * ld_kv);
+            defer alloc.free(v);
+            const want = try alloc.alloc(f32, c.tq * ld_q);
+            defer alloc.free(want);
+            const got = try alloc.alloc(f32, c.tq * ld_q);
+            defer alloc.free(got);
+            fill(rng, q, 1);
+            fill(rng, kk, 1);
+            fill(rng, v, 1);
+            // Rows past the live length must not be read.
+            for (kk[c.tk * ld_kv ..]) |*x| x.* = std.math.nan(f32);
+            for (v[c.tk * ld_kv ..]) |*x| x.* = std.math.nan(f32);
+            const args: attention.Args = .{ .q = q, .k = kk, .v = v, .out = want, .tq = c.tq, .tk = c.tk, .heads = heads, .ld_q = ld_q, .ld_k = ld_kv, .ld_v = ld_kv, .ld_o = ld_q, .scale = 0.125, .causal = true, .q_offset = c.q_offset };
+            try attention.reference(att, args);
+            var a2 = args;
+            a2.out = got;
+            attention.run(att, a2);
+            try expectClose(want, got, 1e-5, 2e-6);
+            // Each query head reads its group's key head: the same as plain
+            // attention over keys repeated per query head.
+            const k_full = try alloc.alloc(f32, c.tk * ld_q);
+            defer alloc.free(k_full);
+            const v_full = try alloc.alloc(f32, c.tk * ld_q);
+            defer alloc.free(v_full);
+            for (0..c.tk) |j| for (0..heads) |h| {
+                @memcpy(k_full[j * ld_q + h * 64 ..][0..64], kk[j * ld_kv + (h / att.kv_group) * 64 ..][0..64]);
+                @memcpy(v_full[j * ld_q + h * 64 ..][0..64], v[j * ld_kv + (h / att.kv_group) * 64 ..][0..64]);
+            };
+            const plain = attention.Attention{ .name = "mha", .head_dim = 64 };
+            var a3 = args;
+            a3.k = k_full;
+            a3.v = v_full;
+            a3.ld_k = ld_q;
+            a3.ld_v = ld_q;
+            a3.out = got;
+            try attention.reference(plain, a3);
+            try expectClose(want, got, 1e-9, 1e-9);
+        }
+    }
+}
+
 test "tile im2col and embed lay data out as conv and lookup expect" {
     // channel-major, stride 1, pad 1: out[t, c*3 + j] = x[c, t + j - 1]
     const x = [_]f32{ 1, 2, 3, 10, 20, 30 }; // C=2, T=3

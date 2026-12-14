@@ -116,11 +116,18 @@ pub const BackendTraits = struct {
     cache_warm_rows: bool = false,
     /// ...rounded up to this many rows, so nearby lengths share a cache.
     cache_row_alignment: u32 = 1,
+    /// A plan frame is a device recording (a CUDA graph), which cannot hold
+    /// an operator's host copy: host values go up as uploads before it.
+    frames_are_recordings: bool = false,
+    /// One sequence decodes faster as planned steps over its paged KV than
+    /// through the backend's own decode loop.
+    planned_decode: bool = false,
 
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
-            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64 },
-            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64 },
+            .native => .{ .planned_decode = true },
+            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true },
+            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},
@@ -2236,6 +2243,11 @@ pub const PagedKvViewRequest = struct {
     pool_id: runtime.kv.block.KvPoolId,
     layer_index: usize,
     plane: enum { keys, values },
+    /// The device KV storage of a device backend (CUDA, Metal), whose paged
+    /// fast paths key on it rather than on `manager`.
+    kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
+    kv_heads: usize = 0,
+    head_dim: usize = 0,
 };
 
 pub const ComputeBackend = struct {
@@ -2688,10 +2700,32 @@ pub const ComputeBackend = struct {
     /// graph). Only the plan executor (`plan/compute.zig`) calls these: unlike
     /// `commands` frames, model code never opens one. `submit` failing means
     /// nothing of the segment ran, so it can run again without a frame.
+    /// A plan segment about to run as one frame.
+    pub const PlanSegmentFrame = struct {
+        /// The forward's key and the segment's ordinal in it.
+        key: u64,
+        /// Guided, and no call depends on the forward's dynamic scalars or
+        /// host data: every run under `key` makes the same calls on the
+        /// same operands. Only such a segment may be relaunched.
+        relaunchable: bool = false,
+        /// Tensors the segment reads that exist before it, in first-use
+        /// order, and whether the plan frees each one inside the segment.
+        inputs: []const CT = &.{},
+        dying: []const bool = &.{},
+    };
+
     pub const PlanSegmentRegion = struct {
-        begin: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
-        submit: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        begin: ?*const fn (ctx: *anyopaque, frame: *const PlanSegmentFrame) anyerror!bool = null,
+        /// End the frame and run it. `outputs` are the segment's results that
+        /// outlive it, in node order, when the frame is relaunchable.
+        submit: ?*const fn (ctx: *anyopaque, outputs: ?[]const CT) anyerror!void = null,
         cancel: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Run a relaunchable segment again without its calls: the backend
+        /// replays what the recorded frame allocated and freed, fills
+        /// `outputs` with the results, and launches the recording. False
+        /// declines before anything happened; the segment then runs as
+        /// usual.
+        relaunch: ?*const fn (ctx: *anyopaque, frame: *const PlanSegmentFrame, outputs: []CT) anyerror!bool = null,
         /// Bracket a guided forward under `key`, as the host arena is: a
         /// backend can plan the forward's device allocations. `begin_forward`
         /// returns false while it records them; segments of that forward,
@@ -2870,6 +2904,9 @@ pub const ComputeBackend = struct {
         applyLinearKvInto: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyLinearQkvRequest, key: CT, value: CT) anyerror!bool = null,
         beginPlannedComputeScope: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
+        setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        streamFrame: ?*const fn (ctx: *anyopaque) void = null,
+        stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
         /// Apply an activation inside the backend-owned decoder runtime.
         applyActivation: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyActivationRequest) anyerror!?CT = null,
         /// Apply tanh-approx GELU backward inside the backend runtime:
@@ -3559,6 +3596,13 @@ pub const ComputeBackend = struct {
         /// caches together: paged storage keeps a token's keys and values
         /// in one write. An ordered effect under a plan, like `cacheWrite`.
         kvCacheWrite: ?*const fn (ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// Write a step's key and value rows `[row, row + rows)` into the
+        /// caches and attend over the first `row + rows`, as one call:
+        /// what a backend's paged attention does in one pass. Not pure, so
+        /// a plan keeps it in order and never drops it. Null declines;
+        /// `ComputeBackend.cacheAppendAttention` then writes and attends
+        /// in two calls.
+        cacheAppendAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// A tensor standing for one layer's keys or values of one sequence
         /// in the backend's paged KV storage. `kvCacheWrite` and
         /// `cacheAttention` read and write its pages through the sequence's
@@ -4445,6 +4489,19 @@ pub const ComputeBackend = struct {
     }
 
     pub fn embeddingLookup(self: *const ComputeBackend, weight: CT, ids: []const i64, total: usize, dim: usize) !CT {
+        // Under a plan whose frames are device recordings the ids go up as an
+        // upload, which runs before the segment's frame, and the lookup reads
+        // them on the device: the recording cannot hold the lookup's own host
+        // copy. Other backends keep the host ids, which reach a prepared table.
+        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total <= 256 and
+            self.traits().frames_are_recordings)
+        device: {
+            var narrow: [256]i32 = undefined;
+            for (narrow[0..total], ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
+            const device_ids = (try self.fromInt32Shape(narrow[0..total], &.{@intCast(total)})) orelse break :device;
+            defer self.free(device_ids);
+            if (try self.embeddingLookupTensor(weight, device_ids, total, dim)) |rows| return rows;
+        }
         return self.vtable.embeddingLookup(self.ptr, weight, ids, total, dim);
     }
 
@@ -5159,6 +5216,17 @@ pub const ComputeBackend = struct {
         if (self.vtable.kvCacheWrite) |write| return write(self.ptr, k_cache, v_cache, k, v, row, rows, cols);
         try self.cacheWrite(k_cache, k, row, rows, cols);
         try self.cacheWrite(v_cache, v, row, rows, cols);
+    }
+
+    /// Write a step's keys and values, then attend causally over everything
+    /// cached (`VTable.cacheAppendAttention`, else `kvCacheWrite` and
+    /// `cacheAttention`).
+    pub fn cacheAppendAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) !CT {
+        if (self.vtable.cacheAppendAttention) |attend| {
+            if (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim)) |out| return out;
+        }
+        try self.kvCacheWrite(k_cache, v_cache, k, v, row, rows, kv_heads * head_dim);
+        return self.cacheAttention(allocator, q, k_cache, v_cache, row + rows, rows, heads, kv_heads, head_dim, true);
     }
 
     pub fn pagedKvView(self: *const ComputeBackend, request: *const PagedKvViewRequest) !?CT {
@@ -7486,6 +7554,29 @@ pub const ComputeBackend = struct {
         if (self.vtable.regions.decoder.endPlannedComputeScope) |op| op(self.ptr);
     }
 
+    /// Let single-row norms and projections reduce across a SIMD group, and
+    /// single-query attention over a paged F16 cache score one key per
+    /// thread. The sums land in a different order than the ordered kernels,
+    /// so only callers with no recorded output history to reproduce turn it
+    /// on.
+    pub fn decoderRuntimeSetParallelRowKernels(self: *const ComputeBackend, enabled: bool) void {
+        if (self.vtable.regions.decoder.setParallelRowKernels) |op| op(self.ptr, enabled);
+    }
+
+    /// Hand the device what the open frame has encoded so far, without
+    /// waiting, so it runs while the host encodes the rest. The frame still
+    /// submits or cancels as one; a backend that cannot do this ignores it.
+    pub fn decoderRuntimeStreamFrame(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.streamFrame) |op| op(self.ptr);
+    }
+
+    /// The open frame is about to submit and `tensor` is read to the host
+    /// right after: let the frame carry that copy, so the read costs no
+    /// second submission. A hint; `toFloat32` is correct without it.
+    pub fn decoderRuntimeStageReadback(self: *const ComputeBackend, tensor: CT) void {
+        if (self.vtable.regions.decoder.stageReadback) |op| op(self.ptr, tensor);
+    }
+
     pub fn decoderRuntimeApplyLinearQkv(self: *const ComputeBackend, request: *const DecoderRuntimeApplyLinearQkvRequest) !?LinearNoBiasTripleResult {
         if (self.vtable.regions.decoder.applyLinearQkv) |op| {
             return self.observeBackendEntry(.prepared_qkv, op, .{ self.ptr, request });
@@ -8366,7 +8457,7 @@ test "backend traits come from the backend, else from its kind" {
     // An answer replaces the defaults whole.
     vtable.backendTraits = Probe.answer;
     try std.testing.expectEqual(BackendTraits{ .command_frames = true }, cb.traits());
-    try std.testing.expectEqual(BackendTraits{}, BackendTraits.forKind(.native));
+    try std.testing.expectEqual(BackendTraits{ .planned_decode = true }, BackendTraits.forKind(.native));
 }
 
 test "native runtime telemetry does not report unmeasured host work as zero" {

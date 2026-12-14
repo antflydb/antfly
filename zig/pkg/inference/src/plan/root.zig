@@ -82,7 +82,7 @@ pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
 /// Without a plan, forwards run on the wrapped backend unchanged.
 /// Reruns a forward allows for segments that decline their frame (each
 /// segment tries a frame up to three times).
-const max_frame_retries = 192;
+pub const max_frame_retries = 192;
 
 pub const Session = struct {
     plan: ?*PlanCompute = null,
@@ -285,7 +285,10 @@ pub fn stats_requested() bool {
 
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
-    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission, {d} declined", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.declined_frames });
+    std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
+    if (plan.declined_error) |err| {
+        std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
+    }
 }
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {
@@ -470,6 +473,14 @@ const Capable = struct {
     fn cancelFrame(_: *anyopaque) anyerror!void {
         frames_cancelled += 1;
         frame_open = false;
+    }
+
+    fn beginSegment(ctx: *anyopaque, _: *const ops.ComputeBackend.PlanSegmentFrame) anyerror!bool {
+        return beginFrame(ctx);
+    }
+
+    fn submitSegment(ctx: *anyopaque, _: ?[]const ops.CT) anyerror!void {
+        return submitAndWaitFrame(ctx);
     }
 
     /// A request-struct entry. Callers build the request in a temporary,
@@ -694,8 +705,8 @@ test "plan compute frames no segment while the backend records allocations" {
     const capable = Capable.backend(native.cb, &vtable);
     vtable.regions.commands = .{};
     vtable.regions.plan_segment = .{
-        .begin = Capable.beginFrame,
-        .submit = Capable.submitAndWaitFrame,
+        .begin = Capable.beginSegment,
+        .submit = Capable.submitSegment,
         .cancel = Capable.cancelFrame,
         .begin_forward = Recording.beginForward,
         .end_forward = Recording.endForward,
@@ -727,6 +738,123 @@ test "plan compute frames no segment while the backend records allocations" {
     plan.forget(5);
     try std.testing.expectEqual(@as(usize, 1), Recording.forgotten);
     try std.testing.expect(!Recording.recorded.contains(5));
+}
+
+/// A backend that relaunches a static segment from the values its last
+/// frame produced, as a device would rerun its recording.
+const Relaunching = struct {
+    var cb: ops.ComputeBackend = undefined;
+    var saved: std.AutoHashMapUnmanaged(u64, [][]f32) = .empty;
+    var saved_shapes: std.AutoHashMapUnmanaged(u64, [][]i32) = .empty;
+    var open: ?u64 = null;
+    var relaunches: usize = 0;
+    var recorded_inputs: usize = 0;
+
+    fn begin(_: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame) anyerror!bool {
+        open = if (frame.relaunchable) frame.key else null;
+        if (frame.relaunchable) recorded_inputs = frame.inputs.len;
+        return true;
+    }
+
+    fn submit(_: *anyopaque, outputs: ?[]const ops.CT) anyerror!void {
+        const frame_key = open orelse return;
+        open = null;
+        const list = outputs orelse return;
+        const a = std.testing.allocator;
+        const values = try a.alloc([]f32, list.len);
+        const shapes = try a.alloc([]i32, list.len);
+        for (list, values, shapes) |tensor, *value, *shape| {
+            value.* = try cb.toFloat32(tensor, a);
+            shape.* = try a.dupe(i32, &.{@intCast(value.len)});
+        }
+        if (try saved.fetchPut(a, frame_key, values)) |old| freeAll(f32, old.value);
+        if (try saved_shapes.fetchPut(a, frame_key, shapes)) |old| freeAll(i32, old.value);
+    }
+
+    fn cancel(_: *anyopaque) anyerror!void {
+        open = null;
+    }
+
+    fn relaunch(_: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame, outputs: []ops.CT) anyerror!bool {
+        const values = saved.get(frame.key) orelse return false;
+        const shapes = saved_shapes.get(frame.key).?;
+        if (values.len != outputs.len) return false;
+        for (values, shapes, outputs) |value, shape, *slot| slot.* = try cb.fromFloat32Shape(value, shape);
+        relaunches += 1;
+        return true;
+    }
+
+    fn freeAll(comptime T: type, lists: [][]T) void {
+        for (lists) |list| std.testing.allocator.free(list);
+        std.testing.allocator.free(lists);
+    }
+
+    fn deinit() void {
+        var values = saved.valueIterator();
+        while (values.next()) |list| freeAll(f32, list.*);
+        saved.deinit(std.testing.allocator);
+        var shapes = saved_shapes.valueIterator();
+        while (shapes.next()) |list| freeAll(i32, list.*);
+        saved_shapes.deinit(std.testing.allocator);
+    }
+};
+
+test "plan compute is never the direct backend of its kind" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Reports the wrapped kind for policy, but its context is the plan's.
+    try std.testing.expectEqual(native.cb.kind(), cb.kind());
+    try std.testing.expect(native.cb.isDirect(native.cb.kind()));
+    try std.testing.expect(!cb.isDirect(cb.kind()));
+}
+
+test "plan compute relaunches static segments and not dynamic ones" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.plan_segment = .{
+        .begin = Relaunching.begin,
+        .submit = Relaunching.submit,
+        .cancel = Relaunching.cancel,
+        .relaunch = Relaunching.relaunch,
+    };
+    Relaunching.cb = native.cb;
+    Relaunching.relaunches = 0;
+    defer Relaunching.deinit();
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Unguided, then framed and recorded, then relaunched.
+    for (0..4) |_| {
+        plan.begin(5);
+        const out = try tinyForward(&cb, a, &input, true);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expect(Relaunching.relaunches >= 2);
+    try std.testing.expect(Relaunching.recorded_inputs > 0);
+    try std.testing.expectEqual(Relaunching.relaunches, plan.stats.relaunched);
+    // Under a dynamic scalar that its calls take (the row count), every
+    // segment records again.
+    const before = Relaunching.relaunches;
+    for (0..3) |_| {
+        plan.beginDynamic(6, &.{2});
+        const out = try tinyForward(&cb, a, &input, true);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expectEqual(before, Relaunching.relaunches);
 }
 
 test "plan compute runs a forward that finds the plan busy on the wrapped backend" {

@@ -100,6 +100,9 @@ const Node = struct {
     rewrite: ?*const Rewritten = null,
     /// Index in its segment.
     position: u32 = 0,
+    /// Its signature took a dynamic scalar or host data: the call differs
+    /// between runs under one key.
+    varies: bool = false,
 };
 
 /// A backend's rewrite of a small subgraph into one of its entries: the
@@ -237,6 +240,8 @@ pub const Stats = struct {
     frames: u64 = 0,
     /// Segments whose frame failed to record or submit; they run unframed.
     declined_frames: u64 = 0,
+    /// Segments run by relaunching their recorded frame, without calls.
+    relaunched: u64 = 0,
     /// Forwards that started from an imported plan.
     imported_plans: u64 = 0,
     /// Tensors freed before the segment's last node ran.
@@ -369,16 +374,25 @@ pub const PlanCompute = struct {
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
     /// The forward's next segment, counted from `begin`.
     segment_ordinal: u32 = 0,
-    /// Failed frame attempts per segment (forward key and ordinal). A first
-    /// recording can fail where a later one would not (a cold allocation
-    /// cache under CUDA capture); after `max_frame_attempts` the segment
-    /// runs without a frame for good.
+    /// Frame attempts failed in a row per segment (forward key and ordinal).
+    /// A recording can fail where the next would not (a cold allocation
+    /// cache under CUDA capture, a decode step that opens a KV page); after
+    /// `max_frame_attempts` in a row the segment runs without a frame for
+    /// good.
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
+    /// The call and error behind the last declined frame, for the stats line.
+    declined_op: ?Op = null,
+    declined_error: ?anyerror = null,
     /// Scalars of this forward that change under its key (`beginDynamic`).
     dynamic: [4]u64 = undefined,
     dynamic_len: u8 = 0,
+    /// The signature being hashed took a dynamic scalar or host data.
+    sig_varies: bool = false,
+    /// Host slices are the forward's input (`beginDynamic`): they enter
+    /// signatures by length.
+    host_inputs: bool = false,
     /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
     /// address; never freed by the plan.
     foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
@@ -390,6 +404,13 @@ pub const PlanCompute = struct {
     frames_ready: bool = true,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
+    /// The open command frame holds a compute scope for its whole length.
+    frame_scope: bool = false,
+    /// Calls between handing a command frame's encoded part to the device
+    /// (`streamInterval`); null until first asked.
+    stream_interval: ?usize = null,
+    /// The value the call ending this segment reads to the host.
+    readback: ?*Handle = null,
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
@@ -482,13 +503,15 @@ pub const PlanCompute = struct {
         const count = @min(dynamic.len, self.dynamic.len);
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
         self.dynamic_len = @intCast(count);
+        self.host_inputs = true;
     }
 
-    fn hashScalar(self: *const PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
+    fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
         if (comptime @typeInfo(@TypeOf(value)) == .int) {
             if (std.math.cast(u64, value)) |unsigned| {
                 for (self.dynamic[0..self.dynamic_len], 0..) |dynamic, slot| {
                     if (dynamic == unsigned) {
+                        self.sig_varies = true;
                         hasher.update(&.{ 0xd7, @intCast(slot) });
                         return;
                     }
@@ -500,6 +523,7 @@ pub const PlanCompute = struct {
 
     pub fn begin(self: *PlanCompute, key: u64) void {
         self.dynamic_len = 0;
+        self.host_inputs = false;
         self.key = key;
         self.trace.clearRetainingCapacity();
         self.guide = self.getPlan(key);
@@ -652,11 +676,37 @@ pub const PlanCompute = struct {
             node.done = true;
             self.produced(node.out, true);
         };
-        const framed = may_frame and self.beginFrame(nodes);
+        var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = if (self.key) |key| frameKey(key, ordinal) else 0 };
+        var survivors: []*Handle = &.{};
+        if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) {
+            if (try self.segmentBoundary(nodes, &frame, &survivors)) {
+                const relaunched = self.relaunch(nodes, &frame, survivors) catch |err| {
+                    for (nodes) |other| if (!other.done) self.discard(other);
+                    return err;
+                };
+                if (relaunched) return;
+            }
+        }
+        const framed = may_frame and self.beginFrame(nodes, &frame);
         errdefer if (framed) self.cancelFrame();
 
         var failure: ?anyerror = null;
+        var failed_op: ?Op = null;
+        const stream_every = if (framed and self.frame_scope) self.streamInterval() else 0;
+        // The device has been idle since the previous frame's readback, and
+        // an idle device clocks down within a few hundred microseconds. The
+        // first part is short so that it gets work soonest.
+        var stream_at = if (stream_every != 0) @max(1, stream_every / 4) else 0;
+        var unstreamed: usize = 0;
         for (nodes, 0..) |node, index| {
+            if (failure == null) failed_op = node.op;
+            // The device starts on the frame while the host is still
+            // encoding it, rather than idling until the last call.
+            if (stream_every != 0 and unstreamed >= stream_at and failure == null and !node.dead and !node.done and !node.absorbed) {
+                self.inner.decoderRuntimeStreamFrame();
+                unstreamed = 0;
+                stream_at = stream_every;
+            }
             if (node.dead) {
                 self.releaseInputs(node, false);
                 self.destroyHandle(node.out);
@@ -681,6 +731,7 @@ pub const PlanCompute = struct {
                     failure = err;
                 };
                 _ = self.scratch.reset(.retain_capacity);
+                unstreamed += chain.nodes.len;
                 continue;
             }
             const fused = if (self.options.fuse and node.fuse != null) self.tryFuse(nodes, index) catch |err| blk: {
@@ -702,23 +753,131 @@ pub const PlanCompute = struct {
                 for (node.extra) |other| self.produced(other, index + 1 < nodes.len);
             }
             self.releaseInputs(node, index + 1 < nodes.len);
+            unstreamed += 1;
         }
         if (failure) |err| {
             if (err == error.PlanDiverged) if (self.key) |key| self.forget(key);
             // A node can fail because the frame cannot record it (a CUDA
             // stream capture refuses host copies). Rerun the forward with
             // this segment unframed; a genuine failure recurs there.
-            if (framed and self.declineFrame(ordinal)) return error.PlanDiverged;
+            if (framed and self.declineFrame(ordinal)) {
+                self.declined_op = failed_op;
+                self.declined_error = err;
+                return error.PlanDiverged;
+            }
             return err;
         }
         if (framed) {
-            self.submitFrame() catch |err| {
+            const outputs: ?[]const CT = if (frame.relaunchable) self.frameOutputs(survivors) else null;
+            self.submitFrame(outputs) catch |err| {
                 // Nothing of the segment ran; rerun the forward without it.
-                if (self.declineFrame(ordinal)) return error.PlanDiverged;
+                if (self.declineFrame(ordinal)) {
+                    self.declined_op = null;
+                    self.declined_error = err;
+                    return error.PlanDiverged;
+                }
                 return err;
             };
             self.stats.frames += 1;
+            if (self.key) |key| _ = self.no_frame.remove(frameKey(key, ordinal));
         }
+    }
+
+    /// How many calls a command frame encodes before the device is handed
+    /// them. `ANTFLY_INFERENCE_PLAN_STREAM_NODES` overrides it; 0 keeps each
+    /// frame whole until it is submitted.
+    fn streamInterval(self: *PlanCompute) usize {
+        if (self.stream_interval) |interval| return interval;
+        const default_interval: usize = 32;
+        const interval = if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STREAM_NODES")) |value|
+            std.fmt.parseInt(usize, value, 10) catch default_interval
+        else
+            default_interval;
+        self.stream_interval = interval;
+        return interval;
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching frames off.
+    fn relaunchEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_RELAUNCH") orelse return true;
+        return !std.mem.eql(u8, value, "0");
+    }
+
+    /// A guided segment whose calls are the same in every run under its
+    /// key: none took a dynamic scalar or host data (uploads, which run
+    /// before the frame, may), and none is part of a rewrite.
+    fn segmentStatic(self: *const PlanCompute, nodes: []*Node) bool {
+        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) return false;
+        var live: usize = 0;
+        for (nodes) |node| {
+            if (node.dead or node.done) continue;
+            if (node.varies or node.absorbed or node.rewrite != null) return false;
+            live += 1;
+        }
+        return live >= 2;
+    }
+
+    /// The frame's inputs (tensors made before the segment, in first-use
+    /// order, and whether the segment frees each) and the results that
+    /// outlive it. False when an operand has no tensor to name.
+    fn segmentBoundary(self: *PlanCompute, nodes: []*Node, frame: *ops.ComputeBackend.PlanSegmentFrame, survivors: *[]*Handle) !bool {
+        const arena = self.arena.allocator();
+        var inputs: std.ArrayList(CT) = .empty;
+        var dying: std.ArrayList(bool) = .empty;
+        var seen: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
+        var kept: std.ArrayList(*Handle) = .empty;
+        for (nodes) |node| {
+            if (node.dead or node.done) continue;
+            for (node.inputs) |input| {
+                if (input.pending) continue;
+                if ((try seen.getOrPut(arena, input)).found_existing) continue;
+                const tensor = input.inner orelse return false;
+                try inputs.append(arena, tensor);
+                try dying.append(arena, input.freed and !input.external and !input.persistent);
+            }
+            if (!node.out.freed) try kept.append(arena, node.out);
+            for (node.extra) |other| if (!other.freed) try kept.append(arena, other);
+        }
+        frame.relaunchable = true;
+        frame.inputs = inputs.items;
+        frame.dying = dying.items;
+        survivors.* = kept.items;
+        return true;
+    }
+
+    /// The tensors of `survivors` after the segment ran, or null when one
+    /// has none: the frame cannot be relaunched.
+    fn frameOutputs(self: *PlanCompute, survivors: []*Handle) ?[]const CT {
+        const outputs = self.arena.allocator().alloc(CT, survivors.len) catch return null;
+        for (survivors, outputs) |handle, *slot| slot.* = handle.inner orelse return null;
+        return outputs;
+    }
+
+    /// Run the segment by relaunching its recorded frame: the backend
+    /// makes the results, the plan does its bookkeeping as if each node
+    /// had run. False when the backend declines.
+    fn relaunch(self: *PlanCompute, nodes: []*Node, frame: *const ops.ComputeBackend.PlanSegmentFrame, survivors: []*Handle) !bool {
+        const outputs = try self.arena.allocator().alloc(CT, survivors.len);
+        const launch = self.inner.vtable.regions.plan_segment.relaunch.?;
+        if (!try launch(self.inner.ptr, frame, outputs)) return false;
+        for (survivors, outputs) |handle, tensor| handle.inner = tensor;
+        for (nodes, 0..) |node, index| {
+            const early = index + 1 < nodes.len;
+            if (node.dead) {
+                self.releaseInputs(node, false);
+                self.destroyHandle(node.out);
+                for (node.extra) |other| self.destroyHandle(other);
+                continue;
+            }
+            if (!node.done) {
+                self.produced(node.out, early);
+                for (node.extra) |other| self.produced(other, early);
+            }
+            self.releaseInputs(node, early);
+        }
+        self.stats.relaunched += 1;
+        self.stats.frames += 1;
+        return true;
     }
 
     /// Entries that make a tensor from host data alone: they read no tensor.
@@ -762,24 +921,40 @@ pub const PlanCompute = struct {
     /// Open a command frame for a segment worth batching.
     /// A backend's own segment submission (`regions.plan_segment`, a CUDA
     /// graph) is preferred to a command frame.
-    fn beginFrame(self: *PlanCompute, nodes: []*Node) bool {
+    fn beginFrame(self: *PlanCompute, nodes: []*Node, frame: *const ops.ComputeBackend.PlanSegmentFrame) bool {
         var live: usize = 0;
         for (nodes) |node| live += @intFromBool(!node.dead);
         if (live < 2) return false;
         if (self.inner.vtable.regions.plan_segment.begin) |begin_segment| {
-            self.segment_submission = begin_segment(self.inner.ptr) catch false;
+            self.segment_submission = begin_segment(self.inner.ptr, frame) catch false;
             return self.segment_submission;
         }
         if (self.inner.decoderRuntimeHasActiveFrame()) return false;
-        return self.inner.decoderRuntimeBeginFrame() catch false;
+        if (!(self.inner.decoderRuntimeBeginFrame() catch false)) return false;
+        // One compute scope for the frame: calls that would each open and
+        // close their own pass share it.
+        self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
+        // A plan frame answers to the plan's own parity checks, not to a
+        // recorded token history, so its single rows may reduce in parallel.
+        if (self.frame_scope) self.inner.decoderRuntimeSetParallelRowKernels(true);
+        return true;
     }
 
-    fn submitFrame(self: *PlanCompute) !void {
+    fn endFrameScope(self: *PlanCompute) void {
+        if (!self.frame_scope) return;
+        self.frame_scope = false;
+        self.inner.decoderRuntimeSetParallelRowKernels(false);
+        self.inner.decoderRuntimeEndPlannedComputeScope();
+    }
+
+    fn submitFrame(self: *PlanCompute, outputs: ?[]const CT) !void {
         if (self.segment_submission) {
             self.segment_submission = false;
-            if (self.inner.vtable.regions.plan_segment.submit) |submit| return submit(self.inner.ptr);
+            if (self.inner.vtable.regions.plan_segment.submit) |submit| return submit(self.inner.ptr, outputs);
             return;
         }
+        self.endFrameScope();
+        if (self.readback) |handle| if (handle.inner) |tensor| self.inner.decoderRuntimeStageReadback(tensor);
         return self.inner.decoderRuntimeSubmitAndWaitFrame();
     }
 
@@ -789,6 +964,7 @@ pub const PlanCompute = struct {
             if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};
             return;
         }
+        self.endFrameScope();
         self.inner.decoderRuntimeCancelFrame() catch {};
     }
 
@@ -1338,8 +1514,14 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         .plain => self.hashScalar(hasher, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
-        .slice => if (self.dynamic_len != 0) hasher.update(std.mem.asBytes(&value.len)) else hashSlice(hasher, value),
-        .opt_slice => if (value) |slice| (if (self.dynamic_len != 0) hasher.update(std.mem.asBytes(&slice.len)) else hashSlice(hasher, slice)) else hasher.update(&.{0}),
+        .slice => if (self.host_inputs) {
+            self.sig_varies = true;
+            hasher.update(std.mem.asBytes(&value.len));
+        } else hashSlice(hasher, value),
+        .opt_slice => if (value) |slice| (if (self.host_inputs) {
+            self.sig_varies = true;
+            hasher.update(std.mem.asBytes(&slice.len));
+        } else hashSlice(hasher, slice)) else hasher.update(&.{0}),
         .request => {
             const S = @typeInfo(T).pointer.child;
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));
@@ -1796,6 +1978,7 @@ fn Wrapper(comptime op: Op) type {
 
         /// The call's signature: operator, plain operands, tensor identities.
         fn signature(self: *PlanCompute, args: *const Args) Error!u64 {
+            self.sig_varies = false;
             var hasher = std.hash.Wyhash.init(@backingInt(op));
             inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, P(i), args[i]);
             return hasher.final();
@@ -1834,8 +2017,10 @@ fn Wrapper(comptime op: Op) type {
         fn eager(self: *PlanCompute, args: *const Args, sig: ?u64) R {
             const settled = if (comptime traits.isReadback(name) and P(1) == CT) blk: {
                 const handle = PlanCompute.handleOf(args[1]) catch break :blk false;
+                if (!handle.persistent) self.readback = handle;
                 break :blk handle.persistent;
             } else false;
+            defer self.readback = null;
             if (!settled) self.flush() catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
@@ -1965,7 +2150,7 @@ fn Wrapper(comptime op: Op) type {
             out.pending = true;
             out.freed = true;
             const node = try arena.create(Node);
-            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false };
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false, .varies = self.sig_varies };
             try self.nodes.append(self.allocator, node);
             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
             for (inputs) |input| input.pending_uses += 1;
@@ -1998,7 +2183,8 @@ fn Wrapper(comptime op: Op) type {
             errdefer self.destroyHandle(out);
             out.pending = true;
             const node = try arena.create(Node);
-            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name) };
+            const varies = self.sig_varies;
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name), .varies = varies };
             const Value = Results(R);
             var value: Value = undefined;
             if (comptime Value == CT) {

@@ -182,8 +182,11 @@ pub const Qwen35LinearCache = struct {
 
 fn monotonicNowNs() u64 {
     if (comptime @import("builtin").os.tag == .freestanding) return 0;
+    // These stamps bracket stages of every layer. Darwin answers MONOTONIC
+    // through gettimeofday; UPTIME_RAW reads the tick counter alone.
+    const clock: std.posix.clockid_t = if (comptime @import("builtin").os.tag.isDarwin()) .UPTIME_RAW else .MONOTONIC;
     var ts: std.posix.timespec = undefined;
-    switch (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts))) {
+    switch (std.posix.errno(std.posix.system.clock_gettime(clock, &ts))) {
         .SUCCESS => return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec),
         else => return 0,
     }
@@ -334,7 +337,7 @@ test "ReservedHiddenCarrier does not free carrier slots during replacement" {
 
 const decoder_override_layer_capacity: usize = 256;
 
-fn decoderOverrideLayerSlot(slots: [decoder_override_layer_capacity]?usize, layer: usize) ?usize {
+fn decoderOverrideLayerSlot(slots: *const [decoder_override_layer_capacity]?usize, layer: usize) ?usize {
     if (layer >= decoder_override_layer_capacity) return null;
     return slots[layer];
 }
@@ -661,6 +664,18 @@ pub const PackedTerminalRows = struct {
     }
 };
 
+/// Whether a step over a `PlainKvCache` is this model's whole decode step:
+/// rotary positions, every layer attending the full cache, and no state
+/// between steps besides the cache (expert routing, linear-attention or
+/// compressed caches, multimodal positions).
+pub fn plainKvServes(config: *const Config) bool {
+    if (config.position_encoding != .rope or config.sliding_window != 0 or config.usesMoe()) return false;
+    return switch (config.family) {
+        .llama, .mistral, .phi, .qwen2, .qwen3 => true,
+        else => false,
+    };
+}
+
 /// Per-layer key and value rows of one sequence in plain tensors, written
 /// with `cacheWrite` and read with `cacheAttention`: the cached decode a
 /// plan can hold, where paged KV goes through a `KvManager` it cannot.
@@ -688,12 +703,12 @@ pub const PlainKvCache = struct {
             cb.free(value);
         };
         const shape = [_]i32{ @intCast(capacity), @intCast(kv_width) };
+        // Device resident from the start: a cache write is a device row
+        // copy, which a backend declines for a host destination.
         while (made < layers) : (made += 1) {
-            k[made] = try cb.fromFloat32Shape(zeros, &shape);
-            v[made] = cb.fromFloat32Shape(zeros, &shape) catch |err| {
-                cb.free(k[made]);
-                return err;
-            };
+            k[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
+            errdefer cb.free(k[made]);
+            v[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
         }
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
@@ -701,7 +716,8 @@ pub const PlainKvCache = struct {
     /// The same cache over a sequence's paged KV storage: one paged view
     /// per layer for keys and for values (`ComputeBackend.pagedKvView`).
     /// Positions are the sequence's, and the storage owns the rows.
-    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, kv_width: usize, manager: *runtime.kv.manager.KvManager, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId) !?PlainKvCache {
+    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, kv_heads: usize, head_dim: usize, manager: *runtime.kv.manager.KvManager, kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId) !?PlainKvCache {
+        const kv_width = kv_heads * head_dim;
         const k = try allocator.alloc(CT, layers);
         errdefer allocator.free(k);
         const v = try allocator.alloc(CT, layers);
@@ -712,16 +728,16 @@ pub const PlainKvCache = struct {
             cb.free(value);
         };
         while (made < layers) : (made += 1) {
-            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys })) orelse {
-                allocator.free(k);
-                allocator.free(v);
+            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim })) orelse {
                 for (k[0..made], v[0..made]) |key, value| {
                     cb.free(key);
                     cb.free(value);
                 }
+                allocator.free(k);
+                allocator.free(v);
                 return null;
             };
-            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values }) catch |err| {
+            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim }) catch |err| {
                 cb.free(k[made]);
                 return err;
             }) orelse {
@@ -745,7 +761,7 @@ pub const PlainKvCache = struct {
     /// everything cached so far.
     fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool) !CT {
         if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
-        if (!skip_write) try cb.kvCacheWrite(self.k[layer], self.v[layer], k, v, self.positions, q_rows, self.kv_width);
+        if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim);
         return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true);
     }
 };
@@ -3634,6 +3650,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     output: SharedKvPrefillOutput,
     final_norm: bool,
 ) anyerror!HiddenTensorResult {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     var hidden = hidden_input;
     var owns_hidden = true;
     errdefer if (owns_hidden) cb.free(hidden);
@@ -3929,7 +3947,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             layer,
             layer_context,
             layer_ple,
-            effective_overrides,
+            &effective_overrides,
             layer0_attn_norm_pending,
             layer0_fused_qkv_pending,
             layer0_q_pending,
@@ -5018,6 +5036,8 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
     ple_vectors: ?CT,
     provided_overrides: Layer0DecoderOverrides,
 ) !CT {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     const raw_overrides = decoderOverridesWithCleanup(provided_overrides, decode_context);
     try validateDecoderForwardCleanup(cb, raw_overrides.cleanup, decode_context);
     const hidden_size = config.hidden_size;
@@ -5064,7 +5084,7 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
             layer,
             decode_context,
             ple_vectors,
-            raw_overrides,
+            &raw_overrides,
             null,
             null,
             null,
@@ -6893,6 +6913,8 @@ pub fn forwardA4bStage(
     end: usize,
     context: *const DecodeContext,
 ) !CT {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     var hidden = input;
     errdefer cb.free(hidden);
     if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
@@ -6909,7 +6931,7 @@ pub fn forwardA4bStage(
     defer frame.deinit();
     if (frame.owns) try retained.ensureTotalCapacity(allocator, end - begin);
     for (begin..end) |layer| {
-        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, .{}, null, null, null, null, null, null);
+        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, &.{}, null, null, null, null, null, null);
         if (next != hidden) {
             if (frame.owns) retained.appendAssumeCapacity(hidden) else cb.free(hidden);
         }
@@ -6931,7 +6953,7 @@ fn decoderBlock(
     layer: usize,
     decode_context: ?*const DecodeContext,
     ple_vectors: ?CT,
-    raw_overrides: Layer0DecoderOverrides,
+    raw_overrides: *const Layer0DecoderOverrides,
     layer0_attn_norm_override: ?CT,
     layer0_fused_qkv_override: ?CT,
     layer0_q_override: ?CT,
@@ -6957,8 +6979,8 @@ fn decoderBlock(
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
-                decoderOverrideLayerSlot(raw_overrides.attn_q_slots, layer) != null and
-                decoderOverrideLayerSlot(raw_overrides.mlp_down_slots, layer) != null and
+                decoderOverrideLayerSlot(&raw_overrides.attn_q_slots, layer) != null and
+                decoderOverrideLayerSlot(&raw_overrides.mlp_down_slots, layer) != null and
                 decode_context != null and decode_context.?.attention_mode == .paged_prefill and
                 decode_context.?.query_sequence_len > 1) break :regime .prefill;
         }
@@ -7017,7 +7039,7 @@ fn decoderBlockImpl(
     layer: usize,
     decode_context: ?*const DecodeContext,
     ple_vectors: ?CT,
-    raw_overrides: Layer0DecoderOverrides,
+    raw_overrides: *const Layer0DecoderOverrides,
     layer0_attn_norm_override: ?CT,
     layer0_fused_qkv_override: ?CT,
     layer0_q_override: ?CT,
@@ -7074,20 +7096,20 @@ fn decoderBlockImpl(
     }
 
     var name_buf: [256]u8 = undefined;
-    var attn_norm_slot = decoderOverrideLayerSlot(raw_overrides.attn_norm_slots, layer);
-    var attn_q_slot = decoderOverrideLayerSlot(raw_overrides.attn_q_slots, layer);
-    var attn_k_slot = decoderOverrideLayerSlot(raw_overrides.attn_k_slots, layer);
-    var attn_v_slot = decoderOverrideLayerSlot(raw_overrides.attn_v_slots, layer);
-    var fused_qkv_linear_slot = decoderOverrideLayerSlot(raw_overrides.fused_qkv_linear_slots, layer);
-    var attn_out_proj_linear_slot = decoderOverrideLayerSlot(raw_overrides.attn_out_proj_linear_slots, layer);
-    var attn_sub_norm_slot = decoderOverrideLayerSlot(raw_overrides.attn_sub_norm_slots, layer);
-    var ffn_norm_slot = decoderOverrideLayerSlot(raw_overrides.ffn_norm_slots, layer);
-    var mlp_fc1_slot = decoderOverrideLayerSlot(raw_overrides.mlp_fc1_slots, layer);
-    var mlp_fc2_slot = decoderOverrideLayerSlot(raw_overrides.mlp_fc2_slots, layer);
-    var mlp_gate_slot = decoderOverrideLayerSlot(raw_overrides.mlp_gate_slots, layer);
-    var mlp_up_slot = decoderOverrideLayerSlot(raw_overrides.mlp_up_slots, layer);
-    var mlp_sub_norm_slot = decoderOverrideLayerSlot(raw_overrides.mlp_sub_norm_slots, layer);
-    var mlp_down_slot = decoderOverrideLayerSlot(raw_overrides.mlp_down_slots, layer);
+    var attn_norm_slot = decoderOverrideLayerSlot(&raw_overrides.attn_norm_slots, layer);
+    var attn_q_slot = decoderOverrideLayerSlot(&raw_overrides.attn_q_slots, layer);
+    var attn_k_slot = decoderOverrideLayerSlot(&raw_overrides.attn_k_slots, layer);
+    var attn_v_slot = decoderOverrideLayerSlot(&raw_overrides.attn_v_slots, layer);
+    var fused_qkv_linear_slot = decoderOverrideLayerSlot(&raw_overrides.fused_qkv_linear_slots, layer);
+    var attn_out_proj_linear_slot = decoderOverrideLayerSlot(&raw_overrides.attn_out_proj_linear_slots, layer);
+    var attn_sub_norm_slot = decoderOverrideLayerSlot(&raw_overrides.attn_sub_norm_slots, layer);
+    var ffn_norm_slot = decoderOverrideLayerSlot(&raw_overrides.ffn_norm_slots, layer);
+    var mlp_fc1_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_fc1_slots, layer);
+    var mlp_fc2_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_fc2_slots, layer);
+    var mlp_gate_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_gate_slots, layer);
+    var mlp_up_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_up_slots, layer);
+    var mlp_sub_norm_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_sub_norm_slots, layer);
+    var mlp_down_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_down_slots, layer);
     if (disablePreparedDecoderSlotsDebug()) {
         attn_norm_slot = null;
         attn_q_slot = null;
@@ -8409,7 +8431,7 @@ pub fn debugDecoderBlockNoOverrides(
         layer,
         decode_context,
         ple_vectors,
-        .{},
+        &.{},
         null,
         null,
         null,
@@ -8807,9 +8829,54 @@ fn shouldScaleGemma4QBeforeAttention(config: Config, qk_already_roped: bool) boo
     return true;
 }
 
+/// The switches below are debugging aids that a forward consults for every
+/// layer, several times each. Inside a forward each name is read from the
+/// process environment once. Outside one every read is live, so a caller that
+/// changes the environment between forwards sees the change.
+const ForwardEnvScope = struct {
+    outer: u32,
+
+    threadlocal var active: u32 = 0;
+    threadlocal var last: u32 = 0;
+
+    fn enter() ForwardEnvScope {
+        if (comptime is_freestanding) return .{ .outer = 0 };
+        const outer = active;
+        if (outer == 0) {
+            last = if (last == std.math.maxInt(u32)) 1 else last + 1;
+            active = last;
+        }
+        return .{ .outer = outer };
+    }
+
+    fn exit(self: ForwardEnvScope) void {
+        if (comptime is_freestanding) return;
+        active = self.outer;
+    }
+};
+
+fn ForwardEnvSlot(comptime name: [*:0]const u8, comptime T: type) type {
+    return struct {
+        const env_name = name;
+        threadlocal var scope: u32 = 0;
+        threadlocal var value: T = undefined;
+    };
+}
+
+fn forwardEnv(comptime name: [*:0]const u8, comptime T: type, comptime read: fn ([*:0]const u8) T) T {
+    const scope = ForwardEnvScope.active;
+    if (scope == 0) return read(name);
+    const Slot = ForwardEnvSlot(name, T);
+    if (Slot.scope != scope) {
+        Slot.value = read(name);
+        Slot.scope = scope;
+    }
+    return Slot.value;
+}
+
 fn getenvBool(comptime name: [*:0]const u8) bool {
     if (comptime is_freestanding) return false;
-    return platform.env.getenvBool(name);
+    return forwardEnv(name, bool, platform.env.getenvBool);
 }
 
 fn a4bHighMemoryFeatureEnabled(
@@ -8833,7 +8900,7 @@ fn a4bParallelFfnFusionEnabled(
 
 fn getenvUsize(comptime name: [*:0]const u8) ?usize {
     if (comptime is_freestanding) return null;
-    return platform.env.getenvUsize(name);
+    return forwardEnv(name, ?usize, platform.env.getenvUsize);
 }
 
 fn isDecodeStep(decode_context: ?*const DecodeContext) bool {
@@ -16871,4 +16938,37 @@ test "decoder cleanup fallback preserves explicit override authority" {
     const inherited = decoderOverridesWithCleanup(.{}, &decode);
     try std.testing.expect(inherited.cleanup == &decode.cleanup);
     try std.testing.expect(decoderOverridesWithCleanup(.{}, null).cleanup == null);
+}
+
+test "forward env scope reads a switch once per forward and live outside one" {
+    if (comptime is_freestanding) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    const name = "ANTFLY_GPT_TEST_FORWARD_ENV_SCOPE";
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "1", 1));
+    defer _ = c.unsetenv(name);
+    try std.testing.expect(getenvBool(name));
+    {
+        const scope = ForwardEnvScope.enter();
+        defer scope.exit();
+        try std.testing.expect(getenvBool(name));
+        try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "0", 1));
+        try std.testing.expect(getenvBool(name));
+        // A forward that runs inside another one keeps the outer scope.
+        const nested = ForwardEnvScope.enter();
+        try std.testing.expect(getenvBool(name));
+        nested.exit();
+        try std.testing.expect(getenvBool(name));
+    }
+    try std.testing.expect(!getenvBool(name));
+    {
+        const scope = ForwardEnvScope.enter();
+        defer scope.exit();
+        try std.testing.expect(!getenvBool(name));
+        try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "1", 1));
+        try std.testing.expect(!getenvBool(name));
+    }
+    try std.testing.expect(getenvBool(name));
 }

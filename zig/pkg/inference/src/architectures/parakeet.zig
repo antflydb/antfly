@@ -1701,6 +1701,13 @@ fn tdtGreedyWindowed(
 /// The LSTM prediction network on the backend: state, gates and output stay
 /// device tensors, so a step costs no readback. Gate weights are split by
 /// rows once, in PyTorch's order (input, forget, cell, output).
+///
+/// State and output live in fixed device buffers that each step overwrites
+/// (`cacheWrite`), and the token reaches the device as an upload, so every
+/// step makes the same calls on the same tensors. On a backend that can
+/// relaunch a recorded frame, a step runs as one keyed plan forward and,
+/// once recorded, is relaunched without its calls.
+/// `ANTFLY_PARAKEET_PREDICTOR_PLAN=0` runs steps directly.
 const DevicePredictor = struct {
     cb: *const ComputeBackend,
     config: Config,
@@ -1713,7 +1720,8 @@ const DevicePredictor = struct {
     cell: []CT,
     projector_w: CT,
     projector_b: CT,
-    output: ?CT = null,
+    output: CT,
+    plan: ?*@import("../plan/root.zig").PlanCompute = null,
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !DevicePredictor {
         const h: usize = config.decoder_hidden_size;
@@ -1730,10 +1738,12 @@ const DevicePredictor = struct {
             .cell = try allocator.alloc(CT, layers),
             .projector_w = try w.get("decoder.decoder_projector.weight", .{}),
             .projector_b = try w.get("decoder.decoder_projector.bias", .{}),
+            .output = undefined,
         };
         const zeros = try allocator.alloc(f32, h);
         defer allocator.free(zeros);
         @memset(zeros, 0);
+        self.output = try cb.fromFloat32Shape(zeros, &shapeI32(.{h}));
         const sum = try allocator.alloc(f32, h);
         defer allocator.free(sum);
         for (0..layers) |layer| {
@@ -1755,6 +1765,12 @@ const DevicePredictor = struct {
             self.hidden[layer] = try cb.fromFloat32Shape(zeros, &shapeI32(.{ 1, h }));
             self.cell[layer] = try cb.fromFloat32Shape(zeros, &shapeI32(.{ 1, h }));
         }
+        if (cb.isDirect(cb.kind()) and cb.vtable.regions.plan_segment.relaunch != null and !std.mem.eql(u8, @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_PREDICTOR_PLAN") orelse "1", "0")) {
+            const plan_mod = @import("../plan/root.zig");
+            var options = plan_mod.optionsFor(cb);
+            options.adopt_foreign = true;
+            self.plan = try plan_mod.PlanCompute.create(allocator, cb.*, options);
+        }
         return self;
     }
 
@@ -1773,11 +1789,11 @@ const DevicePredictor = struct {
         cb.free(self.table);
         cb.free(self.projector_w);
         cb.free(self.projector_b);
-        if (self.output) |out| cb.free(out);
+        cb.free(self.output);
+        if (self.plan) |plan| plan.destroy();
     }
 
-    fn gate(self: *DevicePredictor, layer: usize, index: usize, x: CT) !CT {
-        const cb = self.cb;
+    fn gate(self: *DevicePredictor, cb: *const ComputeBackend, layer: usize, index: usize, x: CT) !CT {
         const h: usize = self.config.decoder_hidden_size;
         const from_input = try cb.linear(x, self.input_weights[layer * 4 + index], self.biases[layer * 4 + index], 1, h, h);
         defer cb.free(from_input);
@@ -1787,20 +1803,49 @@ const DevicePredictor = struct {
     }
 
     fn step(self: *DevicePredictor, token: u32) !void {
-        const cb = self.cb;
+        const plan = self.plan orelse return self.stepOn(self.cb, token);
+        const plan_mod = @import("../plan/root.zig");
+        var forward = plan.backend();
+        // A rerun after a declined frame writes the same state again from
+        // the same inputs: the state is only written after it is read.
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            // Host data (the token) is the step's input, not part of its key.
+            plan.beginDynamic(plan_mod.key("parakeet-predictor-step", &.{}), &.{});
+            const failure: anyerror = blk: {
+                self.stepOn(&forward, token) catch |err| break :blk err;
+                plan.end() catch |err| break :blk err;
+                return;
+            };
+            plan.abandon();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt == 0) continue;
+            return failure;
+        }
+    }
+
+    fn stepOn(self: *DevicePredictor, cb: *const ComputeBackend, token: u32) !void {
         const h: usize = self.config.decoder_hidden_size;
-        const embedded = try cb.embeddingLookup(self.table, &.{@as(i64, token)}, 1, h);
+        const embedded = blk: {
+            if (cb.vtable.embeddingLookupTensor != null) {
+                if (try cb.fromInt32Shape(&.{std.math.cast(i32, token) orelse return error.InvalidInputShape}, &.{1})) |ids| {
+                    defer cb.free(ids);
+                    if (try cb.embeddingLookupTensor(self.table, ids, 1, h)) |rows| break :blk rows;
+                }
+            }
+            break :blk try cb.embeddingLookup(self.table, &.{@as(i64, token)}, 1, h);
+        };
         defer cb.free(embedded);
         // Each layer reads the previous layer's new hidden state.
         var x = embedded;
         for (0..self.config.num_decoder_layers) |layer| {
-            const i_pre = try self.gate(layer, 0, x);
+            const i_pre = try self.gate(cb, layer, 0, x);
             defer cb.free(i_pre);
-            const f_pre = try self.gate(layer, 1, x);
+            const f_pre = try self.gate(cb, layer, 1, x);
             defer cb.free(f_pre);
-            const g_pre = try self.gate(layer, 2, x);
+            const g_pre = try self.gate(cb, layer, 2, x);
             defer cb.free(g_pre);
-            const o_pre = try self.gate(layer, 3, x);
+            const o_pre = try self.gate(cb, layer, 3, x);
             defer cb.free(o_pre);
             const i_gate = try cb.sigmoid(i_pre);
             defer cb.free(i_gate);
@@ -1815,19 +1860,20 @@ const DevicePredictor = struct {
             const added = try cb.multiply(i_gate, g_gate);
             defer cb.free(added);
             const cell = try cb.add(kept, added);
-            errdefer cb.free(cell);
+            defer cb.free(cell);
             const cell_tanh = try cb.tanh_act(cell);
             defer cb.free(cell_tanh);
             const hidden = try cb.multiply(o_gate, cell_tanh);
-            cb.free(self.cell[layer]);
-            self.cell[layer] = cell;
-            cb.free(self.hidden[layer]);
-            self.hidden[layer] = hidden;
+            if (layer != 0) cb.free(x);
+            // Every read of this layer's state is recorded above.
+            try cb.cacheWrite(self.cell[layer], cell, 0, 1, h);
+            try cb.cacheWrite(self.hidden[layer], hidden, 0, 1, h);
             x = hidden;
         }
+        defer if (self.config.num_decoder_layers != 0) cb.free(x);
         const output = try cb.linear(x, self.projector_w, self.projector_b, 1, h, h);
-        if (self.output) |old| cb.free(old);
-        self.output = output;
+        defer cb.free(output);
+        try cb.cacheWrite(self.output, output, 0, 1, h);
     }
 };
 
@@ -1884,7 +1930,7 @@ fn tdtGreedyDevice(
         const window_start = frame;
         const encoder_rows = try cb.sliceRows2D(allocator, projected_ct, frame, rows, h);
         defer cb.free(encoder_rows);
-        const summed = try cb.linear(encoder_rows, identity, predictor.output.?, rows, h, h);
+        const summed = try cb.linear(encoder_rows, identity, predictor.output, rows, h, h);
         defer cb.free(summed);
         const joint = try cb.relu(summed);
         defer cb.free(joint);

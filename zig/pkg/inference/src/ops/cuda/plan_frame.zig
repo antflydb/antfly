@@ -28,14 +28,30 @@
 //! fails instead of being recorded. The plan executor then runs that segment
 //! without a frame from then on and reruns the forward.
 //! `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0` turns frames off.
+//!
+//! A relaunchable frame (`ops.ComputeBackend.PlanSegmentFrame`) runs the
+//! same calls on the same operands every time. Its recording also notes
+//! what the segment did to the planned arena: each place taken and each
+//! place freed, the inputs it freed, and where its results live. When two
+//! recordings under one key agree on all of that, from the same arena
+//! state, the frame keeps its own executable and later runs of the segment
+//! are relaunched: the arena events are replayed, result headers made at
+//! their places, and the executable launched, with no call run on the
+//! host. `ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
 const driver_mod = @import("driver.zig");
 const graph_mod = @import("graph.zig");
-const CudaCompute = @import("cuda_compute.zig").CudaCompute;
+const ops = @import("../ops.zig");
+const cuda_compute = @import("cuda_compute.zig");
+const plan_arena = @import("plan_arena.zig");
+const CudaCompute = cuda_compute.CudaCompute;
+const CudaTensor = cuda_compute.CudaTensor;
+const CT = ops.CT;
 
 const max_execs = 32;
+const max_relaunchable = 64;
 
 pub const Stats = struct {
     /// Frames recorded and launched as a graph.
@@ -46,6 +62,71 @@ pub const Stats = struct {
     /// Frames abandoned while recording, or whose graph failed to build.
     cancelled: u64 = 0,
     failed: u64 = 0,
+    /// Frames relaunched without a recording, and frames whose two
+    /// recordings agreed and so gained their own executable.
+    relaunched: u64 = 0,
+    verified: u64 = 0,
+    /// Verified frames whose arena replay no longer matched.
+    refused: u64 = 0,
+};
+
+/// What a relaunchable frame did to the planned arena, in order.
+const Event = union(enum) {
+    place: struct { len: usize, address: u64 },
+    /// A place made inside the frame, freed inside it.
+    release: u64,
+    /// The input at this index, freed inside the frame.
+    release_input: u32,
+};
+
+const Output = struct {
+    /// The `place` event its storage came from.
+    event: u32,
+    dtype: @FieldType(CudaTensor, "dtype"),
+    shape: []i64,
+    elem_count: usize,
+};
+
+/// A relaunchable frame's recording.
+const Log = struct {
+    key: u64,
+    planner_state: u64,
+    inputs: []u64 = &.{},
+    dying: []bool = &.{},
+    events: std.ArrayList(Event) = .empty,
+    outputs: []Output = &.{},
+    /// `fingerprint` of the recorded graph.
+    launches: u64 = 0,
+    /// Something the frame did cannot be replayed (an allocation outside
+    /// the arena).
+    broken: bool = false,
+
+    fn deinit(self: *Log, allocator: std.mem.Allocator) void {
+        allocator.free(self.inputs);
+        allocator.free(self.dying);
+        self.events.deinit(allocator);
+        for (self.outputs) |output| allocator.free(output.shape);
+        allocator.free(self.outputs);
+        self.* = undefined;
+    }
+
+    fn same(self: *const Log, other: *const Log) bool {
+        if (self.launches != other.launches) return false;
+        if (self.planner_state != other.planner_state or self.events.items.len != other.events.items.len or self.outputs.len != other.outputs.len) return false;
+        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) return false;
+        for (self.events.items, other.events.items) |a, b| if (!std.meta.eql(a, b)) return false;
+        for (self.outputs, other.outputs) |a, b| {
+            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape)) return false;
+        }
+        return true;
+    }
+};
+
+const Relaunchable = struct {
+    log: Log,
+    /// Its own executable once a second recording agreed.
+    exec: driver_mod.CUgraphExec = null,
+    used: u64 = 0,
 };
 
 const Cached = struct {
@@ -59,7 +140,15 @@ pub const State = struct {
     execs: [max_execs]Cached = @splat(.{}),
     clock: u64 = 0,
     stats: Stats = .{},
+    /// The open frame's recording, when it is relaunchable.
+    log: ?Log = null,
+    relaunchable: std.AutoHashMapUnmanaged(u64, Relaunchable) = .empty,
 };
+
+fn relaunchEnabled() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_RELAUNCH") orelse return true;
+    return !std.mem.eql(u8, value, "0");
+}
 
 fn enabled() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS") orelse return true;
@@ -70,28 +159,237 @@ fn compute(ctx: *anyopaque) *CudaCompute {
     return @ptrCast(@alignCast(ctx));
 }
 
-pub fn beginFrame(ctx: *anyopaque) anyerror!bool {
+pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame) anyerror!bool {
     const self = compute(ctx);
     if (!enabled() or self.plan_frame.active or self.debug_cuda_graph_capture_active) return false;
     if (try self.ctx.streamCaptureActive()) return false;
     try graph_mod.beginCapture(&self.ctx);
     self.debug_cuda_graph_capture_active = true;
     self.plan_frame.active = true;
+    if (frame.relaunchable and relaunchEnabled()) startLog(self, frame) catch dropLog(self);
+    return true;
+}
+
+fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame) !void {
+    dropLog(self);
+    const planner_state = plan_arena.plannerState(self) orelse return;
+    const inputs = try self.allocator.alloc(u64, frame.inputs.len);
+    errdefer self.allocator.free(inputs);
+    for (frame.inputs, inputs) |tensor, *address| address.* = cuda_compute.tensorFromCt(tensor).buffer.ptr;
+    const dying = try self.allocator.dupe(bool, frame.dying);
+    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .dying = dying };
+}
+
+fn dropLog(self: *CudaCompute) void {
+    if (self.plan_frame.log) |*log| log.deinit(self.allocator);
+    self.plan_frame.log = null;
+}
+
+pub fn notePlace(self: *CudaCompute, len: usize, address: u64) void {
+    const log = if (self.plan_frame.log) |*log| log else return;
+    log.events.append(self.allocator, .{ .place = .{ .len = len, .address = address } }) catch {
+        log.broken = true;
+    };
+}
+
+pub fn notePlaceMissed(self: *CudaCompute) void {
+    if (self.plan_frame.log) |*log| log.broken = true;
+}
+
+pub fn noteOrdinaryAllocation(self: *CudaCompute) void {
+    if (self.plan_frame.log) |*log| log.broken = true;
+}
+
+pub fn noteOrdinaryRelease(self: *CudaCompute) void {
+    if (self.plan_frame.log) |*log| log.broken = true;
+}
+
+pub fn noteRelease(self: *CudaCompute, address: u64) void {
+    const log = if (self.plan_frame.log) |*log| log else return;
+    // The arena reuses places, so an input's address can be placed and
+    // freed again after the input itself was freed.
+    var index = log.events.items.len;
+    const placed_here = while (index > 0) {
+        index -= 1;
+        switch (log.events.items[index]) {
+            .place => |place| if (place.address == address) break true,
+            .release => |freed| if (freed == address) break false,
+            .release_input => |input| if (log.inputs[input] == address) break false,
+        }
+    } else false;
+    const event: Event = if (placed_here) .{ .release = address } else for (log.inputs, 0..) |input, at| {
+        if (input == address) {
+            if (!log.dying[at]) log.broken = true;
+            break .{ .release_input = @intCast(at) };
+        }
+    } else unnamed: {
+        // A tensor the frame was not told about: a relaunch would leave
+        // its header pointing at a freed place.
+        log.broken = true;
+        break :unnamed .{ .release = address };
+    };
+    log.events.append(self.allocator, event) catch {
+        log.broken = true;
+    };
+}
+
+/// Every field but storage, type and shape at its default: a header that
+/// `relaunchFrame` can make again.
+fn plainHeader(tensor: *const CudaTensor) bool {
+    const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0 };
+    const info = @typeInfo(CudaTensor).@"struct";
+    inline for (info.field_names) |name| {
+        const skip = comptime std.mem.eql(u8, name, "buffer") or std.mem.eql(u8, name, "dtype") or std.mem.eql(u8, name, "shape") or
+            std.mem.eql(u8, name, "elem_count") or std.mem.eql(u8, name, "resident_references");
+        if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return false;
+    }
+    return tensor.resident_references.load(.monotonic) == 1;
+}
+
+/// Note the frame's results; false when one cannot be made again.
+fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
+    const made = try self.allocator.alloc(Output, outputs.len);
+    var count: usize = 0;
+    defer if (count != outputs.len) {
+        for (made[0..count]) |output| self.allocator.free(output.shape);
+        self.allocator.free(made);
+    };
+    for (outputs) |ct| {
+        const tensor = cuda_compute.tensorFromCt(ct);
+        if (!plainHeader(tensor)) return false;
+        const event = for (log.events.items, 0..) |event, index| {
+            if (event == .place and event.place.address == tensor.buffer.ptr and event.place.len == tensor.buffer.len) break index;
+        } else return false;
+        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count };
+        count += 1;
+    }
+    log.outputs = made;
+    return true;
+}
+
+/// Keep a finished recording. True when it agrees with the last one under
+/// its key: the frame then gets its own executable from `graph`.
+fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod.CUgraphExec {
+    const state = &self.plan_frame;
+    var owned = log;
+    if (state.relaunchable.getPtr(owned.key)) |entry| {
+        if (entry.exec == null and entry.log.same(&owned)) {
+            const exec = try self.ctx.instantiateGraph(graph);
+            entry.exec = exec;
+            entry.used = state.clock;
+            owned.deinit(self.allocator);
+            state.stats.verified += 1;
+            return exec;
+        }
+        if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
+        entry.log.deinit(self.allocator);
+        entry.* = .{ .log = owned, .used = state.clock };
+        return null;
+    }
+    if (state.relaunchable.count() >= max_relaunchable) evictOne(self);
+    try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock });
+    return null;
+}
+
+fn evictOne(self: *CudaCompute) void {
+    const state = &self.plan_frame;
+    var oldest: ?u64 = null;
+    var oldest_used: u64 = std.math.maxInt(u64);
+    var it = state.relaunchable.iterator();
+    while (it.next()) |entry| if (entry.value_ptr.used < oldest_used) {
+        oldest_used = entry.value_ptr.used;
+        oldest = entry.key_ptr.*;
+    };
+    if (oldest) |key| if (state.relaunchable.fetchRemove(key)) |removed| {
+        var entry = removed.value;
+        if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
+        entry.log.deinit(self.allocator);
+    };
+}
+
+/// Run a verified frame again without its calls. Declines, before
+/// anything happened, unless the arena is where the recordings started and
+/// the inputs are the recorded tensors.
+pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame, outputs: []CT) anyerror!bool {
+    const self = compute(ctx);
+    const state = &self.plan_frame;
+    if (!enabled() or !relaunchEnabled() or state.active or self.debug_cuda_graph_capture_active) return false;
+    const entry = state.relaunchable.getPtr(frame.key) orelse return false;
+    if (entry.exec == null) return false;
+    const log = &entry.log;
+    if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;
+    for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
+    if ((plan_arena.plannerState(self) orelse return false) != log.planner_state) return false;
+    if (try self.ctx.streamCaptureActive()) return false;
+
+    // The arena answers as it did for the recordings: its state is the
+    // same. Should it not, the arena is put back and the frame recorded
+    // again.
+    const saved = plan_arena.replayCheckpoint(self) orelse return false;
+    var done = false;
+    defer if (done) plan_arena.replayKeep(self, saved) else plan_arena.replayRestore(self, saved);
+    const replayed = for (log.events.items) |event| {
+        switch (event) {
+            .place => |place| if (plan_arena.replayPlace(self, place.len) != place.address) break false,
+            .release => |address| if (!plan_arena.replayRelease(self, address)) break false,
+            .release_input => |index| if (!plan_arena.replayRelease(self, log.inputs[index])) break false,
+        }
+    } else true;
+    if (!replayed) {
+        self.ctx.destroyGraphExec(entry.exec);
+        entry.exec = null;
+        state.stats.refused += 1;
+        return false;
+    }
+    var made: usize = 0;
+    errdefer for (outputs[0..made]) |tensor| cuda_compute.freeTensor(self, tensor);
+    for (log.outputs, outputs) |output, *slot| {
+        const place = log.events.items[output.event].place;
+        const shape = try self.allocator.dupe(i64, output.shape);
+        errdefer self.allocator.free(shape);
+        slot.* = try cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype);
+        made += 1;
+    }
+    try self.ctx.launchGraph(entry.exec);
+    done = true;
+    // Freed in the arena; the plan frees the headers.
+    for (log.events.items) |event| if (event == .release_input) {
+        cuda_compute.tensorFromCt(frame.inputs[event.release_input]).buffer = .{};
+    };
+    state.clock += 1;
+    entry.used = state.clock;
+    state.stats.relaunched += 1;
     return true;
 }
 
 /// End the recording and launch it. Nothing of the segment has run when
 /// this fails, so the caller may run it again without a frame.
-pub fn submitFrame(ctx: *anyopaque) anyerror!void {
+pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
     const self = compute(ctx);
     if (!self.plan_frame.active) return;
     self.plan_frame.active = false;
     self.debug_cuda_graph_capture_active = false;
+    var log = self.plan_frame.log;
+    self.plan_frame.log = null;
+    defer if (log) |*open| open.deinit(self.allocator);
     var graph = graph_mod.endRecording(&self.ctx) catch |err| {
         self.plan_frame.stats.failed += 1;
         return err;
     };
     defer self.ctx.destroyGraphChecked(&graph) catch {};
+    if (log) |*open| if (outputs) |list| if (!open.broken) {
+        const launches = fingerprint(self, graph);
+        if (launches != null and (finishLog(self, open, list) catch false)) {
+            open.launches = launches.?;
+            const kept = open.*;
+            log = null;
+            if (keepLog(self, kept, graph) catch null) |own| {
+                try self.ctx.launchGraph(own);
+                self.plan_frame.stats.launched += 1;
+                return;
+            }
+        }
+    };
     const exec = executableFor(self, graph) catch |err| {
         self.plan_frame.stats.failed += 1;
         return err;
@@ -102,11 +400,85 @@ pub fn submitFrame(ctx: *anyopaque) anyerror!void {
 
 pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
     const self = compute(ctx);
+    dropLog(self);
     if (!self.plan_frame.active) return;
     self.plan_frame.active = false;
     self.debug_cuda_graph_capture_active = false;
     graph_mod.discardRecording(&self.ctx);
     self.plan_frame.stats.cancelled += 1;
+}
+
+/// A hash of what `graph` launches: each node's kind, function, launch
+/// dimensions and argument bytes, in node order. Arguments carry the
+/// address of everything a call touched, so two recordings that hash alike
+/// also agree on scratch the arena log never sees (a temporary ring, a
+/// pooled upload). Null when a node cannot be read (an older driver, a node
+/// kind frames do not make): the frame is then never relaunched.
+fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
+    const fns = &self.ctx.driver.fns;
+    const get_nodes = fns.cuGraphGetNodes orelse return null;
+    const get_type = fns.cuGraphNodeGetType orelse return null;
+    const kernel_params = fns.cuGraphKernelNodeGetParams orelse return null;
+    const param_info = fns.cuFuncGetParamInfo orelse return null;
+    const memcpy_params = fns.cuGraphMemcpyNodeGetParams orelse return null;
+    const memset_params = fns.cuGraphMemsetNodeGetParams orelse return null;
+    var count: usize = 0;
+    if (get_nodes(graph, null, &count) != driver_mod.CUDA_SUCCESS or count == 0) return null;
+    const nodes = self.allocator.alloc(driver_mod.CUgraphNode, count) catch return null;
+    defer self.allocator.free(nodes);
+    var listed = count;
+    if (get_nodes(graph, nodes.ptr, &listed) != driver_mod.CUDA_SUCCESS or listed != count) return null;
+    var hasher = std.hash.Wyhash.init(count);
+    for (nodes) |node| {
+        var kind: c_uint = 0;
+        if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS) return null;
+        hasher.update(std.mem.asBytes(&kind));
+        switch (kind) {
+            driver_mod.CU_GRAPH_NODE_TYPE_KERNEL => {
+                var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
+                if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
+                // Packed `extra` arguments have no per-argument sizes.
+                if (params.extra != null) return null;
+                hasher.update(std.mem.asBytes(&@intFromPtr(params.func)));
+                const dims = [_]c_uint{ params.gridDimX, params.gridDimY, params.gridDimZ, params.blockDimX, params.blockDimY, params.blockDimZ, params.sharedMemBytes };
+                hasher.update(std.mem.sliceAsBytes(&dims));
+                var index: usize = 0;
+                while (index < 256) : (index += 1) {
+                    var offset: usize = 0;
+                    var size: usize = 0;
+                    // Past the last argument the driver reports an error.
+                    if (param_info(params.func, index, &offset, &size) != driver_mod.CUDA_SUCCESS) break;
+                    const args = params.kernelParams orelse return null;
+                    const arg: [*]const u8 = @ptrCast(args[index] orelse return null);
+                    hasher.update(arg[0..size]);
+                }
+                hasher.update(std.mem.asBytes(&index));
+            },
+            driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY => {
+                var params: driver_mod.CUDA_MEMCPY3D = .{};
+                if (memcpy_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
+                // A copy from or to host memory reads what the caller holds
+                // at launch: not the same work twice.
+                if (params.srcHost != null or params.dstHost != null) return null;
+                const fields = [_]u64{
+                    params.srcXInBytes,   params.srcY,      params.srcZ,        params.srcMemoryType, params.srcDevice,
+                    params.srcPitch,      params.srcHeight, params.dstXInBytes, params.dstY,          params.dstZ,
+                    params.dstMemoryType, params.dstDevice, params.dstPitch,    params.dstHeight,     params.WidthInBytes,
+                    params.Height,        params.Depth,
+                };
+                hasher.update(std.mem.sliceAsBytes(&fields));
+            },
+            driver_mod.CU_GRAPH_NODE_TYPE_MEMSET => {
+                var params: driver_mod.CUDA_MEMSET_NODE_PARAMS = .{};
+                if (memset_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
+                const fields = [_]u64{ params.dst, params.pitch, params.value, params.elementSize, params.width, params.height };
+                hasher.update(std.mem.sliceAsBytes(&fields));
+            },
+            driver_mod.CU_GRAPH_NODE_TYPE_EMPTY => {},
+            else => return null,
+        }
+    }
+    return hasher.final();
 }
 
 fn nodeCount(self: *CudaCompute, graph: driver_mod.CUgraph) usize {
@@ -147,6 +519,17 @@ fn executableFor(self: *CudaCompute, graph: driver_mod.CUgraph) !driver_mod.CUgr
 
 pub fn deinit(self: *CudaCompute) void {
     if (self.plan_frame.active) cancelFrame(self) catch {};
+    dropLog(self);
+    const stats = self.plan_frame.stats;
+    if (stats.launched + stats.relaunched != 0) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed", .{ stats.launched, stats.updated, stats.instantiated, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed });
+    };
+    var it = self.plan_frame.relaunchable.valueIterator();
+    while (it.next()) |entry| {
+        if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
+        entry.log.deinit(self.allocator);
+    }
+    self.plan_frame.relaunchable.deinit(self.allocator);
     for (&self.plan_frame.execs) |*cached| {
         if (cached.exec != null) self.ctx.destroyGraphExec(cached.exec);
         cached.* = .{};

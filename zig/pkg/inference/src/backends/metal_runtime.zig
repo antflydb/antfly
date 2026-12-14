@@ -13996,6 +13996,7 @@ pub const RawRuntimeMemoryStats = extern struct {
     decode_gqa_split_min_kv_tokens: u64 = 0,
     decode_gqa_split_below_min_kv_calls: u64 = 0,
     generated_attention_decode_1x_calls: u64 = 0,
+    attention_decode_wide_calls: u64 = 0,
     generated_attention_flash_prefill_calls: u64 = 0,
     generated_attention_flash_prefill_hd512_calls: u64 = 0,
     attention_prefill_direct_kv_calls: u64 = 0,
@@ -20096,6 +20097,8 @@ pub extern fn antfly_metal_provider_destroy(provider: ?*RawMetalProvider) void;
 pub extern fn antfly_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_create_for_quant_formats(formats: u16) ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_set_parallel_row_kernels(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_stream_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_lightonocr3_batch_projection_available(runtime: ?*RawMetalDecodeRuntime, rows: usize, in_dim: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_require_lighton_vision_mpp(runtime: ?*RawMetalDecodeRuntime, required: c_int) c_int;
@@ -20260,6 +20263,7 @@ pub extern fn antfly_metal_buffer_alloc_fresh(runtime: ?*RawMetalDecodeRuntime, 
 pub extern fn antfly_metal_buffer_release(handle: ?*anyopaque) void;
 extern fn antfly_metal_decode_runtime_release_buffer(runtime: ?*RawMetalDecodeRuntime, handle: ?*anyopaque) void;
 pub extern fn antfly_metal_buffer_contents(handle: ?*anyopaque) ?*anyopaque;
+pub extern fn antfly_metal_decode_runtime_frame_begin_count(runtime: ?*RawMetalDecodeRuntime) u64;
 pub extern fn antfly_metal_buffer_upload(
     runtime: ?*RawMetalDecodeRuntime,
     handle: ?*anyopaque,

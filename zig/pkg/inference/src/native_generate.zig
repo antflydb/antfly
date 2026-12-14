@@ -6531,10 +6531,25 @@ fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
+    if (!liveWholeModelExecutorServesFamily(gpt_config.family)) return false;
     return liveWholeModelExecutorRequestedForPreparedA4b(
         opts,
         gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
+}
+
+/// The live executor's Metal decode is tuned for these families. Others
+/// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
+/// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
+/// decodes at 8 tok/s through the executor and 150 (BF16) to 198 (Q4_K_M)
+/// through the pipeline, with the same tokens.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all.
+fn liveWholeModelExecutorServesFamily(family: gpt_mod.ModelFamily) bool {
+    if (envFlagEnabled("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR")) return true;
+    return switch (family) {
+        .gemma, .qwen3_vl, .qwen3_5, .deepseek_v4 => true,
+        else => false,
+    };
 }
 
 fn liveWholeModelFirstGreedyToken(

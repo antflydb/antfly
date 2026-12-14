@@ -134,6 +134,8 @@ const resident_structured = @import("resident_structured.zig");
 const readonly_bank = @import("mapped_readonly_bank.zig");
 
 pub const CudaTensor = struct {
+    /// A view of paged KV storage (`pagedKvViewOp`): no device bytes of its own.
+    paged_kv: ?PagedKvBinding = null,
     /// Present only on the root of an immutable mapped BF16 bank.
     mapped_readonly_bank: ?*readonly_bank.Bank = null,
     /// Optional cold receiver payload. Header/shape allocator stays synchronous;
@@ -23127,6 +23129,118 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
     return true;
 }
 
+const PagedKvBinding = struct {
+    request: ops.PagedKvViewRequest,
+
+    fn kvView(self: PagedKvBinding) ops.KvCacheView {
+        return .{ .sequence_id = self.request.sequence_id, .pool_id = self.request.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = self.request.kv_storage };
+    }
+
+    fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
+        return self.request.manager == other.request.manager and self.request.sequence_id == other.request.sequence_id and self.request.pool_id == other.request.pool_id and self.request.layer_index == other.request.layer_index;
+    }
+};
+
+fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.kv_heads == 0 or request.head_dim == 0) return null;
+    const shape = try self.allocator.dupe(i64, &.{0});
+    errdefer self.allocator.free(shape);
+    const view = try createTensorWithDType(self, .{}, shape, 0, .f32);
+    const tensor = tensorFromCt(view);
+    tensor.owns_buffer = false;
+    tensor.paged_kv = .{ .request = request.* };
+    return view;
+}
+
+/// Paged views write through the device KV storage, as the paged attention
+/// path does (`appendDeviceKvRows`), or through the host manager without one.
+fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const keys = tensorFromCt(k_cache).paged_kv;
+    const values = tensorFromCt(v_cache).paged_kv;
+    if (keys == null and values == null) {
+        try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+        return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+    }
+    const binding = keys orelse return error.InvalidShape;
+    if (values == null or !binding.samePlace(values.?) or binding.request.plane != .keys or values.?.request.plane != .values) return error.InvalidShape;
+    const request = binding.request;
+    if (request.kv_storage) |storage| if (storage.device_write_hook != null)
+        return appendDeviceKvRows(self, storage, binding.kvView(), request.layer_index, row + rows, 0, rows, k, v, request.kv_heads, request.head_dim);
+    const host_k = try downloadAlloc(self, tensorFromCt(k));
+    defer self.allocator.free(host_k);
+    const host_v = try downloadAlloc(self, tensorFromCt(v));
+    defer self.allocator.free(host_v);
+    try request.manager.writeLayerKvSuffix(request.sequence_id, request.layer_index, row + rows, rows, host_k, host_v);
+}
+
+/// The first `rows` rows of a dense f32 cache, as a header borrowing its
+/// storage.
+fn cachePrefix(self: *CudaCompute, cache: CT, rows: usize, width: usize) !?CT {
+    const tensor = tensorFromCt(cache);
+    if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.buffer.ptr == 0) return null;
+    const count = try checkedMul(rows, width);
+    if (count > tensor.elem_count) return error.InvalidShape;
+    const shape = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(width) });
+    errdefer self.allocator.free(shape);
+    const view = try createTensorWithDType(self, .{ .ptr = tensor.buffer.ptr, .len = count * @sizeOf(f32), .borrowed = true }, shape, count, .f32);
+    tensorFromCt(view).owns_buffer = false;
+    return view;
+}
+
+/// Attention over paged views, by the paged attention path after its write,
+/// or over the prefix of dense device caches.
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const binding = tensorFromCt(k_cache).paged_kv orelse {
+        if (!causal or q_rows > length or tensorFromCt(v_cache).paged_kv != null) return null;
+        const width = try checkedMul(kv_heads, head_dim);
+        const keys = try cachePrefix(self, k_cache, length, width) orelse return null;
+        defer freeTensor(ctx, keys);
+        const values = try cachePrefix(self, v_cache, length, width) orelse return null;
+        defer freeTensor(ctx, values);
+        return try gqaDenseAttention(ctx, q, keys, values, null, null, 1, q_rows, length, heads, kv_heads, head_dim, length - q_rows, 0, 0, length);
+    };
+    const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
+    if (!causal or !binding.samePlace(values)) return error.InvalidShape;
+    const request = binding.request;
+    const attention: ops.AttentionContext = .{
+        .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+        .total_sequence_len = length,
+        .query_sequence_len = q_rows,
+        .kv_sequence_len = length,
+        .layer_index = request.layer_index,
+        .kv_cache = binding.kvView(),
+        .kv_manager = request.manager,
+        .kv_storage = request.kv_storage,
+        .skip_kv_write = true,
+    };
+    return try gqaPagedAttentionWithHostKv(ctx, q, k_cache, v_cache, null, attention, 1, heads, kv_heads, head_dim);
+}
+
+/// A step over paged views is the paged attention path itself: it writes
+/// the step's rows and attends, as `gqaPagedAttention` does. Dense caches
+/// decline, for the write-then-attend fallback.
+fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) anyerror!?CT {
+    const binding = tensorFromCt(k_cache).paged_kv orelse return null;
+    const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
+    if (!binding.samePlace(values)) return error.InvalidShape;
+    const request = binding.request;
+    const length = row + rows;
+    const attention: ops.AttentionContext = .{
+        .mode = if (rows == 1 and length > 1) .paged_decode else .paged_prefill,
+        .total_sequence_len = length,
+        .query_sequence_len = rows,
+        .kv_sequence_len = length,
+        .layer_index = request.layer_index,
+        .kv_cache = binding.kvView(),
+        .kv_manager = request.manager,
+        .kv_storage = request.kv_storage,
+    };
+    return try gqaPagedAttentionWithHostKv(ctx, q, k, v, null, attention, 1, heads, kv_heads, head_dim);
+}
+
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
     if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
 }
@@ -35848,6 +35962,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .begin = &@import("plan_frame.zig").beginFrame,
             .submit = &@import("plan_frame.zig").submitFrame,
             .cancel = &@import("plan_frame.zig").cancelFrame,
+            .relaunch = &@import("plan_frame.zig").relaunchFrame,
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,
             .forget_forward = &@import("plan_arena.zig").forgetForward,
@@ -35963,6 +36078,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
+    .kvCacheWrite = &kvCacheWriteOp,
+    .cacheAppendAttention = &cacheAppendAttentionOp,
+    .pagedKvView = &pagedKvViewOp,
+    .cacheAttention = &cacheAttentionOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
     .unmaskedAttentionReduced = &sdpaUnmaskedReduced,

@@ -31,6 +31,7 @@ const platform = @import("antfly_platform");
 const buffer_mod = @import("buffer.zig");
 const layout = @import("../../plan/layout.zig");
 const cuda_compute = @import("cuda_compute.zig");
+const plan_frame = @import("plan_frame.zig");
 const CudaCompute = cuda_compute.CudaCompute;
 
 pub const Stats = layout.Stats;
@@ -103,7 +104,11 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     if (planner.idle()) return null;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse return null;
+    const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
+        plan_frame.notePlaceMissed(self);
+        return null;
+    };
+    plan_frame.notePlace(self, len, address);
     return .{ .ptr = address, .len = len, .borrowed = true };
 }
 
@@ -111,6 +116,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
 pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) void {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return;
+    plan_frame.noteOrdinaryAllocation(self);
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
@@ -122,12 +128,69 @@ pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) v
 pub fn release(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return false;
-    if (!planner.owns(buffer.ptr) and !planner.recording()) return false;
+    if (!planner.owns(buffer.ptr) and !planner.recording()) {
+        plan_frame.noteOrdinaryRelease(self);
+        return false;
+    }
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (!planner.release(buffer.ptr)) return false;
+    if (!planner.release(buffer.ptr)) {
+        plan_frame.noteOrdinaryRelease(self);
+        return false;
+    }
+    plan_frame.noteRelease(self, buffer.ptr);
     buffer.* = .{};
     return true;
+}
+
+/// The planner's state (`layout.Planner.state`), or null outside a
+/// replayed forward.
+pub fn plannerState(self: *CudaCompute) ?u64 {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (planner.idle() or planner.recording()) return null;
+    return planner.state();
+}
+
+/// The planner's replay position, to put back with `replayRestore` or
+/// drop with `replayKeep`.
+pub fn replayCheckpoint(self: *CudaCompute) ?layout.Planner.Checkpoint {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.checkpoint() catch null;
+}
+
+pub fn replayRestore(self: *CudaCompute, saved: layout.Planner.Checkpoint) void {
+    const state = &self.plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    state.planner.?.restore(saved);
+}
+
+pub fn replayKeep(self: *CudaCompute, saved: layout.Planner.Checkpoint) void {
+    self.plan_arena.planner.?.drop(saved);
+}
+
+/// Take the next planned place, as `place` would, without noting it.
+pub fn replayPlace(self: *CudaCompute, len: usize) ?u64 {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return null;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment);
+}
+
+/// Free a planned place, as `release` would, without noting it.
+pub fn replayRelease(self: *CudaCompute, address: u64) bool {
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return false;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    return planner.owns(address) and planner.release(address);
 }
 
 pub fn deinit(self: *CudaCompute) void {

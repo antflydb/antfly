@@ -1092,8 +1092,9 @@ test "parakeet plan accelerated backends match native eager" {
         if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
             var model = loaded;
             defer model.deinit();
-            // Repeat until the forward is guided (its caches fill first).
-            for (0..4) |_| {
+            // Repeat until the forward is guided (its caches fill first)
+            // and, where the backend relaunches frames, relaunched.
+            for (0..6) |_| {
                 const encoded = model.encodePcm(a, pcm, null) catch |err| {
                     std.debug.print("parakeet {s} plan: encode failed: {s}\n", .{ @tagName(backend), @errorName(err) });
                     return err;
@@ -1116,7 +1117,7 @@ test "parakeet plan accelerated backends match native eager" {
             const plan = model.session.active() orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
             try std.testing.expect(plan.stats.guided_forwards >= 1);
-            std.debug.print("parakeet {s} plan: {d} segments, {d} as one submission, {d} declined\n", .{ @tagName(backend), plan.stats.segments, plan.stats.frames, plan.stats.declined_frames });
+            std.debug.print("parakeet {s} plan: {d} segments, {d} as one submission ({d} relaunched), {d} declined\n", .{ @tagName(backend), plan.stats.segments, plan.stats.frames, plan.stats.relaunched, plan.stats.declined_frames });
             checked += 1;
         } else |err| {
             if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
