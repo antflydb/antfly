@@ -2987,9 +2987,13 @@ const ExperimentalPostingReadState = struct {
     // Resolve WAL and delta shadows exactly as a search would. This does not
     // expose scores or members and never marks payloads as verified.
     fn hasCurrentScan(self: *ExperimentalPostingReadState, id: u64, require_projection: bool) !bool {
+        return self.hasCurrentScanDiagnosed(id, require_projection, null);
+    }
+
+    fn hasCurrentScanDiagnosed(self: *ExperimentalPostingReadState, id: u64, require_projection: bool, payload_checks: ?*u64) !bool {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
         const directory = try self.resolveLeafScanDirectory(id, &reason) orelse return false;
-        return directory.hasScanMembers(id, require_projection);
+        return directory.hasScanMembersDiagnosed(id, require_projection, payload_checks);
     }
 
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
@@ -12178,6 +12182,7 @@ pub const HBCIndex = struct {
                     try changed.put(alloc, id.*, {});
                 }
             }
+            var payload_checks: u64 = 0;
             var pending = root.leaf_scan_bytes.iterator();
             while (pending.next()) |leaf| {
                 try scan.visit();
@@ -12186,9 +12191,11 @@ pub const HBCIndex = struct {
                 const id = leaf.key_ptr.*;
                 if (changed.contains(id)) continue;
                 const required = projection_source != null and projection_source.?.required;
-                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScan(id, required)) continue;
+                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScanDiagnosed(id, required, if (builtin.is_test) &payload_checks else null)) continue;
                 try changed.put(alloc, id, {});
             }
+            if (builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_METRICS"))
+                std.debug.print("passage_scan_discovery checked={} payload_checks={}\n", .{ pending_checked, payload_checks });
         }
         var scan_stats: ExperimentalPostingScanBuildStats = .{
             .changed_leaves = changed.count(),
