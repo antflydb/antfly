@@ -136215,11 +136215,42 @@ fn runScopedSplitQuality(path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const keys = try alloc.alloc([]const u8, plan.rows.len);
+    // Permute document identities after indexing. Keep the logical vectors,
+    // scopes and projections fixed so the independent oracle still applies.
+    const mutate = platform.env.getenvBool("ANTFLY_BENCH_SPLIT_MUTATIONS");
+    const moves = 64;
+    const keys = try alloc.alloc([]const u8, plan.rows.len + if (mutate) @as(usize, moves) else 0);
+    const logical = try alloc.alloc(usize, keys.len);
     const order = try alloc.alloc(usize, plan.rows.len);
-    for (keys, order, 0..) |*key, *id, i| {
+    for (keys, logical, 0..) |*key, *id, i| {
         key.* = try std.fmt.allocPrint(alloc, "q-{d:0>8}", .{i});
         id.* = i;
+    }
+    @memcpy(order, logical[0..order.len]);
+    var changed: [3 * moves]usize = undefined;
+    var removed: [moves][]const u8 = undefined;
+    if (mutate) {
+        var counts = [_]usize{ 0, 0 };
+        var retired: usize = 0;
+        for (plan.rows, 0..) |*row, i| {
+            const t = row.tenant;
+            if (t >= counts.len) return error.InvalidFixture;
+            if (counts[t] < moves) {
+                changed[2 * counts[t] + t] = i;
+                counts[t] += 1;
+            } else if (retired < moves) {
+                const next = plan.rows.len + retired;
+                changed[2 * moves + retired] = next;
+                removed[retired] = keys[i];
+                logical[next] = i;
+                logical[i] = plan.rows.len;
+                retired += 1;
+            }
+        }
+        if (counts[0] != moves or counts[1] != moves or retired != moves) return error.InvalidFixture;
+        for (0..moves) |i| {
+            std.mem.swap(usize, &logical[changed[2 * i]], &logical[changed[2 * i + 1]]);
+        }
     }
     rng.random().shuffle(usize, order);
     const rankings = try alloc.alloc([100]usize, plan.probes.len);
@@ -136254,9 +136285,64 @@ fn runScopedSplitQuality(path: []const u8) !void {
                 }
                 try db.batch(.{ .writes = &writes, .sync_level = .full_index });
             }
+            if (mutate) {
+                var edits: [changed.len]types.BatchWrite = undefined;
+                for (&edits, changed) |*edit, key| {
+                    const i = logical[key];
+                    const row = &plan.rows[i];
+                    edit.* = .{ .key = keys[key], .value = try std.json.Stringify.valueAlloc(alloc, .{
+                        .page = keys[i],
+                        .tenant = tenants[row.tenant],
+                        ._embeddings = .{ .vec = &row.vector },
+                    }, .{}) };
+                }
+                try db.batch(.{ .writes = &edits, .deletes = &removed, .sync_level = .full_index });
+            }
         }
         const entry = db.core.denseIndex("vec") orelse return error.IndexNotFound;
         if (entry.index.config.quantization_bits != 4) return error.UnexpectedQuantizationBits;
+        if (mutate) {
+            // Check even the edited IDs that never appear in the broad top 100.
+            // A singleton uses the normal targeted route. The broad queries below
+            // still force HBC and deliberately keep deleted keys in their masks.
+            db_query_search.passage_verify_hbc = false;
+            defer db_query_search.passage_verify_hbc = true;
+            for (logical, keys, 0..) |i, key, physical| {
+                if (i == physical) continue;
+                const deleted = i == plan.rows.len;
+                const row = &plan.rows[if (deleted) physical else i];
+                for (tenants, 0..) |tenant, t| {
+                    const filter = try std.json.Stringify.valueAlloc(a, .{ .term = .{ .tenant = tenant } }, .{});
+                    defer a.free(filter);
+                    var result = try db.search(a, .{
+                        .index_name = "vec",
+                        .primary_text_index_name = "text",
+                        .filter_query_json = filter,
+                        .filter_doc_ids = &.{key},
+                        .limit = 1,
+                        .dense = .{ .vector = &row.vector, .k = 1 },
+                        .fields = &.{ "page", "tenant" },
+                        .include_all_fields = false,
+                    });
+                    defer result.deinit();
+                    if (deleted or t != row.tenant) {
+                        if (result.hits.len != 0) return error.StaleOrForeignSplitHit;
+                        continue;
+                    }
+                    if (result.hits.len != 1 or !std.mem.eql(u8, result.hits[0].id, key)) return error.MissingUpdatedSplitHit;
+                    const hit = result.hits[0];
+                    const distance = hit.distance orelse return error.MissingDistance;
+                    if (!std.math.isFinite(distance) or @abs(distance) > 0.0001) return error.StaleSplitVector;
+                    const doc = try std.json.parseFromSlice(std.json.Value, a, hit.stored_data orelse return error.MissingPageProjection, .{});
+                    defer doc.deinit();
+                    if (doc.value != .object) return error.MissingPageProjection;
+                    const page = doc.value.object.get("page") orelse return error.MissingPageProjection;
+                    const owner = doc.value.object.get("tenant") orelse return error.MissingPageProjection;
+                    if (page != .string or owner != .string or !std.mem.eql(u8, page.string, keys[i]) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
+                }
+            }
+            std.debug.print("split_mutations pass={} moved_tenant={} deleted={} inserted={} targeted={}\n", .{ pass, 2 * moves, moves, moves, 8 * moves });
+        }
         for (plan.probes, rankings, 0..) |*probe, *ranking, ordinal| {
             if (probe.tenant >= tenants.len) return error.InvalidFixture;
             const mask = @as(u8, 1) << probe.scope;
@@ -136265,8 +136351,8 @@ fn runScopedSplitQuality(path: []const u8) !void {
             // must still enforce tenant scope independently.
             var ids: std.ArrayList([]const u8) = .empty;
             defer ids.deinit(a);
-            for (plan.rows, keys) |*row, key| {
-                if (row.tenant != probe.tenant or row.scopes & mask != 0) try ids.append(a, key);
+            for (logical, keys) |i, key| {
+                if (i == plan.rows.len or plan.rows[i].tenant != probe.tenant or plan.rows[i].scopes & mask != 0) try ids.append(a, key);
             }
             const filter = try std.json.Stringify.valueAlloc(a, .{ .term = .{ .tenant = tenant } }, .{});
             defer a.free(filter);
@@ -136286,8 +136372,10 @@ fn runScopedSplitQuality(path: []const u8) !void {
             var hits100: usize = 0;
             for (result.hits, 0..) |hit, rank| {
                 if (!std.mem.startsWith(u8, hit.id, "q-")) return error.ForeignOracleKey;
-                const i = try std.fmt.parseInt(usize, hit.id[2..], 10);
-                if (i >= keys.len or !std.mem.eql(u8, keys[i], hit.id) or plan.rows[i].tenant != probe.tenant or plan.rows[i].scopes & mask == 0) return error.ForeignOracleKey;
+                const physical = try std.fmt.parseInt(usize, hit.id[2..], 10);
+                if (physical >= keys.len or !std.mem.eql(u8, keys[physical], hit.id)) return error.ForeignOracleKey;
+                const i = logical[physical];
+                if (i >= plan.rows.len or plan.rows[i].tenant != probe.tenant or plan.rows[i].scopes & mask == 0) return error.ForeignOracleKey;
                 if (std.mem.indexOfScalar(usize, ranking[0..rank], i) != null) return error.DuplicateOracleHit;
                 if (pass != 0 and ranking[rank] != i) return error.ChangedReopenedHbcRanking;
                 ranking[rank] = i;
@@ -136296,7 +136384,7 @@ fn runScopedSplitQuality(path: []const u8) !void {
                 if (doc.value != .object) return error.MissingPageProjection;
                 const page = doc.value.object.get("page") orelse return error.MissingPageProjection;
                 const owner = doc.value.object.get("tenant") orelse return error.MissingPageProjection;
-                if (page != .string or owner != .string or !std.mem.eql(u8, page.string, hit.id) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
+                if (page != .string or owner != .string or !std.mem.eql(u8, page.string, keys[i]) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
                 if (std.mem.indexOfScalar(usize, &probe.oracle, i)) |pos| {
                     hits100 += 1;
                     hits10 += @intFromBool(rank < 10 and pos < 10);
