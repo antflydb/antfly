@@ -1466,6 +1466,11 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
+    // Runs last so it sees every test step the build defines.
+    @import("build_support/antfly/test_gate_coverage.zig").add(b, &.{
+        .{ .step = "capi-local-model-test", .reason = "needs installed embedding, reranking and generation models" },
+        .{ .step = "antfly-storage-vectorindex-recall-test", .reason = "recall quality measurement; CI qualifies recall through antfly-recall-conformance" },
+    });
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }
 

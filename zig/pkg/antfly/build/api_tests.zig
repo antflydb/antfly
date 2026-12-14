@@ -2595,9 +2595,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const trigger_restore_contract_filters: []const []const u8 = &.{ "public table and cluster restore own explicit routine identity mappings", "restore routine mappings survive retries takeover and bind idempotency", "restore trigger actor incarnation", "restore routine mapping preserves", "staged trigger handoff", "restore trigger user authorization", "SQL table trigger restore and backup", "trigger restore callable leases", "UNLOGGED schema only", "native artifact restore admission" };
     // Compile the expensive linked-control owner once; each gate selects its
     // own runtime campaign and independently requires no skips.
+    // Former standalone campaign binaries of this root: one compile, one owner.
+    const sql_locking_tests_filters: []const []const u8 = &.{ "mounted SQL original advisory locks", "mounted SQL original table and row locks", "mounted SQL native sync controls", "mounted SQL original prepared transactions", "pgwire transaction preparation", "SQL statement read admission distinguishes availability from corruption and unknown outcomes", "SQL implicit lock cleanup" };
+    const sql_sync_control_tests_filters: []const []const u8 = &.{ "mounted SQL native sync controls", "pgwire native sync controls" };
+    const replication_catalog_filters: []const []const u8 = &.{ "mounted SQL disconnected subscription original", "mounted SQL publication originals" };
+    const connected_subscription_filters: []const []const u8 = &.{"mounted SQL connected subscription originals"};
+    const sql_sequence_retirement_tests_filters: []const []const u8 = &.{ "mounted SQL sequence CASCADE", "schema validation publication sequence snapshot private projection" };
+    const graph_legacy_public_filters: []const []const u8 = &.{"mounted ordinary single owner graph transforms remain available without trigger state or preparation grants across cold restart"};
     const sql_owner_lifecycle_tests = b.addTest(.{
         .root_module = sql_owner_lifecycle_test_mod,
-        .filters = compileFiltersWithAnchors(b, std.mem.concat(b.allocator, []const u8, &.{ graph_trigger_public_filters, native_explicit_pk_filters, extension_original_filters, trigger_restore_contract_filters, mounted_trigger_restore_filters, preparation_authority_filters }) catch @panic("OOM"), selectTestFilters(b, &.{
+        .filters = compileFiltersWithAnchors(b, std.mem.concat(b.allocator, []const u8, &.{ graph_trigger_public_filters, native_explicit_pk_filters, extension_original_filters, trigger_restore_contract_filters, mounted_trigger_restore_filters, preparation_authority_filters, sql_locking_tests_filters, sql_sync_control_tests_filters, replication_catalog_filters, connected_subscription_filters, sql_sequence_retirement_tests_filters, graph_legacy_public_filters }) catch @panic("OOM"), selectTestFilters(b, &.{
             "mounted SQL SECURITY LABEL originals retain real provider policy identity authorization and cold labels",
             "mounted SQL LIKE declaration copies retain grants constraints isolation and cold owners",
             "mounted SQL LIKE full ownership lifetime retires borrowed defaults and fresh identities through cold owners",
@@ -2891,12 +2898,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_explicit_pk_run.step.dependOn(&native_pk_audit.step);
     b.step("antfly-api-sql-native-explicit-pk-test", "Verify explicit native PK staging, rollback, commit and cold ownership").dependOn(&native_explicit_pk_run.step);
 
-    const graph_legacy_public = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = &.{"mounted ordinary single owner graph transforms remain available without trigger state or preparation grants across cold restart"},
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const graph_legacy_public_run = addFilteredTestRunArtifact(b, graph_legacy_public);
+    const graph_legacy_public_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, graph_legacy_public_filters);
     graph_legacy_public_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-legacy-public-test", "Qualify shared graph transaction and trigger contracts").dependOn(&graph_legacy_public_run.step);
 
@@ -2939,22 +2941,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_join_audit.addFileArg2(sql_join_inventory.captureStdErr(.{}), .{ .make_absolute = true });
     sql_join_read_run.step.dependOn(&sql_join_audit.step);
     b.step("antfly-api-sql-join-read-test", "Qualify original joins through native catalog cuts, policy filters and cold owners").dependOn(&sql_join_read_run.step);
-    const sql_locking_tests = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = &.{ "mounted SQL original advisory locks", "mounted SQL original table and row locks", "mounted SQL native sync controls", "mounted SQL original prepared transactions", "pgwire transaction preparation", "SQL statement read admission distinguishes availability from corruption and unknown outcomes", "SQL implicit lock cleanup" },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) (if (optimize == .debug) 21 else 12) else 7) * 1024 * 1024 * 1024,
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const sql_locking_run = addFilteredTestRunArtifact(b, sql_locking_tests);
+    const sql_locking_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, sql_locking_tests_filters);
     sql_locking_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-locking-test", "Verify public SQL locking contention and native session/transaction lifetimes").dependOn(&sql_locking_run.step);
-    const sql_sync_control_tests = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = &.{ "mounted SQL native sync controls", "pgwire native sync controls" },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) (if (optimize == .debug) 21 else 12) else 7) * 1024 * 1024 * 1024,
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const sql_sync_control_run = addFilteredTestRunArtifact(b, sql_sync_control_tests);
+    const sql_sync_control_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, sql_sync_control_tests_filters);
     sql_sync_control_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-sync-control-test", "Verify native SQL sync settings through public lifetimes and durable multi-owner commits").dependOn(&sql_sync_control_run.step);
     const sql_prepared_transaction_tests = b.addTest(.{
@@ -3092,22 +3082,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&sql_document_merge_run.step);
     const sql_collation_catalog_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{"mounted SQL ICU collation catalog originals"});
     b.step("antfly-api-sql-collation-catalog-test", "Verify journaled SQL collation declarations across cold restart").dependOn(&sql_collation_catalog_run.step);
-    const replication_catalog_filters = &.{ "mounted SQL disconnected subscription original", "mounted SQL publication originals" };
-    const sql_replication_catalog_tests = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = replication_catalog_filters,
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const sql_replication_catalog_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_replication_catalog_tests, replication_catalog_filters);
+    const sql_replication_catalog_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, replication_catalog_filters);
     sql_replication_catalog_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-replication-catalog-test", "Verify authenticated publication and disconnected subscription DDL across cold recovery").dependOn(&sql_replication_catalog_run.step);
-    const connected_subscription_filters = &.{"mounted SQL connected subscription originals"};
-    const connected_subscription_tests = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = connected_subscription_filters,
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const connected_subscription_run = addFilteredTestRunArtifactWithRuntimeFilters(b, connected_subscription_tests, connected_subscription_filters);
+    const connected_subscription_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, connected_subscription_filters);
     connected_subscription_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-connected-subscription-test", "Run the original connected subscription lifecycle against a disposable PostgreSQL publisher").dependOn(&connected_subscription_run.step);
 
@@ -3289,13 +3267,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_identity_lifecycle_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-identity-lifecycle-test", "Verify original serial and identity declarations through PostgreSQL lifecycles and native cold owners")
         .dependOn(&sql_identity_lifecycle_run.step);
-    const sql_sequence_retirement_tests = b.addTest(.{
-        .root_module = sql_owner_lifecycle_test_mod,
-        .filters = &.{ "mounted SQL sequence CASCADE", "schema validation publication sequence snapshot private projection" },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) (if (optimize == .debug) 21 else 12) else 7) * 1024 * 1024 * 1024,
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-    });
-    const sql_sequence_retirement_run = addFilteredTestRunArtifact(b, sql_sequence_retirement_tests);
+    const sql_sequence_retirement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, sql_sequence_retirement_tests_filters);
     sql_sequence_retirement_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-sequence-retirement-test", "Verify multi-table sequence retirement, cold owner publication and exact catalog outcomes").dependOn(&sql_sequence_retirement_run.step);
     const sql_sequence_lifecycle_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{"mounted SQL original sequence declarations preserve allocated counters ownership and all cold rows"});

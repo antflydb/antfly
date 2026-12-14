@@ -94,7 +94,10 @@ gc: ## Garbage-collect build caches across all worktrees (DRY_RUN=1 to preview).
 # TLA+ target (tla-check, tla-check-txn, tla-trace-raft TRACE_FILES=...). The
 # explicit zig-* targets below add repository-level steps.
 
-.PHONY: zig-checksums-check zig-generated-check zig-openapi-check
+.PHONY: zig-checksums-check zig-generated-check zig-openapi-check test-gates-check
+
+test-gates-check: ## Check every declared CI test gate is still run by a workflow.
+	python3 zig/tools/check_test_gates.py
 
 zig-%: ## Run a zig/Makefile target (zig-test, zig-unit-test, zig-generate, ...).
 	$(ZIG_MAKE) $* ZIG_BUILD_FLAGS="$(ZIG_BUILD_FLAGS)"
@@ -106,7 +109,7 @@ zig-checksums-check:
 	python3 -m unittest discover -s scripts/ci -p test_check_zig_checksum_usage.py
 	python3 scripts/ci/check_zig_checksum_usage.py
 
-zig-generated-check: graph-identifier-check provider-matrix-check sql-catalog-contract-check apple-bridge-check
+zig-generated-check: test-gates-check graph-identifier-check provider-matrix-check sql-catalog-contract-check apple-bridge-check
 	$(SCRIPTS_PY) -m unittest scripts/test_openapi_build_paths.py scripts/test_graph_query_error_contract.py
 	$(ZIG_MAKE) generated-check
 
