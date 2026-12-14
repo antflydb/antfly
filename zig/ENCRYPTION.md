@@ -4934,6 +4934,19 @@ matched the random byte count boundaries and SQL errors. This package
 passed both the fresh and migrated encrypted Lite pgwire cases on APFS.
 [PostgreSQL pgcrypto functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
+For SQL bcrypt compatibility, `gen_salt('bf')` generates a fresh
+`$2a$` setting at cost 6. An explicit zero selects the default.
+`crypt(text, text)` accepts that setting or a stored bcrypt result.
+The SQL function follows PostgreSQL’s 72-byte input truncation. It
+does not change the database user manager’s password policy. Both SQL
+functions accept costs 4 through 12. Costs 13 through 31 return SQLSTATE
+`54000` to bound synchronous work. Invalid costs return `22023`.
+Other `crypt` formats and salt algorithms remain unsupported.
+Stripped Debug package `6ef5479fa580` exchanged settings and results
+with PostgreSQL 18.7 over Pgwire in both directions. The test included
+empty, UTF-8 and longer than 72-byte values, NULL propagation, work
+limits and invalid argument types.
+
 For compatibility with existing PostgreSQL values, `encrypt`, `decrypt`,
 `encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128 or
 AES-256 and CBC, ECB or CFB mode. These raw operations provide no

@@ -875,11 +875,13 @@ pub const Function = enum {
     decrypt,
     encrypt_iv,
     decrypt_iv,
+    crypt,
+    gen_salt,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
-            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .gen_random_bytes, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
+            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .gen_random_bytes, .gen_salt, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
@@ -3754,7 +3756,7 @@ fn functionId(name: []const u8) !Function {
     if (std.mem.eql(u8, name, "antfly\x00json_patch")) return .@"$document_patch";
     if (std.mem.startsWith(u8, name, "pg_catalog\x00")) {
         const builtin = try functionId(name[11..]);
-        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
+        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .crypt or builtin == .gen_salt or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
@@ -4214,8 +4216,12 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         if (count != 2 and count != 3) return error.SqlUndefinedFunction;
         return;
     }
+    if (function == .gen_salt) {
+        if (count != 1 and count != 2) return error.SqlUndefinedFunction;
+        return;
+    }
     const crypto_arity: ?usize = switch (function) {
-        .digest => 2,
+        .digest, .crypt => 2,
         .hmac, .encrypt, .decrypt => 3,
         .encrypt_iv, .decrypt_iv => 4,
         .gen_random_bytes => 1,
@@ -4226,7 +4232,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         return;
     }
     const valid = switch (function) {
-        .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv => unreachable,
+        .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv, .crypt, .gen_salt => unreachable,
         .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => unreachable,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
@@ -4381,10 +4387,10 @@ const Binder = struct {
             nullable = nullable or input.nullable;
             if (arg.* == .literal and arg.literal == .string) continue;
             const actual = input.kind orelse continue;
-            if (function == .gen_random_bytes) {
+            if (function == .gen_random_bytes or (function == .gen_salt and i == 1)) {
                 if (actual != .integer or (input.element_type != null and input.element_type != .int16 and input.element_type != .int32))
                     return error.SqlUndefinedFunction;
-            } else if (i == args.len - 1) {
+            } else if (function == .crypt or function == .gen_salt or i == args.len - 1) {
                 if (actual != .string) return error.SqlUndefinedFunction;
             } else {
                 if (actual != .string and actual != .bytea) return error.SqlUndefinedFunction;
@@ -4695,8 +4701,9 @@ const Binder = struct {
                     // dates/unknowns alone cannot choose an exact timestamp.
                     break :blk .{ .kind = .datetime, .temporal_kind = stamp orelse .timestamp_tz, .nullable = nullable };
                 }
-                if (rawCipher(function) or function == .digest or function == .hmac or function == .gen_random_bytes) {
+                if (rawCipher(function) or function == .crypt or function == .gen_salt or function == .digest or function == .hmac or function == .gen_random_bytes) {
                     const input = try self.pgcryptoInput(call.args, function, depth);
+                    if (function == .crypt or function == .gen_salt) break :blk .{ .kind = .string, .element_type = .text, .nullable = input.nullable };
                     break :blk .{ .kind = .bytea, .nullable = input.nullable };
                 }
                 const pgp = pgpSignature(function);
@@ -5514,10 +5521,15 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
-            if (rawCipher(function) or function == .digest or function == .hmac or function == .gen_random_bytes) {
+            if (rawCipher(function) or function == .crypt or function == .gen_salt or function == .digest or function == .hmac or function == .gen_random_bytes) {
                 const input = try self.pgcryptoInput(call.args, function, depth);
                 for (call.args, args, 0..) |arg, *out, i| {
-                    const desired: ast.ColumnType = if (function == .gen_random_bytes or i != call.args.len - 1) input.kind.? else .string;
+                    const desired: ast.ColumnType = if (function == .gen_salt and i == 1)
+                        .integer
+                    else if (function == .gen_random_bytes or i != call.args.len - 1)
+                        input.kind.?
+                    else
+                        .string;
                     const element: ?arrays.ElementType = switch (desired) {
                         .integer => .int32,
                         .bytea => null,
@@ -6824,6 +6836,25 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(temporal.Value);
                     owned.* = .{ .timestamp_tz = timestamp };
                     break :blk Datum.typedTemporal(owned);
+                }
+                if (call.function == .crypt or call.function == .gen_salt) {
+                    const codec = @import("pgcrypto_bcrypt.zig");
+                    const first = try self.runDatum(call.args[0], depth + 1);
+                    const second = if (call.args.len == 2) try self.runDatum(call.args[1], depth + 1) else Datum.json(.{ .integer = 0 });
+                    if (first.sql_null or second.sql_null) break :blk .{};
+                    if (first.value != .string) return error.SqlTypeMismatch;
+                    var buffer: [codec.hash_length]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &buffer);
+                    const size: usize = if (call.function == .gen_salt) codec.salt_length else codec.hash_length;
+                    try self.charge(size);
+                    if (call.function == .gen_salt) {
+                        if (second.value != .integer) return error.SqlTypeMismatch;
+                        try codec.generate(buffer[0..codec.salt_length], first.value.string, second.value.integer, self.limits.execution_io, self.workOwner());
+                    } else {
+                        if (second.value != .string) return error.SqlTypeMismatch;
+                        try codec.hash(&buffer, first.value.string, second.value.string, self.workOwner());
+                    }
+                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, buffer[0..size]) });
                 }
                 if (rawCipher(call.function)) {
                     const Cipher = @import("pgcrypto_cipher.zig").Cipher;
@@ -12111,6 +12142,29 @@ test "SQL document view deferred read failures obey CASE COALESCE and actual loa
     }
     // Allocation/cancellation/IO/authorization can never become row data.
     for ([_]anyerror{ error.OutOfMemory, error.QueryCanceled, error.Forbidden, error.StorageBusy }) |cause| try std.testing.expect(ReadFailure.fromError(cause) == null);
+}
+
+test "pgcrypto bcrypt SQL observes strict NULLs, volatility and entropy" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectEqual(Volatility.@"volatile", Function.gen_salt.volatility());
+    try std.testing.expectEqual(Volatility.immutable, Function.crypt.volatility());
+    var parsed = try @import("compiler.zig").compileScalar(a, "crypt('sample',gen_salt('BF','4'))", .{});
+    defer parsed.deinit();
+    var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
+    defer program.deinit();
+    try std.testing.expectError(error.SqlEntropyUnavailable, program.evaluate(arena.allocator(), &.{}, &.{}, .{}));
+    const result = try program.evaluate(arena.allocator(), &.{}, &.{}, .{ .execution_io = std.testing.io });
+    try std.testing.expectEqualStrings("$2a$04$", result.value.string[0..7]);
+    try std.testing.expectEqual(@as(usize, 60), result.value.string.len);
+    for ([_][]const u8{ "crypt(NULL,'invalid')", "gen_salt(NULL,3)", "gen_salt('bf',NULL)" }) |sql| {
+        var nullable = try @import("compiler.zig").compileScalar(a, sql, .{});
+        defer nullable.deinit();
+        var bound = try bind(a, nullable.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect((try bound.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
 }
 
 test "pgcrypto raw cipher binds bytea arguments and evaluates without entropy" {

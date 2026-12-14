@@ -221,6 +221,49 @@ def assert_raw_aes_interoperability(antfly, reference, psycopg):
         assert failure.value.sqlstate == "22023"
 
 
+def assert_bcrypt_interoperability(antfly, reference, psycopg):
+    sql = "SELECT crypt(%s::text, %s::text)"
+    for producer, consumer in ((antfly, reference), (reference, antfly)):
+        salt = producer.execute(
+            "SELECT gen_salt(%s, %s::integer)", ("BF", 4), prepare=True
+        ).fetchone()[0]
+        assert len(salt) == 29 and salt.startswith("$2a$04$")
+        for sample in ("", "same-é-雪", "a" * 72 + "suffix"):
+            stored = producer.execute(sql, (sample, salt), prepare=True).fetchone()[0]
+            assert len(stored) == 60 and stored.startswith(salt)
+            assert consumer.execute(sql, (sample, stored), prepare=True).fetchone() == (
+                stored,
+            )
+        defaults = producer.execute(
+            "SELECT gen_salt('bf'), gen_salt('bf',0), gen_salt('bf',12)"
+        ).fetchone()
+        assert all(value.startswith("$2a$06$") for value in defaults[:2])
+        assert defaults[0] != defaults[1]
+        assert defaults[2].startswith("$2a$12$")
+        assert producer.execute(
+            "SELECT crypt(NULL,'bad'), crypt('x',NULL), gen_salt(NULL,3), gen_salt('bf',NULL)"
+        ).fetchone() == (None, None, None, None)
+        for statement, state in (
+            ("SELECT gen_salt('bf',-1)", "22023"),
+            ("SELECT gen_salt('bf',3)", "22023"),
+            ("SELECT gen_salt('bf',32)", "22023"),
+            ("SELECT gen_salt('bf',4::bigint)", "42883"),
+            ("SELECT crypt('x','$2a$04$bad')", "22023"),
+            ("SELECT crypt('x'::bytea,'salt')", "42883"),
+        ):
+            with pytest.raises(psycopg.Error) as failure:
+                producer.execute(statement)
+            assert failure.value.sqlstate == state
+    # Refuse work above the synchronous provider limit before computing it.
+    for statement in (
+        "SELECT gen_salt('bf',13)",
+        "SELECT crypt('sample','$2a$31$abcdefghijklmnopqrstuu')",
+    ):
+        with pytest.raises(psycopg.Error) as failure:
+            antfly.execute(statement)
+        assert failure.value.sqlstate == "54000"
+
+
 def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
     for data, hmac_key, kind in (
         (text, key * 8, "text"),
@@ -332,6 +375,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)
             assert_raw_aes_interoperability(antfly, reference, psycopg)
+            assert_bcrypt_interoperability(antfly, reference, psycopg)
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password
             )
