@@ -5193,3 +5193,21 @@ one was first observed at 140.65 s. The slowest broad request took
 All 100 projections and active tenant checks passed in the same
 process. Close took 55.65 s. The run failed the 90 s observation
 deadline. This single diagnostic does not qualify sharing by default.
+
+### Checkpoint discovery on 4-bit leaves
+
+During that run the full checkpoint at sequence 8,812 took 57.48 s.
+The next delta spent 35.73 s discovering pending leaves, checked
+10,062 entries and took 68.34 s overall. Its completion overlapped
+close. Only 1.22 s went into rebuilding the scan blocks.
+
+Run `zig build lib-vectorindex-test -Dtest-filter="quantized directory discovers"`.
+The fixture compares identical posting bytes with and without the
+authenticated all-members hint in AFQD v3 header byte 7. Earlier readers
+ignore this byte and check the same header CRC. Earlier writers left it
+zero. A directory with any memberless row uses the same fallback as an
+old file. For 768 dimensions and four extended bits the scan charge can
+also describe a memberless row with five extended bits. The old control
+must verify eight payloads to resolve the ambiguity. New all-member
+directories verify none during discovery. A missing required projection
+still counts as debt and serving still verifies the payload checksum.
