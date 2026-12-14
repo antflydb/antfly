@@ -81,6 +81,18 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 (wide.replace("c" * 64, "d" * 64), "oracle"),
                 (wide.replace("overlap=97", "overlap=96"), "workload"),
                 (wide.replace("bytes=512000", "bytes=511999"), "byte count"),
+                ("passage_projection_served rows=100 warm=false\n" + wide, "treatment"),
+                (
+                    "passage_filter_cover enabled=true predicates=1\n" + wide,
+                    "treatment",
+                ),
+                ("passage_db_rebuild bits=4 rows=123 ns=42\n" + wide, "population"),
+                (
+                    "passage_alias_build enabled=true duplicate_rows=7 files=2 ns=3000000000\n"
+                    "passage_alias_reads redirects=7 warm=false\n"
+                    "passage_alias_reads redirects=0 warm=true\n" + wide,
+                    "treatment",
+                ),
                 (log, "treatment"),
             ):
                 paths[1].write_text(bad)
