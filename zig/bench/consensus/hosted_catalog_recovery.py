@@ -29,6 +29,7 @@ from threading import Barrier, BoundedSemaphore, Event, Lock
 from urllib.parse import quote
 
 from hosted_agent_recovery import MetadataCluster
+from history_recovery import check_history, pin_history
 
 
 LOST_PREPARED_REPLY = (
@@ -4219,12 +4220,21 @@ def assert_initial_placement(
                 proc.kill()
                 proc.wait(timeout=15)
             retained = []
+            archive_pins = {}
+            retired_rings = new_keyrings(retired, "retained")
+            replacement = {}
             for voter in ids:
                 for manifest in (cluster.root / f"data-{voter}").rglob(archive_path):
                     journal = manifest.parent / "wal"
                     assert journal in archived
                     owner = f"quepaxa-history-archive/{incarnation.encode().hex()}/{application}/{group}/1/{voter}"
                     retained.append((journal, owner, previous[voter]["WAL"]))
+                    archive_pins[journal] = pin_history(
+                        manifest.parent, ready, voter, 5
+                    )
+                    replacement[journal] = (
+                        retired_rings if voter == retired else voter_keyrings(voter)
+                    )["WAL"]
             assert len(retained) == len(archived)
             # Draining archives the WAL but leaves both projections,
             # the primary and its change journal on the retired disk.
@@ -4238,21 +4248,23 @@ def assert_initial_placement(
                     == predecessor_envelopes[path]["sha256"]
                 )
                 retained.append((path, owner, previous[retired][kind]))
-            reconcile = audit_rotation(
+                replacement[path] = retired_rings[kind]
+            live = {
+                v: voter_directory_owners(
+                    cluster.root, v, group, 2, application, incarnation
+                )
+                for v in successor
+            }
+            audit_args = (
                 verify_encrypted_replacement,
                 cluster.root,
                 incarnation,
                 group,
                 previous,
                 replacement_keyrings,
-                {
-                    v: voter_directory_owners(
-                        cluster.root, v, group, 2, application, incarnation
-                    )
-                    for v in successor
-                },
-                retained,
+                live,
             )
+            reconcile = audit_rotation(*audit_args, retained)
             restarted = cold_open_data_majority(
                 restarted, successor, read_path, expected_count=4
             )
@@ -4308,6 +4320,102 @@ def assert_initial_placement(
                 updated["label"],
                 removed["label"],
                 latest["label"],
+            )
+            # Stop every writer before auditing and rewrapping immutable
+            # predecessor copies. Never use the current active WAL keys as
+            # implicit fallback when checking a historical archive.
+            for proc in processes.values():
+                proc.kill()
+                proc.wait(timeout=15)
+            refreshed = []
+            for path, owner, old in retained:
+                fresh = replacement[path]
+                before = (
+                    archived[path] if path in archived else predecessor_envelopes[path]
+                )
+                if path in archive_pins:
+                    pin = archive_pins[path]
+                    assert (
+                        check_history(
+                            verify_encrypted_replacement,
+                            path.parent,
+                            old,
+                            pin,
+                            ready,
+                            cluster.credentials,
+                            controls=True,
+                        )
+                        == before
+                    )
+                command = [
+                    verify_encrypted_replacement,
+                    "storage",
+                    "rewrap-directory-primary",
+                    path,
+                    owner,
+                    old,
+                    fresh,
+                ]
+                subprocess.run(command, check=True, capture_output=True, timeout=15)
+                envelope = path / "directory.key"
+                updated_bytes = envelope.read_bytes()
+                subprocess.run(command, check=True, capture_output=True, timeout=15)
+                assert envelope.read_bytes() == updated_bytes
+                verify = [
+                    verify_encrypted_replacement,
+                    "storage",
+                    "verify-directory-key",
+                    envelope,
+                    owner,
+                ]
+                denied = subprocess.run([*verify, old], capture_output=True, timeout=15)
+                assert denied.returncode > 0 and not denied.stdout
+                after = json.loads(
+                    subprocess.check_output([*verify, fresh], timeout=15)
+                )
+                assert before["store_id"] == after["store_id"]
+                assert before["sha256"] != after["sha256"]
+                if path in archive_pins:
+                    check_history(
+                        verify_encrypted_replacement,
+                        path.parent,
+                        old,
+                        pin,
+                        ready,
+                        cluster.credentials,
+                        reject=True,
+                    )
+                    assert (
+                        check_history(
+                            verify_encrypted_replacement,
+                            path.parent,
+                            fresh,
+                            pin,
+                            ready,
+                            cluster.credentials,
+                        )
+                        == after
+                    )
+                refreshed.append((path, owner, fresh))
+            cleared = audit_rotation(
+                *audit_args, refreshed, evidence_name="retained-rotation-evidence"
+            )
+            offsets = {v: logs[v].stat().st_size for v in successor}
+            restarted = cold_open_data_majority(
+                restarted, successor, read_path, expected_count=4
+            )
+            current = verify_successors(
+                successor, restarted, latest, (updated["label"],)
+            )
+            assert current == final
+            for voter in successor:
+                with logs[voter].open("rb") as log:
+                    log.seek(offsets[voter])
+                    assert b"QuePaxa history archive recovery failed" not in log.read()
+            cleared(current)
+            print(
+                f"Replayed {len(archived)} sealed archives across retained key rotation.",
+                flush=True,
             )
             print(
                 f"Rewrapped {len(rotated_envelopes)} live envelopes and authenticated "
@@ -5960,6 +6068,19 @@ def assert_initial_placement(
                 processes[retiring].kill()
                 processes[retiring].wait(timeout=15)
                 offset = logs[retiring].stat().st_size
+                if verify_encrypted_replacement:
+                    pin = pin_history(package.parent, second_ready, retiring, 3)
+                    archive_args = (
+                        verify_encrypted_replacement,
+                        package.parent,
+                        voter_keyrings(retiring)["WAL"],
+                        pin,
+                        second_ready,
+                        cluster.credentials,
+                    )
+                    assert check_history(*archive_args, controls=True) == json.loads(
+                        verified.stdout
+                    )
                 with package.open("r+b", buffering=0) as image:
                     midpoint = package.stat().st_size // 2
                     image.seek(midpoint)
@@ -5968,6 +6089,8 @@ def assert_initial_placement(
                     image.write(bytes([original[0] ^ 1]))
                     os.fsync(image.fileno())
                     try:
+                        if verify_encrypted_replacement:
+                            check_history(*archive_args, reject=True)
                         start_data(retiring)
                         deadline = time.monotonic() + 30
                         rejected = (

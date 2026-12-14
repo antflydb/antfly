@@ -266,6 +266,27 @@ reopen the store. Retry interrupted commands with the same replacement
 recipient. Cold-open the root and all named tables with only the new key
 before retiring the old key, and reconcile retained copies separately.
 
+For a closed, immutable QuePaxa predecessor archive, verify the sealed
+history before and after changing the WAL wrapping key. Supply the SHA-256
+of the exact `archive.v1.json` bytes from a trusted retention record and the
+independently saved catalog ready cut for the same transition. Computing
+a fresh digest from an untrusted restore would lose the binding to the
+original voter. For compacted history, provide the historical peer key in
+`ANTFLY_QUEPAXA_PEER_KEY` through the recovery environment.
+
+```sh
+antfly storage verify-quepaxa-history "$archive" /keys/wal.json "$manifest_sha256" < ready-cut.json
+```
+
+The command opens the encrypted journal read-only, checks the group,
+predecessor epoch, cut index and hash, and replays the successor decision
+against the approved plan digest. It also verifies the snapshot for compacted
+history. Compare the reported voter and envelope store ID against inventory.
+After rewrap, repeat with a keyring containing only the replacement and
+check the wrapping key ID. A successful report covers one three- or
+five-voter group's archived voter. Recovery of the active cluster and
+application data still needs a separate cold restore drill.
+
 For an AFE export of managed native primaries, use `native_primary_afe`.
 Pin the exact ciphertext digest in `sha256` and supply
 `native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`

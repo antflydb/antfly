@@ -34,6 +34,20 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    if (std.mem.eql(u8, kind, "verify-quepaxa-history")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const ring = iterator.next() orelse return error.InvalidArguments;
+        const manifest_hash = try readHexIdentity(32, iterator);
+        if (path.len == 0 or ring.len == 0 or iterator.next() != null) return error.InvalidArguments;
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+        const json = try reader.interface.allocRemaining(init.gpa, .limited(4096));
+        defer init.gpa.free(json);
+        const history = @import("../data/quepaxa_history_archives.zig");
+        const report = try history.verifyRetained(init.gpa, init.io, path, ring, manifest_hash, json);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const evidence = @import("../raft/storage/retained_cohort_evidence.zig");
     if (std.mem.eql(u8, kind, "verify-raft-cohort-selection")) {
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -664,6 +678,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-managed-primary <file> <directory-keyring> <field-keyring> <document|relational> <primary-binding-hex> <file-id-hex> [--max-input-bytes N]\n", .{});

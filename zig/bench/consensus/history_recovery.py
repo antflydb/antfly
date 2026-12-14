@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate the offline archive verifier against independently observed catalog cuts."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def pin_history(path, ready, voter, count):
+    manifest = (path / "archive.v1.json").read_bytes()
+    record = json.loads(manifest)
+    assert record["cut"] == ready["cut"]
+    assert record["config"]["group"] == ready["group"]
+    assert record["config"]["epoch"] == ready["predecessor_epoch"]
+    assert record["config"]["node"] == voter
+    assert len(record["config"]["members"]) == count
+    return hashlib.sha256(manifest).hexdigest()
+
+
+def check_history(
+    cli, path, ring, pin, ready, credentials, *, reject=False, controls=False
+):
+    def run(keyring, digest, cut, *, denied=False, env=None, source=path):
+        result = subprocess.run(
+            [cli, "storage", "verify-quepaxa-history", source, keyring, digest],
+            input=json.dumps(cut).encode(),
+            capture_output=True,
+            timeout=30,
+            env=env if env is not None else {**os.environ, **credentials},
+        )
+        if denied:
+            assert result.returncode > 0 and not result.stdout, (
+                path,
+                result.returncode,
+            )
+            return None
+        assert result.returncode == 0, (path, result.stderr)
+        return json.loads(result.stdout)
+
+    report = run(ring, pin, ready, denied=reject)
+    if reject:
+        return None
+    manifest = json.loads((path / "archive.v1.json").read_bytes())
+    assert report["version"] == 1 and report["manifest_sha256"] == pin
+    assert report["node"] == manifest["config"]["node"]
+    assert report["voters"] == len(manifest["config"]["members"])
+    assert report["compacted"] == (manifest.get("snapshot") is not None)
+    assert report["ready"] == ready
+    if controls:
+        run(ring, "00" * 32, ready, denied=True)
+        wrong = list(ready["plan_digest"])
+        wrong[-1] ^= 1
+        run(ring, pin, dict(ready, plan_digest=wrong), denied=True)
+        wrong_cut = dict(ready["cut"], index=ready["cut"]["index"] + 1)
+        run(ring, pin, dict(ready, cut=wrong_cut), denied=True)
+        if report["compacted"]:
+            run(
+                ring,
+                pin,
+                ready,
+                denied=True,
+                env={**os.environ, **credentials, "ANTFLY_QUEPAXA_PEER_KEY": "00" * 32},
+            )
+        else:
+            # Damage a separate copy on the same encrypted volume. Verify
+            # the copy first so path changes alone cannot satisfy the test.
+            with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+                replica = shutil.copytree(path, Path(scratch) / "archive")
+                assert run(ring, pin, ready, source=replica) == report
+                # Flushed journal records may live in immutable LSM files
+                # with only an empty active log remaining.
+                segment = max(
+                    (
+                        file
+                        for file in (replica / "wal").rglob("*")
+                        if file.is_file()
+                        and file.suffix in {".tbl", ".log"}
+                        and file.stat().st_size > 0
+                    ),
+                    key=lambda file: file.stat().st_size,
+                )
+                print(
+                    "Checking damaged journal", segment.relative_to(replica), flush=True
+                )
+                with segment.open("r+b") as stream:
+                    offset = segment.stat().st_size // 2
+                    stream.seek(offset)
+                    byte = stream.read(1)
+                    stream.seek(offset)
+                    stream.write(bytes([byte[0] ^ 1]))
+                run(ring, pin, ready, denied=True, source=replica)
+    return report["envelope"]
