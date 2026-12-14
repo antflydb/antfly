@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -18,7 +17,6 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -27,6 +25,7 @@ import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 
@@ -143,10 +142,26 @@ class CatalogTests(unittest.TestCase):
                 if not body.get("remote_snapshot"):
                     if test.mode == "syncing_before_snapshot":
                         test.records[0]["_source"]["source"]["status"] = "syncing"
+                    elif test.mode in (
+                        "file_principals",
+                        "file_duplicate",
+                        "file_empty_revision",
+                    ):
+                        value = json.loads(test.file_catalog.read_text())
+                        value["sources"][0]["valid_until"] += 900
+                        if test.mode == "file_principals":
+                            value["principals"] = ["user:other"]
+                        elif test.mode == "file_duplicate":
+                            value["sources"].append(dict(value["sources"][0]))
+                        test.file_catalog.write_text(json.dumps(value))
                     elif test.mode == "file_syncing_before_snapshot":
                         value = json.loads(test.file_catalog.read_text())
                         value["sources"][0]["status"] = "syncing"
                         test.file_catalog.write_text(json.dumps(value))
+                    elif test.mode == "renewed_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] += 900
+                    elif test.mode == "shortened_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] -= 60
                     elif test.mode == "republished_before_snapshot":
                         test.records[0]["_source"]["published_revision"] = "inventory-2"
                 identity = test.records[0]["_id"]
@@ -222,6 +237,7 @@ class CatalogTests(unittest.TestCase):
                 "retry budget",
             ],
             env=env,
+            check=False,
             capture_output=True,
             timeout=15,
         )
@@ -235,7 +251,11 @@ class CatalogTests(unittest.TestCase):
         for status, code in (("searchable", 0), ("syncing", 2)):
             self.records[-1]["_source"]["source"]["status"] = status
             result = subprocess.run(
-                [BINARY, "doctor"], env=env, capture_output=True, timeout=15
+                [BINARY, "doctor"],
+                env=env,
+                check=False,
+                capture_output=True,
+                timeout=15,
             )
             self.assertEqual(result.returncode, code, result.stderr)
             if code:
@@ -254,6 +274,7 @@ class CatalogTests(unittest.TestCase):
                 "ANTFLY_URL": self.endpoint,
                 "ANTFLY_TOKEN": "table-token",
             },
+            check=False,
             capture_output=True,
             timeout=15,
         )
@@ -269,7 +290,11 @@ class CatalogTests(unittest.TestCase):
             "ANTFLY_TOKEN": "table-token",
         }
         result = subprocess.run(
-            [BINARY, "sources", "--json"], env=env, capture_output=True, timeout=15
+            [BINARY, "sources", "--json"],
+            env=env,
+            check=False,
+            capture_output=True,
+            timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(json.loads(result.stdout)), len(self.records))
@@ -297,6 +322,7 @@ class CatalogTests(unittest.TestCase):
         result = subprocess.run(
             [BINARY, "--source", "manuals", "retry budget"],
             env={"HOME": str(home)},
+            check=False,
             capture_output=True,
             timeout=15,
         )
@@ -372,10 +398,17 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn(b"InvalidSourceCatalog", result.stderr)
 
+    def test_lease_extension_preserves_unchanged_publication(self):
+        self.mode = "renewed_before_snapshot"
+        result = self.search()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout)
+
     def test_publication_changes_before_snapshot_fail_without_output(self):
         for mode, error in (
             ("syncing_before_snapshot", b"SourceNotSearchable"),
             ("republished_before_snapshot", b"SourcePublicationChanged"),
+            ("shortened_before_snapshot", b"SourcePublicationChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -384,6 +417,31 @@ class CatalogTests(unittest.TestCase):
                 result = self.search()
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(error, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_extension_requires_the_same_authority_and_unique_revision(self):
+        self.file_catalog = Path(self.temp.name) / "catalog.json"
+        for mode, reason in (
+            ("file_principals", b"SourceAccessChanged"),
+            ("file_duplicate", b"DuplicateSourceID"),
+            ("file_empty_revision", b"SourcePublicationChanged"),
+        ):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                source = dict(self.records[0]["_source"]["source"])
+                source["published_revision"] = (
+                    "" if mode == "file_empty_revision" else "v1"
+                )
+                value = {
+                    "version": 2,
+                    "endpoint": self.endpoint,
+                    "sources": [source],
+                    "principals": [],
+                }
+                self.file_catalog.write_text(json.dumps(value))
+                result = self.search()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
                 self.assertEqual(result.stdout, b"")
 
     def test_file_catalog_is_checked_after_content_snapshot(self):
