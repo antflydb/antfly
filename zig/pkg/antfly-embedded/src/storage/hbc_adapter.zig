@@ -18247,10 +18247,23 @@ pub const HBCIndex = struct {
             self.experimental_posting_capture_owner != .source) return splitFallback("capture");
         const generation = self.experimental_posting_mutation_base_generation orelse return splitFallback("generation");
         if (generation.covered_source_sequence.load(.acquire) != self.experimental_posting_capture_base_source_sequence) return splitFallback("sequence");
-        // A previous edit in this capture can preserve the same IDs but
-        // replace their coordinates. Never cross that overlay.
-        for ([_]vectorindex_posting_wal.RecordKind{ .base, .posting_state, .quantized_checkpoint }) |kind| {
-            if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf.id, kind))) return splitFallback("overlay");
+        // Deferred splits stage the enlarged membership and dirty state before
+        // partitioning. Accept only that exact overlay, never a rewritten code
+        // plane. The pinned revision and the one-append proof are checked below.
+        const overlay = &self.experimental_posting_captured_values;
+        if (overlay.contains(experimentalPostingValueKey(leaf.id, .quantized_checkpoint)) or
+            self.experimental_posting_captured_rows.contains(leaf.id)) return splitFallback("payload_overlay");
+        if (overlay.get(experimentalPostingValueKey(leaf.id, .base))) |stored| {
+            const value = stored orelse return splitFallback("deleted");
+            const staged = try vectorindex_hbc.decodePackedNodeValue(value.bytes());
+            if (!staged.header.is_leaf or staged.header.parent != leaf.parent or
+                !std.mem.eql(u8, staged.ids_bytes, std.mem.sliceAsBytes(leaf.members)) or
+                !std.mem.eql(u8, staged.centroid_bytes, std.mem.sliceAsBytes(leaf.centroid))) return splitFallback("membership_overlay");
+        }
+        if (overlay.get(experimentalPostingValueKey(leaf.id, .posting_state))) |stored| {
+            const value = stored orelse return splitFallback("deleted");
+            const staged = try vectorindex_posting.decodeState(value.bytes());
+            if (!std.meta.eql(staged, leaf.posting_state)) return splitFallback("state_overlay");
         }
         return try resolvedSplitView(arena, generation, leaf.id, leaf) orelse splitFallback("checkpoint");
     }
