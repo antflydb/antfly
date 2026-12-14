@@ -4346,7 +4346,7 @@ const PortableArchiveValidation = struct {
     document_row_count: u64 = 0,
     runtime_schema: ?storage_schema.TableSchema = null,
     relational_index_head: ?relational_index_catalog.Head = null,
-    relational_index_schema_digest: ?[32]u8 = null,
+    runtime_schema_digest: ?[32]u8 = null,
     relational_index_definitions: ?relational_index_catalog.Loaded = null,
     relational_index_plan: ?relational_index_plans.View = null,
     index_projection: ?IndexProjection = null,
@@ -4561,10 +4561,29 @@ const PortableArchiveValidation = struct {
         self.* = undefined;
     }
 
+    fn validateIndexSchema(self: *const PortableArchiveValidation) !void {
+        const head = self.relational_index_head orelse return;
+        const definitions = self.relational_index_definitions orelse return error.InvalidMetadataBatch;
+        const schema = self.runtime_schema orelse return error.InvalidMetadataBatch;
+        const stored_digest = self.runtime_schema_digest orelse return error.InvalidMetadataBatch;
+        if (schema.storage_mode != .relational or head.schema_version != schema.version or
+            !std.mem.eql(u8, &stored_digest, &definitions.schema_digest)) return error.InvalidMetadataBatch;
+    }
+
     fn ensureIndexPlan(self: *PortableArchiveValidation, alloc: Allocator) !void {
         if (self.relational_index_head == null or self.relational_index_plan != null) return;
-        const definitions = if (self.relational_index_definitions) |*value| value else return error.InvalidMetadataBatch;
-        const schema = self.runtime_schema orelse return error.InvalidMetadataBatch;
+        try self.validateIndexSchema();
+        const definitions = &self.relational_index_definitions.?;
+        const schema = self.runtime_schema.?;
+        // A released index catalog binds the exact ASCH frame in the archive.
+        // Normalize only after verifying those bytes, as for a local catalog.
+        if (schema.decoded_format_version < storage_schema.storage_format_version) {
+            const canonical = try storage_schema.serializeSchema(alloc, schema);
+            defer alloc.free(canonical);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(canonical, &digest, .{});
+            definitions.canonical_schema_digest = digest;
+        }
         var view: schema_registry.SchemaView = .{ .epoch = try schema_registry.Epoch.createCloned(alloc, schema) };
         defer view.release();
         self.relational_index_plan = relational_index_catalog.bindWritePlan(alloc, view, definitions) catch |err| switch (err) {
@@ -4680,21 +4699,11 @@ const PortableArchiveValidation = struct {
         if (self.cohort != null and !self.saw_cohort) return error.BackupIntegrityFailure;
         if (self.source_copy != null and !self.saw_source_copy) return error.BackupIntegrityFailure;
         if (self.source_integrity != null and (self.source_integrity_catalog == null or !self.source_integrity_activation)) return error.BackupIntegrityFailure;
-        try self.ensureIndexPlan(alloc);
+        if (self.relational_index_plan != null) try self.validateIndexSchema() else try self.ensureIndexPlan(alloc);
         if (self.saw_document_rows and self.saw_relational_rows) return error.InvalidBackupRequest;
         if (self.saw_relational_rows and self.format_version < 2) return error.InvalidBackupRequest;
 
         const runtime_relational = if (self.runtime_schema) |schema| schema.storage_mode == .relational else false;
-        if (self.relational_index_head) |head| {
-            const runtime_schema = self.runtime_schema orelse return error.InvalidMetadataBatch;
-            const expected = self.relational_index_schema_digest orelse return error.InvalidMetadataBatch;
-            if (!runtime_relational or head.schema_version != runtime_schema.version) return error.InvalidMetadataBatch;
-            const encoded = try storage_schema.serializeSchema(alloc, runtime_schema);
-            defer alloc.free(encoded);
-            var actual: [32]u8 = undefined;
-            std.crypto.hash.Blake3.hash(encoded, &actual, .{});
-            if (!std.mem.eql(u8, &actual, &expected)) return error.InvalidMetadataBatch;
-        }
         const public_relational = if (self.active_public_validator) |validator| validator.schema.storage_mode == .relational else false;
         if (self.active_public_validator != null and self.runtime_schema != null and runtime_relational != public_relational)
             return error.InvalidBackupRequest;
@@ -5741,13 +5750,12 @@ fn validateMetadataEntries(
             archive.relational_index_head = relational_index_catalog.Head.decode(entry.value) catch return error.InvalidMetadataBatch;
         } else if (std.mem.startsWith(u8, entry.key, relational_index_catalog.blob_prefix)) {
             const head = archive.relational_index_head orelse return error.InvalidMetadataBatch;
-            if (archive.relational_index_schema_digest != null or
+            if (archive.relational_index_definitions != null or
                 !std.mem.eql(u8, entry.key, &relational_index_catalog.blobKey(head.blob_digest))) return error.InvalidMetadataBatch;
             const catalog = relational_index_catalog.decode(alloc, head, entry.value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataBatch,
             };
-            archive.relational_index_schema_digest = catalog.schema_digest;
             archive.relational_index_definitions = catalog;
         } else if (std.mem.eql(u8, entry.key, "\x00\x00__metadata__:schema")) {
             if (archive.runtime_schema != null) return error.InvalidMetadataBatch;
@@ -5761,6 +5769,9 @@ fn validateMetadataEntries(
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataBatch,
             };
+            var stored_digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(entry.value, &stored_digest, .{});
+            archive.runtime_schema_digest = stored_digest;
             archive.runtime_schema = schema;
             schema_owned = false;
         } else if (std.mem.startsWith(u8, entry.key, schema_version_prefix)) {
@@ -6678,6 +6689,39 @@ test "portable relational index metadata validates ordered ownership checksums a
         defer alloc.free(encoded);
         try validateMetadataEntries(alloc, &.{.{ .key = storage_schema.schema_key, .value = encoded }}, &archive);
         try std.testing.expectError(error.InvalidMetadataBatch, archive.finish(alloc));
+    }
+    {
+        // v0.3.9 wrote ASCH 25. The index definitions are unchanged, but
+        // the digest in their AIDF header covers the original schema bytes.
+        const released = try storage_schema.test_support.serializeSchemaAtVersion(alloc, schema, 25);
+        defer alloc.free(released);
+        const blob = try alloc.dupe(u8, prepared.blob);
+        defer alloc.free(blob);
+        std.crypto.hash.Blake3.hash(released, blob[12..44], .{});
+        var old_head = prepared.head;
+        std.crypto.hash.Blake3.hash(blob, &old_head.blob_digest, .{});
+        const old_encoded = old_head.encode();
+        const old_key = relational_index_catalog.blobKey(old_head.blob_digest);
+        const old_entries = [_]backup_codec.KeyValueEntry{
+            .{ .key = relational_index_catalog.head_key, .value = &old_encoded },
+            .{ .key = &old_key, .value = blob },
+            .{ .key = storage_schema.schema_key, .value = released },
+        };
+        for ([_]bool{ false, true }) |schema_first| {
+            var archive = PortableArchiveValidation{ .format_version = backup_codec.format_version };
+            defer archive.deinit(alloc);
+            if (schema_first) try validateMetadataEntries(alloc, old_entries[2..], &archive);
+            try validateMetadataEntries(alloc, old_entries[0..2], &archive);
+            if (!schema_first) try validateMetadataEntries(alloc, old_entries[2..], &archive);
+            try archive.finish(alloc);
+        }
+        // An equivalent schema re-encoded with today's writer still
+        // cannot be substituted for the frame bound by the old catalog.
+        var mismatched = PortableArchiveValidation{ .format_version = backup_codec.format_version };
+        defer mismatched.deinit(alloc);
+        try validateMetadataEntries(alloc, old_entries[0..2], &mismatched);
+        try validateMetadataEntries(alloc, entries[2..], &mismatched);
+        try std.testing.expectError(error.InvalidMetadataBatch, mismatched.finish(alloc));
     }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

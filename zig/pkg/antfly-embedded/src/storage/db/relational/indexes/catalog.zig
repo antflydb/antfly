@@ -219,7 +219,17 @@ pub const Prepared = struct {
         const revision = try std.math.add(u64, if (previous) |p| p.head.revision else 0, 1);
         const schema_bytes = try schema.serializeSchema(alloc, view.tableSchema().*);
         defer alloc.free(schema_bytes);
-        const schema_hash = digest(schema_bytes);
+        // saveEncodedSchemaWithMetadataAndStage preserves an unchanged
+        // released ASCH frame byte-for-byte. Bind its original digest only
+        // when load() authenticated it and the proposed canonical form matches.
+        const canonical_hash = digest(schema_bytes);
+        const schema_hash = if (previous) |prior| blk: {
+            if (prior.canonical_schema_digest) |normalized| {
+                if (prior.head.schema_version == view.version() and std.mem.eql(u8, &normalized, &canonical_hash))
+                    break :blk prior.schema_digest;
+            }
+            break :blk canonical_hash;
+        } else canonical_hash;
         const items = try alloc.alloc(Entry, definitions.len);
         defer alloc.free(items);
         for (definitions, items) |definition, *item| {
@@ -282,6 +292,16 @@ pub const Prepared = struct {
             if (!active.contains(entry.id().mapKey())) try retired.append(alloc, entry.id());
         };
         return .{ .alloc = alloc, .expected = if (previous) |p| p.head else null, .head = head, .schema_digest = schema_hash, .blob = blob, .retired = try retired.toOwnedSlice(alloc) };
+    }
+
+    fn decodeSuccessor(self: *const Prepared, previous: ?*const Loaded) !Loaded {
+        var result = try decode(self.alloc, self.head, self.blob);
+        if (previous) |prior| {
+            if (prior.head.schema_version == result.head.schema_version and
+                std.mem.eql(u8, &prior.schema_digest, &result.schema_digest))
+                result.canonical_schema_digest = prior.canonical_schema_digest;
+        }
+        return result;
     }
 
     pub fn deinit(self: *Prepared) void {
@@ -676,7 +696,7 @@ pub const Controller = struct {
         for (previous.entries(), definitions) |entry, *definition| definition.* = entry.definition;
         var metadata = try Prepared.init(self.alloc, view, &previous, definitions);
         errdefer metadata.deinit();
-        var next = try decode(self.alloc, metadata.head, metadata.blob);
+        var next = try metadata.decodeSuccessor(&previous);
         defer next.deinit();
         return .{ .owner = self, .metadata = metadata, .plan = try bindWritePlan(self.alloc, view, &next) };
     }
@@ -736,7 +756,7 @@ pub const Controller = struct {
         defer if (previous) |*loaded| loaded.deinit();
         var metadata = try Prepared.initWithObjectRenames(self.alloc, view, if (previous) |*loaded| loaded else null, definitions, renames);
         errdefer metadata.deinit();
-        var next = try decode(self.alloc, metadata.head, metadata.blob);
+        var next = try metadata.decodeSuccessor(if (previous) |*prior| prior else null);
         defer next.deinit();
         return .{ .owner = self, .metadata = metadata, .plan = try bindWritePlan(self.alloc, view, &next) };
     }
@@ -957,6 +977,52 @@ fn testSchemaParticipant(comptime Backend: type) !void {
     try std.testing.expectEqual(replacement_view.epoch, restored.?.plan.schemaView().epoch);
     try std.testing.expectError(error.RelationalIndexCatalogSchemaMismatch, Controller.loadSnapshot(alloc, &store, view));
     try std.testing.expectError(error.RelationalIndexCatalogSchemaMismatch, Controller.loadSnapshot(alloc, &store, null));
+}
+
+test "relational index catalog keeps released ASCH binding on same epoch replay" {
+    const alloc = std.testing.allocator;
+    var backend = @import("../../../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer runtime.deinit();
+    var store = try docstore.DocStore.openRuntime(alloc, &runtime);
+    defer store.close();
+    var schemas = try registry.Registry.initCloned(alloc, std.testing.io, test_schema);
+    defer schemas.deinit();
+    var view = schemas.acquire().?;
+    defer view.release();
+    const released = try schema.test_support.serializeSchemaAtVersion(alloc, test_schema, 25);
+    defer alloc.free(released);
+    var initial = try Prepared.init(alloc, view, null, test_definitions[0..1]);
+    defer initial.deinit();
+    initial.schema_digest = digest(released);
+    @memcpy(initial.blob[12..44], &initial.schema_digest);
+    initial.head.blob_digest = digest(initial.blob);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(schema.schema_key, released);
+        _ = try initial.stage(&txn);
+        try txn.commit();
+    }
+    var controller = try Controller.init(alloc, std.testing.io, &store, view);
+    defer controller.deinit();
+    var replay = try controller.prepare(view, test_definitions[0..1]);
+    defer replay.deinit();
+    try std.testing.expect(initial.head.eql(replay.metadata.head));
+    try std.testing.expect(!try controller.commit(&replay, &.{}));
+    var rebind = (try controller.prepareSchemaChange(view)).?;
+    defer rebind.deinit();
+    try std.testing.expect(!try controller.commit(&rebind, &.{}));
+    var changed = test_schema;
+    changed.version += 1;
+    var next = try registry.Registry.initCloned(alloc, std.testing.io, changed);
+    defer next.deinit();
+    var next_view = next.acquire().?;
+    defer next_view.release();
+    var candidate = (try controller.prepareSchemaChange(next_view)).?;
+    defer candidate.deinit();
+    try std.testing.expectError(error.RelationalIndexCatalogSchemaMismatch, controller.commit(&candidate, &.{}));
 }
 
 test "relational index catalog shares schema commit rollback and rebinds identical durable epochs" {

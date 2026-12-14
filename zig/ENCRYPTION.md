@@ -2796,8 +2796,19 @@ directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source
 row policy excluding an input denied the query.
 
-Graph metrics and combined graph queries with a separate retrieval lane remain
-unsupported. Fused traversal retrievers use a separate execution path.
+A graph query can accompany named full-text, dense or sparse retrieval.
+The coordinator checks every participating index incarnation before
+fanout. A traversal can start from the same table’s ranked
+`$query_results` page after snapshot validation. Fused traversal
+retrievers pass their authorized identities to expansion and retain
+the audience and index checks. Graph metrics and unnamed retrieval
+inputs remain unsupported for protected combined queries.
+
+Stripped Debug CLI `1f140b0d533c` passed the combined full-text,
+highlight and traversal checks in directories and on encrypted APFS
+with one and three shards. The cases included revocation, restart,
+regrant and denial by a source row policy. The dense and sparse list
+checks have focused test coverage only.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
@@ -5367,7 +5378,7 @@ local builds `e80145ea31fc` and `59747ce4f1cf` passed both document and
 relational runs, including receipt replay, conflict rejection, index reads,
 cold recovery of 15 storage envelopes and a fresh write. QuePaxa data
 voters have not shipped in a release. These runs cover mixed local builds
-and leave released Raft store qualification separate.
+only. The released Raft drills below exercise a separate path.
 
 Before stopping any predecessor voter in a reserved manual replacement, send
 the authorized `prepare_protected_compaction` action. It probes every
@@ -5776,6 +5787,54 @@ block-and-WAL protection, median batch and checkpoint time was 321 and
 1.92 and 2.29 ms. The debug libraries ran alongside other build work. One
 block-protected batch took 3.82 s. Larger release-build workloads remain
 to be measured.
+
+**Released Raft upgrades and encrypted transfer.** The rolling test
+restarts metadata voters and then data voters one at a time using the
+same plaintext directories. In each group the drill upgrades the
+followers before the incumbent leader. It waits for stable metadata
+leadership after each restart.
+Each restart must recover the original table and shard identities
+and the full healthy voter count. A restarted data voter must also return the pre-upgrade row locally. The test writes
+another row after the roll and checks both rows on every data voter.
+For relational tables it queries the ordered index on all three nodes.
+Stripped Debug CLI `1f140b0d533c` passed two consecutive one-shard
+rolls from v0.3.9 for document and relational tables on encrypted APFS.
+A binary roll alone leaves the source storage plaintext.
+
+Do not assume arbitrary restart orders work. In separate runs, restarting
+data voters in node-number order stalled on `StoreReportBaseMismatch`
+during mixed-version operation. Restarting the data group before metadata
+returned `InvalidSqlBackendResponse` on the first post-upgrade write.
+These failures remain open. Keep a rollback copy and stop the rollout
+if the health or local row checks fail.
+
+The transfer test uses a fresh encrypted QuePaxa cluster. Native backup
+staging needs an encrypted volume. The portable path uses a rewrapped
+AES-256-GCM archive and removes the writer key before restore. Both
+paths check the destination after restarting all six processes. Keep
+source stores and native backup copies in the retirement inventory.
+
+On encrypted APFS, the macOS arm64 v0.3.9 CLI `391aeac0b123` and current
+stripped Debug CLIs `e4f52355c285` and `1f140b0d533c` passed all four
+transfer cases with each current reader. Native backups covered one shard and encrypted portable backups covered three.
+Both formats recovered document and indexed relational tables, accepted
+a new write and served retained and new rows after cold restart.
+
+From `zig/`, set `ANTFLY_RELEASED_RAFT_BIN` to the release executable
+and `ANTFLY_BIN` to the current executable. Run on a host that supports
+the disposable encrypted volume fixture.
+
+```sh
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 ANTFLY_E2E_QUEPAXA=1 \
+  e2e/antfly/.venv/bin/python -m pytest -v e2e/antfly/test_backup_restore.py \
+  -k released_plaintext_raft
+```
+
+An index catalog binds the exact schema bytes originally stored.
+The portable reader verifies that binding before normalizing the schema
+for the current query planner. When reopening the same schema version,
+the writer keeps the original binding if the authenticated schema
+normalizes to the proposed schema. A changed schema cannot reuse it.
 
 **Upgrades from released plaintext stores.** Quiesce the source and
 retain a rollback copy before opening it with a new writer. For a v0.3.10

@@ -4093,7 +4093,9 @@ def _indexed_body_with_payload_schema():
     return schema
 
 
-def _assert_indexed_relational_rows(cluster, session, table, schema_version, rows):
+def _assert_indexed_relational_rows(
+    cluster, session, table, schema_version, rows, *, fields=("body", "payload")
+):
     for api_url in cluster.data_api_urls:
 
         def indexed_rows_match():
@@ -4103,7 +4105,7 @@ def _assert_indexed_relational_rows(cluster, session, table, schema_version, row
                     json={
                         "schema_version": schema_version,
                         "index": "by_body",
-                        "fields": ["body", "payload"],
+                        "fields": list(fields),
                         "limit": 128,
                         "lower": {"values": ["indexed_"]},
                         "upper": {"values": ["indexed_z"]},
@@ -6152,6 +6154,121 @@ def test_cross_backend_table_recovery(
 
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
+    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
+    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode):
+    """Require the original plaintext roster to recover before migrating bytes."""
+    from encrypted_volumes import encrypted_image
+
+    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    assert not os.path.samefile(released, current)
+    with encrypted_image("raft-rolling") as work, requests.Session() as session:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
+        try:
+            table = "rolling_fixture"
+            definition = {"num_shards": 1}
+            if storage_mode == "relational":
+                definition["schema"] = _indexed_body_schema()
+            _create_cluster_table_when_admitted(cluster, session, table, definition)
+
+            def topology():
+                return cluster.fully_replicated_topology(table, shard_count=1)
+
+            original = wait_until(topology, timeout_s=90)
+            assert original, cluster.debug_logs()
+            before = {
+                "before": {"body": "indexed_beforeupgrade" + secrets.token_hex(24)}
+            }
+            _seed_cluster_docs_when_writable(cluster, session, table, before)
+            primaries = list(cluster.root.rglob("table-db"))
+            assert len(primaries) == 3
+            assert not any((path / "directory.key").exists() for path in primaries)
+            cluster.metadata_command_prefix = (current, "metadata")
+            cluster.data_command_prefix = (current, "data")
+            # Keep the incumbent in each group until its followers reopen.
+            for metadata, processes in (
+                (True, cluster.metadata_procs),
+                (False, cluster.data_procs),
+            ):
+                order = list(range(len(processes)))
+                if metadata:
+                    leader = cluster.metadata_stable_leader_id(timeout_s=30)
+                    assert leader is not None, cluster.debug_logs()
+                    incumbent = leader - 1
+                else:
+                    (group,) = original[1]
+                    leader = cluster.wait_for_group_leader(group)["leader_store_id"]
+                    incumbent = cluster.data_node_ids.index(int(leader))
+                order.remove(incumbent)
+                order.append(incumbent)
+                for index in order:
+                    process = processes[index]
+                    process.kill()
+                    process.wait(timeout=10)
+                    cluster.restart_crashed_node(metadata=metadata, index=index)
+                    # Stored placement can still be visible through an election.
+                    # Require a stable live leader before advancing the roll.
+                    assert (
+                        cluster.metadata_stable_leader_id(timeout_s=30) is not None
+                    ), cluster.debug_logs()
+                    assert wait_until(lambda: topology() == original, timeout_s=90), (
+                        cluster.debug_logs()
+                    )
+                    if not metadata:
+                        _assert_group_local_rows(
+                            cluster, original, before, voters=[index]
+                        )
+            after = {"after": {"body": "indexed_afterupgrade" + secrets.token_hex(24)}}
+            _seed_cluster_docs_when_writable(cluster, session, table, after)
+            _assert_group_local_rows(cluster, original, before | after)
+            if storage_mode == "relational":
+                version = _check_response(
+                    session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
+                    )
+                )["schema"]["version"]
+                _assert_indexed_relational_rows(
+                    cluster, session, table, version, before | after, fields=("body",)
+                )
+        finally:
+            cluster.stop()
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
+    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
+def test_released_plaintext_raft_to_encrypted_quepaxa(
+    monkeypatch, storage_mode, backup_format
+):
+    from encrypted_volumes import encrypted_image
+
+    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    assert not os.path.samefile(released, current)
+    with encrypted_image("released-raft") as work:
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            "raft",
+            "quepaxa",
+            backup_format,
+            False,
+            storage_mode,
+            None,
+            released_raft_binary=released,
+        )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
@@ -6180,6 +6297,7 @@ def _cross_backend_table_recovery(
     volume_offline,
     *,
     evolve_index=False,
+    released_raft_binary=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -6206,8 +6324,9 @@ def _cross_backend_table_recovery(
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
     plaintext_migration = (
-        source_backend == target_backend == "quepaxa" and not source_encrypted
-    )
+        source_backend == target_backend == "quepaxa"
+        or released_raft_binary is not None
+    ) and not source_encrypted
     shard_count = 3 if encrypted_export else 1
     keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
     documents = {
@@ -6237,7 +6356,7 @@ def _cross_backend_table_recovery(
         if source_encrypted:
             configure_quepaxa()
         source = ThreeByThreeBackupCluster(
-            binary, backend=source_backend, root_parent=work
+            released_raft_binary or binary, backend=source_backend, root_parent=work
         )
         try:
             _create_cluster_table_when_admitted(source, session, table, definition)
