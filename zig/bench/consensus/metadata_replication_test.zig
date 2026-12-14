@@ -105,7 +105,7 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     }
 
     const original = try first.claimWork(0);
-    var source = Driver.notificationSource(&first, original, request);
+    var source = Driver.workerSource(&first, original, request);
     const observed = try source.systemCatalog(tmp, request, .{ .sql_lock_read = .{
         .incarnation = scope.incarnation,
         .standalone = false,
@@ -145,6 +145,85 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
         try std.testing.expectEqual(state.next, state.oldest);
         try std.testing.expectEqualDeep(journal.Work{}, try journal.readWork(tmp, &txn, group, scope.incarnation, null));
     }
+}
+
+test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catalog owner handoff" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Driver = adapter.TestDriver;
+    const group = 41;
+    const incarnation = "11111111111111111111111111111111".*;
+    const context: antfly.public_api.operation.RequestContext = .{};
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/temporary-first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/temporary-second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    _ = try second.readBarrier();
+    for ([_]*MetadataStore{ &first_store, &second_store }) |store| {
+        const resources = try Driver.temporaryNamespace.install(store, tmp, group);
+        try Driver.temporaryNamespace.endOwner(store, tmp, group, resources[0]);
+    }
+    const query: Driver.catalogCall = .{ .sql_relation_boot_read = .{ .temporary_abandonment = .{} } };
+    const admin = adapter.adminSource(&first);
+    const call = admin.vtable.system_catalog.?;
+    try std.testing.expectError(error.Forbidden, call(admin.ptr, tmp, context, query));
+    try std.testing.expectEqual(null, try first_store.topologyActivation(group));
+    const page = try call(admin.ptr, tmp, .{ .setting_admin = true }, query);
+    try std.testing.expectEqual(antfly.metadata.topology_protocol.sql_relation_persistence_version, (try first_store.topologyActivation(group)).?.version);
+    const next = try std.json.parseFromSliceLeaky(struct { next: u64 }, tmp, page, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(901, next.next);
+
+    const first_token = try first.claimWork(0);
+    const source = Driver.workerSource(&first, first_token, context);
+    const HandoffBeforeSubmit = struct {
+        inner: @TypeOf(source),
+        successor: *Catalog,
+        previous_generation: u64,
+        token: ?@TypeOf(first_token) = null,
+
+        pub fn systemCatalog(self: *@This(), scratch: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: Driver.catalogCall) ![]u8 {
+            if (input == .scope_retirement_submit) self.token = try self.successor.claimWork(self.previous_generation);
+            return self.inner.systemCatalog(scratch, request, input);
+        }
+    };
+    var paused: HandoffBeforeSubmit = .{ .inner = source, .successor = &second, .previous_generation = first_token.generation };
+    var old_cursor: u64 = 0;
+    try std.testing.expectError(error.NotLeader, Driver.abandonedNamespaceStep(tmp, &paused, group, &old_cursor, context));
+    const successor = paused.token orelse return error.MissingCatalogOwner;
+    const before = try second.readCut();
+    try std.testing.expectEqual(successor.generation, before.index);
+
+    var after: u64 = 0;
+    try adapter.retireAbandonedTemporaryNamespace(&second, successor, &after, context);
+    try std.testing.expectEqual(901, after);
+    const reserved = try second.readCut();
+    try std.testing.expectEqual(before.index + 1, reserved.index);
+    try std.testing.expectEqual(reserved.index, try first.readBarrier());
+    for ([_]*MetadataStore{ &first_store, &second_store }) |store| {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const member = (try Driver.scopeRetirement.member(&txn, group, .namespace, 901)) orelse return error.MissingRetirementReservation;
+        const head = (try Driver.scopeRetirement.head(&txn, member.lookup)) orelse return error.MissingRetirementReservation;
+        try std.testing.expect(head.temporary_abandonment != null);
+        try std.testing.expect(head.temporary_owner.?.eql(Driver.temporaryNamespace.owner));
+        try std.testing.expectEqual(null, try Driver.scopeRetirement.member(&txn, group, .namespace, 902));
+    }
+    after = 0;
+    try adapter.retireAbandonedTemporaryNamespace(&second, successor, &after, context);
+    try std.testing.expectEqualDeep(reserved, try second.readCut());
 }
 
 test "QuePaxa HTTP metadata recovers the table and range lifecycle on a surviving quorum" {
@@ -3206,6 +3285,40 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         return error.RestorePlacementMissing;
     defer canceled_genesis.deinit();
     try std.testing.expectEqual(restore_id, canceled_genesis.value.restore_reservation.?.plan_id);
+
+    // An enrolled store can claim a native boot through the regular signed
+    // catalog transport. Read back the durable claim on the other survivor.
+    const boot_driver = antfly.metadata.quepaxa_catalog_http.TestDriver;
+    const instance: [16]u8 = @splat(83);
+    const boot_claim = try (boot_driver.relationBootWire.Request{
+        .metadata_group_id = group,
+        .identity = enrollment.identity,
+        .reporter_incarnation = registration.reporter_incarnation,
+        .native_instance = instance,
+        .command = .{ .claim = .{ .node_id = registration.node_id, .instance = instance, .expected_generation = 0, .expected_instance = null } },
+    }).sign(.{
+        .root_incarnation = registration.replica_root_incarnation,
+        .seed = root_seed,
+        .public_key = root_pair.public_key.toBytes(),
+    });
+    const submit_boot: CatalogCall = .{ .sql_relation_boot_submit = try std.json.Stringify.valueAlloc(tmp, boot_claim, .{}) };
+    const claimed = try client.forwardSystemCatalog(follower_uri, submit_boot, forwarding, true);
+    defer a.free(claimed);
+    const observed_boot = try client.readSystemCatalog(peer_uri, .{ .sql_relation_boot_read = boot_claim.observationQuery() }, 5000, null);
+    defer observed_boot.deinit(a);
+    try std.testing.expectEqualStrings(claimed, observed_boot.body);
+    const boot_observation = try std.json.parseFromSliceLeaky(boot_driver.relationBoot.Observation, tmp, observed_boot.body, .{});
+    try std.testing.expectEqual(1, (try boot_claim.requireApplied(boot_observation)).generation);
+    const retried_boot = try client.forwardSystemCatalog(peer_uri, submit_boot, forwarding, true);
+    defer a.free(retried_boot);
+    try std.testing.expectEqualStrings(claimed, retried_boot);
+    const lifetimes = try client.readSystemCatalog(peer_uri, .{
+        .sql_relation_lifetime_page = .{ .selection = .{ .node = registration.node_id } },
+    }, 5000, null);
+    defer lifetimes.deinit(a);
+    const lifetime_page = try std.json.parseFromSliceLeaky(struct { entries: []const std.json.Value, next: ?u64 }, tmp, lifetimes.body, .{});
+    try std.testing.expectEqual(0, lifetime_page.entries.len);
+    try std.testing.expectEqual(null, lifetime_page.next);
 
     const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3 };
     const source_range: antfly.metadata.RangeRecord = .{ .group_id = 902, .table_id = source_table.table_id, .range_id = 902, .start_key = "" };

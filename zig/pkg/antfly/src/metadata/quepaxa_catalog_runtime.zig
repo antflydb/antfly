@@ -284,8 +284,10 @@ pub fn Server(comptime voters: usize) type {
             var last_schema_error: ?anyerror = null;
             var last_expiry_error: ?anyerror = null;
             var last_notification_error: ?anyerror = null;
+            var last_temporary_error: ?anyerror = null;
             var expiry_after: ?@import("changefeed_control.zig").Id = null;
             var notification_cursor: @import("../api/sql/notifications/maintenance.zig").Cursor = .{};
+            var temporary_after: u64 = 0;
             while (true) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
@@ -311,6 +313,7 @@ pub fn Server(comptime voters: usize) type {
                     if (generation != token.generation) {
                         expiry_after = null;
                         notification_cursor = .{};
+                        temporary_after = 0;
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
@@ -354,6 +357,19 @@ pub fn Server(comptime voters: usize) type {
                             if (last_notification_error == null or last_notification_error.? != err)
                                 std.log.warn("QuePaxa SQL notification reclamation deferred err={s}", .{@errorName(err)});
                             last_notification_error = err;
+                        },
+                    }
+                    if (catalog_http.retireAbandonedTemporaryNamespace(&self.host.voter.catalog, token, &temporary_after, .{
+                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
+                    })) {
+                        last_temporary_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataSnapshotUnavailable => {},
+                        else => {
+                            if (last_temporary_error == null or last_temporary_error.? != err)
+                                std.log.warn("QuePaxa temporary namespace retirement deferred err={s}", .{@errorName(err)});
+                            last_temporary_error = err;
                         },
                     }
                 } else if (generation) |previous| {

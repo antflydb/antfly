@@ -42,6 +42,7 @@ const changefeed_control = @import("changefeed_control.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
+const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
 /// recaptures the projection and reruns the operation's own validation.
@@ -71,7 +72,13 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
     pub const notificationCursor = notification_maintenance.Cursor;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
-    pub const notificationSource = notificationMaintenanceSource;
+    pub const workerSource = catalogWorkerSource;
+    pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
+    pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
+    pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
+    pub const scopeRetirement = @import("retirement/scope/ledger.zig");
+    pub const relationBootWire = @import("sql/relation_lifecycle/boot_wire.zig");
+    pub const relationBoot = @import("sql/relation_lifecycle/boots.zig");
 } else struct {};
 
 fn AdapterFor(comptime Group: type) type {
@@ -519,13 +526,18 @@ fn AdapterFor(comptime Group: type) type {
             }
         };
 
-        const NotificationMaintenanceSource = struct {
+        const CatalogWorkerSource = struct {
             session: CatalogMutation,
 
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                // The worker observes the activated floor through the read.
-                // Only client admission may activate a previously unused decoder.
-                return @import("../system_catalog/operations.zig").callSqlLockAuthority(&self.session, a, request, call);
+                const operations = @import("../system_catalog/operations.zig");
+                return switch (call) {
+                    .sql_lock_read, .sql_lock_mutate => operations.callSqlLockAuthority(&self.session, a, request, call),
+                    .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
+                    .scope_retirement_prepare => operations.callScopeRetirement(&self.session, a, request, call),
+                    .scope_retirement_submit => |submission| operations.submitScopeRetirement(&self.session, a, request, submission),
+                    else => error.UnsupportedOperation,
+                };
             }
         };
 
@@ -769,6 +781,13 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
         }
 
+        fn callSqlRelationLifecycle(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (!request.setting_admin) return error.Forbidden;
+            if (input == .sql_relation_boot_submit and request.sql_command_fence != null) return error.Forbidden;
+            try session.ensureSubmissionDecoder(request, topology_protocol.sql_relation_persistence_version);
+            return @import("../system_catalog/operations.zig").callSqlRelationLifecycle(session, a, request, input);
+        }
+
         fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             try session.ensureSubmissionDecoder(request, topology_protocol.store_root_enrollment_version);
             return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
@@ -1002,6 +1021,7 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
+                .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => return retryUnapplied(&session, request, callSqlRelationLifecycle, .{ a, request, input }),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
@@ -1688,7 +1708,7 @@ pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?cha
     return page.next;
 }
 
-fn notificationMaintenanceSource(group: anytype, owner: WorkToken, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).NotificationMaintenanceSource {
+fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).CatalogWorkerSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
     var session = Adapter.CatalogMutation.init(group, request);
     session.catalog_worker = owner;
@@ -1699,12 +1719,20 @@ pub fn reclaimSqlNotifications(group: anytype, owner: WorkToken, cursor: *notifi
     const id = group.peer.log.config.group;
     const activation = (try group.store.topologyActivation(id)) orelse return;
     if (activation.version < topology_protocol.sql_notifications_version) return;
-    var source = notificationMaintenanceSource(group, owner, request);
+    var source = catalogWorkerSource(group, owner, request);
     // Share the maintenance deadline across a productive round. Leave the
     // cursor at the last applied page when the runtime's slice expires.
     while (try notification_maintenance.advanceCatalog(group.peer.alloc, group.peer.io, &source, request, id, false, cursor)) {
         try request.ensureActive();
     }
+}
+
+pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after: *u64, request: operation.RequestContext) !void {
+    const id = group.peer.log.config.group;
+    const activation = (try group.store.topologyActivation(id)) orelse return;
+    if (activation.version < topology_protocol.sql_relation_persistence_version) return;
+    var source = catalogWorkerSource(group, owner, request);
+    try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
 }
 
 const PressurePeerSource = struct {

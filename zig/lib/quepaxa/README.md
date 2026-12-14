@@ -522,6 +522,16 @@ is removed. The [production process fixture](../../bench/consensus/README.md)
 also exercises populated `DROP SCHEMA CASCADE` and `DROP DATABASE` through
 both engines. It checks publication and recovers the same committed receipt
 after a cold metadata majority restart.
+
+SQL relation boot claims and lifetime reads use the shared catalog handlers.
+The first authorized operation activates the required catalog decoder.
+Boot claims bind the enrolled physical root and current reporter incarnation.
+The catalog worker can also reserve retirement of a temporary namespace
+after its SQL owner is fenced. The handoff test rejects the former worker's
+delayed reservation and checks that the new worker reserves the ended
+namespace while a second live namespace stays available.
+[Metadata replication tests](../../bench/consensus/metadata_replication_test.zig)
+
 For `DROP DATABASE WITH (FORCE)`, it restarts metadata while the receipt is
 pending and two data voters are paused. Both engines finish retirement when
 the data quorum returns. After recreating the database under the same name,
