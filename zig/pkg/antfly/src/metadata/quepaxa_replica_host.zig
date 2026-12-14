@@ -22,6 +22,8 @@ const wal = @import("../storage/wal_runtime.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
+const voter_wal = @import("../quepaxa/voter_wal.zig");
+const metadata_snapshot = @import("quepaxa_snapshot.zig");
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
@@ -45,6 +47,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         router: *Router,
         owns_router: bool,
         registration: Router.Registration,
+        snapshot_dir: ?std.Io.Dir,
 
         pub fn open(a: std.mem.Allocator, io: std.Io, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque) !*Self {
             return openOnRouter(a, io, profile, node, peers, root, key, context, null);
@@ -73,12 +76,12 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer parent.close(io);
             self.genesis = try Voter.openDirectory(io, parent, std.fs.path.basename(root), cfg, if (profile.mode == .provision) .provision else .recover);
             errdefer self.genesis.deinit();
-            const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
-            defer a.free(path);
-            self.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
-            errdefer self.journal.close();
-            self.log = try self.genesis.openLog(a, &self.journal);
-            errdefer self.log.deinit();
+            const catalog_checkpoints = comptime @hasField(Profile, "compact_after_entries");
+            var generation: ?voter_wal.Generation = if (catalog_checkpoints) try voter_wal.Generation.read(io, self.genesis.dir) else null;
+            if (self.genesis.pending and generation != null) return error.InvalidReplicaEnrollment;
+            try self.openWal(root, generation, key);
+            var wal_open = true;
+            errdefer if (wal_open) self.closeWal();
             const projection = try std.fs.path.join(a, &.{ root, "metadata" });
             defer a.free(projection);
             var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
@@ -95,6 +98,29 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 .decoder_version = if (@hasDecl(Application, "decoder_version")) Application.decoder_version else 0,
             });
             errdefer if (@hasDecl(Voter, "deinit")) self.voter.deinit();
+            self.snapshot_dir = null;
+            errdefer if (self.snapshot_dir) |dir| dir.close(io);
+            if (catalog_checkpoints) {
+                if (generation) |selected| try self.recoverCatalogCheckpoint(selected, key);
+                if (profile.compact_after_entries) |threshold| {
+                    if (threshold == 0) return error.InvalidConfiguration;
+                    if (!self.genesis.pending) {
+                        if (try self.prepareStartupCatalogCheckpoint(root, key, threshold)) |next| {
+                            self.closeWal();
+                            wal_open = false;
+                            try self.openWal(root, next, key);
+                            wal_open = true;
+                            try self.recoverCatalogCheckpoint(next, key);
+                            generation = next;
+                        }
+                    }
+                }
+                if (generation) |selected| {
+                    self.snapshot_dir = try selected.openDir(io, self.genesis.dir);
+                    self.voter.peer.voter_snapshot_dir = self.snapshot_dir;
+                }
+                try voter_wal.Generation.reclaimSuperseded(generation, io, self.genesis.dir);
+            }
             self.owns_router = shared == null;
             self.router = shared orelse blk: {
                 const router = try a.create(Router);
@@ -112,11 +138,144 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.http.deinit();
             self.store.deinit();
-            self.log.deinit();
-            self.journal.close();
+            if (self.snapshot_dir) |dir| dir.close(self.genesis.io);
+            self.closeWal();
             self.genesis.deinit();
             self.resolver.deinit();
             self.a.destroy(self);
+        }
+
+        fn openWal(self: *Self, root: []const u8, generation: ?voter_wal.Generation, key: [32]u8) !void {
+            const path = if (generation) |selected| try selected.walPath(self.a, root) else try std.fmt.allocPrintSentinel(self.a, "{s}/wal", .{root}, 0);
+            defer self.a.free(path);
+            self.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            errdefer self.journal.close();
+            const cfg = self.genesis.config;
+            self.log = if (generation) |selected|
+                try Log.recoverCompactedVoter(self.a, &self.journal, cfg, selected.cut, .{
+                    .snapshot = selected.snapshot,
+                    .key = cfg.peerKey(key),
+                })
+            else
+                try self.genesis.openLog(self.a, &self.journal);
+        }
+
+        fn closeWal(self: *Self) void {
+            self.log.deinit();
+            self.journal.close();
+        }
+
+        fn loadCatalogCheckpoint(self: *Self, dir: std.Io.Dir, generation: voter_wal.Generation, key: [32]u8) ![]u8 {
+            const io = self.genesis.io;
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            const size = try file.length(io);
+            if (size > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
+            const bytes = try self.a.alloc(u8, @intCast(size));
+            errdefer self.a.free(bytes);
+            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidMetadataSnapshot;
+            const cfg = self.genesis.config;
+            const proof = try metadata_snapshot.Snapshot.open(bytes, cfg.group, cfg.peerKey(key));
+            if (proof.index != generation.snapshot.index or !std.meta.eql(proof.prefix, generation.snapshot.hash)) return error.InvalidMetadataSnapshot;
+            return bytes;
+        }
+
+        /// The selector is synced before replacing the projection. A crash
+        /// between them reopens the same candidate and retries the exact install.
+        fn recoverCatalogCheckpoint(self: *Self, generation: voter_wal.Generation, key: [32]u8) !void {
+            const dir = try generation.openDir(self.genesis.io, self.genesis.dir);
+            defer dir.close(self.genesis.io);
+            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer self.a.free(snapshot);
+            const group = self.log.config.group;
+            if (try self.voter.catalog.appliedIndex(group) < generation.snapshot.index) try self.voter.catalog.installSnapshot(snapshot);
+            try self.store.requireMetadataIncarnation(group, self.log.config.incarnation);
+            const applied = try self.voter.catalog.appliedIndex(group);
+            try self.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
+        }
+
+        fn prepareStartupCatalogCheckpoint(self: *Self, root: []const u8, key: [32]u8, threshold: u64) !?voter_wal.Generation {
+            const group = self.log.config.group;
+            // The replica has not registered its peer or public routes. A
+            // current voter can supply a newer checkpoint before we vote.
+            for (self.log.config.members) |node| {
+                if (node == self.log.config.node) continue;
+                const context: @import("antfly_local_sources").api_operation.RequestContext = .{
+                    .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s,
+                };
+                var donor = (self.voter.peer.voterSnapshotDonor(self.a, node, context) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => continue,
+                }) orelse continue;
+                if (donor.snapshot.index <= self.log.committed or donor.snapshot.index < self.log.highest_observed) continue;
+                donor.history.transfer.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 60 * std.time.ns_per_s;
+                return self.writeCatalogGeneration(root, key, donor.snapshot, donor) catch |err| switch (err) {
+                    error.HandoffUnavailable,
+                    error.IncompleteApplicationSnapshot,
+                    error.ApplicationSnapshotUnavailable,
+                    error.ConnectionRefused,
+                    error.DeadlineExceeded,
+                    error.Timeout,
+                    => continue,
+                    else => return err,
+                };
+            }
+            const applied = try self.voter.catalog.appliedIndex(group);
+            const prior = if (self.log.compacted_snapshot) |snapshot| snapshot.index else 0;
+            if (applied -| prior < threshold) return null;
+            return try self.writeCatalogGeneration(root, key, .{ .index = applied, .hash = try self.log.prefixHash(applied) }, null);
+        }
+
+        fn writeCatalogGeneration(self: *Self, root: []const u8, key: [32]u8, anchor: @FieldType(Log.Compaction, "snapshot"), donor: ?Peer.VoterSnapshotDonor) !voter_wal.Generation {
+            const io = self.genesis.io;
+            const root_dir = self.genesis.dir;
+            const cfg = self.log.config;
+            const cut = if (donor == null) @TypeOf(anchor){ .index = self.log.committed, .hash = self.log.prefix_hash } else anchor;
+            const generation = if (donor == null)
+                try voter_wal.Generation.stage(io, root_dir, cut, anchor)
+            else
+                try voter_wal.Generation.stageSnapshotInstall(io, root_dir, anchor);
+            var publishing = false;
+            errdefer if (!publishing) root_dir.deleteTree(io, &generation.name()) catch {};
+            const dir = try generation.openDir(io, root_dir);
+            defer dir.close(io);
+            const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+            defer file.close(io);
+            if (donor) |source| {
+                if (!try source.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
+            } else {
+                const bytes = try self.voter.catalog.exportSnapshot(self.a);
+                defer self.a.free(bytes);
+                if (bytes.len > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
+                try file.writeStreamingAll(io, bytes);
+            }
+            try file.sync(io);
+            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer self.a.free(snapshot);
+            const path = try generation.walPath(self.a, root);
+            defer self.a.free(path);
+            const compaction: Log.Compaction = .{ .snapshot = anchor, .key = cfg.peerKey(key) };
+            {
+                var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+                defer candidate.close();
+                if (donor) |source| {
+                    try self.log.writeCaughtUpVoter(self.a, &candidate, &source.history, compaction);
+                } else {
+                    const staged = try self.voter.catalog.stageCompactedWal(&candidate, snapshot);
+                    if (!std.meta.eql(staged.cut, cut) or staged.source_lsn != self.journal.lastLsn()) return error.WrongApplicationHistory;
+                }
+                try candidate.sync(true);
+            }
+            {
+                var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                defer candidate.close();
+                var recovered = try Log.recoverCompactedVoter(self.a, &candidate, cfg, cut, compaction);
+                defer recovered.deinit();
+                try recovered.confirmCompactedApplication(anchor);
+            }
+            publishing = true;
+            try generation.publish(io, root_dir);
+            return generation;
         }
 
         fn deinitOwnedRouter(self: *Self) void {

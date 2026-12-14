@@ -268,6 +268,46 @@ test "QuePaxa graph receipt decoder activation survives a linked catalog restart
             .value = "{}",
         } });
         _ = try voter.catalog.waitForApplied(changed);
+        if (pass == 0) {
+            const snapshot = try voter.catalog.exportSnapshot(a);
+            defer a.free(snapshot);
+            const cold_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-recovered", .{tmp.sub_path});
+            defer a.free(cold_root);
+            var cold = try metadata.ApplyStore.init(a, .{ .root_dir = cold_root });
+            defer cold.deinit();
+            const compact_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/catalog-recovered/wal", .{tmp.sub_path}, 0);
+            defer a.free(compact_path);
+            const compacted = blk: {
+                var candidate = try storage.WAL.open(compact_path.ptr, storage.WalOptions{ .backend = .lsm });
+                defer candidate.close();
+                break :blk try voter.catalog.stageCompactedWal(&candidate, snapshot);
+            };
+            try std.testing.expectEqual(wal.lastLsn(), compacted.source_lsn);
+            var compact_wal = try storage.WAL.open(compact_path.ptr, storage.WalOptions{ .backend = .lsm });
+            defer compact_wal.close();
+            var compact_log = try Log.recoverCompactedVoter(a, &compact_wal, cfg, compacted.cut, compacted.compaction);
+            defer compact_log.deinit();
+            var compact_peer: @TypeOf(voter.peer) = .{
+                .alloc = a,
+                .io = io,
+                .log = &compact_log,
+                .transport = voter.peer.transport,
+                .config = voter.peer.config,
+            };
+            var recovery = try catalog.Group(@TypeOf(voter.peer)).open(&compact_peer, &cold, .enroll);
+
+            snapshot[0] ^= 1;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, recovery.installSnapshot(snapshot));
+            snapshot[0] ^= 1;
+            try std.testing.expectEqual(@as(u64, 0), (try cold.latestCheckpoint(group)).?.commit_index);
+            try recovery.installSnapshot(snapshot);
+            try recovery.installSnapshot(snapshot);
+            try compact_log.confirmCompactedApplication(compacted.compaction.snapshot);
+            try std.testing.expectEqualDeep(required, (try cold.topologyActivation(group)).?);
+            try std.testing.expectEqualDeep(try voter.catalog.readCut(), try recovery.readCut());
+            const replayed = try recovery.waitForApplied(changed);
+            try std.testing.expectEqual(changed.index, replayed.applied_index);
+        }
     }
 }
 

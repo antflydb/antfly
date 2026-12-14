@@ -1636,6 +1636,61 @@ def test_distributed_sql_view_cascade_survives_cold_majority(
         assert sql(origin, "SELECT label FROM view_source")["rows"] == [["preserved"]]
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(catalog_compact_after_entries=1)],
+    indirect=True,
+)
+def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    original = f"before_checkpoint_{uuid.uuid4().hex[:8]}"
+    latest = f"after_checkpoint_{uuid.uuid4().hex[:8]}"
+    base = cluster.data_api_urls[0]
+
+    with requests.Session() as session:
+
+        def create_table(name):
+            response = session.post(
+                f"{base}/tables/{name}", json={"num_shards": 1}, timeout=15
+            )
+            assert response.status_code in (200, 201), response.text
+            return int(response.json()["table_id"])
+
+        first = create_table(original)
+        assert any(
+            int(row["table_id"]) == first
+            for row in cluster.metadata_snapshot(2)["tables"]
+        )
+        cluster.metadata_procs[2].kill()
+        cluster.metadata_procs[2].wait(timeout=10)
+        recent = create_table(latest)
+        assert any(
+            int(row["table_id"]) == recent
+            for row in cluster.metadata_snapshot(0)["tables"]
+        )
+        cluster.metadata_procs[0].kill()
+        cluster.metadata_procs[0].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
+        source_selector = cluster.root / "metadata-1-replicas/quepaxa-voter-wal.v1"
+        assert source_selector.read_bytes()[:4] == b"QWG1"
+
+        cluster.restart_crashed_node(metadata=True, index=2, startup_timeout_s=45)
+        receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
+        assert receiver_selector.read_bytes()[:4] == b"QWG2"
+        snapshot = cluster.metadata_snapshot(2)
+        assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
+
+        cluster.metadata_procs[1].kill()
+        cluster.metadata_procs[1].wait(timeout=10)
+        later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
+        assert any(
+            int(row["table_id"]) == later
+            for row in cluster.metadata_snapshot(2)["tables"]
+        )
+
+
 @both_replication_backends
 def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster

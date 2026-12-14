@@ -1206,6 +1206,7 @@ class ThreeByThreeBackupCluster:
         cli_binary: str | None = None,
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
+        catalog_compact_after_entries: int | None = None,
         data_voters: int = 3,
     ):
         self.metadata_command_prefix = (
@@ -1217,6 +1218,7 @@ class ThreeByThreeBackupCluster:
         self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
         self.metadata_auth_enabled = metadata_auth_enabled
+        self.catalog_compact_after_entries = catalog_compact_after_entries
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1388,6 +1390,13 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": self.data_backend,
+                        **(
+                            {
+                                "compact_after_entries": self.catalog_compact_after_entries
+                            }
+                            if self.catalog_compact_after_entries is not None
+                            else {}
+                        ),
                         **(
                             {"five_voter_shards": True}
                             if len(self.data_node_ids) == 5

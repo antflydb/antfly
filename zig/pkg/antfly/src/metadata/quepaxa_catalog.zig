@@ -20,6 +20,7 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
 const application = @import("../replication/application.zig");
 const adapter = @import("../quepaxa/apply.zig");
+const metadata_snapshot = @import("quepaxa_snapshot.zig");
 const jobs = @import("job_state.zig");
 const Owner = @import("quepaxa_owner.zig").Owner;
 const topology_protocol = @import("topology_protocol.zig");
@@ -162,6 +163,7 @@ pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: appli
 }
 
 pub fn Group(comptime Peer: type) type {
+    const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
     return struct {
         const Self = @This();
         peer: *Peer,
@@ -980,6 +982,52 @@ pub fn Group(comptime Peer: type) type {
             };
             if (index != receipt.index or !std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
             return true;
+        }
+
+        pub fn exportSnapshot(self: *Self, a: std.mem.Allocator) ![]u8 {
+            return metadata_snapshot.exportSnapshot(self, a);
+        }
+
+        pub const CompactedWal = struct {
+            cut: @FieldType(Log.Compaction, "snapshot"),
+            compaction: Log.Compaction,
+            source_lsn: u64,
+        };
+
+        /// Build a private WAL generation with receipts intact. The caller
+        /// must keep the source voter open during staging. Before publishing
+        /// the checkpoint and candidate together, stop voting and verify
+        /// that the source WAL still ends at the captured LSN.
+        pub fn stageCompactedWal(self: *Self, destination: anytype, encoded_snapshot: []const u8) !CompactedWal {
+            const cfg = self.peer.log.config;
+            const key = cfg.peerKey(self.peer.config.key);
+            const snapshot = try metadata_snapshot.Snapshot.open(encoded_snapshot, cfg.group, key);
+            const compaction: Log.Compaction = .{
+                .snapshot = .{ .index = snapshot.index, .hash = snapshot.prefix },
+                .key = key,
+            };
+            const pinned = pinned: {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                if (try self.appliedIndex(cfg.group) < snapshot.index or
+                    !std.meta.eql(snapshot.prefix, try self.peer.log.prefixHash(snapshot.index))) return error.WrongApplicationHistory;
+                const prior: ?Log.Compaction = if (self.peer.log.compacted_snapshot) |anchor|
+                    .{ .snapshot = anchor, .key = key }
+                else
+                    null;
+                break :pinned try self.peer.log.pinVoterRewrite(prior);
+            };
+            var rewrite = try pinned.prepare(self.peer.alloc, destination, compaction);
+            defer rewrite.deinit();
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            try rewrite.finish(self.peer.log);
+            try destination.sync(true);
+            return .{ .cut = pinned.cut, .compaction = compaction, .source_lsn = self.peer.log.store.last_lsn };
+        }
+
+        pub fn installSnapshot(self: *Self, bytes: []const u8) !void {
+            try metadata_snapshot.installSnapshot(self, bytes);
         }
 
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
