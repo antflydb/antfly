@@ -776,6 +776,69 @@ def test_version_three_matches_independent_inventories(inventories, capsys):
     assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
 
 
+@pytest.mark.parametrize(
+    "arn,conflicts",
+    [
+        ("arn:aws:ec2:us-west-2::snapshot/snap-abcd1234", ["ebs", "vaults"]),
+        (
+            "arn:aws:ec2:us-west-2:111111111111:snapshot/snap-abcd1234",
+            ["ebs", "vaults"],
+        ),
+        ("arn:aws:ec2:us-west-2:222222222222:snapshot/snap-abcd1234", []),
+        ("arn:aws:ec2:us-east-1::snapshot/snap-abcd1234", []),
+        ("arn:aws:ec2:us-west-2::snapshot/snap-abcd1235", []),
+        ("arn:aws:backup:us-west-2:111111111111:recovery-point:one", ["vaults"]),
+    ],
+)
+def test_reconcile_recovery_point_keys(inventories, tmp_path, arn, conflicts):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "vaults")
+    report = reports["vaults"]
+    path = tmp_path / scope["inventory"]
+    inventory = json.loads(path.read_bytes())
+    for document in (inventory, report):
+        vault = deepcopy(document["vaults"][0])
+        vault["vault_arn"] += "-other"
+        vault["recovery_points"][0]["recovery_point_arn"] = arn
+        document["vaults"].append(vault)
+
+    def reconcile():
+        raw = json.dumps(inventory).encode()
+        path.write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now)
+
+    assert reconcile()["status"] == evidence.CLEAR
+    old = "arn:aws:kms:us-west-2:111111111111:key/previous"
+    for document in (inventory, report):
+        document["vaults"][1]["recovery_points"][0]["kms_key_arn"] = old
+    # A conflict blocks even unrelated keys before the disputed key is selected.
+    assert reconcile()["status"] == (
+        evidence.UNVERIFIED if conflicts else evidence.CLEAR
+    )
+
+    plan["fleet_retiring_keys"].append(old)
+    scope["retiring_keys"].append(old)
+    report["retiring_keys"].append(old)
+    report["status"] = evidence.DEPENDENCY
+    report["vaults"][1]["recovery_points"][0]["required_retiring_keys"] = [old]
+    result = reconcile()
+    assert result["status"] == (
+        evidence.UNVERIFIED if conflicts else evidence.DEPENDENCY
+    )
+    assert result["fleet"]["unverified_scopes"] == conflicts
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == old)
+    assert previous["dependencies"] == [
+        {
+            "scope_id": "vaults",
+            "vault_arn": report["vaults"][1]["vault_arn"],
+            "recovery_point_arn": arn,
+        }
+    ]
+
+
 @pytest.mark.parametrize("provider", ["s3", "gcs"])
 @pytest.mark.parametrize("same_bucket", [True, False])
 def test_disjoint_prefixes_reconcile_bucket_defaults(

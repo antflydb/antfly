@@ -507,6 +507,35 @@ def raft_binding(copy):
 def retained_bindings(entry, report, scan):
     """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
+    # A recovery point can also appear in the independent EBS inventory.
+    # Compare its primary key only. EBS separately records associated keys.
+    if "inventory" in entry and entry["audit"] == EBS:
+        for snapshot in report["snapshots"]:
+            yield (
+                (EBS, report["region"], report["account_id"], snapshot["snapshot_id"]),
+                snapshot["kms_key_arn"],
+            )
+        return
+    if "inventory" in entry and entry["audit"] == VAULTS:
+        for vault in report["vaults"]:
+            for point in vault["recovery_points"]:
+                arn = point["recovery_point_arn"]
+                key = point["kms_key_arn"]
+                yield (VAULTS, arn), key
+                # EC2 snapshot ARNs can omit the account. In an owning
+                # vault the audit account identifies that snapshot owner.
+                _, _, service, region, account, resource = arn.split(":", 5)
+                if service == "ec2" and resource.startswith("snapshot/"):
+                    yield (
+                        (
+                            EBS,
+                            region,
+                            account or report["account_id"],
+                            resource.removeprefix("snapshot/"),
+                        ),
+                        key,
+                    )
+        return
     # A bucket's owner, location and default key apply across prefixes,
     # even when no retained objects overlap. After a default-key change
     # require a consistent set of new audits before clearing the fleet.

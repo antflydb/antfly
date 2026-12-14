@@ -6244,6 +6244,15 @@ The three metadata voters agreed on the new roster while the outgoing
 node still reported stale voter and runtime state. Shutdown remained
 incomplete until that node returned to reconcile its state. The test
 then finalized shutdown and rechecked the roster and local rows.
+
+Stripped Debug CLI `8c8e279dbf18` passed both cases on encrypted APFS.
+Before restarting the failed voter, the outage drill verified that
+shutdown still reported draining and unsafe to terminate. It authenticated
+four directory envelopes on that offline disk and twelve on the successor
+roster, all with distinct store IDs. Each rejected the other role's
+keyring even though both keyrings used the same key ID. Include retained
+outgoing disks in key retirement inventories after membership changes.
+
 Finalization after permanent node loss and multi-group movement remain
 unqualified.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
@@ -8357,7 +8366,12 @@ different manifests and independently audited archive copies. Rerun older
 S3 audits that lack the authenticated stream ID in `object_id` before
 using them in version 3 through 6 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
-ID and wrapping key. Conflicting evidence blocks clearance across the fleet
+ID and wrapping key. In versions 3 through 6, AWS Backup inventories
+must agree on the key for each shared recovery point ARN. For EC2 snapshots
+the primary key must also agree with the EBS inventory for the same region,
+account and snapshot ID. When the ARN omits the account, the verifier uses
+the owning vault's audit account. EBS associated keys remain separate
+dependencies. Conflicting evidence blocks clearance across the fleet
 while preserving reported dependencies. S3 storage keys can differ
 between copies. Version 2 checks fleet keys but relies on
 the auditor for inventory coverage. Version 4 additionally checks an

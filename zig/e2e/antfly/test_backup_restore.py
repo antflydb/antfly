@@ -4509,24 +4509,11 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
             )
-            if outage:
-                # Reconcile old local voter status only after the incoming
-                # majority has committed independently of the failed process.
-                for node in after - set(majority):
-                    cluster._start_data_node(nodes[node])
-                check_local(after, initial | fresh | tail)
-                cluster._start_data_node(nodes[outgoing])
-                finalize_shutdown()
-                assert wait_until(lambda: roster() == after, timeout_s=60), (
-                    cluster.debug_logs()
-                )
-                check_local(after, initial | fresh | tail)
-            for node in after:
-                cluster.stop_data_node(node)
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
             stores = set()
-            for node in after:
+
+            def verify_replica(node):
                 replica = cluster.root / f"data-{node}-replicas"
                 identity = (replica / "root_identity.checkpoint").read_bytes()
                 for role, dirs in (
@@ -4541,9 +4528,37 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                         report = _verify_directory_key(
                             binary, path, owner, rings[role], "test"
                         )
+                        assert report["store_id"] not in stores
                         stores.add(report["store_id"])
+                        other = "PRIMARY" if role == "DATA" else "DATA"
+                        _verify_directory_key(binary, path, owner, rings[other], None)
                         _assert_markers_absent(path, markers)
-            assert len(stores) == 12
+
+            if outage:
+                # A working replacement quorum does not release the old
+                # disk's key dependencies or reconcile its local voter report.
+                verify_replica(outgoing)
+                assert len(stores) == 4
+                draining, status = _wait_node_shutdown_phase(
+                    cluster, outgoing, "draining", timeout_s=15
+                )
+                assert draining and draining["safe_to_terminate"] is False, status
+                # Reconcile old local voter status only after the incoming
+                # majority has committed independently of the failed process.
+                for node in after - set(majority):
+                    cluster._start_data_node(nodes[node])
+                check_local(after, initial | fresh | tail)
+                cluster._start_data_node(nodes[outgoing])
+                finalize_shutdown()
+                assert wait_until(lambda: roster() == after, timeout_s=60), (
+                    cluster.debug_logs()
+                )
+                check_local(after, initial | fresh | tail)
+            for node in after:
+                cluster.stop_data_node(node)
+            for node in after:
+                verify_replica(node)
+            assert len(stores) == (16 if outage else 12)
         finally:
             cluster.stop()
 
