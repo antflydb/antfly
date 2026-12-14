@@ -51,7 +51,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
         restore_activation_decoder_version
     else switch (version) {
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version => version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version => version,
         else => null,
     };
 }
@@ -867,12 +867,15 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderVersion(decoder);
                 }
             }
-            const index_decoder: u16 = if (isRelationalIndexDelivery(command))
-                topology_protocol.index_delivery_version
-            else if (command == .ack_relational_index_publication and @import("schema_reader_wire.zig").requiresQuePaxaPrefix(command.ack_relational_index_publication))
-                topology_protocol.quepaxa_index_receipt_version
-            else
-                0;
+            const index_wire = @import("schema_reader_wire.zig");
+            const index_decoder: u16 = switch (command) {
+                .complete_relational_index_source, .accept_relational_index_delivery => |bytes| if (index_wire.requiresQuePaxaIndexDelivery(bytes))
+                    topology_protocol.quepaxa_index_delivery_version
+                else
+                    topology_protocol.index_delivery_version,
+                .ack_relational_index_publication => |bytes| if (index_wire.requiresQuePaxaPrefix(bytes)) topology_protocol.quepaxa_index_receipt_version else 0,
+                else => 0,
+            };
             if (index_decoder != 0) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;

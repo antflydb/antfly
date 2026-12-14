@@ -2326,7 +2326,7 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.index_delivery_version);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -2355,7 +2355,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.index_delivery_version);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

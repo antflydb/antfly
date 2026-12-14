@@ -449,7 +449,9 @@ pub const quepaxa_schema_prefix_version: u16 = 291;
 pub const quepaxa_schema_replay_version: u16 = 292;
 /// Index publication receipts retain a root-signed QuePaxa completed prefix.
 pub const quepaxa_index_receipt_version: u16 = 293;
-pub const current_version: u16 = quepaxa_index_receipt_version;
+/// Authenticate the completed QuePaxa prefix on source, target and consumption proofs.
+pub const quepaxa_index_delivery_version: u16 = 294;
+pub const current_version: u16 = quepaxa_index_delivery_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

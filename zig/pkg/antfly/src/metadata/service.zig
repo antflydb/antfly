@@ -4527,8 +4527,13 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_sql_policies) return metadata_topology_protocol.sql_row_policy_intent_version;
     // AIPH v2 also applies to unmarked plans. Classify it before the older
     // table-definition profile can return a weaker decoder requirement.
-    if (command == .complete_relational_index_source or command == .accept_relational_index_delivery)
-        return metadata_topology_protocol.index_delivery_version;
+    switch (command) {
+        .complete_relational_index_source, .accept_relational_index_delivery => |bytes| return if (@import("schema_reader_wire.zig").requiresQuePaxaIndexDelivery(bytes))
+            metadata_topology_protocol.quepaxa_index_delivery_version
+        else
+            metadata_topology_protocol.index_delivery_version,
+        else => {},
+    }
     if (command == .ack_relational_index_publication and @import("schema_reader_wire.zig").requiresQuePaxaPrefix(command.ack_relational_index_publication))
         return metadata_topology_protocol.quepaxa_index_receipt_version;
     if (command == .begin_relational_index_publication or command == .ack_relational_index_publication or command == .cancel_relational_index_publication)
@@ -4776,6 +4781,10 @@ test "relational index publication admission requires its own coordinated decode
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, completion)));
+    const quepaxa_delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{\"signed\":{\"data\":{\"parts\":[{\"target\":{\"proof\":{\"quepaxa_prefix\":{}}}}]}}}" };
+    const quepaxa_completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{\"consumed\":{\"proof\":{\"quepaxa_prefix\":{}}}}" };
+    try std.testing.expectEqual(metadata_topology_protocol.quepaxa_index_delivery_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, quepaxa_delivery));
+    try std.testing.expectEqual(metadata_topology_protocol.quepaxa_index_delivery_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, quepaxa_completion));
     try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = &.{1} })));
     try std.testing.expectEqual(metadata_topology_protocol.graph_definition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"graph\"}}" })));
 }

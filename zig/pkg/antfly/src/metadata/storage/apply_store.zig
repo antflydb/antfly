@@ -27988,6 +27988,14 @@ pub const ApplyStore = struct {
     /// signature first; this never interprets a delivery as a publication ACK.
     fn requireIndexOwnerRootProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, owner: index_progress.Owner, cut: @import("antfly_local_sources").storage_db_receipt_position.Position, proof: index_publication.RootProof, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements, cleanup: bool) !void {
         try owner.validate();
+        const completed: OwnerRootProofOptions.Prefix = if (proof.quepaxa_prefix) |prefix| completed: {
+            if (!prefix.covers(cut)) return error.InvalidControlReceiptPosition;
+            _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.quepaxa_index_delivery_version);
+            break :completed .{
+                .applied_index = prefix.index,
+                .quepaxa = .{ .incarnation = prefix.incarnation, .configuration = prefix.configuration, .prefix = prefix.hash },
+            };
+        } else null;
         return self.requireOwnerRootProofTxn(txn, group_id, .{
             .group_id = owner.group_id,
             .namespace = owner.namespace,
@@ -27995,7 +28003,7 @@ pub const ApplyStore = struct {
                 .native => .native,
                 .raft => .raft,
             },
-        }, cut, proof, requirements, .{ .cleanup = cleanup, .allow_quepaxa_prefix = true });
+        }, cut, proof, requirements, .{ .cleanup = cleanup, .allow_quepaxa_prefix = true, .completed = completed });
     }
 
     const OwnerRootProofOptions = struct {
@@ -28436,9 +28444,9 @@ pub const ApplyStore = struct {
     }
     fn parseRelationalIndexSourceCompletionTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !index_delivery.PreparedCompletion {
         if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication;
-        _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.index_delivery_version);
         var request = try std.json.parseFromSlice(index_delivery.CompletionRequest, self.alloc, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 128 });
         defer request.deinit();
+        _ = try self.standbyRelationActivationTxn(txn, group, request.value.decoderVersion());
         return index_delivery.prepareCompletion(self.alloc, txn, group, request.value, SourceDeliveryAuthority{ .store = self });
     }
     fn completeRelationalIndexSourceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
@@ -28451,9 +28459,9 @@ pub const ApplyStore = struct {
     }
     fn parseRelationalIndexSourceAcceptanceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !index_delivery.Prepared {
         if (bytes.len == 0 or bytes.len > index_delivery.max_command_bytes) return error.InvalidGenerationPublication;
-        _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.index_delivery_version);
         var request = try std.json.parseFromSlice(index_delivery.Request, self.alloc, bytes, .{ .max_value_len = 128 });
         defer request.deinit();
+        _ = try self.standbyRelationActivationTxn(txn, group, request.value.decoderVersion());
         return self.prepareRelationalIndexSourceAcceptanceTxn(txn, group, request.value);
     }
     fn acceptRelationalIndexDeliveryTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
@@ -65071,6 +65079,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const heads_prefix = try index_publication.headPrefix(&head_prefix_buf, group_id);
     var index_proof_buf: [160]u8 = undefined;
     const index_proofs = try index_publication.proofsPrefix(&index_proof_buf, group_id);
+    var index_sources_buffer: [160]u8 = undefined;
+    const index_sources = try index_delivery.sourcesPrefix(&index_sources_buffer, group_id);
     var native_key_buf: [192]u8 = undefined;
     const native_key = try standalone_native_owner.key(&native_key_buf, group_id);
     const restart_prefix = try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:store_report_cursor_v1:{d}:native_restart:", .{group_id});
@@ -65092,6 +65102,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, index_proofs) and index_publication.StoredProof.hasQuePaxaPrefix(row.value))
             required_version = @max(required_version, topology_protocol.quepaxa_index_receipt_version);
+        if (std.mem.startsWith(u8, row.key, index_sources) and index_delivery.SourceRecord.hasQuePaxaPrefix(row.value))
+            required_version = @max(required_version, topology_protocol.quepaxa_index_delivery_version);
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
@@ -66295,6 +66307,35 @@ test "SQL scope retirement logical relation directory snapshots retain exact OID
         try damaged.put(foreign, &value);
         try std.testing.expectError(error.InvalidCatalogRecord, verifySqlSequenceCheckpointTxn(a, &damaged));
     }
+}
+
+test "relational index publication snapshot key registry requires the QuePaxa delivery decoder" {
+    const a = std.testing.allocator;
+    const group: u64 = 21;
+    const incarnation: [32]u8 = @splat('1');
+    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer values.deinit(a);
+    var incarnation_buffer: [160]u8 = undefined;
+    var activation_buffer: [160]u8 = undefined;
+    const activation_key = try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group);
+    try values.put(a, try metadataIncarnationKeyForGroup(&incarnation_buffer, group), &incarnation);
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.quepaxa_index_receipt_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+    const old = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(old);
+    try values.put(a, activation_key, old);
+    var key_buffer: [160]u8 = undefined;
+    const key = try index_delivery.sourceKey(&key_buffer, group, 1, 0);
+    // The decoder floor reads only the retained wire marker. The snapshot
+    // record validator separately authenticates the canonical delivery row.
+    const header: [index_delivery.SourceRecord.prefix_len]u8 = @splat(0);
+    var retained = header ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    const rows = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = &retained }};
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    activation.version = topology_protocol.quepaxa_index_delivery_version;
+    const upgraded = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(upgraded);
+    try values.put(a, activation_key, upgraded);
+    try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
 }
 
 test "relational index publication terminal ACK snapshot key registry includes exact lock retirement" {

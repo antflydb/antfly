@@ -62,7 +62,44 @@ pub const OwnerScope = struct {
     }
 };
 
+pub const QuePaxaPrefix = struct {
+    incarnation: [32]u8,
+    configuration: u64,
+    index: u64,
+    hash: [32]u8,
+
+    pub fn covers(self: QuePaxaPrefix, position: @import("antfly_local_sources").storage_db_receipt_position.Position) bool {
+        return position == .raft and position.raft.term <= self.configuration and position.raft.index <= self.index;
+    }
+
+    pub const wire_size = 80;
+    pub fn encode(self: QuePaxaPrefix) [wire_size]u8 {
+        var bytes: [wire_size]u8 = undefined;
+        @memcpy(bytes[0..32], &self.incarnation);
+        std.mem.writeInt(u64, bytes[32..40], self.configuration, .little);
+        std.mem.writeInt(u64, bytes[40..48], self.index, .little);
+        @memcpy(bytes[48..80], &self.hash);
+        return bytes;
+    }
+    pub fn decode(bytes: *const [wire_size]u8) QuePaxaPrefix {
+        return .{
+            .incarnation = bytes[0..32].*,
+            .configuration = std.mem.readInt(u64, bytes[32..40], .little),
+            .index = std.mem.readInt(u64, bytes[40..48], .little),
+            .hash = bytes[48..80].*,
+        };
+    }
+};
+
 pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: []const u8) type {
+    return proofFor(message_domain, accepted_domain, false);
+}
+
+pub fn OrderedProofFor(comptime message_domain: []const u8, comptime accepted_domain: []const u8) type {
+    return proofFor(message_domain, accepted_domain, true);
+}
+
+fn proofFor(comptime message_domain: []const u8, comptime accepted_domain: []const u8, comptime ordered_prefix: bool) type {
     comptime {
         if (message_domain.len == 0 or accepted_domain.len == 0 or std.mem.eql(u8, message_domain, accepted_domain))
             @compileError("root attestation requires distinct nonempty protocol domains");
@@ -75,9 +112,11 @@ pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: [
         native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
         root_generation: u64,
         signature: [64]u8,
+        quepaxa_prefix: ?QuePaxaPrefix = null,
 
         pub fn nativeJsonSkipField(self: Proof, comptime name: []const u8) bool {
-            return std.mem.eql(u8, name, "native_pin") and self.native_pin == null;
+            return (std.mem.eql(u8, name, "native_pin") and self.native_pin == null) or
+                (std.mem.eql(u8, name, "quepaxa_prefix") and self.quepaxa_prefix == null);
         }
         pub fn jsonStringify(self: Proof, writer: anytype) !void {
             try writer.beginObject();
@@ -86,6 +125,11 @@ pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: [
                     if (self.native_pin) |pin| {
                         try writer.objectField(field);
                         try writer.write(pin);
+                    }
+                } else if (comptime std.mem.eql(u8, field, "quepaxa_prefix")) {
+                    if (self.quepaxa_prefix) |cut| {
+                        try writer.objectField(field);
+                        try writer.write(cut);
                     }
                 } else {
                     try writer.objectField(field);
@@ -126,6 +170,13 @@ pub fn ProofFor(comptime message_domain: []const u8, comptime accepted_domain: [
                 if (!std.mem.eql(u8, &actual, &self.authority.native)) return error.InvalidGenerationPublication;
                 hash.update("native-physical-pin/v1\x00");
                 hash.update(&try pin.encode());
+            }
+            if (self.quepaxa_prefix) |cut| {
+                if (!ordered_prefix or self.authority != .raft or cut.configuration == 0 or cut.index == 0 or
+                    !std.mem.eql(u8, &cut.incarnation, &self.identity.metadata_incarnation) or
+                    std.mem.allEqual(u8, &cut.hash, 0)) return error.InvalidGenerationPublication;
+                hash.update("quepaxa-completed-prefix/v1\x00");
+                hash.update(&cut.encode());
             }
             var digest: [32]u8 = undefined;
             hash.final(&digest);

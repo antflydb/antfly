@@ -98,6 +98,10 @@ pub fn requiresQuePaxaSchemaReplay(bytes: []const u8) bool {
     return requiresMarker(bytes, "quepaxa_replay");
 }
 
+pub fn requiresQuePaxaIndexDelivery(bytes: []const u8) bool {
+    return requiresMarker(bytes, "quepaxa_prefix");
+}
+
 pub fn requiresQuePaxaPrefix(bytes: []const u8) bool {
     return requiresMarker(bytes, "quepaxa");
 }
