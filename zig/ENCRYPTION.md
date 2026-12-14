@@ -2756,7 +2756,16 @@ index generation. Public document fields remain accessible independently.
 Stripped Debug CLI `3bbf520c45ce` passed this check before and after
 restart with one and three shards in directories and on encrypted APFS.
 These cases exercised same-table traversal with a producer reading a
-second table. They do not qualify generated fields on cross-table targets.
+second table.
+
+Distributed graph hydration currently authorizes target tables and rows.
+It cannot verify generated fields against each target's producers.
+If a result includes a cross-table node, traversal, pattern matching and
+shortest-path queries reject projections requesting artifacts, chunks or
+embeddings before fetching documents. This includes deferred projections.
+Public target fields and explicit exclusions still work. The 41 focused
+stripped Debug tests included mixed-table and same-table projections.
+Supporting generated fields on cross-table targets remains open.
 Requests for chunks, artifacts or embeddings require access to all
 declared producers. A named member scan checks the producer name even
 when its declaration has been removed. A literal hint also pins the

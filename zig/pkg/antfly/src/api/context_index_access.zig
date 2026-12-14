@@ -109,7 +109,7 @@ pub const Selection = struct {
     index_fences: []const db.IndexAliasFence = &.{},
 };
 
-fn projectsGenerated(fields: []const []const u8) bool {
+pub fn projectsGenerated(fields: []const []const u8) bool {
     const projection = local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
     return projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
 }

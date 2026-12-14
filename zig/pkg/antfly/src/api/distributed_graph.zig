@@ -5745,7 +5745,7 @@ fn executeDistributedPattern(
 
     // Hydrate documents if requested.
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
 
@@ -6049,7 +6049,7 @@ fn executeDistributedConjunctivePattern(
         if (unique_nodes.len > 0) alloc.free(unique_nodes);
     }
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     const name = state.name;
@@ -7023,7 +7023,7 @@ fn executeDistributedTraverse(
         });
     }
     const hydrated_hits = if (hydration_requested)
-        try hydrateHitsForResultNodes(alloc, admission, state.nodes.items, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, state.nodes.items, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     state.hits = try adoptHydratedHits(
@@ -7095,7 +7095,7 @@ fn executeDistributedShortestPath(
     }
 
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     errdefer {
@@ -7393,7 +7393,7 @@ fn executeDistributedKShortestPaths(
     }
 
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, out_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, out_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     errdefer {
@@ -9620,9 +9620,11 @@ fn hydrateHitsForResultNodes(
     alloc: std.mem.Allocator,
     admission: *GraphNodeAdmissionContext,
     nodes: []const graph_query_mod.GraphResultNode,
-    include_all_fields: bool,
-    fields: []const []const u8,
+    query: graph_query_mod.GraphQuery,
 ) ![]db_mod.types.SearchHit {
+    const retrieval = query.documentRetrievalQuery();
+    const include_all_fields = retrieval.include_all_fields;
+    const fields = retrieval.fields;
     // Most nodes are hydrated from the query table. Mention/DocRef edges carry a
     // cross-table endpoint (`node.table`, e.g. the canonical "entities" table)
     // that must be routed and hydrated against *that* table's shard topology,
@@ -9662,6 +9664,13 @@ fn hydrateHitsForResultNodes(
             admission.consistency,
         );
     }
+
+    // The source table's producer grants do not cover a target's
+    // artifacts. Target hydration currently binds only table and row
+    // permissions. Check the original projection before any batch, even
+    // when expression evaluation defers projection until after retrieval.
+    if (@import("context_index_access.zig").projectsGenerated(query.fields))
+        return error.UnsupportedQueryRequest;
 
     // Bucket node keys by their effective hydration table.
     var tables = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)).empty;
@@ -14194,7 +14203,26 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
         try std.testing.expect(admitted[0]);
         try std.testing.expectEqual(@as(u32, 0), state.cross_table_calls);
     }
-    const hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..], true, &.{});
+    var query = graph_query_mod.GraphQuery{
+        .query_type = .traverse,
+        .index_name = "graph_idx",
+        .start_nodes = .{ .keys = &.{"doc:a"} },
+        .include_documents = true,
+        .include_all_fields = false,
+    };
+    for ([_][]const u8{ "_artifacts.summary", "_chunks", "_embeddings.dense" }) |field| {
+        const projection = [_][]const u8{ "title", field };
+        query.fields = &projection;
+        for ([_]bool{ false, true }) |deferred| {
+            query.defer_document_projection = deferred;
+            try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, nodes[0..], query));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 0), state.cross_table_calls);
+    query.defer_document_projection = false;
+    query.fields = &.{ "title", "-_artifacts" };
+    const hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..], query);
     defer {
         for (hits) |*hit| hit.deinit(alloc);
         alloc.free(hits);
@@ -14208,6 +14236,17 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     try std.testing.expectEqualStrings("person/ada", hits[1].id);
     try std.testing.expect(hits[1].doc_ordinal == null);
     try std.testing.expectEqualStrings("entities", hits[1].source_table.?);
+
+    // Single-table projections keep using the query's original owner.
+    query.fields = &.{"_artifacts.summary"};
+    const local_hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..1], query);
+    defer {
+        for (local_hits) |*hit| hit.deinit(alloc);
+        alloc.free(local_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), local_hits.len);
+    try std.testing.expectEqual(@as(u32, 2), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
 
     const denying_authorizer = Authorizer{ .allow_entities = false };
     var denied_admission = GraphNodeAdmissionContext.init(
