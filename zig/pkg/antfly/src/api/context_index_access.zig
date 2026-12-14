@@ -38,6 +38,9 @@ pub fn matchesQueryCatalog(a: Allocator, owner_indexes: []const u8, query_indexe
 fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
     return switch (indexes.inferIndexType(name, config) orelse return false) {
         .full_text => blk: {
+            if (request.hierarchy_children) |children| {
+                if (children.literal_hint) |hint| if (same(name, hint.index)) break :blk true;
+            }
             for (request.full_text_queries) |search| if (same(name, search.index_name)) break :blk true;
             if (!tables_api.queryNeedsPrimaryTextIndex(request) and request.filter_text == null and request.exclusion_text == null and request.doc_filter_bindings.len == 0) break :blk false;
             const requested = request.index_name orelse request.primary_text_index_name orelse break :blk true;
@@ -110,10 +113,18 @@ pub const Selection = struct {
 /// request's active text index and resolved physical alias names are used
 /// instead of interpreting public index selectors a second time.
 pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest) !Selection {
-    if (indexes_json.len == 0) return .{};
+    var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var scans_all_children = false;
+    if (request.hierarchy_children) |children| {
+        // A member scan can name a historical producer even after its
+        // declaration is removed. Check the recorded audience by name.
+        if (children.artifact_name) |name| {
+            try roots.put(a, name, {});
+        } else scans_all_children = true;
+    }
+    if (indexes_json.len == 0) return .{ .roots = roots.keys() };
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
-    var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
     var membership: FilterIndexes = .empty;
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
@@ -138,14 +149,20 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
     }
 
-    const projection = local.storage_db_query_projection.buildSearchFieldSelectionPlan(request).special;
-    if (projection.all_artifacts or projection.all_chunks or projection.all_embeddings or request.hierarchy_children != null) {
+    // A hit, a grouped match and each ancestor have independent field
+    // lists. Any of them can load generated payloads during hydration.
+    const projects_generated = for ([_][]const []const u8{
+        request.fields,
+        request.hierarchy_match_fields,
+        request.hierarchy_source_fields,
+        request.hierarchy_unit_fields,
+    }) |fields| {
+        const projection = local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
+        if (projection.all_artifacts or projection.all_chunks or projection.all_embeddings) break true;
+    } else false;
+    if (projects_generated or scans_all_children) {
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
-        for (declarations) |config| {
-            const all = projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
-            if (all or same(config.name, request.hierarchy_children.?.artifact_name orelse config.name))
-                try roots.put(a, config.name, {});
-        }
+        for (declarations) |config| try roots.put(a, config.name, {});
     }
     return .{ .roots = roots.keys(), .index_fences = fences.items };
 }
@@ -354,4 +371,67 @@ test "auth row filter search scopes select retriever and nested membership sourc
         ,
     });
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), filtered.roots);
+}
+
+test "auth row filter search scopes follow generated fields on grouped matches and ancestors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"peers","key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const owner: context_host.TableInfo = .{
+        .table_id = 10,
+        .name = "docs",
+        .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"summary\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+    };
+    const peer: context_host.TableInfo = .{ .table_id = 20, .name = "peers", .indexes_json = "{}" };
+    var ranked = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_search":{"match":"example","field":"body"},"hierarchy":{"ancestors":{"source":{"fields":["_embeddings.dense"]}}}}
+    );
+    defer ranked.deinit(a);
+    for ([_]db.SearchRequest{
+        .{ .hierarchy_match_fields = &.{"_chunks.body"} },
+        ranked.req,
+        .{ .hierarchy_unit_fields = &.{"_artifacts.summary"} },
+    }) |request| {
+        const selected = try selectAlloc(a, owner.indexes_json, request);
+        const scope = try producerScopeAlloc(a, &.{ owner, peer }, owner, selected.roots);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), scope.owner_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), scope.source_tables);
+    }
+    const ordinary = try selectAlloc(a, owner.indexes_json, .{
+        .hierarchy_match_fields = &.{"text"},
+        .hierarchy_source_fields = &.{"-_embeddings"},
+        .hierarchy_unit_fields = &.{"page"},
+    });
+    try std.testing.expectEqual(0, ordinary.roots.len);
+}
+
+test "auth row filter search scopes pin member hint indexes and keep historical producers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"ft":{"type":"full_text","_index_incarnation":10,"sources":[{"artifact":"chunks","field":"text"}]}}
+    ;
+    var request: db.SearchRequest = .{ .hierarchy_children = .{
+        .artifact_name = "chunks",
+        .parent_id = "parent",
+        .literal_hint = .{ .index = "ft", .field = "text", .contains = "abc" },
+    } };
+    const selected = try selectAlloc(a, catalog, request);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"chunks"}), selected.roots);
+    try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "ft", .incarnation = 10 }}), selected.index_fences);
+    request.index_alias_fences = &.{.{ .name = "ft", .incarnation = 9 }};
+    try std.testing.expectError(error.CatalogGenerationChanged, selectAlloc(a, catalog, request));
+    request.index_alias_fences = &.{};
+    request.hierarchy_children.?.literal_hint = null;
+    for ([_][]const u8{ "", "{}" }) |empty| {
+        const historical = try selectAlloc(a, empty, request);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"chunks"}), historical.roots);
+    }
 }

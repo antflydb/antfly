@@ -2712,6 +2712,20 @@ that admitted the query. The stripped macOS arm64 CLI `3a8d76f1fbb7`
 passed the five projection, row-image and ranked cases in one run.
 The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
+Ranked search checks generated fields requested on grouped matches and
+on source and unit ancestors independently of the top-level field list.
+Requests for chunks, artifacts or embeddings require access to all
+declared producers. A named member scan checks the producer name even
+when its declaration has been removed. A literal hint also pins the
+requested text index to the query catalog.
+
+Stripped Debug CLI `99310c5178bd` passed nested projection tests in
+ordinary directories and on encrypted APFS. A reader with restricted
+source access could still retrieve the public ranked result with
+ordinary fields. Requesting generated fields returned 403 before and
+after restart. An ordered member scan using a text hint also required
+unfiltered source access on the standalone server.
+
 The stripped macOS arm64 CLI `689aea8fdf26` also exercised these
 authorization paths with both server roots on encrypted APFS. The bound
 row-image cases covered document, graph and filter-query inputs. The graph

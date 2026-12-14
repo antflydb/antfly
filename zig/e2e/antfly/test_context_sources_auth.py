@@ -40,6 +40,7 @@ from test_auth import (  # noqa: F401 - pytest fixtures
     SplitAuthServer,
     _basic_auth,
     _wait_until,
+    auth_api,
     stateful_auth_api,
 )
 from test_context_sources import (  # noqa: F401 - pytest fixtures
@@ -176,7 +177,8 @@ def _assert_artifact_highlight(result, key, artifact, expected):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_asset_point_projection_requires_source_access(
-    stateful_auth_api: AuthApi, echo_generator
+    stateful_auth_api: AuthApi,  # noqa: F811 - imported pytest fixture
+    echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = stateful_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -614,7 +616,9 @@ def test_context_asset_point_projection_requires_source_access(
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("source_kind", ["document", "graph", "query"])
 def test_artifact_row_filter_checks_bound_source_image(
-    derived_artifact_auth_api: AuthApi, echo_generator, source_kind
+    derived_artifact_auth_api: AuthApi,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    source_kind,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1087,7 +1091,8 @@ def test_artifact_row_filter_checks_bound_source_image(
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
-    derived_artifact_auth_api: AuthApi, echo_generator
+    derived_artifact_auth_api: AuthApi,
+    echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1294,8 +1299,97 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_hierarchy_member_hint_requires_source_access(
+    auth_api: AuthApi,  # noqa: F811 - imported pytest fixture
+    echo_generator,  # noqa: F811 - imported pytest fixtures
+):
+    # Ordered member scans require retained snapshot storage, provided by
+    # the standalone fixture. Split servers need an external artifact store.
+    api = auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for name in ("member_inputs", "member_outputs"):
+        api.create_table(name, {"num_shards": 1})
+    api.batch_write(
+        "member_inputs",
+        {"inserts": {"source": {"org": "one", "title": "Protected member input"}}},
+    )
+    api.put(
+        "/tables/member_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "member_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.post(
+        "/tables/member_outputs/indexes/brief_text",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "brief", "field": "statement"}],
+        },
+    )
+    _create_user(
+        api, "member_reader", [("member_inputs", "read"), ("member_outputs", "read")]
+    )
+    _create_user(api, "member_output_only", [("member_outputs", "read")])
+    api.batch_write(
+        "member_outputs",
+        {
+            "inserts": {"generated": {"body": "public owner", "source": "source"}},
+            "sync_level": "enrichments",
+        },
+    )
+    members = {
+        "hierarchy": {
+            "children": {
+                "parent": {"level": "source", "id": "generated"},
+                "level": "member",
+                "artifact": "brief",
+                "literal_hint": {
+                    "index": "brief_text",
+                    "field": "statement",
+                    "contains": "Protected",
+                },
+            }
+        },
+        "fields": ["statement"],
+        "order_by": [{"field": "_hierarchy.position"}],
+        "limit": 5,
+    }
+
+    path = "/tables/member_outputs/query"
+    _as(api, "member_reader", "member_reader")
+    assert _wait_until(
+        lambda: (
+            "Protected member input"
+            in (_statement(api, "member_outputs", "generated", "brief") or "")
+        ),
+        timeout=20,
+    ), api._server.debug_logs()
+    result = api.post(path, members)["responses"][0]["hits"]["hits"]
+    assert "Protected member input" in json.dumps(result), result
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(
+        "/auth/v1/users/member_reader/row-filters/member_inputs",
+        {"term": {"org": "one"}},
+    )
+    for user in ("member_reader", "member_output_only"):
+        _as(api, user, user)
+        denied = api.request_raw("POST", path, json=members)
+        assert denied.status_code == 403, denied.text
+        assert "Protected member input" not in denied.text
+        assert '"hits"' not in denied.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_artifact_vector_search_requires_source_access(
-    derived_artifact_auth_api: AuthApi, echo_generator, openai_embedder
+    derived_artifact_auth_api: AuthApi,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    openai_embedder,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1318,20 +1412,32 @@ def test_artifact_vector_search_requires_source_access(
             },
         ),
     )
-    api.put(
-        f"{artifacts}/chunks/enrichment",
-        {
-            "kind": "chunk",
-            "field": "statement",
-            "source_artifact_name": "brief",
-            "chunk_size": 128,
-            "chunk_overlap": 16,
-            "chunker": {
-                "provider": "antfly",
-                "model": "fixed-bert-tokenizer",
-                "store_chunks": True,
-                "text": {"target_tokens": 64, "overlap_tokens": 8},
+    # A public chunk index provides ranked hits independently of the
+    # restricted producer. Only the nested projection needs source access.
+    for name, source in (
+        ("chunks", {"field": "statement", "source_artifact_name": "brief"}),
+        ("public_chunks", {"field": "text"}),
+    ):
+        api.put(
+            f"{artifacts}/{name}/enrichment",
+            {
+                "kind": "chunk",
+                **source,
+                "chunk_size": 128,
+                "chunk_overlap": 16,
+                "chunker": {
+                    "provider": "antfly",
+                    "model": "fixed-bert-tokenizer",
+                    "store_chunks": True,
+                    "text": {"target_tokens": 64, "overlap_tokens": 8},
+                },
             },
+        )
+    api.post(
+        "/tables/vector_outputs/indexes/public_chunks_text",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "public_chunks", "field": "text"}],
         },
     )
     embedding_config = {
@@ -1364,7 +1470,13 @@ def test_artifact_vector_search_requires_source_access(
     api.batch_write(
         "vector_outputs",
         {
-            "inserts": {"generated": {"body": "public owner", "source": "source"}},
+            "inserts": {
+                "generated": {
+                    "body": "public owner",
+                    "text": "public passage",
+                    "source": "source",
+                }
+            },
             "sync_level": "enrichments",
         },
     )
@@ -1380,6 +1492,29 @@ def test_artifact_vector_search_requires_source_access(
         "limit": 5,
     }
     count = {**search, "count": True}
+
+    def ranked(hierarchy):
+        return {
+            "full_text_index": "public_chunks_text",
+            "full_text_search": {"field": "text", "match": "public"},
+            "fields": ["text", "body"],
+            "hierarchy": hierarchy,
+            "limit": 5,
+        }
+
+    ordinary = ranked({"ancestors": {"source": {"fields": ["body"]}}})
+    nested = (
+        ranked({"ancestors": {"source": {"fields": ["body", "_chunks.chunks"]}}}),
+        ranked({"ancestors": {"unit": {"fields": ["text", "_artifacts.brief"]}}}),
+        ranked(
+            {
+                "group_by": {
+                    "level": "source",
+                    "matches": {"fields": ["text", "_embeddings.dense"]},
+                }
+            }
+        ),
+    )
 
     def vector_ready(query):
         response = api.request_raw("POST", query_path, json=query)
@@ -1446,7 +1581,8 @@ def test_artifact_vector_search_requires_source_access(
             },
             "limit": 10,
         }
-        for query in (search, semantic, count, similar):
+        assert vector_ready(ordinary), api.post(query_path, ordinary)
+        for query in (search, semantic, count, similar, *nested):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert '"generated"' not in response.text
@@ -1465,6 +1601,8 @@ def test_artifact_vector_search_requires_source_access(
         )
         assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
+        for query in (ordinary, *nested):
+            assert vector_ready(query), (query, api.post(query_path, query))
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]
         assert count_hits["total"] == vector_hits["total"], counted
@@ -1502,7 +1640,8 @@ def test_artifact_vector_search_requires_source_access(
 
 
 def test_context_sources_honor_auth_and_row_policies(
-    stateful_auth_api: AuthApi, echo_generator
+    stateful_auth_api: AuthApi,  # noqa: F811 - imported pytest fixture
+    echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
     api = stateful_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
