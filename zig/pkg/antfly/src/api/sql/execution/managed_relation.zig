@@ -36,8 +36,8 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
     root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
 }
 
-/// Restrict decryption to named output columns. In a join, both operands
-/// of each equality must be public columns of a direct table input.
+/// Restrict decryption to qualified output columns and direct equijoin
+/// operands. Both uses participate in the same table-specific grant checks.
 pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) bool {
     if (statement != .select) return false;
     const select = statement.select;
@@ -84,13 +84,21 @@ fn projectsFrom(source: *const local.sql_ast.Relation, target: domain.Target, fi
     }
 }
 
-fn requirePublicJoin(source: *const local.sql_ast.Relation, protected_names: []const []const u8) !void {
+const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_fields);
+
+/// Even an equality returning only public IDs reveals information about
+/// both keys. Retain each operand in the scan policy so grant revocation,
+/// cursor restrictions and the no-spill rule also apply to hidden keys.
+fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
     if (source.* != .join) return;
     const on = source.join.condition.?.binary;
-    if (columnOrdinal(protected_names, unqualified(on.left.column)) != null or
-        columnOrdinal(protected_names, unqualified(on.right.column)) != null) return error.Forbidden;
-    try requirePublicJoin(source.join.left, protected_names);
-    try requirePublicJoin(source.join.right, protected_names);
+    for ([_][]const u8{ on.left.column, on.right.column }) |field| {
+        const ordinal = columnOrdinal(protected_names, unqualified(field)) orelse continue;
+        if (std.mem.indexOfScalar(u8, field, 0) == null) return error.Forbidden;
+        if (projectsFrom(source, target, field)) selected.set(ordinal);
+    }
+    try selectJoinKeys(source.join.left, target, protected_names, selected);
+    try selectJoinKeys(source.join.right, target, protected_names, selected);
 }
 
 fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
@@ -441,24 +449,26 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     // table's policy before making any private projection available to SQL.
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
         try requirePublicPredicate(predicate, protected_names);
-    if (root.managed_join) |source| try requirePublicJoin(source, protected_names);
     const separate_roles = definition.column_decryptors;
     if (separate_roles) |roles| {
         if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
             return error.InvalidSqlBackendResponse;
     }
-    var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
+    var selected: PrivateColumns = .empty;
+    if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
+        selected.set(ordinal);
+    };
+    var required_decryptions = selected.iterator(.{});
+    while (required_decryptions.next()) |ordinal| {
         if (root.context.forbid_managed_field_decryption) return error.Forbidden;
-        if (selected.isSet(ordinal)) continue;
         const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
         for (authority.roles) |role| {
             if (std.mem.eql(u8, &role.instance, &decryptor)) break;
         } else return error.Forbidden;
-        selected.set(ordinal);
-    };
+    }
 
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -980,6 +990,7 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
     if (root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const revision = (entries[0].table.scope orelse return error.SqlStatementSnapshotRequired).revision;
     var native_count: usize = 0;
+    var private_join = false;
     for (entries) |entry| {
         if (entry.table.managed_relational == null) {
             const t = entry.table;
@@ -991,7 +1002,10 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             native_count += 1;
             continue;
         }
-        if (entry.table.managed_private_projections.len != 0 and root.managed_join == null) return error.UnsupportedSqlExecution;
+        if (entry.table.managed_private_projections.len != 0) {
+            if (root.managed_join == null) return error.UnsupportedSqlExecution;
+            private_join = true;
+        }
         if ((entry.table.scope orelse return error.InvalidSqlBackendResponse).revision != revision) return error.CatalogGenerationChanged;
         _ = try validateScan(root, entry);
     }
@@ -1033,6 +1047,12 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
         for (entries, set.cursors) |entry, *cursor| {
             if (entry.table.managed_relational != null) continue;
             cursor.* = borrowed[n];
+            // A probe filter can carry exact values from the other side
+            // of a join. Keep decrypted keys inside the local executor.
+            if (private_join) {
+                cursor.set_dynamic_filter = null;
+                cursor.wants_exact_filter = null;
+            }
             n += 1;
         }
     }

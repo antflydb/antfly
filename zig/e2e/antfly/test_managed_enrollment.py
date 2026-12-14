@@ -5145,8 +5145,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
     native = {**target, "table": "range_native"}
     with connect(admin) as conn:
-        conn.execute("CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT)")
-        conn.execute("INSERT INTO range_native VALUES ('0-lower', 9), ('z-upper', 11)")
+        conn.execute(
+            "CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT, code BYTEA)"
+        )
+        conn.execute(
+            "INSERT INTO range_native VALUES ('0-lower', 9, %s), ('z-upper', 11, %s)",
+            (b"public-code", b"unrelated"),
+        )
 
     split_key = "80"  # Initial midpoint of the two-shard byte keyspace.
     rows = [
@@ -5218,8 +5223,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for key, visits, _ in (rows[0], rows[-1]):
             writes.execute(
                 "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
-                (key, visits + 10, label_marker),
+                (key, visits + 10, rows[0][2] if key == "z-upper" else label_marker),
             )
+
+        # One deliberately public reference value also occurs in the
+        # protected column. All other private markers stay managed.
+        writes.execute(
+            "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
+            ("label-only", 17, b"public-code"),
+        )
 
         def joined_rows():
             return reads.execute(
@@ -5287,15 +5299,45 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert joined_private() == expected_private
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
+
+        # Both protected keys require decrypt grants even when neither
+        # appears in the result. The matching rows have different IDs.
+        hidden_keys = (
+            "SELECT r._id, l._id FROM range_records r "
+            "JOIN range_labels l ON r.notes = l.notes"
+        )
+
+        def matched_ids():
+            return reads.execute(hidden_keys, prepare=True).fetchall()
+
+        def mixed_key_rows():
+            return reads.execute(
+                "SELECT n.score, l._id FROM range_native n "
+                "JOIN range_labels l ON n.code = l.notes",
+                prepare=True,
+            ).fetchall()
+
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            mixed_key_rows()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            matched_ids()
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
         assert joined_private(both=True) == [
-            (*row, label_marker) for row in expected_private
+            (*expected_private[0], label_marker),
+            (*expected_private[1], rows[0][2]),
         ]
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            reads.execute(
-                "SELECT r.notes FROM range_records r JOIN range_labels l ON r.notes = l.notes"
-            )
+        assert matched_ids() == [("0-lower", "z-upper")]
+        assert mixed_key_rows() == [(9, "label-only")]
+        with (
+            psycopg.ClientCursor(reads) as cursor,
+            pytest.raises(psycopg.errors.SyntaxError),
+        ):
+            cursor.execute(f"DECLARE held_keys CURSOR WITH HOLD FOR {hidden_keys}")
         control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            mixed_key_rows()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
         assert joined_private() == expected_private
@@ -5635,7 +5677,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
         assert joined_private() == expected_private
         assert joined_rows() == expected_join
+        control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+        assert matched_ids() == [("0-lower", "z-upper")]
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

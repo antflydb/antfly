@@ -3602,20 +3602,31 @@ in the same snapshot. A failed confirmation or a catalog change stops
 the statement before row delivery. Cleanup shares a deadline across the
 open cursors.
 
-A direct equijoin can return qualified protected columns when the join
-keys and predicates are public. Each table needs its own read grant and
-each projected protected column requires its table's decrypt grant. The
-local executor disables spill and distributed joins for these results
-and clears allocations released through its statement memory budget.
-Protected projections exclude held cursors, expressions, ordering,
-grouping and distinct results.
+Direct equijoins can compare qualified protected columns and return
+qualified public or protected columns. Every protected operand needs its
+table’s decrypt grant, even when the query returns only public IDs.
+Matching rows can reveal equality. The coordinator therefore retains
+the grants for hidden join keys and rechecks them during delivery.
+For example, the following query needs both tables’ read grants and
+both `notes` decrypt grants.
 
-On encrypted APFS, the stripped Debug CLI `bbe06f2fe546` joined two
-independently enrolled tables with different decrypt roles. The test
-projected one side, granted access to the other, read both binary values,
-then revoked the second grant and confirmed that only the first projection
-still worked. It rejected a protected join key and a held cursor and
-repeated the authorized read after data leader replacement.
+```sql
+SELECT r._id, l._id
+FROM range_records r JOIN range_labels l ON r.notes = l.notes
+```
+
+The local executor compares plaintext within the statement memory
+budget. It disables spill and distributed joins, prevents dynamic probe
+filters from passing keys to native scans, and clears allocations on
+release. Residual predicates must use public columns. Protected joins
+exclude held cursors, expressions, ordering, grouping and distinct
+results. An encrypted column’s ciphertext is never an equality key.
+
+On encrypted APFS, stripped Debug CLI `b67674db1643` matched two rows
+with different IDs using protected binary keys. The prepared query
+failed without either required grant and succeeded after data leader
+replacement with both grants. The test also matched a native binary
+column to a protected key and rejected a held cursor returning only IDs.
 
 For ordinary relational tables joined to managed tables, the coordinator
 captures the native statement snapshot after every managed capture and
@@ -3635,6 +3646,9 @@ the same mixed-storage query and managed join after leader replacement,
 with 256 additional 60 KiB protected values on the two shards. The run
 also checked an eight-second reader pause, interrupted delivery after
 revocation, and absence of the private markers on all three replicas.
+Stripped Debug CLI `6ef5479fa580` repeated the 15 MiB workload with
+protected equality keys after leader replacement, matching the one pair
+of IDs and denying access after revocation. Only one input was large.
 Both sides projecting large private values can still exhaust memory.
 Spilling protected data to disk remains disabled.
 
