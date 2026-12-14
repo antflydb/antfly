@@ -5358,6 +5358,10 @@ pub const WasmCompute = struct {
         return fromBuf(out);
     }
 
+    fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+        if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+    }
+
     fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_start: usize, src: CT, src_start: usize, rows: usize, cols: usize) anyerror!bool {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const target = toBuf(dst);
@@ -6000,6 +6004,7 @@ pub const WasmCompute = struct {
         .reshape2D = reshape2DOp,
         .allocUninitF32Shape = allocUninitF32ShapeOp,
         .copyRows2D = copyRows2DOp,
+        .cacheWrite = cacheWriteOp,
         .concatRows2D = concatRows2DOp,
         .sliceRows2D = sliceRows2DOp,
         .linear = linearOp,

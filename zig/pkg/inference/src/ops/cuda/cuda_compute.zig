@@ -76,6 +76,8 @@ const ops = @import("../ops.zig");
 const kernel_geometry = ops.kernel_descriptor.kernel_geometry;
 const tensor_mod = @import("../../backends/tensor.zig");
 const buffer_mod = @import("buffer.zig");
+const plan_frame_mod = @import("plan_frame.zig");
+const plan_arena = @import("plan_arena.zig");
 const context_mod = @import("context.zig");
 const allocation_ledger = @import("allocation_ledger.zig");
 const CacheQuota = @import("cache_quota.zig").Quota;
@@ -134,6 +136,8 @@ const resident_structured = @import("resident_structured.zig");
 const readonly_bank = @import("mapped_readonly_bank.zig");
 
 pub const CudaTensor = struct {
+    /// A view of paged KV storage (`pagedKvViewOp`): no device bytes of its own.
+    paged_kv: ?PagedKvBinding = null,
     /// Present only on the root of an immutable mapped BF16 bank.
     mapped_readonly_bank: ?*readonly_bank.Bank = null,
     /// Optional cold receiver payload. Header/shape allocator stays synchronous;
@@ -1342,6 +1346,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes: usize = 0,
     launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks: usize = 0,
     launch_attention_gqa_decode_fast: usize = 0,
+    launch_attention_gqa_decode_wide: usize = 0,
     launch_attention_gqa_decode_fast_fallbacks: usize = 0,
     launch_attention_gqa_prefill_fast: usize = 0,
     launch_attention_gqa_prefill_tiled: usize = 0,
@@ -2981,7 +2986,7 @@ pub const CudaCompute = struct {
     }
 
     pub fn lightOnBf16VisionEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.capability_profile == .lightonocr3 and self.lighton.precision == .bf16_vision and
             !self.resident_training_cache and self.lazy_host_store == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
@@ -3039,7 +3044,7 @@ pub const CudaCompute = struct {
     /// QKV GEMM, its bias, attention precision, and output projection are unchanged.
     pub fn lightOnVisionAttention(cb: *const ops.ComputeBackend, packed_ct: CT, positions: []const u32, batch: usize, rows: usize, heads: usize, dim: usize, theta: f32, projection: ?VisionOutputResidual, residual_fused: *bool) !?CT {
         if (comptime !cuda_enabled) return null;
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.lighton.fused_vision_qkv_enabled or self.capability_profile != .lightonocr3 or self.resident_training_cache or
             self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -3119,7 +3124,7 @@ pub const CudaCompute = struct {
     /// Graph execution is authorized only by an exclusive reader epoch. The
     /// shared session backend never infers ownership from a request pointer.
     pub fn lightOnDecodeGraphEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lightOnGraphDecision() == .enabled;
     }
@@ -3147,7 +3152,7 @@ pub const CudaCompute = struct {
     /// The epoch caller owns execution. A retained graph must be suspended
     /// and independent of the foreground workspace.
     pub fn prepareLightOnMatmulFrame(cb: *const ops.ComputeBackend) !void {
-        if (cb.kind() != .cuda) return;
+        if (!owns(cb)) return;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .lightonocr3 or self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active) return;
         const graph = &self.bounded_decode_graph;
@@ -4262,7 +4267,7 @@ pub const CudaCompute = struct {
 
     pub fn lightOnCudaBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
         if (comptime !cuda_enabled) return @splat(0);
-        if (cb.kind() != .cuda) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return .{ self.lighton.cuda_burst_calls, 0, self.lighton.cuda_burst_extra_steps, self.lighton.cuda_burst_extra_rows, self.lighton.cuda_burst_max_width };
     }
@@ -4361,7 +4366,7 @@ pub const CudaCompute = struct {
     };
 
     pub fn lightOnVisionOutputResidual(cb: *const ops.ComputeBackend, input_ct: CT, weight_ct: CT, bias_ct: CT, residual_ct: CT, rows: usize, hidden: usize) !?CT {
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const projection: VisionOutputResidual = .{ .weight = weight_ct, .bias = bias_ct, .residual = residual_ct };
         const input = tensorFromCt(input_ct);
@@ -4438,7 +4443,7 @@ pub const CudaCompute = struct {
 
         pub fn layoutFor(cb: *const ops.ComputeBackend, rows: usize, hidden: usize, intermediate: usize) !?Layout {
             // Target-table identity precedes every opaque context access.
-            if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return null;
+            if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return null;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (compute.shared_operation_owner != null or compute.resident_training_cache or compute.lazy_host_store != null or
                 !lightOnFfnBlockEnabled(cb) or !lightOnDevice(compute).portableKernels() or
@@ -4452,7 +4457,7 @@ pub const CudaCompute = struct {
         pub const OutputRetirements = struct {
             values: [2]?*CudaStorageRetirement = .{ null, null },
             pub fn prepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend) !@This() {
-                if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return error.UnsupportedDenseFfnProgram;
+                if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return error.UnsupportedDenseFfnProgram;
                 const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
                 if (compute.shared_operation_owner != null) return error.UnsupportedDenseFfnProgram;
                 var owners: @This() = .{};
@@ -4493,7 +4498,7 @@ pub const CudaCompute = struct {
             return lease;
         }
         pub fn prepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend, session: @import("../../backends/session.zig").Session, waiter: *const @import("../../runtime/embedding_scheduler.zig").Scheduler.Waiter, layout: Layout, capability: @import("../../execution/storage_admission.zig").Capability, retirements: *OutputRetirements, current: CacheCleanup) !*@This() {
-            if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return error.UnsupportedDenseFfnProgram;
+            if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return error.UnsupportedDenseFfnProgram;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             const actual = (try layoutFor(cb, layout.rows, layout.hidden, layout.intermediate)) orelse return error.UnsupportedDenseFfnProgram;
             if (!std.meta.eql(actual, layout)) return error.InvalidDenseFfnProgram;
@@ -4736,7 +4741,7 @@ pub const CudaCompute = struct {
     /// embeddings. F32 output and merge-major align-corners geometry match
     /// the host projector; no table download or per-image offset upload.
     pub fn lightOnVisionPositions(cb: *const ops.ComputeBackend, input_ct: CT, table_ct: CT, grid_x: usize, grid_y: usize, merge: usize, side: usize, dim: usize) !?CT {
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .lightonocr3 or !lightOnDevice(self).portableKernels() or
             self.lazy_host_store != null or self.resident_training_cache or
@@ -4774,14 +4779,14 @@ pub const CudaCompute = struct {
 
     pub fn lightOnProjectionFusionEnabled(cb: *const ops.ComputeBackend) bool {
         if (comptime !cuda_enabled) return false;
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.capability_profile == .lightonocr3 and self.lighton.fused_projections;
     }
 
     pub fn florenceDepthwiseResidual(cb: *const ops.ComputeBackend, input: CT, weight: CT, bias: CT, batch: usize, height: usize, width: usize, channels: usize) !?CT {
         if (comptime !cuda_enabled) return null;
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .florence2 or !self.florence.fused_depthwise_enabled or self.ctx.info.compute_major < 8 or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -4809,7 +4814,7 @@ pub const CudaCompute = struct {
 
     pub fn concatFlorenceImagePrompt(cb: *const ops.ComputeBackend, image: CT, prompt: CT, batch: usize, image_seq: usize, prompt_seq: usize, dim: usize) !CT {
         if (comptime !cuda_enabled) return error.InvalidShape;
-        if (cb.kind() != .cuda or batch == 0 or batch > 64 or image_seq == 0 or prompt_seq == 0 or dim == 0)
+        if (!owns(cb) or batch == 0 or batch > 64 or image_seq == 0 or prompt_seq == 0 or dim == 0)
             return error.InvalidShape;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const image_shape = [_]i64{ @intCast(batch), @intCast(image_seq), @intCast(dim) };
@@ -4827,7 +4832,7 @@ pub const CudaCompute = struct {
 
     pub fn compactFlorenceSelfCache(cb: *const ops.ComputeBackend, slab: CT, batch: usize, capacity: usize, active_len: usize, dim: usize) !CT {
         if (comptime !cuda_enabled) return error.InvalidShape;
-        if (cb.kind() != .cuda or batch == 0 or batch > 64 or capacity == 0 or active_len == 0 or active_len > capacity or dim == 0)
+        if (!owns(cb) or batch == 0 or batch > 64 or capacity == 0 or active_len == 0 or active_len > capacity or dim == 0)
             return error.InvalidShape;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const shape = [_]i64{ @intCast(batch), @intCast(capacity), @intCast(dim) };
@@ -4972,7 +4977,7 @@ pub const CudaCompute = struct {
 
     pub fn lightOnRaggedCoreEnabled(cb: *const ops.ComputeBackend) bool {
         if (comptime !cuda_enabled) return false;
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.supportsRaggedRecurrent();
     }
@@ -5167,6 +5172,11 @@ pub const CudaCompute = struct {
     physical_execution_cleanup: ?*const CacheCleanup = null,
     capturing_physical_storage: ops.physical_storage.CapturedLeases = .{},
     debug_cuda_graph_capture_active: bool = false,
+    /// A plan segment is being recorded as a CUDA graph
+    /// (`regions.plan_segment`, `plan_frame.zig`).
+    plan_frame: @import("plan_frame.zig").State = .{},
+    /// The device arena of plan forwards (`plan_arena.zig`).
+    plan_arena: @import("plan_arena.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
     debug_cuda_graph_capture_inhibit_once: bool = false,
     debug_cuda_graph_slots: [max_cuda_graph_replay_slots]CudaGraphReplaySlot = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{})),
@@ -7339,6 +7349,8 @@ pub const CudaCompute = struct {
         self.deinitUsing(current, true);
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
+        @import("plan_frame.zig").deinit(self);
+        @import("plan_arena.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
         while (packed_weights.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -8200,7 +8212,7 @@ pub const CudaCompute = struct {
     }
 
     pub fn gemma4SharedKvPrefillEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_SHARED_KV_PREFILL", self.gemma4.e4b_sm89_qualified or self.gemma4.native_plan != null);
     }
@@ -10169,6 +10181,14 @@ pub const CudaKvDeviceStorage = struct {
         return true;
     }
 
+    /// Inside a planned decode step a layer and its table cover the
+    /// sequence's reserved blocks, so they keep their size, and the step's
+    /// kernels their arguments, until the next reservation.
+    fn forcedCapacityTokens(self: *const CudaKvDeviceStorage, logical_blocks: []const kv_block_mod.KvBlockId, page_size_tokens: u16) ?usize {
+        if (plan_frame_mod.coverReserved(self.compute)) return logical_blocks.len * page_size_tokens;
+        return cudaDebugGraphForcedKvReplayCapacityTokens(self.compute);
+    }
+
     fn ensureLayerBlockTable(
         self: *CudaKvDeviceStorage,
         layer: *CudaKvLayer,
@@ -10177,7 +10197,7 @@ pub const CudaKvDeviceStorage = struct {
         page_size_tokens: u16,
         reserved_capacity_tokens: usize,
     ) !void {
-        const upload_blocks = try plannedBlockTableUploadCount(@max(token_count, reserved_capacity_tokens), page_size_tokens, logical_blocks, cudaDebugGraphForcedKvReplayCapacityTokens(self.compute));
+        const upload_blocks = try plannedBlockTableUploadCount(@max(token_count, reserved_capacity_tokens), page_size_tokens, logical_blocks, self.forcedCapacityTokens(logical_blocks, page_size_tokens));
         if (upload_blocks == 0) return;
         const block_table_bytes = try checkedMul(upload_blocks, @sizeOf(kv_block_mod.KvBlockId));
         const signature = blockTableSignature(logical_blocks, upload_blocks, page_size_tokens);
@@ -10262,7 +10282,7 @@ pub const CudaKvDeviceStorage = struct {
 
         const required_capacity = if (compressed_format != null and write.logical_blocks != null and write.page_size_tokens != 0) blk: {
             const logical_blocks = write.logical_blocks.?;
-            const upload_blocks = try plannedBlockTableUploadCount(@max(write.total_token_count, write.device_capacity_tokens), write.page_size_tokens, logical_blocks, cudaDebugGraphForcedKvReplayCapacityTokens(self.compute));
+            const upload_blocks = try plannedBlockTableUploadCount(@max(write.total_token_count, write.device_capacity_tokens), write.page_size_tokens, logical_blocks, self.forcedCapacityTokens(logical_blocks, write.page_size_tokens));
             break :blk try physicalCapacityTokens(logical_blocks, upload_blocks, write.page_size_tokens);
             // F32 KV is contiguous and does not derive its device allocation from
             // reserved logical blocks, so honor the explicit replay reserve here.
@@ -10340,6 +10360,12 @@ pub const CudaKvDeviceStorage = struct {
         const suffix_bytes = try checkedMul(try checkedMul(write.suffix_token_count, row_width), @sizeOf(f32));
         if (k_ref.byte_len < suffix_bytes or v_ref.byte_len < suffix_bytes) return error.InvalidKvShape;
         const layer = try self.ensureLayer(write);
+        if (self.compute.plan_frame.settling) {
+            // A planned decode step's graph writes the rows.
+            layer.token_count = if (layer.compressed_format != null) @max(layer.token_count, write.total_token_count) else write.total_token_count;
+            layer.position_offset = write.position_offset;
+            return;
+        }
         const token_start = write.total_token_count - write.suffix_token_count;
         // Prefill KV-cache writes were previously unattributed. `suffix_token_count`
         // is the number of tokens written (>1 at prefill, 1 at decode), so this
@@ -10349,7 +10375,12 @@ pub const CudaKvDeviceStorage = struct {
         const k_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.k.ptr), @intCast(@intFromPtr(k_ref.handle) + k_ref.byte_offset)), .len = suffix_bytes };
         const v_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.v.ptr), @intCast(@intFromPtr(v_ref.handle) + v_ref.byte_offset)), .len = suffix_bytes };
         if (layer.compressed_format) |format| {
-            const decode_scalars = scalarKvProgress(self.compute);
+            var decode_scalars = scalarKvProgress(self.compute);
+            var fallback_total_tokens = write.total_token_count;
+            if (plan_frame_mod.stepWriteScalars(self.compute, write.total_token_count, write.suffix_token_count)) |bank| {
+                decode_scalars = bank;
+                fallback_total_tokens = write.suffix_token_count;
+            }
             try self.compute.kernels.launchKvWriteSuffixTurboquantF32(
                 &self.compute.ctx,
                 layer.k,
@@ -10365,7 +10396,7 @@ pub const CudaKvDeviceStorage = struct {
                 layer.key_row_bytes,
                 layer.base_key_row_bytes,
                 layer.value_row_bytes,
-                write.total_token_count,
+                fallback_total_tokens,
                 layer.block_table_len,
                 write.page_size_tokens,
                 format,
@@ -10381,6 +10412,7 @@ pub const CudaKvDeviceStorage = struct {
             }
             return;
         }
+        plan_frame_mod.breakStep(self.compute);
         const dst_offset = try checkedMul(token_start, layer.value_row_bytes);
         if (cudaDebugDecodeScalarsReady(self.compute)) {
             try self.compute.kernels.launchKvWriteSuffixDecodeScalarsF32(
@@ -16241,7 +16273,10 @@ pub fn allocRetainedDeviceBuffer(self: *CudaCompute, bytes: usize) !buffer_mod.D
 pub fn allocDeviceBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
     if (self.execution_scope) |scope| return allocScopedDeviceBuffer(self, scope, len, .tensor);
-    return allocDeviceBufferOrdinary(self, len);
+    if (plan_arena.place(self, len)) |placed| return placed;
+    const result = try allocDeviceBufferOrdinary(self, len);
+    plan_arena.record(self, result, len);
+    return result;
 }
 
 const ScopedBufferRole = enum { tensor, operation_scratch, scalar_decode_scratch };
@@ -16249,7 +16284,10 @@ const ScopedBufferRole = enum { tensor, operation_scratch, scalar_decode_scratch
 pub fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
     if (self.execution_scope) |scope| return allocScopedDeviceBuffer(self, scope, len, .operation_scratch);
-    return allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
+    if (plan_arena.place(self, len)) |placed| return placed;
+    const result = try allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
+    plan_arena.record(self, result, len);
+    return result;
 }
 
 /// A one-row decode command can claim stable scratch from its first eager
@@ -16532,6 +16570,7 @@ pub fn discardUnpublishedDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.De
 }
 pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer, comptime checked: bool, comptime disposition: enum { recycle, discard_unpublished }) !void {
     if (buffer.ptr == 0) return;
+    if (plan_arena.release(self, buffer)) return;
     if (self.execution_scope) |scope| {
         if (!scope.isBound()) scope.release(buffer.ptr) else if (scope.owns(buffer.ptr)) {
             scope.release(buffer.ptr);
@@ -16601,6 +16640,14 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
         return;
     }
     try evictTempBufferUnlockedUsing(self, buffer, checked);
+}
+
+/// Free a buffer once the work queued on it is done.
+pub fn retireDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    evictTempBufferUnlocked(self, buffer);
+    buffer.* = .{};
 }
 
 fn evictTempBufferUnlocked(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
@@ -21576,7 +21623,7 @@ const SourceRmsGeometry = struct {
 /// Preserve cuBLAS's BF16 score publication through normalization and the
 /// next value product. Older kernel bundles can still use the F32 boundary.
 pub fn tryCompactAttentionProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, valid: usize, width: usize) !?CT {
-    if (cb.kind() != .cuda or valid == 0 or valid > width) return null;
+    if (!owns(cb) or valid == 0 or valid > width) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.prefixSoftmaxBf16(width) == null) return null;
     const keys = tensorFromCt(k);
@@ -22701,7 +22748,7 @@ pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, inver
 /// Prepare source BF16 projections before uploading a model that requires them.
 /// The CUDA device owns the verified handle for all requests on this session.
 pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
-    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    if (!owns(cb)) return error.UnsupportedBackend;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.bf16_blas == null) {
         try self.ctx.makeCurrent();
@@ -22715,7 +22762,7 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
 
 /// Four adjacent vocabulary elements per lane in a 1024-thread row reduction.
 pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize) !CT {
-    if (cb.kind() != .cuda or width == 0) return error.UnsupportedShape;
+    if (!owns(cb) or width == 0) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -22733,7 +22780,7 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
 }
 
 pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .cuda) return false;
+    if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     return self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
         self.kernels.probability_top8_f32_128 != null;
@@ -22742,7 +22789,7 @@ pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
 /// Select from resident FP32 probabilities. Only the eight ID/weight pairs per
 /// row cross the device boundary for the host expert-grouping step.
 pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities: CT, allocator: std.mem.Allocator) !?ops.MoeRouteSelection {
-    if (cb.kind() != .cuda) return null;
+    if (!owns(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.probability_top8_f32_128 == null) return null;
     const input = tensorFromCt(probabilities);
@@ -22773,7 +22820,7 @@ pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities
 pub const CategoricalPosition = extern struct { argmax: u32, sampled: u32, entropy: f32 };
 
 pub fn supportsCategoricalEntropyRows(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .cuda) return false;
+    if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     return self.kernels.categorical_entropy_bf16_rows_256 != null and cb.vtable.sliceRows2D != null and
         cb.vtable.copyRows2D != null and cb.vtable.allocUninitF32Shape != null;
@@ -22810,7 +22857,7 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
 /// Retain the source softmax reduction order while publishing the value
 /// GEMM's left operand directly in its physical BF16 storage type.
 pub fn packSourceBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
-    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    if (!owns(cb)) return error.UnsupportedBackend;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const src = tensorFromCt(input);
     _ = try sourceScalarTensor(input, src.elem_count);
@@ -22826,7 +22873,7 @@ pub fn packSourceBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
 /// Normalize freshly produced, independently owned F32 score rows in place.
 /// The persistent and block schedules both finish the maximum before writes.
 pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width: usize) !void {
-    if (cb.kind() != .cuda or width == 0 or width > 3072) return error.UnsupportedShape;
+    if (!owns(cb) or width == 0 or width > 3072) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -22836,7 +22883,7 @@ pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width:
 
 /// Fill just the padded suffix of each score row before persistent softmax.
 pub fn tryFillSourceScorePadding(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !bool {
-    if (cb.kind() != .cuda or valid == 0 or valid >= width or width > 1024) return false;
+    if (!owns(cb) or valid == 0 or valid >= width or width > 1024) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const fill = self.ctx.driver.fns.cuMemsetD2D32Async orelse return false;
     const tensor = tensorFromCt(scores);
@@ -22853,7 +22900,7 @@ pub fn tryFillSourceScorePadding(cb: *const ops.ComputeBackend, scores: CT, vali
 /// All planes share the same logical prefix. The caller discards padded
 /// queries after the value product, so their zero rows never reach a token.
 pub fn sourceMaskedSquareSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !void {
-    if (cb.kind() != .cuda or width <= 1024 or width > 3072 or valid == 0 or valid >= width) return error.UnsupportedShape;
+    if (!owns(cb) or width <= 1024 or width > 3072 or valid == 0 or valid >= width) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -23138,6 +23185,138 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
     // each other. No copy in the batch depends on the order of another.
     try submitUnorderedDeviceCopies(self, submit, destinations[0..count], sources[0..count], sizes[0..count], total);
     return true;
+}
+
+const PagedKvBinding = struct {
+    request: ops.PagedKvViewRequest,
+
+    fn kvView(self: PagedKvBinding) ops.KvCacheView {
+        return .{ .sequence_id = self.request.sequence_id, .pool_id = self.request.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = self.request.kv_storage, .max_inflight_tokens = self.request.max_inflight_tokens, .allow_swa_ring = self.request.allow_swa_ring };
+    }
+
+    fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
+        return self.request.manager == other.request.manager and self.request.sequence_id == other.request.sequence_id and self.request.pool_id == other.request.pool_id and self.request.layer_index == other.request.layer_index;
+    }
+};
+
+fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.kv_heads == 0 or request.head_dim == 0) return null;
+    const shape = try self.allocator.dupe(i64, &.{0});
+    errdefer self.allocator.free(shape);
+    const view = try createTensorWithDType(self, .{}, shape, 0, .f32);
+    const tensor = tensorFromCt(view);
+    tensor.owns_buffer = false;
+    tensor.paged_kv = .{ .request = request.* };
+    return view;
+}
+
+/// Paged views write through the device KV storage, as the paged attention
+/// path does (`appendDeviceKvRows`), or through the host manager without one.
+fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const keys = tensorFromCt(k_cache).paged_kv;
+    const values = tensorFromCt(v_cache).paged_kv;
+    if (keys == null and values == null) {
+        try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+        return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+    }
+    const binding = keys orelse return error.InvalidShape;
+    if (values == null or !binding.samePlace(values.?) or binding.request.plane != .keys or values.?.request.plane != .values) return error.InvalidShape;
+    const request = binding.request;
+    if (request.kv_storage) |storage| if (storage.device_write_hook != null)
+        return appendDeviceKvRows(self, storage, binding.kvView(), request.layer_index, row + rows, 0, rows, k, v, request.kv_heads, request.head_dim);
+    const host_k = try downloadAlloc(self, tensorFromCt(k));
+    defer self.allocator.free(host_k);
+    const host_v = try downloadAlloc(self, tensorFromCt(v));
+    defer self.allocator.free(host_v);
+    try request.manager.writeLayerKvSuffix(request.sequence_id, request.layer_index, row + rows, rows, host_k, host_v);
+}
+
+/// The first `rows` rows of a dense f32 cache, as a header borrowing its
+/// storage.
+fn cachePrefix(self: *CudaCompute, cache: CT, rows: usize, width: usize) !?CT {
+    const tensor = tensorFromCt(cache);
+    if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.buffer.ptr == 0) return null;
+    const count = try checkedMul(rows, width);
+    if (count > tensor.elem_count) return error.InvalidShape;
+    const shape = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(width) });
+    errdefer self.allocator.free(shape);
+    const view = try createTensorWithDType(self, .{ .ptr = tensor.buffer.ptr, .len = count * @sizeOf(f32), .borrowed = true }, shape, count, .f32);
+    tensorFromCt(view).owns_buffer = false;
+    return view;
+}
+
+/// Attention over paged views, by the paged attention path after its write,
+/// or over the prefix of dense device caches.
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const binding = tensorFromCt(k_cache).paged_kv orelse {
+        if (!causal or q_rows > length or tensorFromCt(v_cache).paged_kv != null) return null;
+        const width = try checkedMul(kv_heads, head_dim);
+        const keys = try cachePrefix(self, k_cache, length, width) orelse return null;
+        defer freeTensor(ctx, keys);
+        const values = try cachePrefix(self, v_cache, length, width) orelse return null;
+        defer freeTensor(ctx, values);
+        return try gqaDenseAttention(ctx, q, keys, values, null, null, 1, q_rows, length, heads, kv_heads, head_dim, length - q_rows, 0, window, length);
+    };
+    const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
+    if (!causal or !binding.samePlace(values)) return error.InvalidShape;
+    const request = binding.request;
+    const attention: ops.AttentionContext = .{
+        .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+        .total_sequence_len = length,
+        .query_sequence_len = q_rows,
+        .kv_sequence_len = length,
+        .layer_index = request.layer_index,
+        .kv_cache = binding.kvView(),
+        .kv_manager = request.manager,
+        .kv_storage = request.kv_storage,
+        .skip_kv_write = true,
+        .sliding_window = window,
+    };
+    return try gqaPagedAttentionWithHostKv(ctx, q, k_cache, v_cache, null, attention, 1, heads, kv_heads, head_dim);
+}
+
+/// A step over paged views is the paged attention path itself: it writes
+/// the step's rows and attends, as `gqaPagedAttention` does. Dense caches
+/// decline, for the write-then-attend fallback.
+fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const binding = tensorFromCt(k_cache).paged_kv orelse return null;
+    const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
+    if (!binding.samePlace(values)) return error.InvalidShape;
+    const request = binding.request;
+    const length = row + rows;
+    const attention: ops.AttentionContext = .{
+        .mode = if (rows == 1 and length > 1) .paged_decode else .paged_prefill,
+        .total_sequence_len = length,
+        .query_sequence_len = rows,
+        .kv_sequence_len = length,
+        .layer_index = request.layer_index,
+        .kv_cache = binding.kvView(),
+        .kv_manager = request.manager,
+        .kv_storage = request.kv_storage,
+        .sliding_window = window,
+    };
+    return try gqaPagedAttentionWithHostKv(ctx, q, k, v, null, attention, 1, heads, kv_heads, head_dim);
+}
+
+fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+}
+
+/// Several sequences' step rows as one entry, one sequence at a time over
+/// this backend (`ComputeBackend.cacheRowsEach`).
+fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+}
+
+fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
 }
 
 fn copyRows2DOp(
@@ -30806,6 +30985,14 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
             self.stats.launch_attention_gqa_decode += 1;
             self.stats.launch_attention_gqa_decode_fast += 1;
         },
+        // The wide kernel is a schedule of the fast decode route, so it counts
+        // as that route and separately as itself.
+        .decode_wide => {
+            self.stats.launch_attention += 1;
+            self.stats.launch_attention_gqa_decode += 1;
+            self.stats.launch_attention_gqa_decode_fast += 1;
+            self.stats.launch_attention_gqa_decode_wide += 1;
+        },
         .decode_fast_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
@@ -31011,6 +31198,7 @@ fn gqaDenseAttention(
             .decode_generated_score_prework_tiled64_ineligible_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_ineligible_fallback_f32",
             .decode_generated_score_prework_tiled64_symbol_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_symbol_fallback_f32",
             .decode_fast => "antfly_gqa_attention_decode_fast_f32",
+            .decode_wide => "antfly_gqa_attention_decode_wide_f32",
             .decode_fast_fallback => "antfly_gqa_attention_decode_fast_fallback_f32",
             .none => "none",
         };
@@ -31277,11 +31465,24 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         self.ctx.info.compute_major,
         self.ctx.info.compute_minor,
     ) != null;
+    // A planned decode step's attention reads its length and position from
+    // the step's words, so its arguments are the same every step.
+    const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_frame_mod.stepAttentionScalars(self, attention.kv_sequence_len, attention.total_sequence_len)) |bank|
+        if (batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and attention.sliding_window == 0 and
+            attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected())
+            bank
+        else step: {
+            plan_frame_mod.breakStep(self);
+            break :step null;
+        }
+    else
+        null;
     const native_warp_decode = if (self.gemma4.native_plan) |plan|
         plan.warp_decode and self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format)
     else
         false;
-    if (!self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
+    if (step_scalars == null and
+        !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
         !score_prework_selected and
         self.runtime_policy.splitAttentionEnabled(native_warp_decode or (self.capability_profile == .lightonocr3 and !self.resident_training_cache and self.lazy_host_store == null), self.ctx.info.compute_major) and
         batch == 1 and
@@ -31465,6 +31666,12 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         .physical_token_capacity = layer.capacity_tokens,
         .decode_scalars = decode_scalars,
     };
+    if (step_scalars) |bank| {
+        prefill_or_decode.kv_seq_len = 1;
+        prefill_or_decode.query_position_offset = 0;
+        prefill_or_decode.total_sequence_len = 1;
+        prefill_or_decode.decode_scalars = bank;
+    }
     var weight_scratch: buffer_mod.DeviceBuffer = .{};
     defer if (weight_scratch.ptr != 0) releaseDeviceBuffer(self, &weight_scratch);
     if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
@@ -31479,6 +31686,8 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &prefill_or_decode);
     const launch_kind = launch_result.kind;
+    // Only the wide decode kernel is known to take every value from the words.
+    if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStep(self);
     if (launch_result.splitk_online_fallback) |fallback| {
         noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);
     }
@@ -31489,6 +31698,43 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     _ = kv_count;
     return output.intoTensor();
+}
+
+/// Settle a planned decode step's KV write for one layer before its graph
+/// runs: the storage path an eager write takes, with the kernel left to the
+/// graph. Returns what the step's kernels take from the layer.
+pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, length: usize) ![16]u64 {
+    const storage = request.kv_storage orelse return error.CudaPagedKvUnsupported;
+    const hook = storage.device_write_hook orelse return error.DeviceWriteUnsupported;
+    if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return error.CudaPagedKvUnsupported;
+    const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+    if (owner.compute != self) return error.CudaPagedKvUnsupported;
+    const bytes = try checkedMul(try checkedMul(request.kv_heads, request.head_dim), @sizeOf(f32));
+    // Never read: settling launches nothing.
+    var unused: u32 = 0;
+    const source: kv_storage_runtime.DeviceKvRef = .{ .handle = @ptrCast(&unused), .byte_offset = 0, .byte_len = bytes };
+    try storage.writeLayerKvSuffixDevice(.{
+        .sequence_id = request.sequence_id,
+        .layer_index = request.layer_index,
+        .total_token_count = length,
+        .suffix_token_count = 1,
+        .position_offset = 0,
+        .num_kv_heads = @intCast(request.kv_heads),
+        .head_dim = @intCast(request.head_dim),
+    }, source, source);
+    const layer = owner.layers.getPtr(try owner.layerKey(request.sequence_id, request.layer_index)) orelse return error.InvalidPagedKvState;
+    return .{
+        @intFromPtr(storage),                                          @intFromPtr(request.manager),             request.sequence_id,   request.pool_id,
+        request.layer_index,                                           layer.k.ptr,                              layer.v.ptr,           layer.block_table.ptr,
+        layer.block_table_len,                                         @intFromBool(layer.block_table_identity), layer.capacity_tokens, layer.page_size_tokens,
+        @as(u64, layer.compressed_format orelse std.math.maxInt(u32)), layer.value_format,                       layer.key_row_bytes,   layer.value_row_bytes,
+    };
+}
+
+/// Stream-ordered: a decode step's words change after the last step's
+/// kernels read them.
+pub fn uploadPlanStepScalars(self: *CudaCompute, bank: buffer_mod.DeviceBuffer, bytes: []const u8) !void {
+    if (!(try copyFromPinnedScalarUploadRing(self, bank, bytes))) try bank.copyFromHost(&self.ctx, bytes);
 }
 
 // The cache owner receives the complete new suffix even when only the last
@@ -33096,7 +33342,9 @@ fn conv2d(
     return output.intoTensor();
 }
 fn ropeInto(self: *CudaCompute, output: buffer_mod.DeviceBuffer, input: *CudaTensor, request: ops.kernel_descriptor.Rope) !void {
-    if (cudaDebugDecodeScalarsReady(self))
+    if (plan_frame_mod.stepScalars(self, request.position_offset)) |bank|
+        try self.kernels.launchRopeDecodeScalarsF32(&self.ctx, output, input.buffer, bank, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, 0, request.seq_len, request.chunks_per_token, request.consecutive_pairs)
+    else if (cudaDebugDecodeScalarsReady(self))
         try self.kernels.launchRopeDecodeScalarsF32(&self.ctx, output, input.buffer, self.debug_cuda_decode_scalars, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, request.position_offset, request.seq_len, request.chunks_per_token, request.consecutive_pairs)
     else
         try self.kernels.launchRopeF32(&self.ctx, output, input.buffer, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, request.position_offset, request.seq_len, request.chunks_per_token, request.consecutive_pairs);
@@ -33323,7 +33571,9 @@ fn rmsNormHeadsRope(ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_d
     // standalone RMSNorm is timed separately under `.norm`.
     var rope_profile_scope = beginPrefillProfile(self, .rope, rows);
     defer if (rope_profile_scope) |*scope| scope.end();
-    const launch_result = if (cudaDebugDecodeScalarsReady(self))
+    const launch_result = if (plan_frame_mod.stepScalars(self, position_offset)) |bank|
+        self.kernels.launchRmsNormHeadsRopeDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bank, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, 0, seq_len, consecutive_pairs, scale)
+    else if (cudaDebugDecodeScalarsReady(self))
         self.kernels.launchRmsNormHeadsRopeDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, self.debug_cuda_decode_scalars, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, consecutive_pairs, scale)
     else
         self.kernels.launchRmsNormHeadsRopeF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, consecutive_pairs, scale);
@@ -33356,7 +33606,9 @@ fn ropeScaled(ctx: *anyopaque, input: CT, scale: f32, seq_len: usize, head_dim: 
     const device = output.buffer;
     var rope_profile_scope = beginPrefillProfile(self, .rope, seq_len);
     defer if (rope_profile_scope) |*scope| scope.end();
-    const launch_result = if (cudaDebugDecodeScalarsReady(self))
+    const launch_result = if (plan_frame_mod.stepScalars(self, position_offset)) |bank|
+        self.kernels.launchRopeScaledDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, bank, total_chunks, head_dim, rope_dim, theta, freq_scale, 0, seq_len, chunks_per_position, consecutive_pairs, scale)
+    else if (cudaDebugDecodeScalarsReady(self))
         self.kernels.launchRopeScaledDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, self.debug_cuda_decode_scalars, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale)
     else
         self.kernels.launchRopeScaledF32(&self.ctx, device, input_tensor.buffer, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale);
@@ -35830,10 +36082,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .verifyCommit = &gemma4MtpVerifyCommit,
         },
         .vision = .{
-            .unmaskedTensorCore = &sdpaUnmaskedVisionTensorCore,
-            .unmaskedF32 = &sdpaUnmaskedF32,
-            .unmaskedReduced = &sdpaUnmaskedReduced,
-            .unmaskedVideoBatch = &sdpaUnmaskedVideoBatch,
             .tryUnmaskedRetrieval = &sdpaEmbeddingGemma2Vision,
             .encoderTower = &runEmbeddingGemma2VisionTowerOp,
             .sourceGeometry = &sourceVisionGeometryOp,
@@ -35856,6 +36104,16 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .trainingAttentionBackward = &resident_structured.debertaTrainingAttentionBackwardV1,
         },
 
+        .plan_segment = .{
+            .begin = &@import("plan_frame.zig").beginFrame,
+            .submit = &@import("plan_frame.zig").submitFrame,
+            .cancel = &@import("plan_frame.zig").cancelFrame,
+            .relaunch = &@import("plan_frame.zig").relaunchFrame,
+            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite" },
+            .begin_forward = &@import("plan_arena.zig").beginForward,
+            .end_forward = &@import("plan_arena.zig").endForward,
+            .forget_forward = &@import("plan_arena.zig").forgetForward,
+        },
         .replay = .{
             .requested = &debugCudaGraphReplayRequested,
             .captureBegin = &debugCudaGraphCaptureBegin,
@@ -35966,6 +36224,17 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .reshape2d = &reshape2dOp,
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
+    .cacheWrite = &cacheWriteOp,
+    .kvCacheWrite = &kvCacheWriteOp,
+    .cacheAppendAttention = &cacheAppendAttentionOp,
+    .pagedKvView = &pagedKvViewOp,
+    .cacheAttention = &cacheAttentionOp,
+    .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
+    .cacheAttentionRows = &cacheAttentionRowsOp,
+    .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
+    .unmaskedAttentionF32 = &sdpaUnmaskedF32,
+    .unmaskedAttentionReduced = &sdpaUnmaskedReduced,
+    .unmaskedAttentionVideoBatch = &sdpaUnmaskedVideoBatch,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .gatedFfnNoBias = &lightOnGatedFfnNoBias,
@@ -39943,6 +40212,12 @@ fn storageOwnershipOp(ctx: *anyopaque, tensor: CT, visitor: @import("../../execu
     // absent here until their prepared source owner supplies an exact static
     // profile and epoch. Ownership completeness does not prove route legality.
     return if (complete) .complete else .unknown;
+}
+
+/// Whether `cb` is this backend itself, so `cb.ptr` is a `CudaCompute`. A
+/// wrapper (a plan) reports the same kind over its own pointer.
+pub fn owns(cb: *const ops.ComputeBackend) bool {
+    return acceptsPhysicalImplementation(cb.vtable);
 }
 
 pub fn acceptsPhysicalImplementation(table: *const anyopaque) bool {
@@ -45396,14 +45671,9 @@ test "LightOn BF16 vision capability includes the portable artifact driver contr
     compute.ctx.info.compute_minor = 0;
     compute.ctx.info.driver_version = 12090;
     compute.cublaslt = @as(cublaslt_mod.CublasLt, undefined);
-    const Stub = struct {
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .cuda;
-        }
-    };
-    var table: ops.ComputeBackend.VTable = undefined;
-    table.backendKind = Stub.kind;
-    var cb = ops.ComputeBackend{ .ptr = &compute, .vtable = &table };
+    // The capability reads the context, so it asks for this backend's own
+    // table rather than anything reporting the CUDA kind.
+    const cb = ops.ComputeBackend{ .ptr = &compute, .vtable = &vtable };
     try std.testing.expect(!CudaCompute.lightOnBf16VisionEnabled(&cb));
     compute.ctx.info.driver_version = 13000;
     try std.testing.expect(CudaCompute.lightOnBf16VisionEnabled(&cb));

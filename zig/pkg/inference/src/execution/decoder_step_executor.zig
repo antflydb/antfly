@@ -184,6 +184,9 @@ pub const Executor = struct {
     lighton_cuda_execution_id: u64 = 0,
     packed_prefill_items: u8 = 1,
     packed_shared_frame: bool = false,
+    /// Decode-only steps of sequences a planned step serves run as one
+    /// planned forward (`planned_batch.zig`).
+    planned_batch: ?*@import("planned_batch.zig").PlannedBatch = null,
     prepared_qwen_prefill_chunk_rows: u16 = 0,
     lighton_graph_attempts: u64 = 0,
     lighton_graph_declines: observation.CudaDecoderDeclines.Counts = @splat(0),
@@ -1990,6 +1993,10 @@ pub const Executor = struct {
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
+        if (self.planned_batch) |batch| if (max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
+            const logits = try batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids);
+            return .{ .logits = logits, .max_query_seq_len = 1 };
+        };
         var owned_ctx = try decode_batch.buildMixed(if (prepared_decode) metadata_allocator.allocator() else self.context.allocator, items);
         try self.context.bindDecoderCleanup(&owned_ctx.context);
         defer owned_ctx.deinit();

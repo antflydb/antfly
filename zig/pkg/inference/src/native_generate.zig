@@ -1783,7 +1783,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                         .{
                             generate_stats.launch_attention_gqa_decode,
                             generate_stats.launch_attention_gqa_decode_generated,
@@ -1798,6 +1798,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes,
                             generate_stats.launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks,
                             generate_stats.launch_attention_gqa_decode_fast,
+                            generate_stats.launch_attention_gqa_decode_wide,
                             generate_stats.launch_attention_gqa_decode_fast_fallbacks,
                             generate_stats.launch_attention_gqa_prefill_fast,
                             generate_stats.launch_attention_gqa_prefill_tiled,
@@ -2093,7 +2094,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                     .{
                         cuda_stats.launch_attention_gqa_decode,
                         cuda_stats.launch_attention_gqa_decode_generated,
@@ -2108,6 +2109,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes,
                         cuda_stats.launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks,
                         cuda_stats.launch_attention_gqa_decode_fast,
+                        cuda_stats.launch_attention_gqa_decode_wide,
                         cuda_stats.launch_attention_gqa_decode_fast_fallbacks,
                         cuda_stats.launch_attention_gqa_prefill_fast,
                         cuda_stats.launch_attention_gqa_prefill_tiled,
@@ -4786,6 +4788,7 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_out,
+                \\"launch_attention_gqa_decode_wide":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
@@ -4796,6 +4799,7 @@ fn writeJsonTiming(
                 \\
             ,
                 .{
+                    cuda_stats.launch_attention_gqa_decode_wide,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
@@ -5704,6 +5708,7 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_generate_out,
+                \\"launch_attention_gqa_decode_wide":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
                 \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
@@ -5714,6 +5719,7 @@ fn writeJsonTiming(
                 \\
             ,
                 .{
+                    cuda_stats.launch_attention_gqa_decode_wide,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
                     cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
@@ -6531,10 +6537,27 @@ fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
+    if (!liveWholeModelExecutorServesFamily(gpt_config.family)) return false;
     return liveWholeModelExecutorRequestedForPreparedA4b(
         opts,
         gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
+}
+
+/// The live executor's Metal decode is tuned for these families. Others
+/// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
+/// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
+/// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
+/// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
+/// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
+/// `=0` for none.
+fn liveWholeModelExecutorServesFamily(family: gpt_mod.ModelFamily) bool {
+    if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return envFlagEnabled("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    return switch (family) {
+        .gemma, .qwen3_vl, .qwen3_5, .deepseek_v4 => true,
+        else => false,
+    };
 }
 
 fn liveWholeModelFirstGreedyToken(
@@ -8829,7 +8852,7 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     const finished = platform.time.monotonicNs();
     if (opts.json_timing_path) |path| {
         const process = platform.process_memory.pressureSnapshot();
-        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.kind() == .cuda) peak: {
+        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.isDirect(.cuda)) peak: {
             const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
             break :peak compute.ctx.device_allocations.snapshot().physical_peak;
         } else null;

@@ -80,6 +80,10 @@ pub const Analyzer = struct {
     window: std.ArrayListUnmanaged(f32) = .empty,
     /// Whether the window starts with an already embedded context group.
     window_context: bool = false,
+    /// When set, every finalized row of speaker activity probabilities
+    /// (`config.num_speakers` per diarizer frame) is appended here, with the
+    /// analyzer's allocator, before post-processing.
+    probabilities: ?*std.ArrayListUnmanaged(f32) = null,
 
     pub fn init(allocator: std.mem.Allocator, config: model.Config, requested: Options, backend: Backend) !Analyzer {
         if (requested.max_speakers == 0 or requested.max_speakers > model.max_speakers) return error.InvalidDiarizationConfig;
@@ -239,6 +243,7 @@ pub const Analyzer = struct {
     /// Feed newly final activity to the smoothers.
     fn smooth(self: *Analyzer) !void {
         const probabilities = self.stream.drain();
+        if (self.probabilities) |tap| try tap.appendSlice(self.allocator, probabilities);
         const s = self.config.num_speakers;
         for (0..probabilities.len / s) |i| {
             const row = probabilities[i * s ..][0..s];
@@ -414,6 +419,48 @@ pub const Analyzer = struct {
         return used;
     }
 };
+
+/// The 16 kHz samples an analysis step pushes: `pcm` starts at sample
+/// `first`; `total` is the recording's length once the source has ended,
+/// and `source_total` that length at the source rate.
+pub const StepInput = struct {
+    pcm: []f32,
+    first: u64,
+    total: ?u64,
+    source_total: ?u64,
+};
+
+/// Read the source audio the analyzer's next `step_frames` need through
+/// `provider` (a `media_chunking_audio.Provider`) and resample it to 16 kHz
+/// exactly as a whole-recording pass would. Only that window is held. A
+/// short read is the end of an open-ended source. `pcm` is allocated with
+/// `allocator`; the caller frees it.
+pub fn readStep(analyzer: *const Analyzer, provider: anytype, allocator: std.mem.Allocator, step_frames: u64) !StepInput {
+    const rate = provider.sample_rate;
+    const known_total: ?u64 = if (provider.final_samples) |length| length(provider.context) else provider.samples;
+    var total16: ?u64 = if (known_total) |samples| resampledLength(samples, rate) else null;
+    var wanted = analyzer.need(step_frames, total16);
+    var source = sourceRange(wanted.first, wanted.end, rate);
+    if (known_total) |samples| source.end = @min(source.end, samples);
+    const source_first = std.math.cast(usize, source.first) orelse return error.TimestampOverflow;
+    const source_end = std.math.cast(usize, @max(source.end, source.first)) orelse return error.TimestampOverflow;
+    var lease = try provider.read(provider.context, allocator, source_first, source_end);
+    defer lease.deinit(allocator);
+    const got = lease.pcm.samples;
+    for (got) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudio;
+    var total = known_total;
+    if (total == null and got.len < source_end - source_first) {
+        total = source_first + got.len;
+        total16 = resampledLength(total.?, rate);
+        wanted = analyzer.need(step_frames, total16);
+    }
+    if (total16) |t| wanted.end = @min(wanted.end, t);
+    const pcm = if (wanted.end > wanted.first)
+        try resampleRange(allocator, got, source.first, rate, total, wanted.first, wanted.end)
+    else
+        try allocator.alloc(f32, 0);
+    return .{ .pcm = pcm, .first = wanted.first, .total = total16, .source_total = total };
+}
 
 /// Length of a recording of `source_samples` at `source_rate` once resampled
 /// to 16 kHz, as `copyOrResample` computes it.

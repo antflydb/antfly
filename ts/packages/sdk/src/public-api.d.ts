@@ -19098,6 +19098,11 @@ export interface components {
              */
             audio_speaker_turns?: boolean;
             /**
+             * @description Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+             * @default false
+             */
+            video_shot_cuts?: boolean;
+            /**
              * Format: int64
              * @description Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
              * @default 0
@@ -22082,7 +22087,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -22546,7 +22564,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -22813,7 +22844,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -23002,7 +23046,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;

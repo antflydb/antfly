@@ -27,20 +27,39 @@ const st = @import("../models/safetensors.zig");
 const a = std.heap.c_allocator;
 const Dir = std.Io.Dir;
 extern "c" fn fclonefileat(c_int, c_int, [*:0]const u8, u32) c_int;
-const shard = "model-00001-of-00001.safetensors";
+const cuda = @import("lora_merge_cuda.zig");
+const qwen = @import("qwen4_head.zig");
+const inkling_shard = ck.shard_name;
 
 fn copy(io: std.Io, src: Dir, dst: Dir, name: []const u8) !void {
     const file = try src.openFile(io, name, .{});
     defer file.close(io);
     if ((try file.stat(io)).kind != .file) return error.InvalidCheckpointFile;
+    if (@import("builtin").os.tag != .macos) return Dir.copyFile(src, name, dst, name, io, .{});
     const z = try a.dupeSentinel(u8, name, 0);
     defer a.free(z);
     if (fclonefileat(file.handle, dst.handle, z.ptr, 0) != 0) try Dir.copyFile(src, name, dst, name, io, .{});
 }
-fn copyBase(io: std.Io, src: Dir, dst: Dir) !void {
+fn copyBase(io: std.Io, src: Dir, dst: Dir, qwen_head: ?qwen.Head) !void {
+    if (qwen_head) |head| {
+        // Visit the index so a missing frozen shard fails before publication.
+        var copied: std.StringHashMapUnmanaged(void) = .empty;
+        defer copied.deinit(a);
+        var shards = head.shards.index.weight_map.valueIterator();
+        while (shards.next()) |name| {
+            if ((try copied.getOrPut(a, name.*)).found_existing) continue;
+            if (std.mem.eql(u8, name.*, head.shard)) {
+                try copy(io, src, dst, name.*);
+            } else {
+                Dir.hardLink(src, name.*, dst, name.*, io, .{ .follow_symlinks = true }) catch {
+                    try copy(io, src, dst, name.*);
+                };
+            }
+        }
+    }
     var it = src.iterate();
     while (try it.next(io)) |e| {
-        if (std.mem.eql(u8, e.name, "tiktoken")) {
+        if (std.mem.eql(u8, e.name, "tiktoken") or std.mem.eql(u8, e.name, "tokenizer-compat")) {
             var sub = try src.openDir(io, e.name, .{ .iterate = true });
             defer sub.close(io);
             try dst.createDir(io, e.name, .default_dir);
@@ -48,7 +67,15 @@ fn copyBase(io: std.Io, src: Dir, dst: Dir) !void {
             defer to.close(io);
             var files = sub.iterate();
             while (try files.next(io)) |f| try copy(io, sub, to, f.name);
-        } else if (e.name[0] != '.' and (e.kind == .file or e.kind == .sym_link)) try copy(io, src, dst, e.name);
+        } else if (e.name[0] != '.' and (e.kind == .file or e.kind == .sym_link)) {
+            if (qwen_head != null) {
+                const ext = std.fs.path.extension(e.name);
+                for ([_][]const u8{ ".json", ".jinja", ".model", ".txt" }) |allowed| {
+                    if (std.mem.eql(u8, ext, allowed)) break;
+                } else continue;
+            }
+            try copy(io, src, dst, e.name);
+        }
     }
 }
 fn upload(rt: *tape.Runtime, dtype: tensors.DType, data: []const u8) !tape.Tensor {
@@ -87,13 +114,14 @@ fn verifyFrozen(original: []const u8, merged: []const u8, ranges: []Range) !usiz
     return bytes;
 }
 
-fn mergeProjection(rt: *tape.Runtime, io: std.Io, file: std.Io.File, base: *const st.MMapReader, spec: layout.AdapterProjection, rank: usize, scale: f32, af: []const u8, bf: []const u8) !Range {
+fn mergeProjection(rt: anytype, io: std.Io, file: std.Io.File, base: *const st.MMapReader, spec: layout.AdapterProjection, rank: usize, scale: f32, af: []const u8, bf: []const u8) !Range {
     const meta = base.header.tensors.get(spec.native) orelse return error.MissingWeight;
     if (meta.dtype != .bf16 or meta.shape.len != 2 or meta.shape[0] < spec.output or meta.shape[1] != spec.input) return error.InvalidShape;
     const values = try base.rawTensorBytes(spec.native);
-    var fa = try upload(rt, .f32, af);
-    defer fa.deinit();
+    const is_cuda = @TypeOf(rt) == *cuda.Runtime;
     const chunk: usize = @min(512, spec.output);
+    var fa = if (is_cuda) try cuda.Projection.init(rt, af, rank, spec.input, chunk) else try upload(rt, .f32, af);
+    defer fa.deinit();
     const host = try a.alloc(u16, chunk * spec.input);
     defer a.free(host);
     var changed = false;
@@ -101,19 +129,23 @@ fn mergeProjection(rt: *tape.Runtime, io: std.Io, file: std.Io.File, base: *cons
     while (row < spec.output) {
         const rows = @min(chunk, spec.output - row);
         const begin = row * spec.input * 2;
-        var w = try upload(rt, .i16, values[begin..][0 .. rows * spec.input * 2]);
-        defer w.deinit();
-        var b = try upload(rt, .f32, bf[row * rank * 4 ..][0 .. rows * rank * 4]);
-        defer b.deinit();
-        var t = tape.Tape.init(rt, false);
-        defer t.deinit();
-        try metal.beginFrame(rt);
-        errdefer metal.cancelFrame(rt) catch {};
-        const result = try t.mergeRows(&w, &fa, &b, @intCast(rows), scale);
-        try metal.submitFrame(rt);
-        try metal.waitFrame(rt);
         const words = host[0 .. rows * spec.input];
-        try result.downloadBytesInto(std.mem.sliceAsBytes(words));
+        if (is_cuda) {
+            try fa.merge(std.mem.sliceAsBytes(words), values[begin..][0 .. words.len * 2], bf[row * rank * 4 ..][0 .. rows * rank * 4], rows, spec.input, rank, scale);
+        } else {
+            var w = try upload(rt, .i16, values[begin..][0 .. rows * spec.input * 2]);
+            defer w.deinit();
+            var b = try upload(rt, .f32, bf[row * rank * 4 ..][0 .. rows * rank * 4]);
+            defer b.deinit();
+            var t = tape.Tape.init(rt, false);
+            defer t.deinit();
+            try metal.beginFrame(rt);
+            errdefer metal.cancelFrame(rt) catch {};
+            const result = try t.mergeRows(&w, &fa, &b, @intCast(rows), scale);
+            try metal.submitFrame(rt);
+            try metal.waitFrame(rt);
+            try result.downloadBytesInto(std.mem.sliceAsBytes(words));
+        }
         for (words) |bits| if (bits & 0x7f80 == 0x7f80) return error.NonFiniteMergedWeight;
         changed = changed or !std.mem.eql(u8, std.mem.sliceAsBytes(words), values[begin..][0 .. words.len * 2]);
         try file.writePositionalAll(io, std.mem.sliceAsBytes(words), base.data_offset + meta.data_start + begin);
@@ -123,10 +155,21 @@ fn mergeProjection(rt: *tape.Runtime, io: std.Io, file: std.Io.File, base: *cons
     return .{ .start = start, .end = start + spec.input * spec.output * 2, .changed = changed };
 }
 pub fn run(io: std.Io, model: []const u8, adapter: []const u8, output: []const u8, package: bool) !void {
+    return runImpl(io, model, adapter, output, package, .inkling2, false);
+}
+
+const Family = enum { inkling2, qwen4 };
+pub fn runCuda(io: std.Io, model: []const u8, adapter: []const u8, output: []const u8, comptime family: Family) !void {
+    return runImpl(io, model, adapter, output, false, family, true);
+}
+
+fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u8, package: bool, comptime family: Family, comptime use_cuda: bool) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     const cwd = Dir.cwd();
+    var stage = try @import("embedding_gemma2_fs.zig").OwnedStagingDir.forNewOutput(a, io, output);
+    defer stage.deinit();
     var src = try cwd.openDir(io, model, .{ .iterate = true });
     defer src.close(io);
     var adapters = try cwd.openDir(io, adapter, .{});
@@ -140,17 +183,41 @@ pub fn run(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     defer lora.deinit();
     try st.validateReader(a, &lora);
     if (lora.header.tensors.count() != cfg.target_modules.len * 2) return error.InvalidAdapterConfig;
-    var base = try ck.Checkpoint.open(a, model);
-    defer base.deinit();
-    var nonce: [16]u8 = undefined;
-    try std.Io.randomSecure(io, &nonce);
-    const stage = try std.fmt.allocPrint(scratch, "{s}.{s}.tmp", .{ output, std.fmt.bytesToHex(nonce, .lower) });
-    try cwd.createDir(io, stage, .default_dir);
-    errdefer cwd.deleteTree(io, stage) catch {};
-    var dst = try cwd.openDir(io, stage, .{});
+    var base = if (family == .inkling2) try ck.Checkpoint.open(a, model) else try qwen.Head.open(a, model);
+    defer if (family == .inkling2) base.deinit() else base.shards.deinit();
+    const shard = if (family == .inkling2) inkling_shard else base.shard;
+    const base_reader = if (family == .inkling2) &base.reader else base.reader;
+    if (family == .qwen4) {
+        const report = try adapters.readFileAlloc(io, "result.json", scratch, .limited(1 << 20));
+        const binding = (try std.json.parseFromSlice(struct { base_head_sha256: []const u8 }, scratch, report, .{ .ignore_unknown_fields = true })).value;
+        if (!std.mem.eql(u8, binding.base_head_sha256, &base.digest())) return error.BaseHeadMismatch;
+        if (cfg.r > qwen.spec.input or cfg.target_modules.len != 1 or !std.mem.eql(u8, cfg.target_modules[0], qwen.spec.module)) return error.InvalidAdapterConfig;
+    } else if (use_cuda) {
+        const state = @import("inkling2_training_state.zig");
+        // Full runs include per-step losses and timings, so the report can be large.
+        const report_path = adapters.realPathFileAlloc(io, "result.json", scratch) catch |err| switch (err) {
+            error.FileNotFound => return error.MissingBaseCheckpointFingerprint,
+            else => return err,
+        };
+        var report = try @import("../util/c_file.zig").MmapRegion.init(a, report_path);
+        defer report.deinit();
+        const Binding = struct { base_checkpoint_blake3: ?[]const u8 = null };
+        const binding = (try std.json.parseFromSlice(Binding, scratch, report.data, .{ .ignore_unknown_fields = true })).value;
+        const expected = binding.base_checkpoint_blake3 orelse return error.MissingBaseCheckpointFingerprint;
+        if (!std.mem.eql(u8, expected, &state.checkpointHex(try state.checkpointHash(a, &base)))) return error.BaseCheckpointMismatch;
+    }
+    var dst = try cwd.openDir(io, stage.path, .{});
     defer dst.close(io);
-    try copyBase(io, src, dst);
-    if (package) {
+    try copyBase(io, src, dst, if (family == .qwen4) base else null);
+    if (family == .qwen4) {
+        // Validate the actual staged links and copies, including every frozen shard.
+        var staged = try @import("../models/manifest.zig").loadFromDir(a, stage.path);
+        defer staged.deinit();
+        const index = staged.safetensors_index_path orelse return error.NoSafetensorsArtifact;
+        const control = @import("../util/c_file.zig").Uncontrolled{ .io = io };
+        try st.validateArtifactSetWithOptions(a, null, index, control, .{ .allow_e4m3fn = true });
+    }
+    if (family == .inkling2 and package) {
         // Publish only inference files. Checkpoint and optimizer state files can
         // be substantially larger and are not needed to serve an adapter.
         var validated: usize = 0;
@@ -164,11 +231,14 @@ pub fn run(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
         defer to.close(io);
         try copy(io, adapters, to, "adapter_model.safetensors");
         try copy(io, adapters, to, "adapter_config.json");
-        return Dir.renamePreserve(cwd, stage, cwd, output, io);
+        return stage.publish(output);
     }
-    var provider = try Provider.create();
-    defer provider.deinitOwned();
-    const rt = provider.raw_decode_runtime orelse return error.MetalUnavailable;
+    var gpu: cuda.Runtime = undefined;
+    if (use_cuda) try gpu.init();
+    defer if (use_cuda) gpu.deinit();
+    const provider = if (use_cuda) {} else try Provider.create();
+    defer if (!use_cuda) provider.deinitOwned();
+    const rt = if (use_cuda) &gpu else provider.raw_decode_runtime orelse return error.MetalUnavailable;
     const permissions = blk: {
         const copied = try dst.openFile(io, shard, .{});
         defer copied.close(io);
@@ -181,10 +251,10 @@ pub fn run(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     var merged: u32 = 0;
     var changed: u32 = 0;
     var ranges: [layout.adapter_count]Range = undefined;
-    for (0..layout.adapter_count) |i| {
-        const spec = try layout.adapterProjection(scratch, base.config.value.text_config, i);
+    for (0..if (family == .inkling2) layout.adapter_count else 1) |i| {
+        const spec = if (family == .inkling2) try layout.adapterProjection(scratch, base.config.value.text_config, i) else qwen.spec;
         const pair = (try live_adapter.readPair(scratch, &lora, cfg, spec)) orelse continue;
-        ranges[merged] = try mergeProjection(rt, io, file, &base.reader, spec, cfg.r, cfg.lora_alpha / @as(f32, @floatFromInt(cfg.r)), pair.a, pair.b);
+        ranges[merged] = try mergeProjection(rt, io, file, base_reader, spec, cfg.r, cfg.lora_alpha / @as(f32, @floatFromInt(cfg.r)), pair.a, pair.b);
         changed += @intFromBool(ranges[merged].changed);
         merged += 1;
     }
@@ -194,13 +264,13 @@ pub fn run(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     const merged_path = try dst.realPathFileAlloc(io, shard, scratch);
     var merged_reader = try st.MMapReader.openFileAbsoluteWithOptions(a, merged_path, std.math.maxInt(usize), st.max_header_size, ck.header_options);
     defer merged_reader.deinit();
-    const frozen_bytes = try verifyFrozen(base.reader.file_bytes, merged_reader.file_bytes, ranges[0..merged]);
+    const frozen_bytes = try verifyFrozen(base_reader.file_bytes, merged_reader.file_bytes, ranges[0..merged]);
     try dst.writeFile(io, .{ .sub_path = "merge-report.json", .data = try std.json.Stringify.valueAlloc(scratch, .{
         .projections = merged,
         .changed_projections = changed,
         .frozen_bytes_equal = true,
         .verified_frozen_bytes = frozen_bytes,
     }, .{ .whitespace = .indent_2 }) });
-    try Dir.renamePreserve(cwd, stage, cwd, output, io);
+    try stage.publish(output);
     std.debug.print("merged {d} projections into {s}\n", .{ merged, output });
 }

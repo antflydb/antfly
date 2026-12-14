@@ -23,6 +23,34 @@ pub const Coalescer = struct {
     pending: std.StringHashMapUnmanaged(u64) = .empty,
     last_flush_ns: u64 = 0,
 
+    // Serialized by the flush owner. Ordinary worker notes never modify
+    // these deadlines. The durable watermark alone controls WAL truncation.
+    optional_after_ns: u64 = 0,
+    join_after_ns: u64 = 0,
+
+    pub const Admission = enum { defer_flush, try_shared, wait_shared };
+    const max_delay_ns = std.time.ns_per_s;
+
+    pub fn admission(self: *const @This(), now: u64, force: bool) Admission {
+        if (force or (self.join_after_ns != 0 and now >= self.join_after_ns)) return .wait_shared;
+        return if (now < self.optional_after_ns) .defer_flush else .try_shared;
+    }
+
+    pub fn noteBusy(self: *@This(), now: u64) void {
+        // A stream of writers cannot move the original deadline forward.
+        if (self.join_after_ns == 0) self.join_after_ns = now +| max_delay_ns;
+    }
+
+    pub fn published(self: *@This(), now: u64, held_ns: u64, writer_waiting: bool) void {
+        // Repay a contended lease with one lease-length of writer headroom.
+        // Short leases already have the ordinary 100 ms coalescing interval.
+        self.optional_after_ns = if (writer_waiting and held_ns > flush_interval_ns)
+            now +| @min(held_ns, max_delay_ns)
+        else
+            0;
+        self.join_after_ns = if (self.optional_after_ns != 0) now +| max_delay_ns else 0;
+    }
+
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         self.clearPending(alloc);
         self.pending.deinit(alloc);
@@ -127,4 +155,23 @@ test "applied sequence coalescer cadence tolerates backwards clock and empty bat
     try std.testing.expect(coalescer.shouldFlush(100 + flush_interval_ns));
     coalescer.removePending(std.testing.allocator, "index");
     try std.testing.expect(!coalescer.shouldFlush(std.math.maxInt(u64)));
+}
+
+test "applied sequence admission bounds writer headroom and joins despite continuous traffic" {
+    var c: Coalescer = .{};
+    const ms = std.time.ns_per_ms;
+    c.published(1000 * ms, 590 * ms, true);
+    try std.testing.expectEqual(Coalescer.Admission.defer_flush, c.admission(1100 * ms, false));
+    try std.testing.expectEqual(Coalescer.Admission.wait_shared, c.admission(1100 * ms, true));
+    try std.testing.expectEqual(Coalescer.Admission.try_shared, c.admission(1590 * ms, false));
+    c.noteBusy(1590 * ms);
+    c.noteBusy(1999 * ms);
+    try std.testing.expectEqual(Coalescer.Admission.wait_shared, c.admission(2000 * ms, false));
+    c.published(2500 * ms, 450 * ms, false);
+    try std.testing.expectEqual(Coalescer.Admission.try_shared, c.admission(2500 * ms, false));
+    c.noteBusy(2500 * ms);
+    c.noteBusy(3400 * ms);
+    try std.testing.expectEqual(Coalescer.Admission.wait_shared, c.admission(3500 * ms, false));
+    c.published(5010 * ms, 1586 * ms, true);
+    try std.testing.expectEqual(Coalescer.Admission.wait_shared, c.admission(6010 * ms, false));
 }

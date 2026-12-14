@@ -877,7 +877,9 @@ test "quant kernel codegen sources map to compiler artifacts" {
     const sources = try generatedFiles(std.testing.allocator);
     defer freeGeneratedFiles(std.testing.allocator, sources);
 
-    try std.testing.expectEqual(generatedSourceFileCount() + 5, sources.len);
+    // The header and four manifests follow the sources; the WGSL kernels trail them.
+    try std.testing.expectEqual(generatedSourceFileCount() + 5 + wgsl_renderer.formats.len * 2, sources.len);
+    const manifests = sources[generatedSourceFileCount() + 1 ..][0..4];
     for (quant_kernel_compiler.first_generated_artifacts, sources[0..quant_kernel_compiler.first_generated_artifacts.len]) |artifact, source| {
         try std.testing.expectEqualStrings(artifact.source_path, source.path);
         try std.testing.expect(source.data.len != 0);
@@ -888,7 +890,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
         }
     }
 
-    const spec_manifest = sources[sources.len - 4];
+    const spec_manifest = manifests[0];
     try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, spec_manifest.path);
     try std.testing.expect(std.mem.containsAtLeast(u8, spec_manifest.data, 1, "antfly.quant_kernel_specs.v1"));
     try std.testing.expect(std.mem.containsAtLeast(u8, spec_manifest.data, 1, "\"format_count\": 28"));
@@ -897,7 +899,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
     try std.testing.expect(std.mem.containsAtLeast(u8, spec_manifest.data, 1, "\"name\": \"qs\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, spec_manifest.data, 1, "load block_q4_K"));
 
-    const artifact_manifest = sources[sources.len - 3];
+    const artifact_manifest = manifests[1];
     try std.testing.expectEqualStrings(quant_kernel_compiler.first_artifact_manifest_path, artifact_manifest.path);
     try std.testing.expect(std.mem.containsAtLeast(u8, artifact_manifest.data, 1, quant_kernel_compiler.first_artifact_manifest_schema));
     const artifact_count = try std.fmt.allocPrint(std.testing.allocator, "\"artifact_count\": {d}", .{quant_kernel_compiler.first_generated_matmul_artifacts.len});
@@ -953,7 +955,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
     try std.testing.expect(std.mem.containsAtLeast(u8, artifact_manifest.data, 1, "\"candidate_status\": \"dev_only_candidate\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, artifact_manifest.data, 1, "\"candidate_status\": \"blocked_by_evidence\""));
 
-    const benchmark_manifest = sources[sources.len - 2];
+    const benchmark_manifest = manifests[2];
     try std.testing.expectEqualStrings(quant_kernel_compiler.first_benchmark_manifest_path, benchmark_manifest.path);
     try std.testing.expect(std.mem.containsAtLeast(u8, benchmark_manifest.data, 1, quant_kernel_compiler.first_benchmark_manifest_schema));
     const benchmark_count = try std.fmt.allocPrint(std.testing.allocator, "\"benchmark_count\": {d}", .{quant_kernel_compiler.first_benchmarks.len});
@@ -974,7 +976,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
     try std.testing.expect(std.mem.containsAtLeast(u8, benchmark_manifest.data, 1, quant_kernel_compiler.first_lazy_benchmark.generated_kernel_id));
     try std.testing.expect(std.mem.containsAtLeast(u8, benchmark_manifest.data, 1, quant_kernel_compiler.first_lazy_benchmark.benchmark_command));
 
-    const conformance_manifest = sources[sources.len - 1];
+    const conformance_manifest = manifests[3];
     try std.testing.expectEqualStrings(quant_kernel_compiler.first_conformance_manifest_path, conformance_manifest.path);
     try std.testing.expect(std.mem.containsAtLeast(u8, conformance_manifest.data, 1, "antfly.quant_kernel_conformance.v1"));
     try std.testing.expect(std.mem.containsAtLeast(u8, conformance_manifest.data, 1, "\"format\": \"q4_k\""));
@@ -1041,8 +1043,8 @@ test "quant kernel codegen emits a self-contained microkernel source per microke
             },
         }
     }
-    // Manifests stay the trailing 4 files.
-    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[sources.len - 4].path);
+    // The manifests follow the header.
+    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[generatedSourceFileCount() + 1].path);
 }
 
 test "quant kernel codegen resolves package-root source paths" {

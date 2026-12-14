@@ -45,6 +45,18 @@ fn ok(ctx: *fixture.Context, statement: []const u8) !void {
     errdefer std.debug.print("authorization SQL={s} status={d} body={s}\n", .{ statement, response.status, response.body });
     try std.testing.expectEqual(@as(u16, 200), response.status);
 }
+// ENABLE/DISABLE ROW LEVEL SECURITY only begins the topology-fenced
+// publication (policy_ddl.zig), so it acknowledges a durable pending intent.
+fn policyPending(ctx: *fixture.Context, statement: []const u8) !void {
+    var response = try send(ctx, ctx.admin_headers, statement);
+    defer response.deinit(ctx.alloc);
+    errdefer std.debug.print("authorization SQL={s} status={d} body={s}\n", .{ statement, response.status, response.body });
+    try std.testing.expectEqual(@as(u16, 202), response.status);
+    var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("DDL PENDING", parsed.value.command_tag);
+    try std.testing.expect(parsed.value.mutation_outcome == .committed_pending);
+}
 fn denied(ctx: *fixture.Context, headers: []const transport.RequestHeader, statement: []const u8, code: []const u8) !void {
     var response = try send(ctx, headers, statement);
     defer response.deinit(ctx.alloc);
@@ -119,7 +131,7 @@ fn identityGrantBeforeRestart(ctx: *fixture.Context, headers: []const transport.
     // INSERT/UPDATE and still cannot SELECT the stored rows.
     try ok(ctx, "GRANT identity_writer TO \"pk-rewriter\"");
     try ok(ctx, "CREATE POLICY identity_acl_write ON identity_acl_probe TO identity_writer USING (amount=10) WITH CHECK (amount=10)");
-    try ok(ctx, "ALTER TABLE identity_acl_probe ENABLE ROW LEVEL SECURITY");
+    try policyPending(ctx, "ALTER TABLE identity_acl_probe ENABLE ROW LEVEL SECURITY");
     _ = try @import("sql_policy_lifecycle_integration_test.zig").waitPublication(ctx, table_id, .active, 0);
     try denied(ctx, headers, "INSERT INTO identity_acl_probe(amount) VALUES(20) RETURNING 1", "42501");
     try grantedWrite(ctx, headers, "INSERT INTO identity_acl_probe(amount) VALUES(10) RETURNING 1");
@@ -142,7 +154,7 @@ fn identityGrantAfterRestart(ctx: *fixture.Context, headers: []const transport.R
     try denied(ctx, headers, "INSERT INTO identity_acl_probe(amount) VALUES(10) RETURNING 1", "42501");
     try denied(ctx, headers, "UPDATE identity_acl_probe SET id=DEFAULT RETURNING 1", "42501");
     try std.testing.expectEqual(reference.after_restart_counter, try identityCounter(ctx));
-    try ok(ctx, "ALTER TABLE identity_acl_probe DISABLE ROW LEVEL SECURITY");
+    try policyPending(ctx, "ALTER TABLE identity_acl_probe DISABLE ROW LEVEL SECURITY");
     const table_id = (try fixture.waitServingSchema(ctx, "identity_acl_probe", 0)).table_id;
     _ = try @import("sql_policy_lifecycle_integration_test.zig").waitPublication(ctx, table_id, .disabled, 0);
     try ok(ctx, "DROP POLICY identity_acl_write ON identity_acl_probe");
@@ -418,11 +430,11 @@ const Campaign = struct {
                 try readerRows(ctx, "SELECT id FROM default_probe", &.{7});
                 try dropTable(ctx, "public", "default_probe");
                 try ok(ctx, "CREATE POLICY role_read ON usage_records FOR SELECT TO app_writer USING (true)");
-                try ok(ctx, "ALTER TABLE usage_records ENABLE ROW LEVEL SECURITY");
+                try policyPending(ctx, "ALTER TABLE usage_records ENABLE ROW LEVEL SECURITY");
                 const policy_wait = @import("sql_policy_lifecycle_integration_test.zig");
                 const generation = try policy_wait.waitPublication(ctx, self.table_id, .active, 0);
                 try readerRows(ctx, "SELECT id FROM usage_records ORDER BY id", &.{1});
-                try ok(ctx, "ALTER TABLE usage_records DISABLE ROW LEVEL SECURITY");
+                try policyPending(ctx, "ALTER TABLE usage_records DISABLE ROW LEVEL SECURITY");
                 _ = try policy_wait.waitPublication(ctx, self.table_id, .disabled, generation);
                 try ok(ctx, "DROP POLICY role_read ON usage_records");
             }

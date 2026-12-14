@@ -15,6 +15,11 @@
 
 const std = @import("std");
 
+pub const AdjacentSpan = struct {
+    before: u8 = 0,
+    after: u8 = 0,
+};
+
 pub const max_advice_bytes = 256 * 1024;
 
 // Bound mapped pages hinted by concurrent checksum operations. Admission
@@ -24,8 +29,12 @@ const Budget = struct {
     const limit = 4 * max_advice_bytes;
 
     fn reserve(self: *@This(), bytes: usize) bool {
+        return self.reserveWithin(bytes, limit);
+    }
+
+    fn reserveWithin(self: *@This(), bytes: usize, ceiling: usize) bool {
         var used = self.active.load(.monotonic);
-        while (bytes <= limit - used) {
+        while (used <= ceiling and bytes <= ceiling - used) {
             used = self.active.cmpxchgWeak(used, used + bytes, .monotonic, .monotonic) orelse return true;
         }
         return false;
@@ -33,6 +42,13 @@ const Budget = struct {
 };
 
 var budget: Budget = .{};
+
+// The standalone Linux fixture configures this before spawning readers.
+// Release builds always retain the fixed process-wide bound.
+pub const Trial = if (@import("builtin").is_test) struct {
+    pub var limit: usize = Budget.limit;
+    pub var declined = std.atomic.Value(usize).init(0);
+} else struct {};
 
 pub const Hint = struct {
     bytes: usize = 0,
@@ -53,7 +69,11 @@ pub fn advise(bytes: []const u8) Hint {
     const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
     const len = @intFromPtr(bytes.ptr) - start + @min(bytes.len, max_advice_bytes);
     const charge = std.mem.alignForward(usize, len, page);
-    if (!budget.reserve(charge)) return .{};
+    const testing = @import("builtin").is_test;
+    if (!budget.reserveWithin(charge, if (testing) Trial.limit else Budget.limit)) {
+        if (testing) _ = Trial.declined.fetchAdd(1, .monotonic);
+        return .{};
+    }
     var hint = Hint{ .bytes = charge };
     std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch hint.release();
     return hint;

@@ -1,0 +1,432 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Recorded allocation layouts, shared by the host arena (`arena.zig`) and
+//! device arenas (the CUDA backend's).
+//!
+//! A `Planner` only does bookkeeping over addresses; its owner allocates
+//! the buffer it places into. The first forward under a key records every
+//! allocation and release; `memory.place` turns their lifetimes into
+//! offsets. Later forwards under that key serve the n-th allocation from its
+//! planned offset.
+//!
+//! Replay never trusts the recording. An allocation takes its planned place
+//! only if its size and alignment match and the place overlaps nothing that
+//! is still live; otherwise the owner allocates it as usual. A forward that
+//! allocates in a different order, keeps a tensor past its end, or runs on
+//! several threads is therefore still correct, only less well packed.
+//! Allocations the recording never released are not planned at all.
+//!
+//! A planner is not synchronized: its owner serializes calls.
+
+const std = @import("std");
+const memory = @import("memory.zig");
+
+const unplaced = std.math.maxInt(u64);
+
+const Slot = struct { bytes: usize, alignment: usize, offset: u64 = unplaced, planned: bool = true };
+
+const Layout = struct {
+    slots: []Slot,
+    bytes: usize,
+
+    fn deinit(self: Layout, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+    }
+};
+
+const Live = struct { offset: usize, bytes: usize };
+
+pub const Stats = struct {
+    /// Forwards whose allocations were recorded, and replayed.
+    recorded: u64 = 0,
+    replayed: u64 = 0,
+    /// Allocations served from the arena, and their bytes.
+    hits: u64 = 0,
+    hit_bytes: u64 = 0,
+    /// Allocations in a replayed forward that the owner made instead.
+    misses: u64 = 0,
+    /// Size of the arena buffer.
+    buffer_bytes: u64 = 0,
+    /// Bytes the last recorded forward allocated in planned slots.
+    planned_bytes: u64 = 0,
+};
+
+pub const Planner = struct {
+    allocator: std.mem.Allocator,
+    /// Every planned offset is a multiple of this.
+    slot_alignment: usize,
+    stats: Stats = .{},
+
+    layouts: std.AutoHashMapUnmanaged(u64, Layout) = .empty,
+    /// The owner's buffer.
+    base: u64 = 0,
+    capacity: usize = 0,
+    live: std.ArrayList(Live) = .empty,
+
+    mode: enum { idle, recording, replaying } = .idle,
+    key: u64 = 0,
+    // Recording.
+    recorded: std.ArrayList(Slot) = .empty,
+    events: std.ArrayList(memory.Event) = .empty,
+    open: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    // Replaying.
+    slots: []const Slot = &.{},
+    cursor: usize = 0,
+    mismatches: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, slot_alignment: usize) Planner {
+        std.debug.assert(std.math.isPowerOfTwo(slot_alignment));
+        return .{ .allocator = allocator, .slot_alignment = slot_alignment };
+    }
+
+    /// The owner frees its buffer itself.
+    pub fn deinit(self: *Planner) void {
+        var it = self.layouts.valueIterator();
+        while (it.next()) |layout| layout.deinit(self.allocator);
+        self.layouts.deinit(self.allocator);
+        self.live.deinit(self.allocator);
+        self.recorded.deinit(self.allocator);
+        self.events.deinit(self.allocator);
+        self.open.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Everything `place` and `release` answer from: the forward, the
+    /// buffer, the next allocation and what is live. Two equal states give
+    /// the same answers to the same calls.
+    pub fn state(self: *const Planner) u64 {
+        var hasher = std.hash.Wyhash.init(@backingInt(self.mode));
+        hasher.update(std.mem.asBytes(&self.key));
+        hasher.update(std.mem.asBytes(&self.base));
+        hasher.update(std.mem.asBytes(&self.capacity));
+        hasher.update(std.mem.asBytes(&self.cursor));
+        hasher.update(std.mem.asBytes(&self.slots.ptr));
+        // The live list's order depends on its removal history; its set
+        // does not.
+        var live: u64 = 0;
+        for (self.live.items) |item| live +%= std.hash.Wyhash.hash(0x6c697665, std.mem.asBytes(&item));
+        hasher.update(std.mem.asBytes(&live));
+        return hasher.final();
+    }
+
+    /// A replaying planner's position: what `place` and `release` change.
+    pub const Checkpoint = struct {
+        cursor: usize,
+        mismatches: usize,
+        stats: Stats,
+        live: []Live,
+    };
+
+    pub fn checkpoint(self: *const Planner) !Checkpoint {
+        return .{
+            .cursor = self.cursor,
+            .mismatches = self.mismatches,
+            .stats = self.stats,
+            .live = try self.allocator.dupe(Live, self.live.items),
+        };
+    }
+
+    /// Go back to `saved`, taken from this planner in the same forward.
+    pub fn restore(self: *Planner, saved: Checkpoint) void {
+        self.cursor = saved.cursor;
+        self.mismatches = saved.mismatches;
+        self.stats = saved.stats;
+        // The list held `saved.live` then, so it has room for it now.
+        self.live.clearRetainingCapacity();
+        self.live.appendSliceAssumeCapacity(saved.live);
+        self.drop(saved);
+    }
+
+    pub fn drop(self: *Planner, saved: Checkpoint) void {
+        self.allocator.free(saved.live);
+    }
+
+    pub fn idle(self: *const Planner) bool {
+        return self.mode == .idle;
+    }
+
+    pub fn recording(self: *const Planner) bool {
+        return self.mode == .recording;
+    }
+
+    /// Start a forward. Its allocations are recorded, or served from the
+    /// layout recorded under `key`. Replay needs a buffer of the layout's
+    /// size: `owner.grow(bytes) ?u64` replaces the buffer with one at least
+    /// that large and returns its base, or returns null to keep the old one.
+    /// It is asked only while nothing in the buffer is live.
+    pub fn begin(self: *Planner, key: u64, owner: anytype) void {
+        self.key = key;
+        self.mode = .idle;
+        if (self.layouts.get(key)) |layout| {
+            if (!self.fit(layout.bytes, owner)) return;
+            self.slots = layout.slots;
+            self.cursor = 0;
+            self.mismatches = 0;
+            self.mode = .replaying;
+            self.stats.replayed += 1;
+            return;
+        }
+        self.recorded.clearRetainingCapacity();
+        self.events.clearRetainingCapacity();
+        self.open.clearRetainingCapacity();
+        self.mode = .recording;
+        self.stats.recorded += 1;
+    }
+
+    /// Finish a forward. `keep` is false when the forward failed: its
+    /// recording is dropped.
+    pub fn end(self: *Planner, keep: bool) void {
+        const mode = self.mode;
+        self.mode = .idle;
+        switch (mode) {
+            .idle => {},
+            .recording => if (keep) self.plan() catch {},
+            // A forward that no longer allocates like its recording gets a
+            // fresh one next time.
+            .replaying => if (self.mismatches * 4 > self.slots.len) {
+                if (self.layouts.fetchRemove(self.key)) |entry| entry.value.deinit(self.allocator);
+            },
+        }
+        self.slots = &.{};
+    }
+
+    /// Forget the layout of `key`.
+    pub fn forget(self: *Planner, key: u64) void {
+        if (self.mode == .replaying and self.key == key) {
+            self.mode = .idle;
+            self.slots = &.{};
+        }
+        if (self.layouts.fetchRemove(key)) |entry| entry.value.deinit(self.allocator);
+    }
+
+    pub fn hasLayout(self: *const Planner, key: u64) bool {
+        return self.layouts.contains(key);
+    }
+
+    /// Whether `address` is in the buffer.
+    pub fn owns(self: *const Planner, address: u64) bool {
+        return self.capacity != 0 and address >= self.base and address - self.base < self.capacity;
+    }
+
+    /// Whether the buffer holds live allocations.
+    pub fn busy(self: *const Planner) bool {
+        return self.live.items.len != 0;
+    }
+
+    fn fit(self: *Planner, bytes: usize, owner: anytype) bool {
+        if (self.capacity >= bytes) return true;
+        if (self.live.items.len != 0) return false;
+        self.base = owner.grow(bytes) orelse return false;
+        self.capacity = bytes;
+        self.stats.buffer_bytes = bytes;
+        return true;
+    }
+
+    /// The buffer was released by its owner.
+    pub fn dropBuffer(self: *Planner) void {
+        std.debug.assert(self.live.items.len == 0);
+        self.base = 0;
+        self.capacity = 0;
+        self.stats.buffer_bytes = 0;
+    }
+
+    fn padded(self: *const Planner, bytes: usize) usize {
+        return std.mem.alignForward(usize, bytes, self.slot_alignment);
+    }
+
+    /// Where a replayed forward's next allocation goes, or null for the
+    /// owner to allocate it.
+    pub fn place(self: *Planner, len: usize, alignment: usize) ?u64 {
+        if (self.mode != .replaying) return null;
+        const index = self.cursor;
+        self.cursor += 1;
+        const slot = if (index < self.slots.len) self.slots[index] else {
+            self.mismatches += 1;
+            self.stats.misses += 1;
+            return null;
+        };
+        if (slot.bytes != len or slot.alignment != alignment) {
+            self.mismatches += 1;
+            self.stats.misses += 1;
+            return null;
+        }
+        if (self.placeSlot(slot)) |address| return address;
+        self.stats.misses += 1;
+        return null;
+    }
+
+    fn placeSlot(self: *Planner, slot: Slot) ?u64 {
+        if (!slot.planned or slot.offset == unplaced or slot.alignment > self.slot_alignment) return null;
+        const offset: usize = @intCast(slot.offset);
+        const bytes = self.padded(slot.bytes);
+        if (offset + bytes > self.capacity) return null;
+        for (self.live.items) |live| {
+            if (offset < live.offset + live.bytes and live.offset < offset + bytes) return null;
+        }
+        self.live.append(self.allocator, .{ .offset = offset, .bytes = bytes }) catch return null;
+        self.stats.hits += 1;
+        self.stats.hit_bytes += slot.bytes;
+        return self.base + offset;
+    }
+
+    /// The owner allocated `address` while recording.
+    pub fn record(self: *Planner, address: u64, len: usize, alignment: usize) void {
+        if (self.mode != .recording) return;
+        self.recordOrFail(address, len, alignment) catch {
+            // An incomplete recording must not become a layout.
+            self.mode = .idle;
+        };
+    }
+
+    fn recordOrFail(self: *Planner, address: u64, len: usize, alignment: usize) !void {
+        const index: u32 = @intCast(self.recorded.items.len);
+        try self.recorded.append(self.allocator, .{ .bytes = len, .alignment = alignment });
+        try self.events.append(self.allocator, .{ .id = index, .bytes = self.padded(len), .produced = true });
+        try self.open.put(self.allocator, address, index);
+    }
+
+    /// `address` is being freed. True when it is in the buffer: the place is
+    /// free again and the owner must not free it. Otherwise the owner frees
+    /// it, and a recording notes the release.
+    pub fn release(self: *Planner, address: u64) bool {
+        if (self.owns(address)) {
+            const offset: usize = @intCast(address - self.base);
+            for (self.live.items, 0..) |live, i| {
+                if (live.offset == offset) {
+                    _ = self.live.swapRemove(i);
+                    break;
+                }
+            }
+            return true;
+        }
+        if (self.mode == .recording) {
+            if (self.open.fetchRemove(address)) |entry| {
+                self.events.append(self.allocator, .{ .id = entry.value, .bytes = 0, .produced = false }) catch {
+                    self.mode = .idle;
+                };
+            }
+        }
+        return false;
+    }
+
+    /// Turn the recording into a layout.
+    fn plan(self: *Planner) !void {
+        // Whatever is still allocated outlives the forward: leave it to the
+        // owner on replay.
+        var escaped = self.open.valueIterator();
+        while (escaped.next()) |index| self.recorded.items[index.*].planned = false;
+        var kept: std.ArrayList(memory.Event) = .empty;
+        defer kept.deinit(self.allocator);
+        for (self.events.items) |event| {
+            if (self.recorded.items[@intCast(event.id)].planned) try kept.append(self.allocator, event);
+        }
+        var placements: std.ArrayList(memory.Placement) = .empty;
+        defer placements.deinit(self.allocator);
+        const placed = try memory.place(self.allocator, kept.items, &placements);
+        const slots = try self.allocator.dupe(Slot, self.recorded.items);
+        errdefer self.allocator.free(slots);
+        for (placements.items) |placement| slots[@intCast(placement.id)].offset = placement.offset;
+        const entry = try self.layouts.getOrPut(self.allocator, self.key);
+        if (entry.found_existing) entry.value_ptr.deinit(self.allocator);
+        entry.value_ptr.* = .{ .slots = slots, .bytes = std.math.cast(usize, placed.arena_bytes) orelse return error.OutOfMemory };
+        self.stats.planned_bytes = placed.total_bytes;
+    }
+};
+
+const TestOwner = struct {
+    base: u64,
+    grown: usize = 0,
+
+    fn grow(self: *TestOwner, bytes: usize) ?u64 {
+        self.grown = bytes;
+        return self.base;
+    }
+};
+
+test "layout planner places addresses it does not own" {
+    var planner = Planner.init(std.testing.allocator, 256);
+    defer planner.deinit();
+    var owner: TestOwner = .{ .base = 1 << 40 };
+
+    // Recorded with addresses from elsewhere: a chain of activations, each
+    // freed once the next exists, and a result that escapes.
+    planner.begin(3, &owner);
+    const sizes = [_]usize{ 1000, 4096, 4096, 300 };
+    var previous: ?u64 = null;
+    for (sizes, 0..) |size, i| {
+        const address: u64 = 0x1000_0000 + i * 0x10_0000;
+        planner.record(address, size, 256);
+        if (previous) |p| try std.testing.expect(!planner.release(p));
+        previous = address;
+    }
+    planner.end(true);
+    try std.testing.expectEqual(@as(usize, 0), owner.grown);
+
+    planner.begin(3, &owner);
+    try std.testing.expect(owner.grown != 0);
+    try std.testing.expect(owner.grown < 1024 + 4096 * 3);
+    var placed: [sizes.len]?u64 = undefined;
+    for (sizes, 0..) |size, i| {
+        placed[i] = planner.place(size, 256);
+        if (i != 0) if (placed[i - 1]) |p| try std.testing.expect(planner.release(p));
+    }
+    planner.end(true);
+    for (placed[0 .. sizes.len - 1]) |address| {
+        try std.testing.expect(address != null);
+        try std.testing.expect(planner.owns(address.?));
+        try std.testing.expectEqual(@as(u64, 0), (address.? - owner.base) % 256);
+    }
+    // The result escaped the recording, so the owner allocates it.
+    try std.testing.expectEqual(@as(?u64, null), placed[sizes.len - 1]);
+    try std.testing.expectEqual(@as(u64, 3), planner.stats.hits);
+    try std.testing.expect(!planner.busy());
+}
+
+test "layout planner restores a checkpoint taken mid forward" {
+    var planner = Planner.init(std.testing.allocator, 256);
+    defer planner.deinit();
+    var owner: TestOwner = .{ .base = 1 << 40 };
+
+    planner.begin(5, &owner);
+    const sizes = [_]usize{ 512, 2048, 2048, 512 };
+    var previous: ?u64 = null;
+    for (sizes, 0..) |size, i| {
+        const address: u64 = 0x2000_0000 + i * 0x10_0000;
+        planner.record(address, size, 256);
+        if (previous) |p| try std.testing.expect(!planner.release(p));
+        previous = address;
+    }
+    try std.testing.expect(!planner.release(previous.?));
+    planner.end(true);
+
+    planner.begin(5, &owner);
+    const first = planner.place(sizes[0], 256).?;
+    const before = planner.state();
+    const saved = try planner.checkpoint();
+    const second = planner.place(sizes[1], 256).?;
+    try std.testing.expect(planner.release(first));
+    try std.testing.expect(planner.state() != before);
+    planner.restore(saved);
+    try std.testing.expectEqual(before, planner.state());
+    // The same calls get the same answers again.
+    try std.testing.expectEqual(second, planner.place(sizes[1], 256).?);
+    try std.testing.expect(planner.release(first));
+    const kept = try planner.checkpoint();
+    planner.drop(kept);
+    try std.testing.expect(planner.release(second));
+    planner.end(true);
+    try std.testing.expect(!planner.busy());
+}

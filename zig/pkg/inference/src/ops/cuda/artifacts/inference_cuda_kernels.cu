@@ -4426,6 +4426,125 @@ extern "C" __global__ void antfly_gqa_attention_decode_scalars_f32(
     antfly_gqa_scalar_decode_impl<true>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, decode_scalars);
 }
 // tile-codegen:end attention.gqa_decode family
+// tile-codegen:begin attention.gqa_decode_wide.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_gqa_attention_decode_scalars_wide_f32(
+    float* dst,
+    const float* q,
+    const float* k,
+    const float* v,
+    const unsigned char* attn_or_mask,
+    const float* bias,
+    unsigned int batch,
+    unsigned int q_seq_len,
+    unsigned int kv_seq_len,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int total_sequence_len,
+    unsigned int mask_len,
+    unsigned int bias_mode,
+    const unsigned int* decode_scalars
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    if (decode_scalars != 0) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    (void)total_sequence_len;
+
+    const unsigned int kChunkKeys = 2048u;
+    __shared__ float scores[2048];
+    __shared__ float query[512];
+    __shared__ float parts[1024];
+    __shared__ float warp_max[32];
+    __shared__ float warp_sum[32];
+    const unsigned int tid = threadIdx.x, threads = blockDim.x;
+    const unsigned int lane = tid & 31u, warp = tid >> 5u, warps = threads >> 5u;
+    const unsigned int head = blockIdx.x;
+    if (batch != 1u ||
+        q_seq_len != 1u ||
+        mask_len != 0u ||
+        bias_mode != 0u ||
+        head >= num_heads ||
+        head_dim > 512u ||
+        (head_dim & 31u) != 0u ||
+        threads < head_dim ||
+        threads > 1024u ||
+        (threads & 31u) != 0u ||
+        num_kv_heads == 0u ||
+        (num_heads % num_kv_heads) != 0u) return;
+
+    const unsigned int query_pos = query_position_offset;
+    unsigned int key_start = 0u;
+    unsigned int key_end = 0u;
+    if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
+    }
+    const unsigned int kv_hidden = num_kv_heads * head_dim;
+    const unsigned int kv_base = (head / (num_heads / num_kv_heads)) * head_dim;
+    const unsigned int q_base = head * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    // Value accumulation: a group of head_dim threads owns every groups-th key.
+    const unsigned int groups = threads / head_dim;
+    const unsigned int group = tid / head_dim;
+    const unsigned int dim = tid - group * head_dim;
+    if (tid < head_dim) query[tid] = q[q_base + tid];
+    float acc = 0.0f;
+    float denom = 0.0f;
+    float best = -3.402823466e+38f;
+    __syncthreads();
+    for (unsigned int chunk = key_start; chunk < key_end; chunk += kChunkKeys) {
+        const unsigned int left = key_end - chunk;
+        const unsigned int count = left < kChunkKeys ? left : kChunkKeys;
+        float local = -3.402823466e+38f;
+        for (unsigned int i = warp; i < count; i += warps) {
+            const float* key = k + (size_t)(chunk + i) * kv_hidden + kv_base;
+            float dot = 0.0f;
+            for (unsigned int d = lane; d < head_dim; d += 32u) dot += query[d] * key[d];
+            dot = antfly_device_warp_reduce_sum_f32(dot) * scale;
+            if (lane == 0u) scores[i] = dot;
+            local = fmaxf(local, dot);
+        }
+        if (lane == 0u) warp_max[warp] = local;
+        __syncthreads();
+        float chunk_best = warp_max[0];
+        for (unsigned int w = 1u; w < warps; ++w) chunk_best = fmaxf(chunk_best, warp_max[w]);
+        float sum = 0.0f;
+        for (unsigned int i = tid; i < count; i += threads) {
+            const float weight = expf(scores[i] - chunk_best);
+            scores[i] = weight;
+            sum += weight;
+        }
+        sum = antfly_device_warp_reduce_sum_f32(sum);
+        if (lane == 0u) warp_sum[warp] = sum;
+        __syncthreads();
+        float chunk_sum = 0.0f;
+        for (unsigned int w = 0u; w < warps; ++w) chunk_sum += warp_sum[w];
+        float part = 0.0f;
+        if (group < groups) {
+            const float* value = v + (size_t)chunk * kv_hidden + kv_base + dim;
+            for (unsigned int i = group; i < count; i += groups) part += scores[i] * value[(size_t)i * kv_hidden];
+        }
+        const float next = fmaxf(best, chunk_best);
+        const float carry = expf(best - next);
+        const float join = expf(chunk_best - next);
+        acc = acc * carry + part * join;
+        denom = denom * carry + chunk_sum * join;
+        best = next;
+        __syncthreads();
+    }
+    parts[tid] = acc;
+    __syncthreads();
+    if (tid < head_dim) {
+        float total = 0.0f;
+        for (unsigned int g = 0u; g < groups; ++g) total += parts[g * head_dim + tid];
+        dst[q_base + tid] = denom > 0.0f ? total / denom : 0.0f;
+    }
+}
+// tile-codegen:end attention.gqa_decode_wide.0 family
 
 // quant-kernel-codegen:begin generated CUDA attention kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
 // Copyright 2026 Antfly, Inc.
@@ -8379,6 +8498,122 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_fast_f32(ANTFL
     antfly_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
 }
 // tile-codegen:end attention.direct.9 family
+
+// tile-codegen:begin attention.gqa_decode_wide.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_wide_f32(
+    ANTFLY_CUDA_PAGED_ATTENTION_PARAMS
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    if (decode_scalars != 0) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    (void)total_sequence_len;
+
+    const unsigned int kChunkKeys = 2048u;
+    __shared__ float scores[2048];
+    __shared__ unsigned int rows[2048];
+    __shared__ float query[512];
+    __shared__ float parts[1024];
+    __shared__ float warp_max[32];
+    __shared__ float warp_sum[32];
+    const unsigned int tid = threadIdx.x, threads = blockDim.x;
+    const unsigned int lane = tid & 31u, warp = tid >> 5u, warps = threads >> 5u;
+    const unsigned int head = blockIdx.x;
+    if (batch != 1u ||
+        q_seq_len != 1u ||
+        mask_len != 0u ||
+        bias_mode != 0u ||
+        head >= num_heads ||
+        head_dim > 512u ||
+        (head_dim & 31u) != 0u ||
+        threads < head_dim ||
+        threads > 1024u ||
+        (threads & 31u) != 0u ||
+        num_kv_heads == 0u ||
+        (num_heads % num_kv_heads) != 0u ||
+        (format != 0u && format != 2u) ||
+        base_key_row_bytes != key_row_bytes ||
+        key_row_bytes == 0u ||
+        value_row_bytes == 0u) return;
+
+    const unsigned int query_pos = query_position_offset;
+    unsigned int key_start = 0u;
+    unsigned int key_end = 0u;
+    if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
+    }
+    const unsigned int kv_head = head / (num_heads / num_kv_heads);
+    const unsigned int kv_base = kv_head * head_dim;
+    const unsigned int q_base = head * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    // Value accumulation: a group of head_dim threads owns every groups-th key.
+    const unsigned int groups = threads / head_dim;
+    const unsigned int group = tid / head_dim;
+    const unsigned int dim = tid - group * head_dim;
+    if (tid < head_dim) query[tid] = q[q_base + tid];
+    float acc = 0.0f;
+    float denom = 0.0f;
+    float best = -3.402823466e+38f;
+    __syncthreads();
+    for (unsigned int chunk = key_start; chunk < key_end; chunk += kChunkKeys) {
+        const unsigned int left = key_end - chunk;
+        const unsigned int count = left < kChunkKeys ? left : kChunkKeys;
+        float local = -3.402823466e+38f;
+        for (unsigned int i = warp; i < count; i += warps) {
+            const unsigned int row = antfly_tq_physical_token(chunk + i, block_table, block_count, page_size_tokens, physical_token_capacity);
+            if (lane == 0u) rows[i] = row;
+            if (row == 0xffffffffu) continue;
+            const unsigned char* key = k + tq_row_offset(row, key_row_bytes);
+            float dot = 0.0f;
+            if (format == 0u) {
+                for (unsigned int d = lane; d < head_dim; d += 32u) dot += query[d] * antfly_tq_decode_polar4_at(key, kv_base + d);
+            } else {
+                for (unsigned int d = lane; d < head_dim; d += 32u) dot += query[d] * antfly_tq_f16_value(key, kv_base + d);
+            }
+            dot = antfly_device_warp_reduce_sum_f32(dot) * scale;
+            if (lane == 0u) scores[i] = dot;
+            local = fmaxf(local, dot);
+        }
+        if (lane == 0u) warp_max[warp] = local;
+        __syncthreads();
+        float chunk_best = warp_max[0];
+        for (unsigned int w = 1u; w < warps; ++w) chunk_best = fmaxf(chunk_best, warp_max[w]);
+        float sum = 0.0f;
+        for (unsigned int i = tid; i < count; i += threads) {
+            const float weight = rows[i] == 0xffffffffu ? 0.0f : expf(scores[i] - chunk_best);
+            scores[i] = weight;
+            sum += weight;
+        }
+        sum = antfly_device_warp_reduce_sum_f32(sum);
+        if (lane == 0u) warp_sum[warp] = sum;
+        __syncthreads();
+        float chunk_sum = 0.0f;
+        for (unsigned int w = 0u; w < warps; ++w) chunk_sum += warp_sum[w];
+        float part = 0.0f;
+        if (group < groups) {
+            for (unsigned int i = group; i < count; i += groups) {
+                const unsigned int row = rows[i];
+                if (row != 0xffffffffu) part += scores[i] * antfly_tq_value_at(v + tq_row_offset(row, value_row_bytes), kv_head, dim, head_dim, value_format);
+            }
+        }
+        const float next = fmaxf(best, chunk_best);
+        const float carry = expf(best - next);
+        const float join = expf(chunk_best - next);
+        acc = acc * carry + part * join;
+        denom = denom * carry + chunk_sum * join;
+        best = next;
+        __syncthreads();
+    }
+    parts[tid] = acc;
+    __syncthreads();
+    if (tid < head_dim) {
+        float total = 0.0f;
+        for (unsigned int g = 0u; g < groups; ++g) total += parts[g * head_dim + tid];
+        dst[q_base + tid] = denom > 0.0f ? total / denom : 0.0f;
+    }
+}
+// tile-codegen:end attention.gqa_decode_wide.1 family
 
 // tile-codegen:begin attention.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {

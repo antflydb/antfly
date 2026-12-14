@@ -365,7 +365,7 @@ pub fn validateLightOnNormFundingForEpoch(cb: *const ops.ComputeBackend, expecte
 
 pub fn lightOnAdjustedNormWeight(cb: *const ops.ComputeBackend, weight: CT, dim: usize, offset: f32) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .lightonocr3 or !self.lighton.norm_weight_cache_enabled or
         self.lazy_host_store != null or offset != 1 or
@@ -631,7 +631,7 @@ pub const LightOnTokenBurst = struct {
 
 pub fn beginLightOnTokenBurst(cb: *const ops.ComputeBackend, embedding_weight: CT, rows: usize, steps: usize, hidden: usize, vocab: usize, suppress_ids: []const i32) !?LightOnTokenBurst {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .lightonocr3 or self.lazy_host_store != null or self.resident_training_cache or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -753,7 +753,7 @@ pub fn lightOnProjectionResidual(cb: *const ops.ComputeBackend, input_ct: CT, we
 /// Keep layer-norm output compact until the existing QKV GEMM. The
 /// projection, bias, residual and downstream attention retain F32 policy.
 pub fn lightOnVisionNormQkv(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, dim: usize, eps: f32) !?CT {
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lightOnVisionQkvEnabled() or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -798,7 +798,7 @@ pub fn lightOnVisionNormQkv(cb: *const ops.ComputeBackend, input_ct: CT, weights
 
 pub fn lightOnVisionMlp(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize, eps: f32) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lightOnVisionMlpEnabled() or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or rows == 0 or rows > 65536 or

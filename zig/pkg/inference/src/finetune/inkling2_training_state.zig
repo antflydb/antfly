@@ -55,3 +55,23 @@ pub fn restoreState(a: std.mem.Allocator, io: std.Io, path: []const u8, config: 
     try monitor.restore(snapshot, config, step);
     return step;
 }
+
+pub fn checkpointHash(a: std.mem.Allocator, source: *const @import("../architectures/inkling2_checkpoint.zig").Checkpoint) !Hasher {
+    var hash = Hasher.init(.{});
+    const config = try std.json.Stringify.valueAlloc(a, source.config.value, .{});
+    defer a.free(config);
+    hashInt(&hash, u64, config.len);
+    hash.update(config);
+    const bytes = source.reader.file_bytes;
+    hashInt(&hash, u64, bytes.len);
+    @import("../util/c_file.zig").MmapRegion.adviseBytesSequential(bytes);
+    hash.update(bytes);
+    return hash;
+}
+
+pub fn checkpointHex(prefix: Hasher) [64]u8 {
+    var hash = prefix;
+    var digest: Digest = undefined;
+    hash.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}

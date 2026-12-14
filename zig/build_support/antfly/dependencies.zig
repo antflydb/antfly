@@ -1360,14 +1360,16 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     inference_host_mod.addImport("antfly_inference_worker_wire", inference_worker_wire_mod);
     inference_host_mod.addImport("antfly_inference_provider_failure", inference_provider_failure_mod);
     const content_security_tests = b.step("inference-content-security-test", "Qualify live policy snapshots across local and worker inference boundaries");
-    for ([_]*std.Build.Module{ inference_bridge_mod, inference_worker_wire_mod, inference_host_mod, inference_server_mod, inference_worker_rpc_mod }) |module| {
-        const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = module, .filters = &.{ "content security snapshot", "local source policy", "model aware media local source" } });
+    // Distinct names: probes and inventories identify the main inference
+    // suite as the only `test` artifact rooted at src/inference.zig.
+    for ([_]*std.Build.Module{ inference_bridge_mod, inference_worker_wire_mod, inference_host_mod, inference_server_mod, inference_worker_rpc_mod }, 0..) |module, index| {
+        const tests = b.addTest(.{ .name = b.fmt("inference-content-security-tests-{d}", .{index}), .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = module, .filters = &.{ "content security snapshot", "local source policy", "model aware media local source" } });
         content_security_tests.dependOn(&b.addRunArtifact(tests).step);
     }
 
     const worker_transport_tests = b.step("inference-worker-transport-test", "Qualify bounded native worker framing, admission, cancellation and policy transport");
-    for ([_]*std.Build.Module{ inference_worker_wire_mod, inference_worker_rpc_mod }) |module| {
-        const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = module });
+    for ([_]*std.Build.Module{ inference_worker_wire_mod, inference_worker_rpc_mod }, 0..) |module, index| {
+        const tests = b.addTest(.{ .name = b.fmt("inference-worker-transport-tests-{d}", .{index}), .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = module });
         worker_transport_tests.dependOn(&b.addRunArtifact(tests).step);
     }
 

@@ -54,8 +54,15 @@ def compare_vllm(launch, conv, g, beta, out, state, key_heads):
 
     def run_vllm():
         return chunk_gated_delta_rule(
-            q=q, k=k, v=v, g=log_decay, beta=beta, scale=1.0,
-            initial_state=None, output_final_state=True, use_qk_l2norm_in_kernel=False,
+            q=q,
+            k=k,
+            v=v,
+            g=log_decay,
+            beta=beta,
+            scale=1.0,
+            initial_state=None,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=False,
             core_attn_out=out_buffer,
         )
 
@@ -101,8 +108,14 @@ def compare_vllm(launch, conv, g, beta, out, state, key_heads):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--bench", action="store_true", help="Benchmark against native exact recurrence")
-    mode.add_argument("--vllm", action="store_true", help="Compare against vLLM 0.29's Triton GDN operator")
+    mode.add_argument(
+        "--bench", action="store_true", help="Benchmark against native exact recurrence"
+    )
+    mode.add_argument(
+        "--vllm",
+        action="store_true",
+        help="Compare against vLLM 0.29's Triton GDN operator",
+    )
     parser.add_argument("--ptx", type=Path)
     parser.add_argument("--tokens", help="Comma-separated token counts")
     parser.add_argument("--heads", type=int)
@@ -143,10 +156,21 @@ def main():
             funcs.append(f)
         if args.bench:
             exact = C.c_void_p()
-            exact_ptx = Path(__file__).resolve().parents[2] / "src/ops/cuda/lighton_recurrent.ptx"
+            exact_ptx = (
+                Path(__file__).resolve().parents[2]
+                / "src/ops/cuda/lighton_recurrent.ptx"
+            )
             exact_image = C.create_string_buffer(exact_ptx.read_bytes())
-            check(driver.cuModuleLoadDataEx(C.byref(exact_module), exact_image, 0, None, None))
-            check(driver.cuModuleGetFunction(C.byref(exact), exact_module, b"lighton_recurrent_cached_gates"))
+            check(
+                driver.cuModuleLoadDataEx(
+                    C.byref(exact_module), exact_image, 0, None, None
+                )
+            )
+            check(
+                driver.cuModuleGetFunction(
+                    C.byref(exact), exact_module, b"lighton_recurrent_cached_gates"
+                )
+            )
         if args.tokens:
             lengths = list(map(int, args.tokens.split(",")))
         elif args.vllm:
@@ -156,7 +180,10 @@ def main():
         else:
             lengths = [1, 31, 32, 33, 65, 129, 513]
         for n in lengths:
-            h = args.heads or (16 if args.bench or args.vllm else 2) * args.value_heads_per_key
+            h = (
+                args.heads
+                or (16 if args.bench or args.vllm else 2) * args.value_heads_per_key
+            )
             if h % args.value_heads_per_key:
                 parser.error("--heads must be divisible by --value-heads-per-key")
             key_heads = h // args.value_heads_per_key
@@ -239,9 +266,17 @@ def main():
                 def launch_exact():
                     check(
                         driver.cuLaunchKernel(
-                            exact, 4, h, 1, 128, 1, 1, 0,
+                            exact,
+                            4,
+                            h,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
                             C.c_void_p(torch.cuda.current_stream().cuda_stream),
-                            exact_packet, None,
+                            exact_packet,
+                            None,
                         )
                     )
 
@@ -252,7 +287,9 @@ def main():
                 def measure(run):
                     for _ in range(5):
                         run()
-                    begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                    begin, end = (
+                        torch.cuda.Event(enable_timing=True) for _ in range(2)
+                    )
                     begin.record()
                     for _ in range(10):
                         run()

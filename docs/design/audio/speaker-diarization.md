@@ -305,6 +305,20 @@ labels it already gets today.
 Offline processing uses the model's chunked inference with its speaker cache,
 so identities stay stable across the whole recording without a length limit.
 
+Audio is read the same way, so memory doesn't grow with the recording either.
+`speaker_analysis.Analyzer` takes a step of spectrogram frames at a time.
+`speaker_analysis.readStep` reads just the source audio that step needs from
+a `media_chunking_audio.Provider`:
+
+- WAV by byte range;
+- compressed formats through the streaming decoder;
+- formats with no streaming decoder decoded whole.
+
+It then resamples that window to 16 kHz exactly as a whole-recording
+`copyOrResample` would. The server's media pass and `antfly-inference
+diarize` both run this loop. The CLI maps its input file instead of reading
+it. Streamed probabilities equal a whole-recording pass exactly.
+
 A media-pass checkpoint (`media_speaker_state.zig`) stores the speaker cache,
 the FIFO state and the sample cursor instead of CAM++ centroids. The snapshot
 encoding gets a new format version with no reader for the old one, since no
@@ -548,6 +562,26 @@ analysis keeps its current behaviour: if speaker analysis fails, only outputs
 that depend on speakers degrade, and windows fall back to fixed placement for
 the uncovered range, reported in the coverage failures.
 
+**Shot boundaries.** `video_shot_cuts` adds a second boundary source for
+video windows: TransNet V2 (Souček and Lokoč, 2020, MIT) shot transitions.
+It runs natively on the shared `ComputeBackend` operators, so CPU, Metal and
+CUDA run the same forward pass. The (2+1)D dilated convolutions become a spatial
+`conv2d` with the frames as the batch, then a temporal convolution: rows
+shifted by the dilation and concatenated, followed by a pointwise `conv2d`
+with batch norm folded in. Average pooling is a depthwise `conv2d`, and the
+dense head runs as linears. The frame-similarity bands and colour histograms
+are computed on the host. The ONNX export loads directly. Against
+onnxruntime, the largest difference in cut probability is 5e-7, and the test
+allows 1e-3.
+
+Placement follows the speaker-turn rules: a window closes at the first cut at
+least one picture step after its start, otherwise at its limit. Combined with
+turns, the earlier boundary wins. Speakers are stamped only from turns.
+Analysis is incremental. 100-frame windows with a stride of 50 run only until
+every boundary before the window's limit is final. Video read through an
+unbuffered transport keeps fixed placement, as speaker turns do when the
+soundtrack can't be analyzed.
+
 ### Dictation
 
 Two surfaces get live speaker labels (`specs/openapi/inference/api.yaml`):
@@ -642,6 +676,60 @@ Metal](#dilated-convolution-on-metal). It is independent of every step above.
 every dataset and keeps missed speech on AMI below Sortformer v2.1's published
 20.5%. Otherwise, run Sortformer v2.1 and community-1 on the same harness
 before choosing.
+
+## Qualification results
+
+Run on 2026-12-12 and 13 with the harness in
+`zig/pkg/inference/scripts/diarization`, scored with and without a 0.25 s
+collar, on:
+
+- the VoxConverse test set (232 files);
+- the AMI single-distant-microphone test set (16 meetings);
+- the AISHELL-4 test set (20 Mandarin meetings), first array channel.
+
+- **CAM++** is the last main build before its removal, served by
+  `antfly-inference run` on CPU and called through `/ai/v1/chunk`.
+- **Nemotron 3** is the shipped build on CUDA (NVIDIA GB10), `--profile
+  offline`, one CLI process per file.
+
+| Corpus | System | DER (0.25 s collar) | DER (no collar) | JER | Missed | False alarm | Confusion |
+|---|---|---|---|---|---|---|---|
+| VoxConverse test | CAM++ | 17.6% | 20.9% | 26.9% | 4.1% | 8.3% | 5.2% |
+| VoxConverse test | Nemotron 3 | **7.2%** | **9.7%** | **18.4%** | 1.4% | 2.4% | 3.4% |
+| AMI SDM test | CAM++ | 83.8% | 85.0% | 80.7% | 80.3% | 1.4% | 2.1% |
+| AMI SDM test | Nemotron 3 | **13.1%** | **16.9%** | **16.2%** | 10.6% | 1.6% | 0.9% |
+| AISHELL-4 test | CAM++ | 50.1% | 52.4% | 55.0% | 45.5% | 1.1% | 3.6% |
+| AISHELL-4 test | Nemotron 3 | **7.6%** | **11.4%** | **11.5%** | 1.5% | 3.2% | 2.9% |
+
+Missed speech, false alarm and confusion are shares of scored speech at the
+0.25 s collar.
+
+VoxConverse DER at the 0.25 s collar by number of reference speakers:
+
+| Speakers (files) | CAM++ | Nemotron 3 |
+|---|---|---|
+| 1–4 (86) | 15.9% | 4.2% |
+| 5–8 (85) | 18.5% | 3.6% |
+| 9+ (61) | 17.7% | 13.5% |
+
+All AMI meetings have four speakers; all AISHELL-4 meetings have five to
+eight.
+
+- **AISHELL-4.** CAM++ misses 46% of the speech, again mostly quiet
+  far-field audio below its gate.
+- **AMI.** CAM++ misses 80% of the speech. Its RMS speech gate rejects most
+  of the quiet far-field audio, so its 505× real-time speed on that corpus
+  mostly measures skipped audio.
+- **Nine or more speakers.** Nemotron 3's error triples above eight speakers,
+  as [More than eight speakers](#more-than-eight-speakers) expects. 15 of the
+  171 VoxConverse files that could fill all eight slots were reported
+  `speakers_saturated`.
+- **Speed.** Nemotron 3 ran at 11.3× real time on average (median 12.8×).
+  That figure includes process start and model load for every file.
+
+**Gate:** passed. Nemotron 3 beats CAM++ on all three corpora, and its AMI missed
+speech (10.6%) is below Sortformer v2.1's published 20.5%. CALLHOME was not
+run: it is LDC-licensed, and the harness only indexes a local copy.
 
 ## Resolved questions
 

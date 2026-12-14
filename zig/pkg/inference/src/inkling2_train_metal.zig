@@ -526,7 +526,7 @@ pub fn main(init: std.process.Init) !void {
         const output = args.next() orelse return error.InvalidArguments;
         if (args.next() != null) return error.InvalidArguments;
         try requireFreshOutput(init.io, output);
-        return @import("finetune/inkling2_merge_metal.zig").run(init.io, base, adapter, output, package);
+        return @import("finetune/lora_merge.zig").run(init.io, base, adapter, output, package);
     }
     if (std.mem.eql(u8, dir, "--help")) {
         std.debug.print("usage: antfly-inference-inkling2-train-metal MODEL DATASET.jsonl OUTPUT_DIR [--eval-dataset DATASET.jsonl] [--rank N] [--steps N] [--learning-rate RATE] [--max-tokens N] [--seed N] [--targets head|attention|all] [--save-state] [--checkpoint-every N] [--resume-state FILE] [--capture-trajectory DIR]\n", .{});

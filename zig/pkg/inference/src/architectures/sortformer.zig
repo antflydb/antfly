@@ -155,7 +155,7 @@ const Weights = struct {
     }
 
     fn resident(self: *Weights, input: CT) !?CT {
-        return if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        return if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
     }
 
     fn linear(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, pattern: []const u8, layer: usize) !CT {
@@ -213,6 +213,14 @@ pub fn embedFrames(config: Config, frames: usize) usize {
 /// embeddings `[embedFrames(frames), hidden]`. Caller frees.
 pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize) ![]f32 {
     const sub = try parakeet.subsample(cb, fastConformer(config), features, frames);
+    defer cb.free(sub.hidden);
+    if (sub.frames != embedFrames(config, frames)) return error.InvalidInputShape;
+    return cb.toFloat32(sub.hidden, allocator);
+}
+
+/// `embed` over features already on the backend, `[frames, n_mels]`.
+pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: CT, frames: usize) ![]f32 {
+    const sub = try parakeet.subsampleTensor(cb, fastConformer(config), features, frames);
     defer cb.free(sub.hidden);
     if (sub.frames != embedFrames(config, frames)) return error.InvalidInputShape;
     return cb.toFloat32(sub.hidden, allocator);

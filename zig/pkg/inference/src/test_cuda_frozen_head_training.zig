@@ -344,3 +344,19 @@ test "CUDA frozen vocabulary LoRA accumulation and clipping reuse the window" {
         try std.testing.expectEqualSlices(f32, &.{ 1, -0.5, 0.5, 1 }, &actual);
     }
 }
+
+test "CUDA frozen vocabulary LoRA merge applies scaled row-major factors and rounds to BF16" {
+    const merge = @import("finetune/lora_merge_cuda.zig");
+    var rt: merge.Runtime = undefined;
+    try rt.init();
+    defer rt.deinit();
+    const factor_a = [_]f32{ 1, 2, 3, -1, 0, 2 };
+    const factor_b = [_]f32{ 0.5, 1.0, 2.0, -2.0 };
+    var projection = try merge.Projection.init(&rt, std.mem.asBytes(&factor_a), 2, 3, 512);
+    defer projection.deinit();
+    const base = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0 };
+    var out: [6]u16 = undefined;
+    try projection.merge(std.mem.asBytes(&out), std.mem.asBytes(&base), std.mem.asBytes(&factor_b), 2, 3, 2, 0.5);
+    const expected = [_]f32{ 0.75, 2.5, 4.75, 6, 7, 7 };
+    for (out, expected) |bits, want| try std.testing.expectEqual(@as(f64, want), bf16(bits));
+}

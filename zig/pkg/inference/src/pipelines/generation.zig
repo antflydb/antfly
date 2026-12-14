@@ -35,6 +35,7 @@ const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const tokenizer_mod = @import("inference_tokenizer");
 const gpt_arch = @import("../architectures/gpt.zig");
+const plan_mod = @import("../plan/root.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
@@ -2552,12 +2553,45 @@ pub const DecoderStepPublication = NativeGenerationPipeline.StepPublication;
 const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
 pub const selectPjrtDecoderCache = @import("../execution/resident_decoder.zig").select;
 
+/// Planned decode state of a pipeline (`plainKvLogits`): views of the
+/// sequence's paged KV and the plan its steps run through.
+const PlainKvDecode = struct {
+    cache: gpt_arch.PlainKvCache,
+    plan: *plan_mod.PlanCompute,
+    /// The paged sequence the views stand for.
+    sequence_id: runtime.kv.manager.SequenceId,
+
+    /// Whether a model such a step serves (`gpt.plainKvServes`) decodes with
+    /// planned steps. Unset, a sequence that has the backend to itself takes
+    /// them where they beat the backend's own decode on release timing
+    /// (`BackendTraits.planned_decode`). `ANTFLY_GPT_PLAIN_KV=0` turns them
+    /// off, and `1` turns them on for a backend whose trait is off.
+    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool) bool {
+        if (!serves) return false;
+        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse
+            return alone and cb.traits().planned_decode;
+        return std.mem.eql(u8, value, "1");
+    }
+
+    fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
+        if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
+        self.plan.destroy();
+        self.cache.deinit(cb);
+    }
+};
+
 pub const NativeGenerationPipeline = struct {
     /// Token publication is bounded; GPU steps reuse two frame/logit banks.
     pub const max_gpu_token_burst_width: usize = pending_step.AcceptedTokens.max_count;
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     cb: ComputeBackend,
+    /// Batch-1 planned decode over views of the sequence's paged KV
+    /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
+    plain_kv: ?*PlainKvDecode = null,
+    /// The scheduler's decode-only steps as planned forwards, made on the
+    /// first step that can take them.
+    planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = null,
     memory_trace_plan: ?runtime.tier.memory.AdmissionAmounts = null,
     session: ?backends.Session = null,
     pjrt_decoder_cache: ?bool = null,
@@ -2989,6 +3023,9 @@ pub const NativeGenerationPipeline = struct {
         on_token_fn: ?TokenCallback,
         on_token_ctx: ?*anyopaque,
     ) !GenerationResult {
+        // The plain KV cache holds this request's sequence; its device
+        // tensors must not outlive the request (the backend may close first).
+        defer self.releasePlainKv();
         var compiled_prefix: ?@import("../execution/media_prefix.zig").Prefix = null;
         var compiled_decoder: ?@import("../execution/resident_decoder.zig").Decoder = null;
         const previous_compiled_decoder = self.compiled_decoder;
@@ -3495,6 +3532,7 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled()) self.cb.traits().planned_step_reserve_tokens else 0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);
         defer allocator.free(token_ids);
@@ -5297,7 +5335,12 @@ pub const NativeGenerationPipeline = struct {
             "standardDecode enter seq_len={d} max_tokens={d} prefill_cached={}",
             .{ seq_len.*, max_tokens, prefill_last_logits.* != null },
         );
-        if (initial_tokens_generated == 0 and self.execution_lock == null) {
+        // The plain KV decode replaces the device decode loops it is asked
+        // to stand in for.
+        // Its views stand for the sequence's paged KV.
+        const plain_kv = self.plainKvEnabled() and decode_state.kv_manager != null and
+            decode_state.sequence_id != null and decode_state.pool_id != null;
+        if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
                 token_ids,
                 seq_len,
@@ -5351,7 +5394,7 @@ pub const NativeGenerationPipeline = struct {
                 "standardDecode iter={d} seq_len={d} device_token_handoff={}",
                 .{ tokens_generated, seq_len.*, device_token.tensor != null },
             );
-            if (tokens_generated > 0 and self.pipelinedGreedyEligible(config, token_table, json_grammar, gbnf_grammar, decode_state)) {
+            if (!plain_kv and tokens_generated > 0 and self.pipelinedGreedyEligible(config, token_table, json_grammar, gbnf_grammar, decode_state)) {
                 if (try self.runPipelinedGreedyTail(
                     token_ids,
                     seq_len,
@@ -5399,7 +5442,7 @@ pub const NativeGenerationPipeline = struct {
                     const scheduled = try self.runScheduledDecodeBatch(self.scheduler.?, self.scheduler_lease.?, self.io.?, decode_state, token_ids[seq_len.* - 1], seq_len.*, true);
                     break :blk .{ .token = scheduled.token orelse return error.InvalidBatchDecodeState, .grammar_complete = false };
                 }
-                const allow_direct_device_decode = !route_decode_through_scheduler;
+                const allow_direct_device_decode = !route_decode_through_scheduler and !plain_kv;
                 if (!has_cached_prefill_logits and allow_direct_device_decode and self.compiled_media_prefix == null) {
                     const direct_token = direct_token_blk: {
                         // Above the batching rollout cap the scheduler emits
@@ -5464,6 +5507,22 @@ pub const NativeGenerationPipeline = struct {
                     if (self.usesPjrtSession()) {
                         owns_last_logits = true;
                         break :logits_blk try @import("../execution/media_prefix.zig").runStep(self.session.?, self.compiled_decoder, self.compiled_media_prefix, .decode, token_ids[0..seq_len.*], self.allocator, self.execution_control);
+                    }
+
+                    if (plain_kv and plainKvStepServes(decode_state, seq_len.*)) {
+                        const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
+                        defer phase_timer.finish();
+                        // A greedy step picks its token on the device and reads
+                        // back one id rather than the vocabulary's logits.
+                        const greedy = isPureGreedyConfig(config) and config.kv_cache_mode != .select_v1 and config.grammar == null and
+                            token_table == null and json_grammar.* == null and gbnf_grammar == null;
+                        switch (try self.plainKvStep(allocator, token_ids[0..seq_len.*], decode_state, greedy)) {
+                            .token => |token| break :blk .{ .token = token, .grammar_complete = false },
+                            .logits => |logits| {
+                                owns_last_logits = true;
+                                break :logits_blk logits;
+                            },
+                        }
                     }
 
                     if (self.scheduler) |scheduler| {
@@ -6161,6 +6220,82 @@ pub const NativeGenerationPipeline = struct {
             };
         };
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
+    }
+
+    const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
+
+    /// The logits for the last of `ids`, from a planned step over views of
+    /// the sequence's paged KV.
+    fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
+        return (try self.plainKvStep(allocator, ids, decode_state, false)).logits;
+    }
+
+    /// A planned step over views of the sequence's paged KV. The storage
+    /// holds every earlier row, so the step runs the newest token; its plan
+    /// takes the cache position and length as dynamic inputs. With `greedy`
+    /// the step picks the token on the backend where it can (the final
+    /// softcap keeps the order, so the choice is the logits' argmax).
+    fn plainKvStep(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
+        const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
+        // The prefill already filled this sequence's paged KV; a new
+        // sequence makes new views.
+        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id) self.releasePlainKv();
+        const plain = self.plain_kv orelse made: {
+            const made = try self.allocator.create(PlainKvDecode);
+            errdefer self.allocator.destroy(made);
+            const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
+            const pool_id = decode_state.pool_id orelse return error.InvalidPagedKvState;
+            var cache = (try gpt_arch.PlainKvCache.initPaged(&self.cb, self.allocator, &self.gpt_config, manager, decode_state.kv_storage, sequence_id, pool_id, if (decode_state.kv_view) |view| .{ .max_inflight_tokens = view.max_inflight_tokens, .allow_swa_ring = view.allow_swa_ring } else .{})) orelse return error.UnsupportedOperation;
+            errdefer cache.deinit(&self.cb);
+            var options = plan_mod.optionsFor(&self.cb);
+            options.adopt_foreign = true;
+            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
+            self.plain_kv = made;
+            break :made made;
+        };
+        const start = ids.len - 1;
+        plain.cache.positions = start;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = 1, .kv_sequence_len = ids.len, .plain_kv = &plain.cache };
+        const plan = plain.plan;
+        const logits = planned: {
+            var forward = plan.backend();
+            // A step that diverged from its plan, or whose frame the backend
+            // declined, runs again: it writes the same cache rows.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                plan.beginStep(plan_mod.key("gpt-plain-step", &.{@intFromBool(greedy)}), start, ids.len);
+                const failure: anyerror = blk: {
+                    const out = self.plainKvForward(&forward, allocator, ids[start..], &ctx, greedy) catch |err| break :blk err;
+                    plan.end() catch |err| {
+                        if (out == .logits) allocator.free(out.logits);
+                        break :blk err;
+                    };
+                    if (plan_mod.stats_requested() and plan.stats.forwards % 16 == 0) plan_mod.logStats(plan);
+                    break :planned out;
+                };
+                plan.abandon();
+                if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+                if (failure == error.PlanDiverged and attempt == 0) continue;
+                return failure;
+            }
+        };
+        plain.cache.positions = ids.len;
+        return logits;
+    }
+
+    fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
+        if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
+        const logits = try gpt_arch.forwardLogitsTensor(forward, allocator, self.gpt_config, ids, 1, 1, ctx);
+        defer forward.free(logits);
+        const vocab = self.gpt_config.vocab_size;
+        if (try forward.argmaxRowsSuppress(logits, 0, 1, vocab, self.gpt_config.suppressTokenIds(), allocator)) |picked| {
+            defer allocator.free(picked);
+            if (picked.len != 1) return error.UnexpectedOutputShape;
+            return .{ .token = picked[0] };
+        }
+        const values = try forward.toFloat32(logits, allocator);
+        gpt_arch.applyFinalLogitSoftcapInPlace(self.gpt_config, values);
+        return .{ .logits = values };
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -7613,7 +7748,33 @@ pub const NativeGenerationPipeline = struct {
         );
     }
 
+    /// Unset, a model whose step is its cache and nothing else takes planned
+    /// steps while it has the backend to itself: a shared model's steps
+    /// belong to the scheduler, which batches them across requests.
+    fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
+        return PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), self.execution_lock == null);
+    }
+
+    /// Paged views read cache row `r` as position `r`: a sequence whose
+    /// stored rows were trimmed or selected decodes through its own
+    /// attention.
+    fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
+        const view = decode_state.kvView() orelse return false;
+        return view.position_offset == 0 and !decode_state.selection_capture_enabled and
+            view.token_count <= seq_len and view.token_count + 1 >= seq_len;
+    }
+
+    fn releasePlainKv(self: *NativeGenerationPipeline) void {
+        const plain = self.plain_kv orelse return;
+        plain.deinit(&self.cb);
+        self.allocator.destroy(plain);
+        self.plain_kv = null;
+    }
+
     pub fn deinit(self: *NativeGenerationPipeline) void {
+        self.releasePlainKv();
+        if (self.planned_batch) |batch| batch.destroy();
+        self.planned_batch = null;
         decoder_step_executor.endDecodeEpoch(&self.cb, self.lighton_cuda_execution_id, self.lighton_graph_attempts, self.lighton_graph_declines);
         // ComputeBackend and tokenizer are borrowed — caller manages their lifetime.
     }
@@ -7903,7 +8064,19 @@ pub const NativeGenerationPipeline = struct {
             .packed_prefill_items = self.packed_prefill_items,
             .packed_shared_frame = self.packed_shared_frame,
             .prepared_qwen_prefill_chunk_rows = self.prepared_qwen_prefill_chunk_rows,
+            .planned_batch = self.plannedBatch(),
         };
+    }
+
+    /// Scheduled steps take planned forwards where a planned step serves the
+    /// model and the backend's trait (or `ANTFLY_GPT_PLAIN_KV=1`) asks for
+    /// them; the scheduler shares the backend, so unlike `plainKvEnabled`
+    /// this does not ask for it alone.
+    fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
+        if (self.planned_batch) |batch| return batch;
+        if (!PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
+        self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
+        return self.planned_batch;
     }
 
     fn completeClaimedStepBeforePublish(
@@ -15634,6 +15807,8 @@ test "execution batch phase metrics include coordinator backed direct prefill an
     var scheduler = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a);
     defer scheduler.deinit();
     var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .vocab_size = 2, .num_hidden_layers = 0, .position_encoding = .rope });
+    // The decode step makes the pipeline's plan.
+    defer pipeline.deinit();
     pipeline.scheduler = &scheduler;
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();

@@ -25,6 +25,10 @@ const Campaign = struct {
     pub const native_auth = true;
     pub const native_sessions = true;
     pub const cold_catalog = true;
+    // The reservation must still be draining when the restarted catalog
+    // cancels it. With no connections in the scope, the background
+    // coordinator would otherwise drain it at once.
+    pub const hold_scope_retirement = true;
     credentials: client.ApiKeyHeaders = .{},
     identity: ?contract.Digest = null,
     table_id: u64 = 0,

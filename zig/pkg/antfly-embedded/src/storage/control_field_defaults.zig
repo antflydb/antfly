@@ -26,5 +26,22 @@ pub fn isolatedFieldMatchesDefault(comptime field_name: []const u8, value: anyty
             .revision_v1 => false,
         };
     }
+    // std.meta.eql compares slice pointers. An empty slice decoded from the
+    // wire or laid out by another build mode is still the empty default.
+    const info = @typeInfo(@TypeOf(value));
+    if (comptime info == .pointer and info.pointer.size == .slice) {
+        if (value.len == 0 and expected.len == 0) return true;
+    }
     return std.meta.eql(value, expected);
+}
+
+test "isolated control fields treat every empty slice as its default" {
+    const Request = struct { writes: []const u32 = &.{}, version: u8 = 0 };
+    const defaults: Request = .{};
+    var storage = [_]u32{ 1, 2 };
+    const empty: []const u32 = storage[0..0];
+    try std.testing.expect(empty.ptr != defaults.writes.ptr);
+    try std.testing.expect(isolatedFieldMatchesDefault("writes", empty, defaults.writes));
+    try std.testing.expect(!isolatedFieldMatchesDefault("writes", @as([]const u32, storage[0..1]), defaults.writes));
+    try std.testing.expect(!isolatedFieldMatchesDefault("version", @as(u8, 1), defaults.version));
 }

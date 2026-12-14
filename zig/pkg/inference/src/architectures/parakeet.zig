@@ -31,13 +31,20 @@
 //! `parakeet-export` keep those names.
 
 const std = @import("std");
-const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+pub const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 
 pub const TranscribeOptions = struct {
     control: ?ExecutionControl = null,
     max_tokens: ?usize = null,
     /// `DictionaryBias.sequences` in this model's token ids: names to prefer. Empty for none. TDT only.
     dictionary_sequences: []const i32 = &.{},
+    /// Frames per joint call in greedy TDT (`tdtGreedyWindowed`); null takes
+    /// `ANTFLY_PARAKEET_TDT_WINDOW`, else 8. One is the step loop.
+    tdt_window: ?usize = null,
+    /// Keep greedy TDT's prediction network and joint input on the backend
+    /// (`tdtGreedyDevice`); null chooses it for backends that prefer
+    /// resident inputs (Metal, CUDA).
+    tdt_device: ?bool = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -89,7 +96,7 @@ const Weights = struct {
     fn linearUntimed(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
         const w = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(w);
-        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         const activation = uploaded orelse input;
         if (!bias) return self.cb.linearNoBias(activation, w, rows, in_dim, out_dim);
@@ -144,7 +151,7 @@ const Weights = struct {
     }
 
     fn normalize(self: *Weights, input: CT, gamma: CT, beta: CT, dim: usize) !CT {
-        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         return self.cb.layerNorm(uploaded orelse input, gamma, beta, dim, layer_norm_eps);
     }
@@ -315,11 +322,11 @@ pub const PositionCache = struct {
         const available_rows = self.max_bytes / all_layers;
         const max_frames = available_rows / 2 + available_rows % 2;
         if (t > max_frames) return false;
-        const capacity = switch (cb.kind()) {
-            .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), 64)),
-            .wasm => @min(max_frames, @max(t, self.warm_frames)),
-            else => t,
-        };
+        const backend_traits = cb.traits();
+        const capacity = if (backend_traits.cache_warm_rows)
+            @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), backend_traits.cache_row_alignment))
+        else
+            t;
         const slots = try self.allocator.alloc(?CT, layers);
         @memset(slots, null);
         self.deinit(cb);
@@ -351,7 +358,7 @@ const PositionProjection = struct {
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
 pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
     var clock = Clock.init(cb, sections);
-    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    const sub = try subsampleClocked(cb, config, .{ .host = features }, frames, &clock);
     return encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, sections == null, position_cache, convolution_cache, control);
 }
 
@@ -363,8 +370,18 @@ pub const Subsampled = struct { hidden: CT, frames: usize };
 /// time-major log-mel features `[frames, n_mels]`.
 pub fn subsample(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize) !Subsampled {
     var clock = Clock.init(cb, null);
-    return subsampleClocked(cb, config, features, frames, &clock);
+    return subsampleClocked(cb, config, .{ .host = features }, frames, &clock);
 }
+
+/// `subsample` over features already on the backend, `[frames, n_mels]`
+/// (`pipelines/log_mel_graph.zig`). The tensor stays the caller's.
+pub fn subsampleTensor(cb: *const ComputeBackend, config: Config, features: CT, frames: usize) !Subsampled {
+    var clock = Clock.init(cb, null);
+    return subsampleClocked(cb, config, .{ .tensor = features }, frames, &clock);
+}
+
+/// Log-mel features on the host or on the backend.
+pub const FeatureSource = union(enum) { host: []const f32, tensor: CT };
 
 /// Stage two of `encoderForward`: the Conformer layers over `input`
 /// `[frames, hidden]`, with relative positions over those frames. Takes
@@ -374,9 +391,13 @@ pub fn encodeLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
     return encodeLayersClocked(cb, allocator, config, input, frames, &clock, true, null, null, null);
 }
 
-fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize, clock: *Clock) !Subsampled {
+fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: FeatureSource, frames: usize, clock: *Clock) !Subsampled {
     const mels: usize = config.num_mel_bins;
-    if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
+    if (frames == 0) return error.InvalidInputShape;
+    switch (features) {
+        .host => |data| if (data.len != frames * mels) return error.InvalidInputShape,
+        .tensor => {},
+    }
     const d: usize = config.hidden_size;
     var w = Weights{ .cb = cb, .clock = clock };
 
@@ -389,7 +410,10 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const
     var width = mels;
     const x = subsample: {
         var hidden = blk: {
-            const image = try cb.fromFloat32Shape(features, &shapeI32(.{ 1, 1, frames, mels }));
+            const image = switch (features) {
+                .host => |data| try cb.fromFloat32Shape(data, &shapeI32(.{ 1, 1, frames, mels })),
+                .tensor => |rows| try cb.primReshape(rows, &shapeI64(.{ 1, 1, frames, mels })),
+            };
             defer cb.free(image);
             const cw = try w.get("encoder.subsampling.layers.0.weight", .{});
             defer cb.free(cw);
@@ -462,7 +486,7 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     // first run fills the immutable convolution cache outside a frame because
     // folding needs host readback.
     const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
-    const batch_commands = (cb.kind() == .metal or cb.kind() == .wasm) and unprofiled and
+    const batch_commands = cb.traits().command_frames and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
         try positions.ensureTable(cb, allocator);
@@ -629,9 +653,9 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         if (span) |*value| try value.charge("attention_core_ns");
         return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
     }
-    const context = switch (cb.kind()) {
-        .cuda, .metal => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
-        else => blk: {
+    const context = switch (cb.traits().batched_relative_attention) {
+        true => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
+        false => blk: {
             const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
             defer cb.free(position);
             if (span) |*value| try value.charge("position_bias_ns");
@@ -716,7 +740,7 @@ fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_
         // Metal commands retain their buffers until submission. Complete each
         // key tile before accumulating the next one's score intermediates.
         const outer = if (command_frame) |active| active.* else false;
-        var frame = !outer and cb.kind() == .metal and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
+        var frame = !outer and cb.traits().frames_hold_buffers and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
         errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
         if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         const keys = @min(key_tile, t - next_key);
@@ -1243,15 +1267,14 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var w = Weights{ .cb = cb };
     const logits_ct = try w.linear(encoded, t, config.hidden_size, v, true, "ctc_head", .{});
     defer cb.free(logits_ct);
-    const logits = try cb.toFloat32(logits_ct, allocator);
-    defer allocator.free(logits);
-    if (logits.len != t * v) return error.InvalidOutputShape;
+    const ids = try rowArgmax(cb, allocator, logits_ct, t, v);
+    defer allocator.free(ids);
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     errdefer tokens.deinit(allocator);
     var previous: u32 = config.blank_token_id;
     for (0..t) |frame| {
         if (frame % 32 == 0) if (options.control) |active| try active.check();
-        const id: u32 = @intCast(argmax(logits[frame * v ..][0..v]));
+        const id = ids[frame];
         if (id != config.blank_token_id and id != previous) {
             try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame) });
@@ -1259,6 +1282,32 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         previous = id;
     }
     return tokens.toOwnedSlice(allocator);
+}
+
+/// The index of each row's largest value. With a backend argmax (`argmaxOp`)
+/// it runs on the device, inside the forward's plan, and only `rows`
+/// indices are read back instead of every logit. Ties take the first index
+/// either way. Caller frees.
+pub fn rowArgmax(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, rows: usize, cols: usize) ![]u32 {
+    const ids = try allocator.alloc(u32, rows);
+    errdefer allocator.free(ids);
+    if (cb.vtable.argmaxOp != null) {
+        const indices = try cb.primArgMax(logits, 1, false, &.{ @intCast(rows), @intCast(cols) });
+        defer cb.free(indices);
+        const values = try cb.toFloat32(indices, allocator);
+        defer allocator.free(values);
+        if (values.len != rows) return error.InvalidOutputShape;
+        for (ids, values) |*id, value| {
+            if (!(value >= 0 and value < @as(f32, @floatFromInt(cols)))) return error.InvalidOutputShape;
+            id.* = @intFromFloat(value);
+        }
+        return ids;
+    }
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    if (values.len != rows * cols) return error.InvalidOutputShape;
+    for (ids, 0..) |*id, row| id.* = @intCast(argmax(values[row * cols ..][0..cols]));
+    return ids;
 }
 
 fn argmax(values: []const f32) usize {
@@ -1434,6 +1483,10 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 
     const projected_ct = try w.linear(encoded, t, config.hidden_size, h, true, "encoder_projector", .{});
     defer cb.free(projected_ct);
+    // On a device backend the prediction network and the joint input stay
+    // on the device: one readback per window.
+    if (options.dictionary_sequences.len == 0 and (options.tdt_window orelse tdtWindow()) > 1 and (options.tdt_device orelse cb.traits().prefers_resident_inputs))
+        return tdtGreedyDevice(cb, allocator, config, projected_ct, t, options.tdt_window orelse tdtWindow(), timing, options);
     const projected = try cb.toFloat32(projected_ct, allocator);
     defer allocator.free(projected);
     if (projected.len != t * h) return error.InvalidOutputShape;
@@ -1449,6 +1502,11 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     try predictor.step(config.blank_token_id);
     var predictor_ns: u64 = now() -| mark;
     var joint_ns: u64 = 0;
+
+    // Without dictionary biasing every step needs only its two argmaxes.
+    const window = options.tdt_window orelse tdtWindow();
+    if (options.dictionary_sequences.len == 0 and window > 1)
+        return tdtGreedyWindowed(cb, allocator, config, projected, t, head_w, head_b, &predictor, window, predictor_ns, timing, options);
 
     const joint = try allocator.alloc(f32, h);
     defer allocator.free(joint);
@@ -1544,6 +1602,375 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     return tokens.toOwnedSlice(allocator);
 }
 
+/// Frames whose joint network one batched call evaluates. A blank leaves
+/// the prediction network unchanged, so every frame a run of blanks can
+/// reach shares its output; `ANTFLY_PARAKEET_TDT_WINDOW=1` evaluates one
+/// frame per call, as the step loop does.
+fn tdtWindow() usize {
+    const value = @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_TDT_WINDOW") orelse return 8;
+    return std.fmt.parseInt(usize, value, 10) catch 8;
+}
+
+/// Greedy TDT without dictionary biasing, deciding a window of frames per
+/// joint call. The joint network of frames `[frame, frame + window)` runs
+/// as one batched linear with one readback, against the current prediction
+/// output; the host then walks the window with the step loop's rules (blank
+/// skips, durations, the symbols-per-frame cap) until a token is emitted,
+/// which steps the prediction network and starts a new window at the frame
+/// the loop has reached. The tokens equal `tdtGreedy`'s step loop exactly:
+/// a blank never changes the prediction output the window was computed
+/// with. Device syncs drop from one per step to one per emitted token or
+/// window.
+fn tdtGreedyWindowed(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    projected: []const f32,
+    t: usize,
+    head_w: CT,
+    head_b: CT,
+    predictor: *Predictor,
+    window: usize,
+    predictor_ns_start: u64,
+    timing: ?*Timing,
+    options: TranscribeOptions,
+) ![]Token {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const h: usize = config.decoder_hidden_size;
+    const v: usize = config.vocab_size;
+    const outputs: usize = config.jointOutputs();
+    const blank = config.blank_token_id;
+    const joint = try allocator.alloc(f32, window * h);
+    defer allocator.free(joint);
+    var tokens: std.ArrayListUnmanaged(Token) = .empty;
+    errdefer tokens.deinit(allocator);
+    var predictor_ns = predictor_ns_start;
+    var joint_ns: u64 = 0;
+    var frame: usize = 0;
+    var symbols: u32 = 0;
+    var steps: usize = 0;
+    while (frame < t) {
+        if (options.control) |active| try active.check();
+        const mark = now();
+        const rows = @min(window, t - frame);
+        for (0..rows) |row| {
+            const enc_row = projected[(frame + row) * h ..][0..h];
+            for (joint[row * h ..][0..h], enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
+        }
+        const joint_ct = try cb.fromFloat32Shape(joint[0 .. rows * h], &shapeI32(.{ rows, h }));
+        defer cb.free(joint_ct);
+        const logits_ct = try cb.linear(joint_ct, head_w, head_b, rows, h, outputs);
+        defer cb.free(logits_ct);
+        const logits = try cb.toFloat32(logits_ct, allocator);
+        defer allocator.free(logits);
+        if (logits.len != rows * outputs) return error.InvalidOutputShape;
+        const window_end = frame + rows;
+        var emitted: ?u32 = null;
+        while (frame < window_end) {
+            steps += 1;
+            const row = logits[(frame - (window_end - rows)) * outputs ..][0..outputs];
+            const id: u32 = @intCast(argmax(row[0..v]));
+            var duration = config.durations[argmax(row[v..outputs])];
+            if (id != blank) {
+                try options.checkToken(tokens.items.len);
+                try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
+                symbols += 1;
+                emitted = id;
+            } else if (duration == 0) duration = 1;
+            if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
+            if (duration > 0) symbols = 0;
+            frame += duration;
+            // A token changes the prediction output the window assumed.
+            if (emitted != null) break;
+        }
+        joint_ns += now() -| mark;
+        if (emitted) |id| {
+            const predictor_mark = now();
+            try predictor.step(id);
+            predictor_ns += now() -| predictor_mark;
+        }
+    }
+    if (timing) |out| {
+        out.decode_steps = steps;
+        out.joint_ns = joint_ns;
+        out.predictor_ns = predictor_ns;
+    }
+    return tokens.toOwnedSlice(allocator);
+}
+
+/// The LSTM prediction network on the backend: state, gates and output stay
+/// device tensors, so a step costs no readback. Gate weights are split by
+/// rows once, in PyTorch's order (input, forget, cell, output).
+///
+/// State and output live in fixed device buffers that each step overwrites
+/// (`cacheWrite`), and the token reaches the device as an upload, so every
+/// step makes the same calls on the same tensors. On a backend that can
+/// relaunch a recorded frame, a step runs as one keyed plan forward and,
+/// once recorded, is relaunched without its calls.
+/// `ANTFLY_PARAKEET_PREDICTOR_PLAN=0` runs steps directly.
+const DevicePredictor = struct {
+    cb: *const ComputeBackend,
+    config: Config,
+    table: CT,
+    /// Per layer: input and state weights per gate, and the summed biases.
+    input_weights: []CT,
+    state_weights: []CT,
+    biases: []CT,
+    hidden: []CT,
+    cell: []CT,
+    projector_w: CT,
+    projector_b: CT,
+    output: CT,
+    plan: ?*@import("../plan/root.zig").PlanCompute = null,
+
+    fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !DevicePredictor {
+        const h: usize = config.decoder_hidden_size;
+        const layers: usize = config.num_decoder_layers;
+        var w = Weights{ .cb = cb };
+        var self: DevicePredictor = .{
+            .cb = cb,
+            .config = config,
+            .table = try w.get("decoder.embedding.weight", .{}),
+            .input_weights = try allocator.alloc(CT, layers * 4),
+            .state_weights = try allocator.alloc(CT, layers * 4),
+            .biases = try allocator.alloc(CT, layers * 4),
+            .hidden = try allocator.alloc(CT, layers),
+            .cell = try allocator.alloc(CT, layers),
+            .projector_w = try w.get("decoder.decoder_projector.weight", .{}),
+            .projector_b = try w.get("decoder.decoder_projector.bias", .{}),
+            .output = undefined,
+        };
+        const zeros = try allocator.alloc(f32, h);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        self.output = try cb.fromFloat32Shape(zeros, &shapeI32(.{h}));
+        const sum = try allocator.alloc(f32, h);
+        defer allocator.free(sum);
+        for (0..layers) |layer| {
+            const w_ih = try w.get("decoder.lstm.weight_ih_l{d}", .{layer});
+            defer cb.free(w_ih);
+            const w_hh = try w.get("decoder.lstm.weight_hh_l{d}", .{layer});
+            defer cb.free(w_hh);
+            const b_ih = try w.host(allocator, "decoder.lstm.bias_ih_l{d}", .{layer});
+            defer allocator.free(b_ih);
+            const b_hh = try w.host(allocator, "decoder.lstm.bias_hh_l{d}", .{layer});
+            defer allocator.free(b_hh);
+            if (b_ih.len != 4 * h or b_hh.len != 4 * h) return error.InvalidWeightShape;
+            for (0..4) |part| {
+                self.input_weights[layer * 4 + part] = try cb.sliceRows2D(allocator, w_ih, part * h, h, h);
+                self.state_weights[layer * 4 + part] = try cb.sliceRows2D(allocator, w_hh, part * h, h, h);
+                for (sum, b_ih[part * h ..][0..h], b_hh[part * h ..][0..h]) |*out, x, y| out.* = x + y;
+                self.biases[layer * 4 + part] = try cb.fromFloat32Shape(sum, &shapeI32(.{h}));
+            }
+            self.hidden[layer] = try cb.fromFloat32Shape(zeros, &shapeI32(.{ 1, h }));
+            self.cell[layer] = try cb.fromFloat32Shape(zeros, &shapeI32(.{ 1, h }));
+        }
+        if (cb.isDirect(cb.kind()) and cb.vtable.regions.plan_segment.relaunch != null and !std.mem.eql(u8, @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_PREDICTOR_PLAN") orelse "1", "0")) {
+            const plan_mod = @import("../plan/root.zig");
+            var options = plan_mod.optionsFor(cb);
+            options.adopt_foreign = true;
+            self.plan = try plan_mod.PlanCompute.create(allocator, cb.*, options);
+        }
+        return self;
+    }
+
+    fn deinit(self: *DevicePredictor, allocator: std.mem.Allocator) void {
+        const cb = self.cb;
+        for (self.input_weights) |x| cb.free(x);
+        for (self.state_weights) |x| cb.free(x);
+        for (self.biases) |x| cb.free(x);
+        for (self.hidden) |x| cb.free(x);
+        for (self.cell) |x| cb.free(x);
+        allocator.free(self.input_weights);
+        allocator.free(self.state_weights);
+        allocator.free(self.biases);
+        allocator.free(self.hidden);
+        allocator.free(self.cell);
+        cb.free(self.table);
+        cb.free(self.projector_w);
+        cb.free(self.projector_b);
+        cb.free(self.output);
+        if (self.plan) |plan| plan.destroy();
+    }
+
+    fn gate(self: *DevicePredictor, cb: *const ComputeBackend, layer: usize, index: usize, x: CT) !CT {
+        const h: usize = self.config.decoder_hidden_size;
+        const from_input = try cb.linear(x, self.input_weights[layer * 4 + index], self.biases[layer * 4 + index], 1, h, h);
+        defer cb.free(from_input);
+        const from_state = try cb.linearNoBias(self.hidden[layer], self.state_weights[layer * 4 + index], 1, h, h);
+        defer cb.free(from_state);
+        return cb.add(from_input, from_state);
+    }
+
+    fn step(self: *DevicePredictor, token: u32) !void {
+        const plan = self.plan orelse return self.stepOn(self.cb, token);
+        const plan_mod = @import("../plan/root.zig");
+        var forward = plan.backend();
+        // A rerun after a declined frame writes the same state again from
+        // the same inputs: the state is only written after it is read.
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            // Host data (the token) is the step's input, not part of its key.
+            plan.beginDynamic(plan_mod.key("parakeet-predictor-step", &.{}), &.{});
+            const failure: anyerror = blk: {
+                self.stepOn(&forward, token) catch |err| break :blk err;
+                plan.end() catch |err| break :blk err;
+                return;
+            };
+            plan.abandon();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt == 0) continue;
+            return failure;
+        }
+    }
+
+    fn stepOn(self: *DevicePredictor, cb: *const ComputeBackend, token: u32) !void {
+        const h: usize = self.config.decoder_hidden_size;
+        const embedded = blk: {
+            if (cb.vtable.embeddingLookupTensor != null) {
+                if (try cb.fromInt32Shape(&.{std.math.cast(i32, token) orelse return error.InvalidInputShape}, &.{1})) |ids| {
+                    defer cb.free(ids);
+                    if (try cb.embeddingLookupTensor(self.table, ids, 1, h)) |rows| break :blk rows;
+                }
+            }
+            break :blk try cb.embeddingLookup(self.table, &.{@as(i64, token)}, 1, h);
+        };
+        defer cb.free(embedded);
+        // Each layer reads the previous layer's new hidden state.
+        var x = embedded;
+        for (0..self.config.num_decoder_layers) |layer| {
+            const i_pre = try self.gate(cb, layer, 0, x);
+            defer cb.free(i_pre);
+            const f_pre = try self.gate(cb, layer, 1, x);
+            defer cb.free(f_pre);
+            const g_pre = try self.gate(cb, layer, 2, x);
+            defer cb.free(g_pre);
+            const o_pre = try self.gate(cb, layer, 3, x);
+            defer cb.free(o_pre);
+            const i_gate = try cb.sigmoid(i_pre);
+            defer cb.free(i_gate);
+            const f_gate = try cb.sigmoid(f_pre);
+            defer cb.free(f_gate);
+            const g_gate = try cb.tanh_act(g_pre);
+            defer cb.free(g_gate);
+            const o_gate = try cb.sigmoid(o_pre);
+            defer cb.free(o_gate);
+            const kept = try cb.multiply(f_gate, self.cell[layer]);
+            defer cb.free(kept);
+            const added = try cb.multiply(i_gate, g_gate);
+            defer cb.free(added);
+            const cell = try cb.add(kept, added);
+            defer cb.free(cell);
+            const cell_tanh = try cb.tanh_act(cell);
+            defer cb.free(cell_tanh);
+            const hidden = try cb.multiply(o_gate, cell_tanh);
+            if (layer != 0) cb.free(x);
+            // Every read of this layer's state is recorded above.
+            try cb.cacheWrite(self.cell[layer], cell, 0, 1, h);
+            try cb.cacheWrite(self.hidden[layer], hidden, 0, 1, h);
+            x = hidden;
+        }
+        defer if (self.config.num_decoder_layers != 0) cb.free(x);
+        const output = try cb.linear(x, self.projector_w, self.projector_b, 1, h, h);
+        defer cb.free(output);
+        try cb.cacheWrite(self.output, output, 0, 1, h);
+    }
+};
+
+/// `tdtGreedyWindowed` with the prediction network and the joint input on
+/// the backend. A window's joint input is the projected encoder rows plus
+/// the prediction output, added as the bias of an identity linear (exactly
+/// `e + p` per element, on every backend); its relu, the joint head and one
+/// readback of the window's logits follow. An emitted token steps the
+/// prediction network on the device without a readback.
+fn tdtGreedyDevice(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    projected_ct: CT,
+    t: usize,
+    window: usize,
+    timing: ?*Timing,
+    options: TranscribeOptions,
+) ![]Token {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const h: usize = config.decoder_hidden_size;
+    const v: usize = config.vocab_size;
+    const outputs: usize = config.jointOutputs();
+    const blank = config.blank_token_id;
+    var w = Weights{ .cb = cb };
+    const head_w = try w.get("joint.head.weight", .{});
+    defer cb.free(head_w);
+    const head_b = try w.get("joint.head.bias", .{});
+    defer cb.free(head_b);
+    const identity = blk: {
+        const values = try allocator.alloc(f32, h * h);
+        defer allocator.free(values);
+        @memset(values, 0);
+        for (0..h) |i| values[i * h + i] = 1;
+        break :blk try cb.fromFloat32Shape(values, &shapeI32(.{ h, h }));
+    };
+    defer cb.free(identity);
+
+    var predictor = try DevicePredictor.init(cb, allocator, config);
+    defer predictor.deinit(allocator);
+    var mark = now();
+    try predictor.step(blank);
+    var predictor_ns: u64 = now() -| mark;
+    var joint_ns: u64 = 0;
+    var tokens: std.ArrayListUnmanaged(Token) = .empty;
+    errdefer tokens.deinit(allocator);
+    var frame: usize = 0;
+    var symbols: u32 = 0;
+    var steps: usize = 0;
+    while (frame < t) {
+        if (options.control) |active| try active.check();
+        mark = now();
+        const rows = @min(window, t - frame);
+        const window_start = frame;
+        const encoder_rows = try cb.sliceRows2D(allocator, projected_ct, frame, rows, h);
+        defer cb.free(encoder_rows);
+        const summed = try cb.linear(encoder_rows, identity, predictor.output, rows, h, h);
+        defer cb.free(summed);
+        const joint = try cb.relu(summed);
+        defer cb.free(joint);
+        const logits_ct = try cb.linear(joint, head_w, head_b, rows, h, outputs);
+        defer cb.free(logits_ct);
+        const logits = try cb.toFloat32(logits_ct, allocator);
+        defer allocator.free(logits);
+        if (logits.len != rows * outputs) return error.InvalidOutputShape;
+        var emitted: ?u32 = null;
+        while (frame < window_start + rows) {
+            steps += 1;
+            const row = logits[(frame - window_start) * outputs ..][0..outputs];
+            const id: u32 = @intCast(argmax(row[0..v]));
+            var duration = config.durations[argmax(row[v..outputs])];
+            if (id != blank) {
+                try options.checkToken(tokens.items.len);
+                try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
+                symbols += 1;
+                emitted = id;
+            } else if (duration == 0) duration = 1;
+            if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
+            if (duration > 0) symbols = 0;
+            frame += duration;
+            if (emitted != null) break;
+        }
+        joint_ns += now() -| mark;
+        if (emitted) |id| {
+            mark = now();
+            try predictor.step(id);
+            predictor_ns += now() -| mark;
+        }
+    }
+    if (timing) |out| {
+        out.decode_steps = steps;
+        out.joint_ns = joint_ns;
+        out.predictor_ns = predictor_ns;
+    }
+    return tokens.toOwnedSlice(allocator);
+}
+
 pub const Transcript = struct {
     tokens: []Token,
     timing: Timing,
@@ -1554,6 +1981,58 @@ pub const Transcript = struct {
 };
 
 /// Encoder plus head decode over precomputed features.
+/// The encoder alone, from features on the host or on the backend, to host
+/// hidden states `[config.encoderFrames(frames), hidden]`. This is the part
+/// of a transcription that makes no host decision, so it is what a plan
+/// (`plan/compute.zig`) covers. Caller frees.
+pub fn encodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: FeatureSource, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) ![]f32 {
+    var clock = Clock.init(cb, null);
+    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    const encoded = try encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, true, position_cache, convolution_cache, control);
+    defer cb.free(encoded);
+    return cb.toFloat32(encoded, allocator);
+}
+
+/// Fill the caches an encoder forward over `frames` feature frames reads,
+/// so the first forward makes the same backend calls as every later one.
+pub fn warmCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, frames: usize, position_cache: *PositionCache, convolution_cache: *ConvolutionCache) !void {
+    const d: usize = config.hidden_size;
+    const t = config.encoderFrames(frames);
+    var w = Weights{ .cb = cb };
+    if (t != 0 and try position_cache.reserve(cb, t, config.num_hidden_layers, d)) {
+        errdefer position_cache.rollback(cb);
+        var positions = Positions{ .cache = position_cache, .t = t, .dim = d };
+        defer positions.deinit(cb);
+        for (0..config.num_hidden_layers) |layer| {
+            if (position_cache.layers[layer] != null) continue;
+            const projection = try positions.projected(cb, allocator, &w, layer);
+            projection.deinit(cb);
+        }
+        try position_cache.finish(cb);
+    }
+    for (0..config.num_hidden_layers) |layer| {
+        const folded = try convolution_cache.get(cb, allocator, config, &w, layer);
+        if (folded.time_major != null and folded.kernel != 1) _ = try convolution_cache.getPadding(cb, allocator, folded.kernel, d);
+    }
+}
+
+/// Greedy decoding of host hidden states `[t, hidden]` from `encodeHidden`
+/// on `cb`, which may be a different backend than the encoder's.
+pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: []const f32, t: usize, timing: *Timing, options: TranscribeOptions) ![]Token {
+    const platform = @import("antfly_platform");
+    if (hidden.len != t * config.hidden_size) return error.InvalidInputShape;
+    const start = platform.time.monotonicNs();
+    const encoded = try cb.fromFloat32Shape(hidden, &shapeI32(.{ t, config.hidden_size }));
+    defer cb.free(encoded);
+    const tokens = switch (config.head) {
+        .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
+        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, timing, options),
+    };
+    timing.decode_ns += platform.time.monotonicNs() -| start;
+    if (config.head == .ctc) timing.decode_steps += t;
+    return tokens;
+}
+
 pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, host_decoder: ?*const ComputeBackend) !Transcript {
     return transcribeFeaturesWithOptions(cb, allocator, config, features, frames, position_cache, convolution_cache, profile_sections, host_decoder, .{});
 }
@@ -1587,6 +2066,43 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
     if (config.head == .ctc) timing.decode_steps = t;
     return .{ .tokens = tokens, .timing = timing };
+}
+
+test "row argmax on the device matches the host, ties included, inside a plan" {
+    const plan_mod = @import("../plan/root.zig");
+    const a = std.testing.allocator;
+    var native = try plan_mod.TestBackend.init(a);
+    defer native.deinit(a);
+    const rows = 5;
+    const cols = 7;
+    var values: [rows * cols]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 1.7);
+    // A tie: the first index wins.
+    values[2 * cols + 1] = 3;
+    values[2 * cols + 4] = 3;
+    var expected: [rows]u32 = undefined;
+    for (&expected, 0..) |*id, row| id.* = @intCast(argmax(values[row * cols ..][0..cols]));
+    try std.testing.expectEqual(@as(u32, 1), expected[2]);
+    {
+        const logits = try native.cb.fromFloat32Shape(&values, &.{ rows, cols });
+        defer native.cb.free(logits);
+        const ids = try rowArgmax(&native.cb, a, logits, rows, cols);
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(u32, &expected, ids);
+    }
+    const plan = try plan_mod.PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    plan.begin(plan_mod.key("ctc-argmax", &.{rows}));
+    const logits = try cb.fromFloat32Shape(&values, &.{ rows, cols });
+    defer cb.free(logits);
+    const ids = try rowArgmax(&cb, a, logits, rows, cols);
+    defer a.free(ids);
+    try plan.end();
+    try std.testing.expectEqualSlices(u32, &expected, ids);
+    // The upload and the argmax ran as one segment ending at the readback
+    // of `rows` indices.
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.segments);
 }
 
 test "relative positions interleave sin and cos from T-1 down to -(T-1)" {

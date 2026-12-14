@@ -50,7 +50,7 @@ const validateTemporaryRecurrentBackend = CudaCompute.validateTemporaryRecurrent
 
 pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lighton.recurrent_batch_enabled or self.capability_profile != .lightonocr3 or states.len == 0 or states.len > 64) return null;
     if (((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
@@ -347,7 +347,7 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
 
 pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const wide = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES");
     const item_limit: usize = if (wide) 16 else 8;

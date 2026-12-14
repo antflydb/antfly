@@ -1,0 +1,842 @@
+# Plan execution
+
+Plan execution turns an eager model forward into a graph that an executor can
+rewrite and replay, without changing the forward. It follows ggml and
+llama.cpp: the model code rebuilds its graph on every call, each backend call
+is one node, and the backend keeps its own kernels. Tracking issue: #2106.
+
+Paths below are relative to `zig/pkg/inference/src/`.
+
+| Owner | Responsibility |
+|---|---|
+| `plan/compute.zig` | `PlanCompute`: the recording `ComputeBackend`, segments, the guide cache and the generic executor |
+| `plan/traits.zig` | Operator purity, operators that borrow their operands, shared fusion rules |
+| `plan/memory.zig` | Activation lifetimes and arena placement |
+| `plan/layout.zig` | `Planner`: records a forward's allocations and replays them at planned offsets, for host and device arenas |
+| `plan/arena.zig` | `Arena`: the host allocator built on a `Planner` |
+| `ops/cuda/plan_frame.zig`, `ops/cuda/plan_arena.zig` | CUDA graphs for segments and the CUDA device arena |
+| `plan/root.zig` | Exports, `key(tag, dims)`, tests |
+
+## Recording
+
+`PlanCompute.create(allocator, inner, options)` wraps a backend;
+`plan.backend()` is a `ComputeBackend` that architecture code uses unchanged.
+The wrapper vtable is generated at comptime from `ComputeBackend.VTable`, so a
+new backend entry is covered without editing the plan layer. Each entry is
+classified by its signature:
+
+| Class | Signature | Behavior |
+|---|---|---|
+| lazy | tensors, plain values, slices and request structs in; `!CT` or `!?CT` out | Becomes a node; slices and requests are copied |
+| eager | anything the host reads (readbacks, shapes, non-tensor results) | Ends the segment, runs, wraps result tensors |
+| free | `freeTensor` | Records the end of a lifetime |
+| weight | `getWeight` | One shared handle per name; not a node, never ends a segment |
+| query | `traits.isQuery` (`backendKind`) | Answered by the wrapped backend at once; never ends a segment |
+| unsupported | mutable or nested pointers, execution control | Optional entries are absent; required ones return `error.PlanUnsupportedOp` |
+
+A request struct is a `*const` struct whose fields are tensors, plain values or
+slices of plain values. The plan keeps its own copy, so a request built in a
+temporary can be deferred. Of the 326 top-level entries, 202 are deferred, 83
+run at once and 41 are unsupported (`compute.coverage`,
+`compute.unsupported_entries`): training entries, paged KV caches, whole
+decoder blocks and a few entries with nested requests. Entries inside
+`VTable.regions` are not wrapped; architecture code sees them as absent.
+
+Entries in `traits.borrowsOperands` run eagerly, because their result aliases
+host memory the plan cannot keep alive.
+
+A *segment* is the run of nodes between two host decisions. Fused backend
+operators stay single nodes.
+
+## Guide cache
+
+`plan.begin(key)` names a forward by model and input shape
+(`plan.key("transnetv2", &.{frames})`); `plan.end()` closes it. The first
+forward under a key records its call signatures. Later forwards are compared
+call by call.
+
+Optional operators (`!?CT`) are the reason for the guide. Unguided, the caller
+needs the null/non-null answer now, so the call ends the segment. Guided, the
+recorded answer is returned and the call stays deferred. If execution later
+disagrees, the forward fails with `error.PlanDiverged`, the plan is dropped,
+and the caller reruns. A call sequence that differs from the record only turns
+the guide off for that forward.
+
+## Executor
+
+`flush` runs a segment in four passes:
+
+1. Dead nodes. A pure operator whose result was freed unread is dropped, in
+   reverse order so its producers go with it. Writes into an operand
+   (`traits.writesOperand`, such as `cacheWrite`) are never dead.
+2. Backend rewrites (`Options.rewrites`, from `rewrites.forBackend`). Each
+   rule is a small pattern, fan-in allowed, plus an `apply` function that
+   runs the backend's fused entry. Every result inside the pattern except the
+   output's must be read only along the pattern's edges.
+   - Output nodes are matched from the end of the segment, so a larger
+     pattern claims its nodes before a smaller one ending inside it.
+   - A matched subgraph runs where its output node would, when every free
+     operand exists.
+   - `Match.args` hands `apply` each node's operands as backend tensors, with
+     `chain_value` for results that are never materialized.
+   - `apply` returning null declines, and the nodes run as recorded.
+3. Fusion. `traits.fusion_rules` pairs (`linear`+`relu`, `linear`+`gelu`,
+   `linear`+`quickGelu`, `linear`+`silu`, `add`+`layerNorm`) run as the fused
+   entry when the first result feeds only the second, the backend has the
+   entry, and it does not return null.
+4. Replay. Nodes run in order; a tensor is freed after its last consumer.
+
+A backend's fast path belongs in a rewrite rule, not in a `kind()` branch of
+model code. The model writes plain operators, and the backend picks.
+
+The first registered rule is `head-norm-rope`, for backends with
+`rmsNormHeadsRope`. The query and key norms of Qwen3 and Gemma split one
+token row into heads, normalize each, join them and rotate: `reshape2d`,
+`rmsNorm`, `cloneTensorShape`, `rope`. The rule runs the four as one kernel.
+It is a rule and not an optional entry because the choice depends on the
+frame: a plan asks an optional entry once, outside any frame, and remembers
+a decline, while a rule is applied at flush, inside the frame. On Metal the
+fused kernel sums a head's squares in a different order than the row norm,
+so only a frame that asked for the parallel row kernels takes it, and only
+for a single row.
+
+Backends take part in three ways:
+
+| Mechanism | Use |
+|---|---|
+| `Options.frames` | Each segment of two or more live nodes is one frame of the wrapped backend: begin, replay, submit; cancel on failure. A backend's `regions.plan_segment` takes precedence over its `regions.commands`. `plan.optionsFor(backend)` turns frames on where the backend has `plan_segment` (CUDA) or where its traits say a frame only marks where to submit (WebGPU, WASM). On Metal, whose frames hold buffers until submission, a segment is one command frame; an entry a frame refuses fails the segment, which reruns unframed. `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs Metal segments unframed. |
+| `Options.executor` | `begin_segment`/`end_segment` bracket a segment with something else; `allow_fusion` vetoes a shared rule. |
+| Fused entries | A backend opts into a fusion rule by implementing the fused entry and may decline operands by returning null. |
+
+Frames belong to the executor: the plan backend's `regions.commands` is empty,
+so frame calls in architecture code do nothing under a plan. Only keyed
+forwards open frames.
+
+### CUDA graphs
+
+On CUDA a frame is a stream capture (`ops/cuda/plan_frame.zig`). Submitting it
+ends the capture and launches the graph. A graph with as many nodes as a
+cached one updates that executable in place (`cuGraphExecUpdate`); otherwise
+it is instantiated into a 32-entry LRU. While capturing, the backend refuses
+work a graph cannot hold (host copies, `cuMemAlloc` on an allocation-cache
+miss, synchronization).
+
+Upload nodes (`fromFloat32Shape`, `fromInt32Shape`, `fromFloat32`) run before
+the frame opens, since their host copies cannot be captured. For the same
+reason `ComputeBackend.embeddingLookup` under a plan uploads its ids as such a
+node and gathers with `embeddingLookupTensor`; a lookup that copied its ids
+itself made every decode step's frame fail. A segment whose
+frame fails is cancelled. Nothing in it has run, so the forward fails with
+`PlanDiverged` and `Session` reruns it. After three failures under one key and
+segment ordinal, that segment runs unframed for good. `Stats.declined_frames`
+counts the failures. `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0` turns graphs off.
+
+### CUDA decode attention
+
+Generation on CUDA attends over the paged cache: each key's row is found
+through a block table, keys are polar4 or F16, and values are in whichever
+format the cache stores. Its single-query kernel
+(`gqa_attention_decode_turboquant_fast_f32`) ran one block per head and
+walked the keys in a loop, with a block reduce and two barriers per key, so
+a step's attention grew by about a microsecond per key per layer whatever
+the head shape. The dense F32 kernel behind device-scalar replay
+(`gqa_attention_decode_scalars_fast_f32`) had the same loop.
+
+The generated `attention.gqa_decode_wide` family
+(`tile/families/native/cuda_attention_decode_wide.zig`) replaces both for
+the same shapes: batch one, one query row, no mask or bias, head width a
+multiple of 32 up to 512. A block of 1024 threads serves a head. Each warp
+scores one key at a time, so the block scores 32 keys in the time the old
+kernel scored one. Scores stay in shared memory for a chunk of 2048 keys,
+which is normalized there and joined to the running result with the same
+online softmax rule as on Metal, so the context is not bounded. The value
+sum splits the chunk's keys across groups of `head_dim` threads.
+
+The family is one template with a variant per cache layout. The dense
+variant reads contiguous F32 rows. The paged variant looks each key's row
+up in the block table once, while scoring, and keeps it beside the score so
+the value sum does not look it up again; a key the table does not map takes
+no weight. Head widths of 256 and 512 with eight heads keep their own
+generated score kernels, which get the request first, so the paged variant
+serves the other shapes (Qwen3's 16 heads of width 128 among them).
+
+One dispatch of the dense variant for Qwen3-0.6B's shape (16 heads over 8
+KV heads of width 128) on a GB10:
+
+| Keys | Serial kernel | Wide family |
+|---|---|---|
+| 16 | 19.4 µs | 6.1 µs |
+| 128 | 135 µs | 10.8 µs |
+| 512 | 535 µs | 22.6 µs |
+| 2048 | 2.13 ms | 74.5 µs |
+| 6200 | 10.0 ms | 493 µs |
+
+Each variant agrees with the serial kernel it replaces to 2e-5 in its
+kernel test. The sums join in a different order, so a long greedy decode
+can diverge from the serial kernel's tokens at a near tie.
+`launch_attention_gqa_decode_wide` counts the launches of either variant
+(`gqa_wide=` in `--print-timing`), and
+`ANTFLY_CUDA_DISABLE_WIDE_GQA_DECODE=1` restores the serial kernels.
+
+End to end, Qwen3-0.6B (safetensors) greedy decode on a GB10, release
+build, each pair run back to back with and without the off switch, tokens
+per second:
+
+| Tokens | Serial kernel | Wide family |
+|---|---|---|
+| 32 | 102.6–102.9 | 111.9 |
+| 128 | 82.2 | 108.8–109.0 |
+| 256 | 65.2–65.3 | 106.6–107.2 |
+| 512 | 46.3–46.4 | 103.5–103.6 |
+| 1024 | 29.4 | 97.2–97.6 |
+| 2048 | 16.9 | 86.9 |
+
+The generated tokens are identical with and without the family at every
+length. Under graph replay the same model goes from 92.0 to 127.5 tokens per
+second at 128 tokens and from 49.4 to 120.6 at 512. Gemma 4 E2B is unchanged
+(113.6–113.9 at 128 tokens, 112.9–113.1 at 512, same tokens): its layers go
+to the split routes for head widths 256 and 512, and it launches no wide
+kernel.
+
+The decode loop can also replay one persistent graph per step instead of
+launching each kernel
+(`ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=auto|required|off`). Automatic
+mode is on only for the Gemma 4 checkpoints qualified for it. For another
+model it is opt-in, with the cache capacity the graph was captured for set
+by `ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY`.
+
+### WebGPU
+
+A WebGPU frame batches a segment into one command encoder and one submission.
+There is nothing further to replay. WebGPU cannot resubmit a command buffer,
+and compute passes have no bundles. Host-side encoding is also not where the
+time goes. On the Parakeet test clip in Chrome on Apple silicon,
+`createBindGroup` costs 2–4 ms over two transcriptions, 1–2% of the run. A
+bind group cache keyed by buffer identity hit only 2–6% of dispatches,
+because uniform slots move with batch boundaries, so it was not kept.
+
+### Metal command frames
+
+A Metal segment is one command frame holding one compute scope, so calls
+that would each open and close a pass share it. Three things keep a small
+frame, such as one decode step, from costing more than its kernels.
+
+**Streaming.** An Apple GPU clocks down when it idles between command
+buffers. The same frame (211 single-row projections at SmolLM2-135M's shapes
+and 272 small dispatches) takes 1.5 ms of GPU time when frames run back to
+back, 2.1 ms after a 0.5 ms idle gap, 3.3 ms after 1 ms and 4.2–4.9 ms after
+4 ms. A step that encodes its whole frame and then commits it leaves the
+device idle for as long as the encoding takes, then runs slowly. So the plan
+hands the device what the frame has encoded so far every
+`ANTFLY_INFERENCE_PLAN_STREAM_NODES` nodes (default 32, 0 keeps the frame
+whole), through `regions.decoder.streamFrame`. The command buffer is
+committed without waiting and the frame continues in a new one. Submitting
+waits for all of them. A cancelled frame waits for the parts already
+committed before releasing their buffers; the forward then reruns and
+writes the same cache rows again.
+
+**Parallel rows.** The serial single-row kernels fix a summation order that
+recorded token histories depend on. A plan frame answers to its own parity
+checks, so it asks for kernels that reduce a row across a SIMD group
+(`setParallelRowKernels`):
+
+- RMS norm;
+- the generated `quant_metal.dense_gemv` family, which computes four output
+  rows per group for f32, f16 and bf16 weights;
+- the generated `quant_metal.row_gemv` family
+  (`tile/families/native/metal_quant_metal_row_gemv.zig`), which computes
+  two output rows per group for Q4_K, Q6_K and Q4_0 weights and for the
+  Q4_K pair that shares one input. `quant_row_gemv_calls` counts its
+  dispatches and `ANTFLY_METAL_DISABLE_QUANT_ROW_GEMV=1` turns it off.
+
+Per token of Qwen3-0.6B's 28 layers, in a microbenchmark of the projections
+alone:
+
+| Weights | Serial kernel | Row family |
+|---|---|---|
+| Q4_K | 1.96–2.01 ms (1.30–1.33 ms for the `v2` variant) | 1.07–1.13 ms |
+| Q4_K pair | 0.59 ms | 0.34 ms |
+| Q6_K | 1.60–1.64 ms | 1.45–1.48 ms |
+| Q4_0 | 1.39 ms | 1.00 ms |
+
+Q8_0 ties its serial kernel and keeps it. So does a Q6_K vocabulary head,
+where the serial kernel is faster, and Q4_0 at Gemma's shapes.
+
+`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1` turns these kernels on for every
+frame. It is a measurement switch for a decoder that has not moved onto
+plan frames: its tokens may differ from the decoder's recorded history.
+
+**Wide decode attention.** The ordered single-query kernel over a paged
+cache walks a head's keys in a loop on each thread. A loop iteration costs
+about 0.45 µs on an Apple GPU, so SmolLM2-135M's 30 attention calls per
+token took 63 µs each at 128 tokens and grew with the context. Under
+parallel rows the frame takes the generated `attention.decode_wide` family
+(`tile/families/native/metal_attention_decode_wide.zig`) instead: each
+thread scores its own keys with four-wide loads, the group reduces the
+maximum and the sum, and the keys of a four-wide output block are split
+across the threads that own it. It has 256- and 1024-thread variants, for
+one query row over an F16 cache with a power-of-two head width from 32 to
+512, with or without a sliding window. Other shapes keep the ordered
+kernel. `attention_decode_wide_calls` in the runtime's memory snapshot
+counts its dispatches.
+
+A threadgroup holds one score and one page offset per key, and the device
+allows 32 KB of threadgroup memory. So a cache past 3072 keys takes the
+family's chunked variants, which join chunks of 3072 keys with an online
+softmax: they keep the largest score seen so far, and rescale the running
+value sum and weight total by `exp(previous maximum - new maximum)` before
+adding a chunk. The chunk loop is a compile-time choice. Left in the
+single-chunk kernel it cost a 64-wide head about 1.5 µs per dispatch, which
+is a quarter of the dispatch at 128 keys. The ordered kernels stop at 4096
+keys; past that a shape the wide family does not serve takes the general
+paged kernel.
+
+**Staged readback.** The `toFloat32` that ends a step reads private
+storage, which took a second command buffer, a wait, and an idle device in
+between. When the call ending a segment is a readback, the plan tells the
+backend before submitting (`regions.decoder.stageReadback`), and the frame
+itself copies the tensor into a mapped buffer. `toFloat32` then copies from
+that buffer. The staged copy is used once, only for the same tensor and
+storage, and only if the frame was submitted by the plan and no frame began
+since.
+
+**Decode speed.** Greedy decode of 128 tokens, release builds on an idle
+Apple M4 Max, against llama.cpp (`llama-bench -p 0 -n 128`) on the same
+machine:
+
+| Model | Weights | Decode path | Tokens per second | llama.cpp |
+|---|---|---|---|---|
+| SmolLM2-135M | F16 GGUF | planned steps | 400–416 | 411–423 |
+| SmolLM2-135M | BF16 safetensors | planned steps | 394–410 | — |
+| Qwen3-0.6B | Q4_K_M GGUF | planned steps | 336–338 | 349–356 |
+| Qwen3-0.6B | BF16 safetensors | planned steps | 187–188 | — |
+| Gemma 4 E2B | Q4_0 GGUF | live whole-model executor | 138–140 | 113–119 |
+| Gemma 4 E2B | Q4_0 GGUF | generation pipeline decoder | 130.5 | 113–119 |
+| Gemma 4 E4B | Q4_0 GGUF | live whole-model executor | 77.5–77.9 | — |
+| Gemma 4 E4B | Q4_0 GGUF | generation pipeline decoder | 77.6–77.7 | — |
+
+Without the row family Qwen3-0.6B Q4_K_M decodes at 270–272 tokens per
+second with the same tokens, and through the pipeline's own decode
+(`ANTFLY_GPT_PLAIN_KV=0`) at 13.9.
+
+The `head-norm-rope` rule takes 56 dispatches out of each Qwen3-0.6B step,
+which leaves about 350. Back to back against the build without the rule,
+Q4_K_M decodes at 336–338 tokens per second against 334–337 with the same
+tokens. The kernels it removed were already near the cost floor of a
+dispatch (3 to 6 µs each), so the rule gains little.
+
+What remains to llama.cpp is about 4%, and it is device time. Over a
+127-step decode the GPU reports 366–369 ms of work in 377–382 ms of wall
+time, so the host between frames (the logits readback, sampling, and the
+next token's upload) costs about 3% and a step is 2.9 ms on the device.
+Of that, 0.34 ms is the vocabulary projection (Q6_K, 151,936 rows). The
+rest is spread over the other dispatches at 3 to 14 µs each, with no one
+kernel standing out. A greedy step that chose its token on the device
+would save part of the host share; the planned step does not do that yet.
+
+Longer greedy decodes from the same short prompt, tokens per second
+over the whole decode:
+
+| Tokens decoded | SmolLM2-135M BF16 | Qwen3-0.6B BF16 | Qwen3-0.6B Q4_K_M |
+|---|---|---|---|
+| 600 | 379–380 | — | — |
+| 3000 | 306–307 | 156 | 241–246 |
+| 4300 | 267 | 144 | 215–216 |
+| 6500 | 223 | 129 | 182 |
+
+The last two rows cross the 3072-key chunk boundary. Before the chunked
+variants a cache past 4096 keys fell to the general paged kernel, and
+SmolLM2-135M did not finish 4300 tokens in six minutes.
+
+Gemma 4's two paths emit the same tokens and spend the same GPU time. On
+E2B the pipeline decoder waits on the host about 0.7 ms longer per token; on
+E4B the two are level. The family stays on the executor. Forcing parallel
+rows (`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1`) moves E2B to 142.5–143.2 on the
+executor and 133.2–133.5 through the pipeline decoder with the same tokens
+on this prompt, and leaves E4B where it was. The executor keeps the ordered
+kernels: the family's qualified token histories depend on their summation
+order, and 2.5% on one checkpoint does not pay for requalifying them.
+
+### Backend traits
+
+Architecture code asks `cb.traits()` (`ops.BackendTraits`) for what it used
+to infer from `cb.kind()`: whether the backend prefers resident inputs, has
+command frames, holds buffers in frames, runs batched relative attention,
+warms cache rows, and their row alignment; whether its frames are device
+recordings that cannot hold a host copy (`frames_are_recordings`, CUDA); and
+whether one sequence decodes faster as planned steps than through the
+backend's own decode loop (`planned_decode`). A backend answers through its
+`backendTraits` vtable entry, otherwise `BackendTraits.forKind` applies.
+
+### Relaunching a frame
+
+A frame is relaunchable (`PlanSegmentFrame.relaunchable`) when the forward is
+guided and no node's signature took a dynamic scalar or host data, apart
+from uploads, which run before the frame. Every run under the forward's key
+then makes the same calls on the same operands. The plan gives the backend
+the segment's inputs, in first-use order, and whether the segment frees
+each. On submit, it also passes the results that outlive the segment.
+
+CUDA (`plan_frame.zig`) records more than the graph for such a frame. Every
+place it takes in the planned arena and every place it frees is noted, along
+with the arena's state (`layout.Planner.state`: forward, buffer, cursor and
+live set), and a hash of the recorded graph: each node's function, launch
+dimensions and argument bytes. The arguments carry the address of everything
+a call touched, including scratch the arena never sees. When two recordings
+under one key agree, the frame keeps its own executable. From then on
+`regions.plan_segment.relaunch` runs the segment without any call:
+
+- it checks that the inputs are the recorded tensors and that the arena is
+  in the recorded state;
+- it replays the arena events, freeing dying inputs in place;
+- it makes result headers at their recorded places;
+- it launches the executable.
+
+The plan then does its bookkeeping as if every node had run.
+`Stats.relaunched` counts these segments, and
+`ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off. An allocation
+outside the arena, a result header that is not plain, or a free of a tensor
+outside the arena leaves the frame unrelaunchable. The arena reuses places,
+so the log tells an input's free apart from a later free of the same address
+by whether the frame placed it in between. If a replay ever answers
+differently, the arena is put back, the frame loses its executable and is
+recorded again.
+
+A loop step becomes relaunchable once its state lives in fixed buffers.
+Parakeet's device prediction network keeps its LSTM state and output in
+tensors that each step overwrites with `cacheWrite`, and takes its token as
+an upload. Where the backend can relaunch, every step runs as one keyed
+forward under `beginDynamic(key, &.{})`, which hashes host slices by length.
+
+### Relaunching a decode step
+
+A decode step takes its position and length as call arguments, so its
+recording differs from the last step's in every call that uses them. A
+decode step's forward begins with `beginStep(key, position, length)`.
+Three plan-side mechanisms make its frame relaunchable:
+
+- **Guided slots.** The recorded guide notes, for each call, which plain
+  scalars held which dynamic input (`CallRecord.slots`, plan format 2).
+  A later forward takes the slots from the guide rather than from any
+  equal value, so a constant that happens to equal the position is not
+  mistaken for it.
+- **Step entries.** A backend lists the entries it runs from device-held
+  step values (`PlanSegmentRegion.step_ops`). A segment whose only calls
+  that take the step's values are such entries stays relaunchable; its
+  frame carries the step (`PlanSegmentFrame.step`).
+- **Host data in the key.** A relaunchable frame's key also hashes the
+  host data its calls took. A segment whose key keeps changing (more than
+  three times under one place) is no longer offered for relaunch.
+
+A frame that fails runs once more without a frame and is offered again on
+the next forward.
+
+On CUDA (`plan_frame.zig`), a step frame's rotary embeddings, its KV row
+write and its paged attention read position and length from five device
+words that are written before the graph is recorded or relaunched. Their
+arguments are then the same at every step. Any other launch that takes the
+step's values leaves the recording unreplayable. Before recording or
+relaunching, the step's KV writes are done for their bookkeeping only
+(`settleStep`), so a layer grows outside the graph. A hash of what the
+kernels take from each layer (addresses, table length, capacity) must
+match the recording, or the relaunch is refused and the step recorded
+again. While a step runs, a layer and its block table cover the
+sequence's reserved blocks. The decode state reserves KV 256 tokens ahead
+(`BackendTraits.planned_step_reserve_tokens`), so the table changes size
+only at those boundaries.
+
+### Plans and backend contexts
+
+A plan reports the kind of the backend it wraps, so policy written against
+`kind()` keeps working. Its `ptr`, though, is the plan's own. Code that casts
+`cb.ptr` to a backend's context has to ask `cb.isDirect(kind)`, or
+`MetalCompute.owns(cb)` / `cuda_compute.owns(cb)` inside the backends. These
+are false for any table with `VTable.wraps` set. About 120 casts guarded only
+by `kind()` were changed. One of them, `reserveHiddenStatePair`, crashed the
+first planned GPT step on Metal.
+
+## Plans as data
+
+- `Options.capture_listing` keeps a text listing of the last forward.
+- `Options.profile` times each node; `plan.profile()` returns totals per entry.
+- `exportPlan(key)` / `importPlan(key, bytes)` move a recorded plan between
+  instances, so a cold start is guided from its first forward. The bytes carry
+  a hash of the backend interface and are rejected when it changed. A plan
+  that does not match the forward only turns the guide off.
+
+## Memory planning
+
+The first forward under a key records when each activation is produced and
+released, with sizes from `tensorShape`. `memory.place` assigns arena offsets
+by best fit with coalescing. `Stats` reports `total_bytes`, `peak_live_bytes`
+and `arena_bytes`.
+
+`plan/layout.zig` applies the same placement to real allocations. A
+`Planner` is bookkeeping over addresses; its owner allocates the buffer. On
+the first guided forward under a key it records every allocation and
+release, places them, and from then on serves the n-th allocation of a
+forward from its planned offset in one buffer. An allocation whose size or
+alignment differs from the record, or whose slot overlaps a live block, is
+allocated as usual by the owner, so a wrong layout costs speed and never
+correctness. Allocations that outlive the forward are not planned.
+
+- **Host.** `plan/arena.zig`'s `Arena` is an allocator built on a `Planner`.
+  `Session.init` takes it; models pass one only for the native CPU backend.
+- **CUDA.** `ops/cuda/plan_arena.zig` routes tensor and operation-scratch
+  allocations of a planned forward through a `Planner` over one device
+  buffer. The buffer grows only while nothing in it is live. A released
+  place is reusable at once, because the backend runs on one stream. The
+  executor brackets guided forwards with `regions.plan_segment.begin_forward`
+  and `end_forward`. `begin_forward` returns false while the arena records,
+  and a backend with these hooks frames only forwards that replay their
+  allocations, so captures do not decline on a cold allocation cache.
+  `ANTFLY_INFERENCE_PLAN_CUDA_ARENA=0` turns the arena off.
+
+## Entry rules added for the converted encoders
+
+- An entry returning a struct of tensors (`addLayerNormSum`) is one lazy node
+  with extra outputs.
+- A recorded null from any optional eager entry is returned without flushing
+  when the forward is guided.
+- Unguided forwards remember what each optional entry answered, by operator
+  and plain operands. An entry that declined is expected to decline again,
+  and one that answered is deferred as a node, so neither ends the segment.
+  A wrong "declined" only sends the caller down its fallback. A wrong
+  "answered" surfaces as `PlanDiverged` when the node runs; the entry is then
+  asked directly from that point on and `Session` reruns the forward.
+- `toFloat32` on a weight handle reads the backend directly and does not end
+  the segment.
+- `adopt` gives caller-owned tensors a stable identity outside the forward's
+  numbering, so forwards that take adopted inputs stay guidable.
+
+## Log-mel on the backend
+
+`pipelines/log_mel_graph.zig` builds log-mel features from PCM with backend
+entries: framing, pre-emphasis, the window and the DFT are one strided
+`conv1d` whose kernels are the windowed cosine and sine rows; `multiply`
+squares; a pointwise `conv1d` applies the mel filters with the log guard as
+bias; then `primLog`, a transpose to `[frames, mels]` and optional per-feature
+normalization. Against the host front end the largest difference is 5e-5.
+
+## Caches and device decisions
+
+- **Caches.** `cacheWrite(cache, values, row, rows, cols)` writes rows into a
+  long-lived cache in place. The plan defers it as a node with no result and
+  keeps it in order. `cacheAttention(q, k_cache, v_cache, length, ...)`
+  attends over the first `length` rows; without a backend entry,
+  `ComputeBackend.cacheAttention` slices the live rows and runs cross or
+  causal attention. A cache comes into a plan through `adopt`, so the plan
+  never owns or frees it. Native, Metal, CUDA and WASM implement
+  `cacheWrite` over `copyRows2D`. A decode step of writes and attention is
+  then one segment up to its readback.
+- **GPT.** `gpt.PlainKvCache` keeps one sequence's per-layer key and value
+  rows for batch-1 decode without sinks, sliding windows or masks. Attention
+  writes and reads them with `cacheAppendAttention` (else `kvCacheWrite` and
+  `cacheAttention`, which takes grouped key heads). The cache is either
+  dense, device-resident tensors, or views of the backend's paged KV
+  (below). On the one-layer Llama fixture, cached steps match full
+  recomputation eagerly and through a plan, with 6 of 9 steps guided.
+- **Paged KV.** `pagedKvView` makes a tensor standing for one layer's keys
+  or values of one sequence in the backend's paged storage. It has no bytes
+  of its own; a plan adopts it like any cache. `kvCacheWrite` writes a
+  step's key and value rows together and `cacheAttention` attends over the
+  sequence's pages, with the block table read when the call runs. Native
+  goes through `KvManager.writeLayerKvSuffix` and
+  `gqaPagedAttentionDirect`. Metal and CUDA implement
+  `cacheAppendAttention` as their paged attention path, from a decode
+  context built from the view, with the result left on the device so the
+  call joins an open frame. A decode step over the KV that prefill filled
+  is then one segment up to its logits readback.
+- **Decode switch.** A planned step is always the paged one: views of the
+  sequence's paged KV, run through a plan. `ANTFLY_GPT_PLAIN_KV=0` keeps
+  the pipeline's own decode, and `1` takes planned steps on a backend whose
+  trait is off. Unset, a sequence decodes with planned steps when all of
+  these hold:
+  - the backend's `planned_decode` trait is set (native and Metal);
+  - `gpt.plainKvServes` accepts the model: rotary positions, no sliding
+    window, no expert routing, and a family whose step has no state besides
+    the cache (Llama, Mistral, Phi, Qwen 2, Qwen 3);
+  - the pipeline has the backend to itself (`execution_lock == null`: the
+    CLI, and server requests that are not isolated parallel generations,
+    whose steps the scheduler batches across requests);
+  - at each step, the sequence's stored rows are its positions: no trimmed
+    prefix, no selection capture, and a length within one of the step.
+
+  A step that fails the last check decodes through the pipeline's own
+  attention. A planned step that diverges, or whose frame the backend
+  declines, runs again and writes the same cache rows. The switch applies
+  only to models `plainKvServes` accepts, since other attention paths
+  ignore the cache.
+- **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
+  so `tdtGreedyWindowed` evaluates the joint network of a window of frames
+  (default 8) in one call with one readback. It then walks the window with
+  the step loop's rules until a token is emitted. The tokens equal the step
+  loop's exactly; dictionary biasing keeps the step loop. On half a minute
+  of speech (48 tokens, 94 steps), decode goes from 31.3 ms to 29.4–31.0 ms
+  on CUDA and from 97.9 ms to 66–82 ms on the GB10 CPU. Where the backend
+  prefers resident inputs, `tdtGreedyDevice` also keeps the LSTM prediction
+  network and the joint input on the device. Each window's joint input is
+  `e + p` as the bias of an identity linear, exact per element, and a window
+  costs one readback. Its tokens equal the step loop's on native and CUDA;
+  CUDA decode drops to 28.8 ms.
+- **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
+  backend's `argmaxOp` (native, Metal) inside the plan and reads back T
+  indices instead of T x V logits. Collapsing repeats and blanks stays a
+  host pass over T integers. CUDA has no `argmaxOp` and keeps the host
+  argmax.
+
+## Users
+
+Plans are on by default for the models below; `ANTFLY_INFERENCE_PLAN=0` runs
+them eagerly. In the browser, `loadDiarizationBundle` and `loadParakeetBundle`
+take `{ plans: false }`.
+
+`plan.Session` holds a model's plan and its rules:
+
+- rerun once after `PlanDiverged`;
+- rerun a forward whose frame failed, up to `max_frame_retries`;
+- turn the plan off for good after `PlanUnsupportedOp`;
+- run one forward through the plan at a time. A forward that finds the plan
+  busy runs on the wrapped backend instead of waiting, so a shared model
+  (the server's TransNet V2) still serves concurrent requests. Model code
+  asks `Session.planned(cb)` which backend its forward got, and touches
+  plan-only state only under the plan.
+
+On the shared execution path (`execution/architecture_session.zig`), native
+and Metal backends are made per request, so a long-lived `Session` cannot
+hold the plan.
+- `plan.runOnce` runs one forward through a plan made for it.
+- The plans of one model share their recorded call sequences through
+  `plan.Guides`, so a model's requests are guided from its second one.
+- An architecture runs this way once it is declared plan-safe
+  (`plan_safe_architectures`): it keeps no tensor of a request past it, and
+  takes its fast paths through rewrites rather than regions.
+- `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` adds architectures for trials.
+- A forward that needs an entry plans cannot represent runs eagerly, and the
+  model's later requests skip the plan.
+- **Regions** (`Options.regions`). Converted models see none (`hidden`) and
+  take their generic fallbacks. The shared path uses `fallback`: the
+  regions the backend has are visible, and calling one marks the forward
+  unsupported, so it reruns eagerly with its fast path. An unconverted
+  architecture therefore never silently loses a region fast path under a
+  plan.
+
+Decisions by region:
+
+| Region | Decision |
+|---|---|
+| `sequence_encoder.poolNormalize` | Now the top-level `maskedMeanNormalize`; a plan defers it. |
+| `vision.unmasked*` | Now the top-level `unmaskedAttention*` entries; a plan defers them. |
+| `decoder` slot family (`ensure/applyLinear`, layer norms) | Stays a fallback region. With plan segment frames, planned BERT on Metal without slots is already even with the eager frame-and-slots path, so a rewrite gains nothing measured. |
+| `decoder` runtime, `replay`, `speculative`, `audio_execution`, `relative_boundary` | Stay fallback regions: stateful runtimes, host callbacks, or host scalars that drive a loop. |
+| `commands`, `plan_segment` | Frame control; the plan executor owns it. |
+| `token_selection.encodeLogitsStats`, `sequence_projection.prepareCrossKv`, `window_attention`, `action_scoring`, `audio_attention` | Plan-representable signatures; candidates for the same promotion as their models move onto plans. |
+- The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
+  run through `plan.runDetached`. The encoder output is detached back to the
+  request's own backend (`PlanCompute.detach`), so the resident handoff to
+  projection sessions is unchanged.
+- `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts, and
+  the entry a fallback could not represent.
+
+all-MiniLM-L6-v2 run planned (`ANTFLY_INFERENCE_PLAN_ARCHITECTURES=bert`, 32
+sentences, release build):
+
+| Backend | Eager | Planned | Embeddings |
+|---|---|---|---|
+| native | 40–42 ms | 40–41 ms | bit-identical |
+| Metal | 80–82 ms | 126–133 ms | within 1e-4 |
+
+On Metal the eager encoder runs in one frame with resident slots. Unframed
+plan segments were 55% slower. With plan segment frames, single-request CLI
+runs were even with eager (96 ms eager, 97–118 ms planned, warm), within
+the noise of a cold process.
+
+Whisper's decoder writes its self cache through `cacheWrite`.
+`WhisperNativeDecoder` runs host-read steps as keyed plan forwards over the
+preallocated cache, taking it as foreign tensors (`Options.adopt_foreign`),
+wherever no dense decoder schedule drives the step: CUDA and WASM. On native
+and Metal the dense schedule is already a recorded single-token replay. On
+the synthetic decoder, planned steps match eager logits on native and
+Metal, and Whisper tiny transcribes identically.
+
+A decode step is one keyed forward per step width, with the KV length as an
+input (`PlanCompute.beginDynamic`). The cache position and live length are
+dynamic scalars: an operand equal to one enters call signatures as its
+slot, and host slices (token and position ids) by length. So a step
+follows the plan an earlier step recorded, and a step where an unrelated
+operand equals a dynamic value only runs unguided.
+
+Token and position ids are uploaded as an i32 tensor and gathered with
+`embeddingLookupTensor` where the backend has it. The upload runs ahead of
+the segment, so the step holds no host copy and can be captured. On CUDA,
+Whisper tiny guides 8 of its 14 steps and runs 11 segments as graphs with
+none declined. Decode takes 49.1–49.8 ms planned against 51.2–51.7 ms eager,
+with the same transcript.
+
+| Model | Forwards | Switch |
+|---|---|---|
+| TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+
+The device front end exists only when plans are on. It then defaults on for
+Metal, CUDA and WebGPU and off for the native CPU backend, where the host
+front end is faster. If the device front end fails, the forward falls back
+to host features with a warning. Parakeet plans are off when section
+profiling is on.
+
+On the native CPU backend the Nemotron 3 embedding and step forwards for 96
+feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
+270 KB arena, and the arena serves all 1,509 allocations (19.0 MB) with no
+misses. Parakeet 0.6B on a 3 s clip: the arena serves 8,037 allocations
+(885 MB) from a 26.9 MB buffer with no misses. `warmCaches` fills its position and convolution caches before a
+key's first forward, so that forward records the steady-state calls and the
+second is guided. Six test forwards over two keys run in 13 segments.
+
+## Verification
+
+`zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
+`ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR` and `ANTFLY_PARAKEET_MODEL_DIR` set
+for the model tests. Add `-Dcuda=true` on a CUDA host. `ANTFLY_PLAN_BENCH=1`
+adds a timing of the diarization forwards. The browser tests are
+`web/test-diarization-webgpu.mjs` and `web/test-parakeet-webgpu.mjs`.
+
+The unit tests cover:
+
+- dead-node removal and fusion (accepted, declined and vetoed);
+- recorded optional outcomes and request structs;
+- command frames and frame retry, and frames waiting for allocation replay;
+- segment hooks, profiling, and plan export and import;
+- unsupported entries, and host and device layout placement.
+
+On the native CPU backend, plan output matches eager bit for bit. From
+host features the planned Parakeet encoder is bit-identical to eager. From
+raw audio its hidden states differ by at most 4.9e-6 and the transcript is
+the same. Raw-audio diarization embeddings differ by at most 1.4e-4, with no
+change in thresholded speaker activity.
+
+On devices, against native eager:
+
+| Backend | Nemotron 3 | Sortformer | Parakeet | TransNet V2 |
+|---|---|---|---|---|
+| Metal (Apple silicon) | 0/6400 decisions differ | 0/3200 | same transcript | max diff ≤ 4e-7 |
+| CUDA (GB10) | 0/6400 | 0/3200 | same transcript, hidden max diff 4.8e-6 | max diff 4.2e-7 |
+| WebGPU (Chrome, Apple silicon) | 100% of frames agree | — | same transcript | — |
+
+On CUDA, once a forward replays its allocations (Nemotron 3 from the 800-frame
+bench, the others from the parity tests):
+
+| Model | Segments as CUDA graphs | Declined |
+|---|---|---|
+| Nemotron 3 | 20 of 24 | none |
+| Sortformer | 19 of 63 | none |
+| Parakeet | 75 of 156 | none |
+
+The Nemotron 3 embed and step forwards over 800 frames, best of 8, release
+builds:
+
+| Backend | Eager | Plan |
+|---|---|---|
+| Metal | 103–105 ms | 13.5–13.7 ms with segment frames; 105 ms unframed |
+| CUDA | 41.7 ms | 41.8 ms with graphs, 42.0 ms without |
+
+Frames don't raise peak memory. The process peak footprint with frames on
+and off: Nemotron 3 bench, 687–693 MB either way; Parakeet encoder, 2.82 GB
+either way.
+
+On Metal, keyed forwards are framed whether or not they are guided. A
+backend with forward hooks (CUDA) frames only forwards that replay their
+device allocations. Unkeyed plans are never framed, since a refused frame
+could not be rerun.
+
+On Metal, eager execution pays a command buffer per operation; a framed
+segment encodes all of its operations into one, which is where the 7.6x
+comes from. On CUDA these forwards are large enough that kernel launches
+don't dominate, so graphs gain little.
+
+Parakeet on WebGPU, on a warm second request: rtf 0.046 eager and 0.045–0.046
+planned. A first request is faster planned: rtf 0.070–0.083 against
+0.12–0.17.
+
+The decode kernels are tested in the main suite, each against the kernel or
+host result it replaces:
+
+- `--test-filter "wide decode attention"`: the Metal family against the
+  native result over F16 paged caches from 41 to 6200 keys, including 3072
+  and 3073 on either side of the chunk boundary, and (with `-Dcuda=true` on
+  a CUDA host) both variants of the CUDA family against the serial kernels
+  from 1 to 4500 keys, with sliding windows, and 2048 and 2049 keys on
+  either side of the chunk boundary. The dense cases add a cache offset.
+  The paged cases add polar4 and F16 keys, F32 and F16 values, a block
+  table in reverse physical order, a page the table does not map, and
+  positions read from device scalars;
+- `--test-filter "GPT head norm and RoPE"`: the `head-norm-rope` rule
+  against the four ordered entries on a device;
+- `--test-filter "quantized row GEMV"`: the row family against dequantized
+  weights for each format it serves.
+
+Greedy decode on Metal emits the same tokens with and without the row
+family, and the same tokens from the build that looped over chunks in one
+kernel and the build with separate chunked variants, at 128, 3000, 4300 and
+6500 tokens for SmolLM2-135M and Qwen3-0.6B in both of their weight formats.
+
+On host backends the gain is memory:
+
+- Nemotron 3: 15.9 MB of activations fit a 270 KB arena.
+- Parakeet: 885 MB of allocations are served from a 26.9 MB buffer.
+
+## Not done
+
+- **Decoders beyond the plain step.** A planned decode step serves the
+  models `gpt.plainKvServes` accepts, one sequence at a time, on native and
+  Metal. Everything else keeps its own decode loop and the regions behind
+  it (`regions.replay`, `regions.decoder`):
+  - the Gemma family, Qwen 3.5, Qwen3-VL and DeepSeek on Metal, which the
+    live whole-model executor decodes with kernels tuned per family. Gemma 4
+    E2B is faster there than through the pipeline's decoder and E4B is level
+    (see Decode speed), so the family stays, and with it the short-prefix
+    attention case for eight heads of width 256 or 512 that only its frames
+    reach. No Qwen 3.5 checkpoint was on a test host, so its
+    move, which needs the state it carries between steps as a tensor op, is
+    not written;
+  - Qwen4 and Inkling 2, which are resident sessions with their own decoders
+    outside `ComputeBackend` (`architectures/qwen4_session.zig`,
+    `architectures/inkling2_session.zig`). Inkling 2 Mini decodes at 39.9
+    tokens per second on a GB10 that a training job was sharing. The GB10
+    test host also holds Qwen4-35B-A3B (Q4_K_M), so both can be measured
+    before and after a move;
+  - models with expert routing, sliding windows, learned positions, or
+    state between steps besides the cache;
+  - server requests the scheduler batches across sequences, and any batch
+    above one;
+  - prefill, which fills the paged KV through the pipeline's own attention
+    before the first planned step.
+
+  Moving one of these over means expressing its step as cache writes and
+  cache attention, then checking it against the loop it replaces on release
+  timing before the loop goes.
+- **Decode frames on CUDA.** Planned paged steps relaunch as graphs
+  (see Relaunching a decode step) with the same tokens. On a GB10 with
+  Qwen3-0.6B, back to back, they decode at 122.0 and 122.1 tokens per
+  second at 128 tokens, against 126.9 and 127.0 for the opt-in graph
+  replay and 107.7 and 108.5 for the default loop. At 512 tokens they
+  decode at 116.3 and 116.8, against 119.9 and 119.9 for the opt-in replay.
+  A relaunch is refused once every 16 steps, so `planned_decode` stays off
+  for CUDA until the step is at least as fast as the replay.
+- **Generated cache attention beyond single-query decode.** A single query
+  row runs a generated family on Metal (`attention.decode_wide`, over an F16
+  paged cache) and on CUDA (`attention.gqa_decode_wide`, over the paged
+  cache and over dense F32 rows). Still on each backend's hand-written
+  kernels: CPU and WGSL; F32 caches on Metal; and more than one query row.
+  Neither of the last two has a planned user: every
+  model's paged cache defaults to F16 (there is no BF16 cache format, and
+  F32 is set only in a test), and a planned step runs one query row. They
+  are worth generating when prefill or batched steps move onto plans.
+- **TDT.** The device prediction network runs as a relaunched step where
+  the backend can relaunch. The joint network and the token walk are still
+  one readback per window.
+- **Plan-safe architectures.** None yet on the shared path; each needs its
+  region fast paths moved into rewrite rules and its speed checked.
+- **Regions.** Entries inside `VTable.regions` are not deferred. A forward
+  that calls one under a plan reruns eagerly (`fallback`), or does not see
+  it (`hidden`).

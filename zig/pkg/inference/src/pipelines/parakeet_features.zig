@@ -31,8 +31,8 @@ const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const generic = @import("inference_audio");
 const parakeet = @import("../models/parakeet.zig");
 
-const log_zero_guard: f32 = 1.0 / 16777216.0; // 2^-24
-const normalize_epsilon: f32 = 1e-5;
+pub const log_zero_guard: f32 = 1.0 / 16777216.0; // 2^-24
+pub const normalize_epsilon: f32 = 1e-5;
 
 pub const Features = struct {
     data: []f32,

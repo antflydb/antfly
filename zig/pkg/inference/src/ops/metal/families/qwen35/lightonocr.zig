@@ -46,7 +46,7 @@ const toBuf = MetalCompute.toBuf;
 const toFloat32Op = MetalCompute.toFloat32Op;
 
 pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled: bool, prefill: bool) !void {
-    if (cb.kind() != .metal) return error.RuntimeUnavailable;
+    if (!cb.isDirect(.metal)) return error.RuntimeUnavailable;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.ownsProviderCleanup()) return error.BackendProviderOwnerRequired;
     const raw = self.provider_impl.raw_decode_runtime orelse {
@@ -93,7 +93,7 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
 /// before enabling this plan. Slots alias model-owned immutable weights;
 /// only small adjusted norm vectors and fifteen activation carriers persist.
 pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype, hidden: CT, states: []const *Qwen35LinearState, layer: usize, source: anytype) !?CT {
-    if (cb.kind() != .metal or states.len == 0 or states.len > 64 or layer >= 32 or
+    if (!cb.isDirect(.metal) or states.len == 0 or states.len > 64 or layer >= 32 or
         !lightOnPreparedConfigEligible(config)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len > self.lighton_prepared_rows) return null;
@@ -212,7 +212,7 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
 /// Their histories remain page-owned. Decline before recording or changing
 /// any state when a page is cold or a required resident buffer is missing.
 pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *Qwen35LinearState, request: anytype) !?CT {
-    if (cb.kind() != .metal) return null;
+    if (!cb.isDirect(.metal)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len < 2 or states.len > lightOnRecurrentGroupRows(cb) or
         request.key_heads != 16 or (request.value_heads != 16 and request.value_heads != 32) or

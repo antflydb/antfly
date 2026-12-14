@@ -414,7 +414,7 @@ const Metrics = controls.Metrics;
 
 const Validation = struct { step: u32, nll: f64, improved: bool, bad_count: u32 };
 
-fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, source: *const checkpoint.Checkpoint, head: *training.Trainer, train: []const Example, eval: []const Example, qualification: ?*Qualification, base_hash: *?state.Hasher, startup: Phases) !void {
+fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, source: *const checkpoint.Checkpoint, head: *training.Trainer, train: []const Example, eval: []const Example, qualification: ?*Qualification, base_hash: *?state.Hasher, startup: Phases) !void {
     var trainer = try full.Trainer.initWithArithmetic(a, model, head, opts.seed, opts.arithmetic);
     defer trainer.deinit();
     var trace_output: ?std.Io.Dir = null;
@@ -451,7 +451,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
         try group.agree(ctx, identity);
         if (completed != 0) try group.verifyState(ctx, state.slots(&trainer));
     }
-    phases.digest_restore = elapsed(tick);
+    phases.digest_restore += elapsed(tick);
     var window = try GradientWindow.init(ctx, trainer.gradients(), config.accumulation_steps > 1, config.max_grad_norm > 0);
     defer window.deinit(ctx);
     const metrics = try Metrics.open(a, io, opts.metrics_dir, world.rank);
@@ -534,6 +534,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
                 const path = try std.fmt.allocPrint(a, "{s}/best-step-{d}", .{ opts.output_dir, step });
                 defer a.free(path);
                 try saveAndVerify(a, io, path, opts.model_dir, head, &trainer);
+                try writeResult(a, io, path, .{ .base_checkpoint_blake3 = &fingerprint.?, .steps = step, .eval_nll_after = nll });
                 if (opts.save_state) try state.saveState(a, io, path, &trainer, step, digest.?, monitor);
             }
             phases.best_exports += elapsed(tick);
@@ -566,6 +567,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
         null;
     if (qualification) |capture| try capture.publish(a, opts, train[0], losses, timings, ctx.device_allocations.snapshot().physical_peak, eval, initial.eval, final.eval);
     try writeResult(a, io, opts.output_dir, .{
+        .base_checkpoint_blake3 = &fingerprint.?,
         .targets = checkpoint.layer_count * attention.lora_projection_weights.len + 1,
         .decoder_visits = checkpoint.visit_count,
         .device = ctx.info.nameSlice(),
@@ -607,8 +609,15 @@ pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
     const model_dir = args.next() orelse "--help";
+    if (std.mem.eql(u8, model_dir, "merge-adapter")) {
+        const base = args.next() orelse return error.InvalidArguments;
+        const adapter = args.next() orelse return error.InvalidArguments;
+        const output = args.next() orelse return error.InvalidArguments;
+        if (args.next() != null) return error.InvalidArguments;
+        return @import("finetune/lora_merge.zig").runCuda(init.io, base, adapter, output, .inkling2);
+    }
     if (std.mem.eql(u8, model_dir, "--help")) {
-        std.debug.print("usage: antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--arithmetic fast|reference] [--dataset-format chat|token_fixture] [--capture-trajectory DIR] [--save-state] [--resume-state FILE] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n--steps is the total optimizer step count, including any restored steps. --save-state writes training_state.safetensors.\nAll-target chat controls: [--eval-every N] [--patience N] [--min-delta LOSS] [--distributed-eval] [--scoring full|validation] [--max-grad-norm N] [--warmup-steps N] [--decay-end-step N] [--accumulation-steps N] [--metrics-dir DIR] [--next DATASET OUTPUT_DIR ...]\n", .{});
+        std.debug.print("usage: antfly-inference-inkling2-train-cuda merge-adapter MODEL ADAPTER OUTPUT_DIR\n       antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--arithmetic fast|reference] [--dataset-format chat|token_fixture] [--capture-trajectory DIR] [--save-state] [--resume-state FILE] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n--steps is the total optimizer step count, including any restored steps. --save-state writes training_state.safetensors.\nAll-target chat controls: [--eval-every N] [--patience N] [--min-delta LOSS] [--distributed-eval] [--scoring full|validation] [--max-grad-norm N] [--warmup-steps N] [--decay-end-step N] [--accumulation-steps N] [--metrics-dir DIR] [--next DATASET OUTPUT_DIR ...]\n", .{});
         return;
     }
     var opts = try options(&args, model_dir);
@@ -636,6 +645,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (resident) |*active| active.deinit();
 
     var base_hash: ?state.Hasher = null;
+    var fingerprint: ?[64]u8 = null;
     while (true) {
         if (opts.max_tokens > text.model_max_length) return error.InvalidInkling2TrainingLength;
         if (opts.targets == .all and opts.max_tokens > decoder.max_prefill_chunk_rows + 1) return error.InvalidInkling2TrainingLength;
@@ -667,8 +677,17 @@ pub fn main(init: std.process.Init) !void {
         defer trainer.deinit();
         trainer.world = world;
         if (group) |*active| trainer.group = active;
-        if (opts.targets == .head) return trainHead(a, init.io, opts, &ctx, model, &trainer, train, eval);
-        try trainFull(a, init.io, opts, model, &source, &trainer, train, eval, if (qualification) |*capture| capture else null, &base_hash, phases);
+        const hash_start = now();
+        // A merge binds only the immutable model. Distributed resume also
+        // binds world size before the model bytes in the original digest.
+        if (world.rank == 0 and fingerprint == null) {
+            const prefix = try state.checkpointHash(a, &source);
+            fingerprint = state.checkpointHex(prefix);
+            if (world.size == 1) base_hash = prefix;
+        }
+        phases.digest_restore = elapsed(hash_start);
+        if (opts.targets == .head) return trainHead(fingerprint, a, init.io, opts, &ctx, model, &trainer, train, eval);
+        try trainFull(fingerprint, a, init.io, opts, model, &source, &trainer, train, eval, if (qualification) |*capture| capture else null, &base_hash, phases);
         if (!opts.more) return;
         if (group) |*active| try active.agree(&ctx, @splat(0));
         opts = try options(&args, model_dir);
@@ -677,7 +696,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn trainHead(a: Allocator, io: std.Io, opts: Options, ctx: *Context, model: *decoder.Decoder, trainer: *training.Trainer, train: []const Example, eval: []const Example) !void {
+fn trainHead(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, ctx: *Context, model: *decoder.Decoder, trainer: *training.Trainer, train: []const Example, eval: []const Example) !void {
     const world = trainer.world;
     if (trainer.group) |active| {
         var hash = state.Hasher.init(.{});
@@ -726,6 +745,7 @@ fn trainHead(a: Allocator, io: std.Io, opts: Options, ctx: *Context, model: *dec
         return error.AdapterRoundTripMismatch;
 
     try writeResult(a, io, opts.output_dir, .{
+        .base_checkpoint_blake3 = &fingerprint.?,
         .target = "lm_head",
         .device = ctx.info.nameSlice(),
         .steps = opts.steps,

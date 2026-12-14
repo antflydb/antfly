@@ -1121,6 +1121,8 @@ const Buf = struct {
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
     writable_kv_plane: bool = false,
+    /// A view of paged KV storage (`pagedKvViewOp`): no data of its own.
+    paged_kv: ?PagedKvBinding = null,
     physical_lease: ?*ops.physical_storage.Lease = null,
     retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
@@ -4855,6 +4857,7 @@ pub const NativeCompute = struct {
         var prepacked = self.prepacked_matrices.valueIterator();
         while (prepacked.next()) |bytes| self.allocator.free(bytes.*);
         self.prepacked_matrices.deinit(self.allocator);
+        self.prepacked_matrices = .empty;
         self.mapped_scans.deinit(self.allocator);
         self.mapped_scans = .empty;
         self.releaseMirrorSourceClaim();
@@ -7871,6 +7874,13 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .reshape2D = null,
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
+    .cacheWrite = &cacheWriteOp,
+    .cacheAttention = &cacheAttentionOp,
+    .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
+    .cacheAttentionRows = &cacheAttentionRowsOp,
+    .kvCacheWrite = &kvCacheWriteOp,
+    .pagedKvView = &pagedKvViewOp,
+    .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -7929,7 +7939,6 @@ pub const vtable_impl: ComputeBackend.VTable = .{
 
         .vision = .{
             .splitRotaryQkv = &splitRotaryQkvOp,
-            .unmaskedRetrieval = &embeddingGemma2VisionAttentionOp,
         },
         .relative_encoder = .{
             .trainingAttention = &debertaTrainingAttentionV1Op,
@@ -41183,6 +41192,125 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
         if (written != target.data.len) return error.InvalidPhysicalTransferSize;
     }
     return true;
+}
+
+const PagedKvBinding = struct {
+    manager: *runtime.kv.manager.KvManager,
+    sequence_id: runtime.kv.manager.SequenceId,
+    pool_id: runtime.kv.block.KvPoolId,
+    layer_index: usize,
+    plane: @FieldType(ops.PagedKvViewRequest, "plane"),
+
+    fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
+        return self.manager == other.manager and self.sequence_id == other.sequence_id and self.pool_id == other.pool_id and self.layer_index == other.layer_index;
+    }
+};
+
+fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const view = try self.makeBuf(&.{}, false);
+    toBuf(view).paged_kv = .{ .manager = request.manager, .sequence_id = request.sequence_id, .pool_id = request.pool_id, .layer_index = request.layer_index, .plane = request.plane };
+    return view;
+}
+
+/// Paged views write through `writeLayerKvSuffix`, as `gqaPagedAttention`
+/// does for its step; dense caches take one row copy each.
+fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const keys = toBuf(k_cache).paged_kv;
+    const values = toBuf(v_cache).paged_kv;
+    if (keys == null and values == null) {
+        try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+        return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+    }
+    const binding = keys orelse return error.InvalidTensorShape;
+    if (values == null or !binding.samePlace(values.?) or binding.plane != .keys or values.?.plane != .values) return error.InvalidTensorShape;
+    try binding.manager.writeLayerKvSuffix(binding.sequence_id, binding.layer_index, row + rows, rows, try getDataChecked(k), try getDataChecked(v));
+}
+
+/// Attention over the first `length` rows of a KV cache, grouped-query:
+/// query head h reads key head `h / (heads / kv_heads)`. Declines caches
+/// that are not dense f32.
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (heads == 0 or kv_heads == 0 or head_dim == 0 or heads % kv_heads != 0 or q_rows == 0 or length == 0) return error.InvalidTensorShape;
+    if (causal and q_rows > length) return error.InvalidTensorShape;
+    if (toBuf(k_cache).paged_kv) |binding| {
+        // The paged attention `gqaPagedAttention` runs after its own write,
+        // over the block table as it stands now.
+        const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
+        if (!causal or !binding.samePlace(values)) return error.InvalidTensorShape;
+        const attention: AttentionContext = .{
+            .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+            .total_sequence_len = length,
+            .query_sequence_len = q_rows,
+            .kv_sequence_len = length,
+            .layer_index = binding.layer_index,
+            .kv_cache = .{ .sequence_id = binding.sequence_id, .pool_id = binding.pool_id, .logical_block_count = 0, .tail_tokens = 0 },
+            .kv_manager = binding.manager,
+            .sliding_window = window,
+        };
+        return try gqaPagedAttentionDirect(self, binding.manager, binding.layer_index, try getDataChecked(q), null, attention, heads, kv_heads, head_dim);
+    }
+    const queries = getDataChecked(q) catch return null;
+    const keys = getDataChecked(k_cache) catch return null;
+    const values = getDataChecked(v_cache) catch return null;
+    const q_width = heads * head_dim;
+    const kv_width = kv_heads * head_dim;
+    if (queries.len != q_rows * q_width or keys.len < length * kv_width or values.len < length * kv_width) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, q_rows * q_width);
+    defer owned_output.deinit();
+    const output = owned_output.storage.?;
+    const scores = try self.allocator.alloc(f32, length);
+    defer self.allocator.free(scores);
+    const group = heads / kv_heads;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    for (0..q_rows) |row| {
+        const visible = if (causal) length - q_rows + row + 1 else length;
+        // Keys before the window take no weight.
+        const first = if (window != 0 and visible > window) visible - window else 0;
+        for (0..heads) |head| {
+            const query = queries[row * q_width + head * head_dim ..][0..head_dim];
+            const kv_offset = (head / group) * head_dim;
+            var best: f32 = -std.math.inf(f32);
+            for (scores[first..visible], first..) |*score, key_row| {
+                const key = keys[key_row * kv_width + kv_offset ..][0..head_dim];
+                var dot: f32 = 0;
+                for (query, key) |a, b| dot += a * b;
+                score.* = dot * scale;
+                best = @max(best, score.*);
+            }
+            var total: f32 = 0;
+            for (scores[first..visible]) |*score| {
+                score.* = @exp(score.* - best);
+                total += score.*;
+            }
+            const out = output[row * q_width + head * head_dim ..][0..head_dim];
+            @memset(out, 0);
+            for (scores[first..visible], first..) |weight, key_row| {
+                const value = values[key_row * kv_width + kv_offset ..][0..head_dim];
+                for (out, value) |*o, v| o.* += weight / total * v;
+            }
+        }
+    }
+    return try owned_output.intoShape(&.{ @intCast(q_rows), @intCast(q_width) });
+}
+
+fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+}
+
+/// Several sequences' step rows as one entry, one sequence at a time over
+/// this backend (`ComputeBackend.cacheRowsEach`).
+fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+}
+
+fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
 }
 
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {

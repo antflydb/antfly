@@ -100,6 +100,10 @@ fn fastGqaDecodeDisabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_FAST_GQA_DECODE", false);
 }
 
+fn wideGqaDecodeDisabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_WIDE_GQA_DECODE", false);
+}
+
 fn generatedGqaDecodeEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", false);
 }
@@ -1266,6 +1270,7 @@ pub const GqaAttentionLaunchKind = enum {
     decode_generated_score_prework_tiled64_ineligible_fallback,
     decode_generated_score_prework_tiled64_symbol_fallback,
     decode_fast,
+    decode_wide,
     decode_fast_fallback,
     prefill_fast,
     prefill_tiled,
@@ -2783,6 +2788,7 @@ pub const KernelModule = struct {
     gqa_attention_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_scalars_fast_f32: driver_mod.CUfunction = null,
+    gqa_attention_decode_scalars_wide_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_fast_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_scalars_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_scalars_generated_hd256_f32: driver_mod.CUfunction = null,
@@ -2832,6 +2838,7 @@ pub const KernelModule = struct {
     gqa_splitk_online_decode_telemetry_word: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     kv_write_suffix_decode_scalars_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_turboquant_fast_f32: driver_mod.CUfunction = null,
+    gqa_attention_decode_turboquant_wide_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_fast_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_tiled_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_mma_f32: driver_mod.CUfunction = null,
@@ -10154,12 +10161,21 @@ pub const KernelModule = struct {
                     function = fast_function;
                     launch_kind = .decode_fast;
                 }
+                // The wide kernel scores one key per warp instead of one key per
+                // block, so its cost stops growing with every cached token.
+                if (!wideGqaDecodeDisabled()) {
+                    if (self.gqa_attention_decode_scalars_wide_f32) |wide_function| {
+                        function = wide_function;
+                        launch_kind = .decode_wide;
+                    }
+                }
             }
         }
         if (captureParamTraceIndex(ctx)) |trace_index| {
             const kernel_name = switch (launch_kind) {
                 .decode_generated => "gqa_attention_decode_scalars_generated_hd256",
                 .decode_fast => "gqa_attention_decode_scalars_fast",
+                .decode_wide => "gqa_attention_decode_scalars_wide",
                 else => "gqa_attention_decode_scalars",
             };
             std.log.info("cuda_capture_param_trace: capture={d} index={d} kernel={s} dst=0x{x} q=0x{x} k=0x{x} v=0x{x} scalars=0x{x} fallback_query_position_offset={d} fallback_kv_seq_len={d} fallback_total_sequence_len={d}", .{
@@ -10176,7 +10192,7 @@ pub const KernelModule = struct {
                 arguments.total_sequence_len,
             });
         }
-        const block: c_uint = if (r.head_dim <= 256) 256 else 512;
+        const block: c_uint = if (launch_kind == .decode_wide) 1024 else if (r.head_dim <= 256) 256 else 512;
         const grid = try toU32(try checkedTensorElements(try checkedTensorElements(r.batch, r.q_seq_len), r.num_heads));
         try ctx.makeCurrent();
         try ctx.launchKernel(
@@ -10741,11 +10757,20 @@ pub const KernelModule = struct {
                     function = fast_function;
                     launch_kind = .decode_fast;
                 }
+                // Generation decodes over the paged cache, so this is the wide
+                // kernel a decode step actually launches.
+                if (!wideGqaDecodeDisabled()) {
+                    if (self.gqa_attention_decode_turboquant_wide_f32) |wide_function| {
+                        function = wide_function;
+                        launch_kind = .decode_wide;
+                    }
+                }
             }
         }
         if (captureParamTraceIndex(ctx)) |trace_index| {
             const kernel_name = switch (launch_kind) {
                 .decode_fast => "gqa_attention_decode_turboquant_fast",
+                .decode_wide => "gqa_attention_decode_turboquant_wide",
                 .prefill_fast => "gqa_attention_prefill_turboquant_fast",
                 .prefill_tiled => "gqa_attention_prefill_turboquant_tiled",
                 .prefill_mma => if (turbo3_layout) "gqa_attention_prefill_turbo3_mma" else "gqa_attention_prefill_turboquant_mma",
@@ -10782,7 +10807,7 @@ pub const KernelModule = struct {
                 arguments.value_format,
             });
         }
-        var block: c_uint = if (r.head_dim <= 256) 256 else 512;
+        var block: c_uint = if (launch_kind == .decode_wide) 1024 else if (r.head_dim <= 256) 256 else 512;
         var grid_x = try toU32(try checkedTensorElements(try checkedTensorElements(r.batch, r.q_seq_len), r.num_heads));
         var grid_y: c_uint = 1;
         var shared_bytes: c_uint = 0;
@@ -23571,7 +23596,7 @@ test "CUDA dense fast attention scalar replay rereads positions lengths and valu
         const abandoned = ctx.endStreamCapture() catch null;
         if (abandoned != null) ctx.destroyGraph(abandoned);
     };
-    // HD32 deliberately selects the native fast route, rather than generated
+    // HD32 deliberately selects the native route, rather than generated
     // HD256/512 schedules. Host fallbacks stay fixed while device scalars vary.
     const route = try module.launchGqaAttentionDecodeScalarsF32(&ctx, &.{
         .dst = output,
@@ -23594,7 +23619,8 @@ test "CUDA dense fast attention scalar replay rereads positions lengths and valu
         .mask_len = 0,
         .bias_mode = 0,
     });
-    try std.testing.expectEqual(GqaAttentionLaunchKind.decode_fast, route);
+    const wide = module.gqa_attention_decode_scalars_wide_f32 != null and !wideGqaDecodeDisabled();
+    try std.testing.expectEqual(if (wide) GqaAttentionLaunchKind.decode_wide else .decode_fast, route);
     var graph = try graph_mod.endCapture(&ctx);
     capturing = false;
     defer graph.deinit(&ctx);
@@ -23622,6 +23648,246 @@ test "CUDA dense fast attention scalar replay rereads positions lengths and valu
             try std.testing.expectEqual(expected, actual[head * dim + d]);
         };
         for (actual[count..]) |guard| try std.testing.expectEqual(@as(f32, -777), guard);
+    }
+}
+
+test "CUDA wide decode attention matches the online kernel across chunks, windows and head widths" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    if (fastGqaDecodeDisabled() or wideGqaDecodeDisabled()) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    const wide_function = module.gqa_attention_decode_scalars_wide_f32;
+    try std.testing.expect(wide_function != null);
+    try std.testing.expect(module.gqa_attention_decode_scalars_fast_f32 != null);
+    const allocator = std.testing.allocator;
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, keys: usize, window: u32 = 0, kv_offset: u32 = 0 };
+    // 2048 keys fill one score chunk; the longer cases join two and three chunks.
+    const cases = [_]Case{
+        .{ .heads = 4, .kv_heads = 2, .dim = 32, .keys = 1 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 128, .keys = 700 },
+        .{ .heads = 9, .kv_heads = 3, .dim = 64, .keys = 2048 },
+        .{ .heads = 9, .kv_heads = 3, .dim = 64, .keys = 2049 },
+        .{ .heads = 8, .kv_heads = 8, .dim = 256, .keys = 4500 },
+        .{ .heads = 8, .kv_heads = 1, .dim = 512, .keys = 300 },
+        .{ .heads = 8, .kv_heads = 2, .dim = 256, .keys = 2600, .window = 512 },
+        .{ .heads = 8, .kv_heads = 2, .dim = 256, .keys = 3000, .window = 2500 },
+        .{ .heads = 6, .kv_heads = 3, .dim = 96, .keys = 900, .kv_offset = 40 },
+    };
+    var prng = std.Random.DefaultPrng.init(0x2106);
+    const random = prng.random();
+    for (cases) |case| {
+        const count = case.heads * case.dim;
+        const kv_count = case.keys * case.kv_heads * case.dim;
+        const host_q = try allocator.alloc(f32, count);
+        defer allocator.free(host_q);
+        const host_k = try allocator.alloc(f32, kv_count);
+        defer allocator.free(host_k);
+        const host_v = try allocator.alloc(f32, kv_count);
+        defer allocator.free(host_v);
+        // Scores spread over a few units so the softmax is neither flat nor one-hot.
+        for (host_q) |*x| x.* = random.floatNorm(f32);
+        for (host_k) |*x| x.* = random.floatNorm(f32) * 0.5;
+        for (host_v) |*x| x.* = random.floatNorm(f32);
+        var query = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer query.free(&ctx);
+        var key = try buffer_mod.DeviceBuffer.alloc(&ctx, kv_count * 4);
+        defer key.free(&ctx);
+        var value = try buffer_mod.DeviceBuffer.alloc(&ctx, kv_count * 4);
+        defer value.free(&ctx);
+        var output = try buffer_mod.DeviceBuffer.alloc(&ctx, (count + 16) * 4);
+        defer output.free(&ctx);
+        var scalars = try buffer_mod.DeviceBuffer.alloc(&ctx, 5 * 4);
+        defer scalars.free(&ctx);
+        try query.copyFromHost(&ctx, std.mem.sliceAsBytes(host_q));
+        try key.copyFromHost(&ctx, std.mem.sliceAsBytes(host_k));
+        try value.copyFromHost(&ctx, std.mem.sliceAsBytes(host_v));
+        const total: u32 = @intCast(case.kv_offset + case.keys);
+        const words = [_]u32{ 0, total - 1, @intCast(case.keys), total, case.kv_offset };
+        try scalars.copyFromHost(&ctx, std.mem.sliceAsBytes(&words));
+        const results = try allocator.alloc(f32, 2 * (count + 16));
+        defer allocator.free(results);
+        for ([_]bool{ true, false }, 0..) |use_wide, pass| {
+            module.gqa_attention_decode_scalars_wide_f32 = if (use_wide) wide_function else null;
+            defer module.gqa_attention_decode_scalars_wide_f32 = wide_function;
+            try module.launchFillF32(&ctx, output, count + 16, -777);
+            // Host arguments are deliberately stale: the kernel must take the
+            // positions and lengths from the device scalars.
+            const route = try module.launchGqaAttentionDecodeScalarsF32(&ctx, &.{
+                .dst = output,
+                .q = query,
+                .k = key,
+                .v = value,
+                .attn_or_mask = .{},
+                .bias = .{},
+                .decode_scalars = scalars,
+                .batch = 1,
+                .q_seq_len = 1,
+                .kv_seq_len = 1,
+                .num_heads = case.heads,
+                .num_kv_heads = case.kv_heads,
+                .head_dim = case.dim,
+                .query_position_offset = 0,
+                .kv_position_offset = 0,
+                .sliding_window = case.window,
+                .total_sequence_len = 1,
+                .mask_len = 0,
+                .bias_mode = 0,
+            });
+            try std.testing.expectEqual(if (use_wide) GqaAttentionLaunchKind.decode_wide else .decode_fast, route);
+            const slice = results[pass * (count + 16) ..][0 .. count + 16];
+            try output.copyToHost(&ctx, std.mem.sliceAsBytes(slice));
+            try ctx.synchronize();
+            for (slice[count..]) |guard| try std.testing.expectEqual(@as(f32, -777), guard);
+        }
+        for (results[0..count], results[count + 16 ..][0..count]) |wide, online| {
+            try std.testing.expectApproxEqAbs(online, wide, 2e-5);
+        }
+    }
+}
+
+test "CUDA paged wide decode attention matches the online kernel across formats, pages and chunks" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    if (fastGqaDecodeDisabled() or wideGqaDecodeDisabled()) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    const wide_function = module.gqa_attention_decode_turboquant_wide_f32;
+    try std.testing.expect(wide_function != null);
+    try std.testing.expect(module.gqa_attention_decode_turboquant_fast_f32 != null);
+    const allocator = std.testing.allocator;
+    const page = 16;
+    const Case = struct {
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        keys: usize,
+        format: u32 = 2,
+        value_format: u32 = 2,
+        window: usize = 0,
+        // A page the block table does not map: its keys take no weight.
+        missing_page: ?usize = null,
+        // Positions and lengths come from device scalars; host values are stale.
+        scalars: bool = false,
+    };
+    // Head widths other than 256 and 512 keep the request on the fast decode
+    // route. 2048 keys fill one score chunk; longer cases join two and three.
+    const cases = [_]Case{
+        .{ .heads = 4, .kv_heads = 2, .dim = 32, .keys = 1 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 128, .keys = 700 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 128, .keys = 700, .format = 0 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 128, .keys = 333, .scalars = true },
+        .{ .heads = 9, .kv_heads = 3, .dim = 64, .keys = 2048, .value_format = 0 },
+        .{ .heads = 9, .kv_heads = 3, .dim = 64, .keys = 2049, .value_format = 0 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 128, .keys = 4500, .missing_page = 3 },
+        .{ .heads = 4, .kv_heads = 1, .dim = 384, .keys = 300 },
+        .{ .heads = 6, .kv_heads = 3, .dim = 96, .keys = 2600, .window = 512 },
+        // Polar4 keys exist only for the codec's head widths.
+        .{ .heads = 6, .kv_heads = 3, .dim = 64, .keys = 3000, .format = 0, .value_format = 0, .window = 2500, .missing_page = 100 },
+    };
+    var prng = std.Random.DefaultPrng.init(0x2106);
+    const random = prng.random();
+    for (cases) |case| {
+        const count = case.heads * case.dim;
+        const row_width = case.kv_heads * case.dim;
+        const pages = (case.keys + page - 1) / page;
+        const capacity = pages * page;
+        const key_row_bytes = if (case.format == 0) turboquant.polar4KeyBytes(@intCast(case.kv_heads), @intCast(case.dim)) else row_width * @sizeOf(f16);
+        const value_row_bytes = row_width * if (case.value_format == 0) @as(usize, @sizeOf(f32)) else @sizeOf(f16);
+        const host_q = try allocator.alloc(f32, count);
+        defer allocator.free(host_q);
+        const host_k = try allocator.alloc(u8, capacity * key_row_bytes);
+        defer allocator.free(host_k);
+        const host_v = try allocator.alloc(u8, capacity * value_row_bytes);
+        defer allocator.free(host_v);
+        const host_table = try allocator.alloc(u32, pages);
+        defer allocator.free(host_table);
+        for (host_q) |*x| x.* = random.floatNorm(f32);
+        if (case.format == 0) {
+            // Every nibble is a polar4 code.
+            random.bytes(host_k);
+        } else {
+            const halves = std.mem.bytesAsSlice(f16, host_k);
+            for (halves) |*x| x.* = @floatCast(random.floatNorm(f32) * 0.5);
+        }
+        if (case.value_format == 0) {
+            for (std.mem.bytesAsSlice(f32, host_v)) |*x| x.* = random.floatNorm(f32);
+        } else {
+            for (std.mem.bytesAsSlice(f16, host_v)) |*x| x.* = @floatCast(random.floatNorm(f32));
+        }
+        // Logical pages sit in reverse physical order.
+        for (host_table, 0..) |*id, i| id.* = @intCast(pages - 1 - i);
+        if (case.missing_page) |missing| host_table[missing] = std.math.maxInt(u32);
+        var query = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer query.free(&ctx);
+        var key = try buffer_mod.DeviceBuffer.alloc(&ctx, host_k.len);
+        defer key.free(&ctx);
+        var value = try buffer_mod.DeviceBuffer.alloc(&ctx, host_v.len);
+        defer value.free(&ctx);
+        var table = try buffer_mod.DeviceBuffer.alloc(&ctx, pages * @sizeOf(u32));
+        defer table.free(&ctx);
+        var output = try buffer_mod.DeviceBuffer.alloc(&ctx, (count + 16) * 4);
+        defer output.free(&ctx);
+        var scalars = try buffer_mod.DeviceBuffer.alloc(&ctx, 5 * 4);
+        defer scalars.free(&ctx);
+        try query.copyFromHost(&ctx, std.mem.sliceAsBytes(host_q));
+        try key.copyFromHost(&ctx, host_k);
+        try value.copyFromHost(&ctx, host_v);
+        try table.copyFromHost(&ctx, std.mem.sliceAsBytes(host_table));
+        const words = [_]u32{ 0, @intCast(case.keys - 1), @intCast(case.keys), @intCast(case.keys), 0 };
+        try scalars.copyFromHost(&ctx, std.mem.sliceAsBytes(&words));
+        const results = try allocator.alloc(f32, 2 * (count + 16));
+        defer allocator.free(results);
+        for ([_]bool{ true, false }, 0..) |use_wide, pass| {
+            module.gqa_attention_decode_turboquant_wide_f32 = if (use_wide) wide_function else null;
+            defer module.gqa_attention_decode_turboquant_wide_f32 = wide_function;
+            try module.launchFillF32(&ctx, output, count + 16, -777);
+            const result = try module.launchGqaAttentionDecodeTurboquantF32(&ctx, &.{
+                .dst = output,
+                .q = query,
+                .k = key,
+                .v = value,
+                .block_table = table,
+                .decode_scalars = if (case.scalars) scalars else .{},
+                .batch = 1,
+                .q_seq_len = 1,
+                .kv_seq_len = if (case.scalars) 1 else case.keys,
+                .num_heads = case.heads,
+                .num_kv_heads = case.kv_heads,
+                .head_dim = case.dim,
+                .query_position_offset = if (case.scalars) 0 else case.keys - 1,
+                .kv_position_offset = 0,
+                .sliding_window = case.window,
+                .total_sequence_len = if (case.scalars) 1 else case.keys,
+                .key_row_bytes = key_row_bytes,
+                .base_key_row_bytes = key_row_bytes,
+                .value_row_bytes = value_row_bytes,
+                .block_count = pages,
+                .page_size_tokens = page,
+                .format = case.format,
+                .value_format = case.value_format,
+                .physical_token_capacity = capacity,
+            });
+            try std.testing.expectEqual(if (use_wide) GqaAttentionLaunchKind.decode_wide else .decode_fast, result.kind);
+            const slice = results[pass * (count + 16) ..][0 .. count + 16];
+            try output.copyToHost(&ctx, std.mem.sliceAsBytes(slice));
+            try ctx.synchronize();
+            for (slice[count..]) |guard| try std.testing.expectEqual(@as(f32, -777), guard);
+        }
+        var nonzero = false;
+        for (results[0..count], results[count + 16 ..][0..count]) |wide, online| {
+            try std.testing.expectApproxEqAbs(online, wide, 2e-5);
+            nonzero = nonzero or online != 0;
+        }
+        try std.testing.expect(nonzero);
     }
 }
 

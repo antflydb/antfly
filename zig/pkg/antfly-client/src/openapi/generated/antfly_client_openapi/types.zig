@@ -1309,6 +1309,11 @@ pub const AlgebraicIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Source artifact stream used to materialize graph edges.
@@ -1391,6 +1396,8 @@ pub const AlgebraicIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "source_artifact", "source_artifact", true },
@@ -1681,6 +1688,14 @@ pub const AlgebraicIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -15827,6 +15842,11 @@ pub const EmbeddingsIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -15904,6 +15924,8 @@ pub const EmbeddingsIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -16195,6 +16217,14 @@ pub const EmbeddingsIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -22255,6 +22285,11 @@ pub const FullTextIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -22312,6 +22347,8 @@ pub const FullTextIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -22516,6 +22553,14 @@ pub const FullTextIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -25563,6 +25608,11 @@ pub const GraphIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -25626,6 +25676,8 @@ pub const GraphIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -25844,6 +25896,14 @@ pub const GraphIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -39921,6 +39981,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -39941,6 +40003,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },
@@ -40002,6 +40065,10 @@ pub const MediaChunkPolicy = struct {
         }
         if (self.audio_speaker_turns) |value| {
             try jw.objectField("audio_speaker_turns");
+            try jw.write(value);
+        }
+        if (self.video_shot_cuts) |value| {
+            try jw.objectField("video_shot_cuts");
             try jw.write(value);
         }
         if (self.audio_pause_ns) |value| {

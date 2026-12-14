@@ -45412,6 +45412,15 @@ components:
             silence between turns is not a transition. Requires a diarization-enabled boundary target,
             zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan
             identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
+        video_shot_cuts:
+          type: boolean
+          default: false
+          description: Close video windows at detected shot boundaries (hard cuts and the end of gradual
+            transitions), never before one picture step (step_ns) into a window and never later than window_ns.
+            Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires
+            a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates
+            in plan identity. Analysis runs even with execute=false because these boundaries depend on
+            video inference.
         audio_pause_ns:
           type: integer
           format: int64
@@ -51329,7 +51338,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52131,7 +52153,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52533,7 +52568,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52858,7 +52906,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64

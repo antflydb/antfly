@@ -4815,6 +4815,12 @@ pub const Node = struct {
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
     silero_load_lock: std.atomic.Mutex = .unlocked,
+    /// Loaded shot-boundary models, one per installed publication. Entries
+    /// stay until shutdown because chunk requests borrow them; a model is a
+    /// few tens of MB and a new entry appears only when one is republished.
+    shot_models: std.ArrayList(*ShotModel) = .empty,
+    /// Guards `shot_models` and serializes shot-model inference.
+    shot_model_lock: std.atomic.Mutex = .unlocked,
     /// Lazily allocates only while compatible native executor work is queued.
     /// Ownership is here, rather than the storage BackendRuntime, because Node
     /// owns resolved model generations and concrete fused executor callbacks.
@@ -5128,6 +5134,8 @@ pub const Node = struct {
         // Release session-owned PCM and VAD residency before runtime teardown.
         self.transcription_sessions.deinit();
         self.host_caches.silero_weights.deinit(self.allocator);
+        for (self.shot_models.items) |entry| entry.destroy(self.allocator);
+        self.shot_models.deinit(self.allocator);
         self.allocator.destroy(self.host_caches);
         // The refresher borrows Node, its allocator, and the models directory.
         // Cancel and join it before releasing any of those dependencies.
@@ -9953,7 +9961,7 @@ pub const Node = struct {
                 var serial = try qwen3vl_projector.encodeProjectedImagesResidentWithPublication(&cb, a, cfg, &.{bytes}, .{}, feature_admission);
                 defer serial.deinitWithCleanup(publication_current);
                 const tensor = serial.device_embeddings orelse return error.ExpectedResidentVisionFeatures;
-                if (comptime build_options.enable_cuda) if (cb.kind() == .cuda) {
+                if (comptime build_options.enable_cuda) if (cb.isDirect(.cuda)) {
                     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
                     try std.testing.expectEqual(download_before, compute.stats.d2h_bytes);
                     const actual: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(tensor));
@@ -11379,7 +11387,7 @@ pub const Node = struct {
         start.store(true, .release);
         for (threads[0..spawned]) |thread| thread.join();
         if (comptime build_options.enable_metal) {
-            if (cb.kind() == .metal and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
+            if (cb.isDirect(.metal) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                 const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
                 const raw = metal.provider_impl.raw_decode_runtime;
                 const usage = metal_runtime.runtimeMemorySnapshot(raw);
@@ -13347,6 +13355,114 @@ pub const Node = struct {
         if (diarization_session.config(handle.get().session) == null) return error.UnsupportedSpeakerModel;
         return handle;
     }
+
+    const native_transnetv2_mod = @import("../native_transnetv2.zig");
+
+    /// The shot-boundary model chunk requests use for `video_shot_cuts`.
+    pub const default_shot_model = "transnetv2";
+
+    const ShotModel = struct {
+        path: []u8,
+        publication: @FieldType(ResolvedModel, "publication"),
+        /// SHA-256 of the ONNX export; the recipe identity in plan identity.
+        digest: [64]u8,
+        model: native_transnetv2_mod.Model,
+        admission: ?runtime.tier.memory.AdmissionLease,
+
+        fn destroy(self: *ShotModel, a: std.mem.Allocator) void {
+            self.model.deinit();
+            if (self.admission) |*lease| lease.release();
+            a.free(self.path);
+            a.destroy(self);
+        }
+    };
+
+    /// Resolve and load the shot-boundary model, reusing a loaded copy of
+    /// the same publication. The returned model lives until shutdown.
+    fn shotModel(self: *Node, a: std.mem.Allocator, io: std.Io, control: InferenceExecutionControl) !*ShotModel {
+        const selected = self.resolveRequestModelSelection(a, io, default_shot_model, "classifiers") catch |err| switch (requestModelResolutionErrorKind(err)) {
+            .missing => return error.ShotModelUnavailable,
+            else => return err,
+        };
+        defer a.free(selected.path);
+        try selected.verify(a, io);
+        try control.lockWithPoll(&self.shot_model_lock, 100 * std.time.ns_per_us);
+        defer self.shot_model_lock.unlock();
+        for (self.shot_models.items) |entry| {
+            if (std.mem.eql(u8, entry.path, selected.path) and std.meta.eql(entry.publication, selected.publication)) return entry;
+        }
+        var publication_lease = try @import("../registry/publication_lease.zig").Lease.shared(a, io, selected.path);
+        defer publication_lease.deinit(io);
+        var artifacts = try @import("../registry/published_artifacts.zig").PublishedArtifacts.init(a, io, selected.path, .{ .publication = selected.publication });
+        defer artifacts.deinit();
+        const max_bytes = 128 * 1024 * 1024;
+        for ([_][]const u8{ "transnetv2.onnx", "onnx/model.onnx", "model.onnx" }) |candidate| {
+            const path = (try artifacts.resolve(candidate)) orelse continue;
+            a.free(path);
+            const bytes = artifacts.read(candidate, max_bytes) catch |err| switch (err) {
+                error.FileNotFound => return error.ModelArtifactsChanging,
+                else => return err,
+            };
+            defer a.free(bytes);
+            var admission = try self.model_manager.admitHostWeights(bytes.len * 3 + 8 * 1024 * 1024);
+            errdefer admission.release();
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            // A listed file is authoritative: a corrupt export fails here
+            // rather than falling through to a sibling.
+            var model = native_transnetv2_mod.Model.loadFromBytes(self.allocator, io, bytes, .native) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.UnsupportedShotModel,
+            };
+            errdefer model.deinit();
+            try admission.retain(.{ .host_weight_bytes = model.weight_bytes });
+            const entry = try self.allocator.create(ShotModel);
+            errdefer self.allocator.destroy(entry);
+            entry.* = .{ .path = try self.allocator.dupe(u8, selected.path), .publication = selected.publication, .digest = std.fmt.bytesToHex(digest, .lower), .model = model, .admission = admission };
+            errdefer self.allocator.free(entry.path);
+            try self.shot_models.append(self.allocator, entry);
+            return entry;
+        }
+        return error.UnsupportedShotModel;
+    }
+
+    /// One chunk request's shot analysis (`policy.video_shot_cuts`). The
+    /// source is decoded and analyzed only as far as window placement asks.
+    const ShotChunkAnalysis = struct {
+        node: *Node,
+        allocator: std.mem.Allocator,
+        control: InferenceExecutionControl,
+        model: *ShotModel,
+        recipe: [80]u8 = undefined,
+        recipe_len: usize = 0,
+        analysis: ?native_transnetv2_mod.Analysis = null,
+        source_len: usize = 0,
+
+        fn init(node: *Node, a: std.mem.Allocator, io: std.Io, control: InferenceExecutionControl) !ShotChunkAnalysis {
+            var result = ShotChunkAnalysis{ .node = node, .allocator = a, .control = control, .model = try node.shotModel(a, io, control) };
+            result.recipe_len = (try std.fmt.bufPrint(&result.recipe, "transnetv2-v1:{s}", .{result.model.digest})).len;
+            return result;
+        }
+
+        fn deinit(self: *ShotChunkAnalysis) void {
+            if (self.analysis) |*analysis| analysis.deinit();
+        }
+
+        fn hook(self: *ShotChunkAnalysis) @import("../pipelines/media_chunking.zig").ShotAnalysis {
+            return .{ .context = self, .cut = cut, .recipe_id = self.recipe[0..self.recipe_len] };
+        }
+
+        fn cut(raw: *anyopaque, encoded: []const u8, from: i64, before: i64) anyerror!?i64 {
+            const self: *ShotChunkAnalysis = @ptrCast(@alignCast(raw));
+            try self.control.lockWithPoll(&self.node.shot_model_lock, 100 * std.time.ns_per_us);
+            defer self.node.shot_model_lock.unlock();
+            if (self.analysis == null) {
+                self.analysis = try native_transnetv2_mod.Analysis.init(self.allocator, &self.model.model, .{});
+                self.source_len = encoded.len;
+            } else if (encoded.len != self.source_len) return error.InvalidChunkCoordinates;
+            return self.analysis.?.cut(encoded, self.control, from, before);
+        }
+    };
 
     /// Diarize a whole recording into a region timeline. `options` name the
     /// diarizer and speaker limit; the control's audio execution pin, when
@@ -16965,6 +17081,9 @@ pub const Node = struct {
         // is separate from per-window model scratch and buffered result ownership.
         var source_permit = try self.model_manager.admitHostPreflight(request.native_transport_bytes);
         defer source_permit.release();
+        var shot_analysis: ?ShotChunkAnalysis = if (request.policy.video_shot_cuts) try ShotChunkAnalysis.init(self, a, io, control) else null;
+        defer if (shot_analysis) |*state| state.deinit();
+        if (shot_analysis) |*state| request.shot_analysis = state.hook();
         var runner = try chunks.Runner.init(bounded_source.allocator(), request, .{ .context = &adapter, .video_session = if (loaded) |model| model.session else null, .model = .{ .planning_identity = planning_identity, .context_tokens = capacity, .max_text_bytes = contract.batch.max_text_bytes_per_item orelse 16 * 1024 * 1024, .min_audio_ns = if (manifest.embedding_style == .embedding_gemma2) 11 * std.time.ns_per_ms else 0 }, .describe = Adapter.describe, .count_text = Adapter.count, .count_overlap = Adapter.overlap, .audio_tokens = Adapter.audioTokens, .preflight = Adapter.preflight, .embed = Adapter.embed, .embed_video_batch = if (manifest.embedding_style == .embedding_gemma2) Adapter.embedVideoBatch else null, .prepare_video_outputs = if (observe_frames) MediaOutputExecution.prepareVideo else null, .start_video = if (!observe_frames) Adapter.startVideo else null }, control, sink);
         var failure: ?anyerror = null;
         const summary = runner.run() catch |err| blk: {
@@ -17022,6 +17141,7 @@ pub const Node = struct {
                 writer.close() catch {};
                 return ctx.response.build();
             }
+            if (err == error.ShotModelUnavailable or err == error.UnsupportedShotModel) return ctx.status(422).json(.{ .@"error" = @errorName(err), .message = "video_shot_cuts requires the local TransNet V2 shot-boundary model; pull transnetv2" });
             return ctx.status(if (err == error.StaleChunkContinuation or err == error.EmbeddingIdentityMismatch or err == error.SourceVersionChanged) @as(u16, 409) else if (err == error.MemoryBudgetExceeded or err == error.ResourceTemporarilyUnavailable) @as(u16, 503) else @as(u16, 400)).json(.{ .@"error" = @errorName(err), .message = "model-aware chunk request could not be initialized" });
         };
         return results.finish(ctx, try results.response(request, if (boundary) |value| .{ .model = value.model, .task_type = if (value.kind == .diarize) "DIARIZE" else if (value.kind == .transcribe) "TRANSCRIBE" else value.task_type, .dimensions = value.dimensions, .model_identity = value.model_identity } else target, execution));
@@ -52555,6 +52675,7 @@ fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (err == error.ReadTransientFailure) return ctx.status(502).json(.{ .@"error" = @errorName(err) });
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "Diarization requires the local diarization model; pull nvidia/Nemotron-3-Diarization" });
+    if (err == error.ShotModelUnavailable or err == error.UnsupportedShotModel) return ctx.status(422).json(.{ .@"error" = @errorName(err), .message = "video_shot_cuts requires the local TransNet V2 shot-boundary model; pull transnetv2" });
     if (remoteContentRequestFailure(err)) |_| return remoteContentErrorResponse(ctx, err);
     if (isTransientInferenceCapacityError(err) or err == error.ResourceLimitExceeded or err == error.MemoryBudgetExceeded or err == error.Cancelled or err == error.Canceled or err == error.OutOfMemory) return inferenceFailureResponse(ctx, err);
     const name = @errorName(err);
@@ -56243,38 +56364,15 @@ const MediaOutputExecution = struct {
         const scratch = self.speaker_scratch;
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
-        const rate = provider.sample_rate;
-        const known_total: ?u64 = if (provider.final_samples) |length| length(provider.context) else provider.samples;
-        var total16: ?u64 = if (known_total) |samples| analysis.resampledLength(samples, rate) else null;
-        var wanted = analyzer.need(speaker_step_frames, total16);
-        var source = analysis.sourceRange(wanted.first, wanted.end, rate);
-        if (known_total) |samples| source.end = @min(source.end, samples);
-        const source_first = std.math.cast(usize, source.first) orelse return error.TimestampOverflow;
-        const source_end = std.math.cast(usize, source.end) orelse return error.TimestampOverflow;
-        var lease = try provider.read(provider.context, scratch, source_first, source_end);
-        defer lease.deinit(scratch);
-        const got = lease.pcm.samples;
-        for (got) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudio;
-        // A short read is the end of an open-ended source.
-        var total = known_total;
-        if (total == null and got.len < source_end - source_first) {
-            total = source_first + got.len;
-            total16 = analysis.resampledLength(total.?, rate);
-            wanted = analyzer.need(speaker_step_frames, total16);
-        }
-        if (total16) |t| wanted.end = @min(wanted.end, t);
-        const pcm = if (wanted.end > wanted.first)
-            try analysis.resampleRange(scratch, got, source.first, rate, total, wanted.first, wanted.end)
-        else
-            try scratch.alloc(f32, 0);
-        defer scratch.free(pcm);
+        const step = try analysis.readStep(analyzer, provider, scratch, speaker_step_frames);
+        defer scratch.free(step.pcm);
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
         defer regions.deinit(self.allocator);
         while (true) {
             const backend = try self.analysisBackend(state);
             _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-            analyzer.advance(backend, pcm, wanted.first, total16, speaker_step_frames, &regions) catch |err| {
+            analyzer.advance(backend, step.pcm, step.first, step.total, speaker_step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };
@@ -56285,10 +56383,10 @@ const MediaOutputExecution = struct {
         self.allocator.free(state.analysis);
         state.analysis = encoded;
         state.next_window += 1;
-        state.total_samples = total orelse state.total_samples;
+        state.total_samples = step.source_total orelse state.total_samples;
         state.complete = analyzer.finished;
         const covered_ns: u128 = @intCast(speakerCoverage(state));
-        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * rate / std.time.ns_per_s);
+        state.covered_samples = if (state.complete) state.total_samples.? else @intCast(covered_ns * provider.sample_rate / std.time.ns_per_s);
         state.valid = true;
     }
 

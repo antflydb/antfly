@@ -68,7 +68,7 @@ pub fn gatedDeltaSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, 
 /// The qualified 128-channel DeltaNet core has no host readbacks. Each
 /// invocation owns scratch; only history and small weights survive it.
 pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearState, request: anytype) !?CT {
-    if (cb.kind() != .metal or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
+    if (!cb.isDirect(.metal) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
     if (request.seq_len == 0 or request.seq_len > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;

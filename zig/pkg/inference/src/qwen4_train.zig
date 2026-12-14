@@ -360,7 +360,8 @@ fn trainingDigest(opts: Options, world: parallel.World, inputs: state.Digest, tr
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 5 and std.mem.eql(u8, args[1], "train")) return train(init, args[2], args[3], args[4], try Options.parse(args[5..]));
-    std.debug.print("usage: {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--save-state] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{args[0]});
+    if (args.len == 5 and std.mem.eql(u8, args[1], "merge")) return @import("finetune/lora_merge.zig").runCuda(init.io, args[2], args[3], args[4], .qwen4);
+    std.debug.print("usage: {s} merge MODEL ADAPTER OUTPUT_DIR\n       {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--save-state] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{ args[0], args[0] });
     if (args.len != 2 or !std.mem.eql(u8, args[1], "--help")) return error.InvalidArguments;
 }
 
