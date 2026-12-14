@@ -63354,6 +63354,26 @@ fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![
     return decodeMetadataSnapshotRows(true, alloc, encoded);
 }
 
+pub const AgentBackupSnapshotBinding = struct {
+    incarnation: ?metadata_incarnation.MetadataClusterIncarnation = null,
+    grant: ?AgentPlacement = null,
+};
+
+pub fn agentBackupSnapshotBinding(alloc: std.mem.Allocator, group: u64, encoded: []const u8) !AgentBackupSnapshotBinding {
+    const rows = try decodeMetadataSnapshotRows(false, alloc, encoded);
+    defer alloc.free(rows);
+    var id_buf: [160]u8 = undefined;
+    var grant_buf: [256]u8 = undefined;
+    const identity_key = try metadataIncarnationKeyForGroup(&id_buf, group);
+    const grant_key = try agentPlacementKey(&grant_buf, group);
+    var result: AgentBackupSnapshotBinding = .{};
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.key, identity_key)) result.incarnation = (try decodeMetadataIncarnationRecord(row.value)).incarnation;
+        if (std.mem.eql(u8, row.key, grant_key)) result.grant = try AgentPlacement.decode(row.value);
+    }
+    return result;
+}
+
 fn decodeMetadataSnapshotRows(comptime owned: bool, alloc: std.mem.Allocator, encoded: []const u8) ![]if (owned) docstore.OwnedKVPair else docstore.KVPair {
     if (encoded.len < ApplyStore.metadata_snapshot_magic.len + 1 + @sizeOf(u32) or
         !std.mem.eql(u8, encoded[0..ApplyStore.metadata_snapshot_magic.len], ApplyStore.metadata_snapshot_magic))

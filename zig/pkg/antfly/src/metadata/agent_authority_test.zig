@@ -57,6 +57,7 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         peer.raft_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{entry.*.?.socket.address.getPort()});
     };
     var servers: [3]runtime.Server = undefined;
+    var configs: [3]runtime.ServerConfig = undefined;
     var opened: usize = 0;
     defer for (servers[0..opened]) |*server| server.deinit();
     for (&servers, &endpoints, &reservations) |*server, *peer, *entry| {
@@ -70,7 +71,7 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             peer_ports[opened] = null;
             break :blk port;
         } else 0;
-        server.* = try runtime.Server.init(alloc, .{
+        configs[opened] = .{
             .bind_port = bind_port,
             .agent_voter = if (scenario == .hosted_agents) .{
                 .io = std.testing.io,
@@ -85,7 +86,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
             .admin_bind_port = admin_port,
             .observe_local_replica_root = false,
-        });
+        };
+        server.* = try runtime.Server.init(alloc, configs[opened]);
         opened += 1;
         try server.start();
         peer.raft_url = try server.baseUri(a);
@@ -214,6 +216,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectEqual(200, forwarded.status);
         const current = servers[2].server.owned_public_http_server.?;
         try std.testing.expectEqual(.cancelled, (try current.research_job_store.load(a, key, "")).?.state);
+        const later_catalog = try first.proposeTransitionCommandAndWaitApplied(.{ .upsert_node = .{ .node_id = 444, .role = "data" } });
+        try servers[2].server.svc.ensureLinearizableRead();
 
         const end_row = (try successor.store.getJobState(a, grant.agent_group, row_key)) orelse return error.MissingJob;
         const job_root = try std.fmt.allocPrint(a, "{s}.quepaxa-agents", .{servers[2].replica_root_dir});
@@ -245,9 +249,42 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             try std.testing.expectEqualSlices(u8, end_row, (try recovered.store.getJobState(a, grant.agent_group, row_key)).?);
             break :replay end_index;
         };
-        const reopened = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
-        defer reopened.deinit();
-        try std.testing.expectEqual(end_index, try reopened.voter.jobs.appliedIndex(grant.agent_group));
+        {
+            const reopened = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
+            defer reopened.deinit();
+            try std.testing.expectEqual(end_index, try reopened.voter.jobs.appliedIndex(grant.agent_group));
+        }
+
+        const catalog_root = configs[2].replica_root_dir;
+        const catalog_projection = try std.fs.path.join(a, &.{ catalog_root, "metadata-apply-store" });
+        const parked_catalog = try std.fs.path.join(a, &.{ catalog_root, "parked-metadata-apply-store" });
+        try std.Io.Dir.renamePreserve(cwd, projection, cwd, try std.fs.path.join(a, &.{ job_root, "parked-recovered-metadata" }), io);
+        try std.Io.Dir.renamePreserve(cwd, catalog_projection, cwd, parked_catalog, io);
+
+        var paired_cfg = configs[2];
+        paired_cfg.agent_voter.?.profile = .{
+            .group = grant.agent_group,
+            .incarnation = grant.agent_incarnation,
+            .recover_paired_projections_from_backup = profile.recover_job_projection_from_backup,
+        };
+        var paired = try runtime.Server.init(alloc, paired_cfg);
+        defer paired.deinit();
+        const paired_store = paired.server.svc.projectedStore().?;
+        try std.testing.expect((try paired_store.latestCheckpoint(group)).?.commit_index >= later_catalog.index);
+        const nodes = try paired_store.listNodes(a, group);
+        try std.testing.expect(for (nodes) |node| {
+            if (node.node_id == 444) break true;
+        } else false);
+        const restored_host = paired.agent_host.?;
+        try std.testing.expectEqual(package.jobs.index, try restored_host.voter.jobs.appliedIndex(grant.agent_group));
+        try paired.start();
+        try paired.bootstrapCluster(group, 3, &endpoints);
+        var paired_driver = progress.init(io, paired.raftProgressSource(), 20 * std.time.ns_per_ms);
+        defer paired_driver.deinit();
+        try paired_driver.start();
+        try restored_host.activate(paired.server.svc);
+        const restored_api = paired.server.owned_public_http_server.?;
+        try std.testing.expectEqual(.cancelled, (try restored_api.research_job_store.load(a, key, "")).?.state);
         return;
     }
     if (scenario == .external_placement) {

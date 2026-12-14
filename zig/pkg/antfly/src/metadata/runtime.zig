@@ -684,6 +684,15 @@ pub const Server = struct {
             if (cfg.agent_job_group != null or cfg.api_server_cfg.deployment_mode != .distributed) return error.InvalidAgentPlacement;
             const path = try std.fmt.allocPrint(alloc, "{s}.quepaxa-agents", .{result.replica_root_dir});
             defer alloc.free(path);
+            if (v.profile.recover_paired_projections_from_backup != null) {
+                if (v.profile.mode != .recover or cfg.replica_state_backend != .wal) return error.InvalidAgentBackupRecovery;
+                break :blk try AgentHost.openRestoring(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context, .{
+                    .root = result.replica_root_dir,
+                    .group = cfg.metadata_group_id,
+                    .node = cfg.local_node_id,
+                    .storage_context = cfg.storage_context,
+                });
+            }
             break :blk try AgentHost.open(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context);
         } else null;
         errdefer if (result.agent_host) |v| v.deinit();
@@ -1212,17 +1221,15 @@ pub fn runFromIterator(
     }
     const effective_auth_enabled = auth_enabled or trusted_principal_secret != null;
 
+    var agent_profile: ?std.json.Parsed(agent_voter.Profile) = null;
+    defer if (agent_profile) |profile| profile.deinit();
     const agent_cfg: @FieldType(ServerConfig, "agent_voter") = if (cli.agent_profile_path) |path| blk: {
         const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
         defer alloc.free(raw);
-        const profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{});
-        defer profile.deinit();
+        agent_profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{ .allocate = .alloc_always });
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
-        var config = profile.value;
-        if (config.recover_job_projection_from_backup) |backup| config.recover_job_projection_from_backup = try alloc.dupe(u8, backup);
-        break :blk .{ .io = setup_io.io(), .profile = config, .key = key };
+        break :blk .{ .io = setup_io.io(), .profile = agent_profile.?.value, .key = key };
     } else null;
-    defer if (agent_cfg) |cfg| if (cfg.profile.recover_job_projection_from_backup) |backup| alloc.free(backup);
     // A new external namespace needs to publish its sealed source root
     // before a catalog or snapshot directory creates that root implicitly.
     if (agent_cfg == null and cli.catalog_profile_path == null) {

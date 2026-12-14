@@ -58,7 +58,7 @@ fn checkDestination(cfg: anytype, grant: SourceGrant) !void {
 /// A backup supplies application rows only after the retained WAL proves the
 /// source grant and the exact committed job cut. An existing cursor never goes
 /// backward, including on retries after the recovered voter accepts writes.
-pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplyStore, path: []const u8, key: [32]u8) !void {
+pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplyStore, path: []const u8, key: [32]u8, catalog_target: ?@import("agent_backup.zig").CatalogRecoveryTarget) !void {
     const first = try log.next(a, 0) orelse return error.MissingAgentSource;
     defer first.content.deinit(a);
     const grant = try decodeSourceGrant(first, log.config);
@@ -69,12 +69,15 @@ pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplySt
     const cut = image.package.jobs;
     if (!std.meta.eql(cut.prefix, try log.prefixHash(cut.index))) return error.WrongApplicationHistory;
 
-    if (try store.latestCheckpoint(group)) |cursor| {
+    const installed = if (try store.latestCheckpoint(group)) |cursor| installed: {
         const hash = cursor.quepaxa_prefix orelse return error.WrongApplicationHistory;
         if (!std.meta.eql(hash, try log.prefixHash(cursor.commit_index))) return error.WrongApplicationHistory;
-        if (cursor.commit_index >= cut.index) return;
+        if (cursor.commit_index >= cut.index) break :installed true;
         if (cursor.commit_index != 0) return error.ExistingApplicationSnapshot;
-    }
+        break :installed false;
+    } else false;
+    if (catalog_target) |target| try target.restore(a, io, image.package);
+    if (installed) return;
     try store.enrollQuePaxaGroup(group);
     try store.installQuePaxaSnapshot(a, group, cut.index, cut.payload, null, cut.prefix);
 }

@@ -19,6 +19,8 @@ const checkpoint = @import("replication_checkpoint");
 const metadata_snapshot = @import("quepaxa_snapshot.zig");
 const Grant = @import("agent_placement_record.zig").Grant;
 const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
+const raft_storage = @import("../raft/storage/mod.zig");
+const metadata_storage = @import("storage/mod.zig");
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const magic = "AFAGBKP1";
 const header_size = 160;
@@ -164,6 +166,102 @@ pub const Package = struct {
         };
     }
 };
+
+pub const CatalogRecoveryTarget = struct {
+    root: []const u8,
+    group: u64,
+    node: u64,
+    storage_context: ?*anyopaque,
+
+    /// Use the retained Raft WAL under its ordinary exclusive owner lock.
+    /// Restore a missing projection at the package cut, then replay the local
+    /// committed suffix before republishing an applied watermark.
+    pub fn restore(self: CatalogRecoveryTarget, a: std.mem.Allocator, io: std.Io, package: Package) !void {
+        const grant = package.grant;
+        if (grant.metadata_group != self.group) return error.AgentPlacementMismatch;
+        try @import("agent_placement.zig").open(a, io, .{ .root = self.root, .catalog = null, .snapshots = self.root }, self.group, .{
+            .group = grant.agent_group,
+            .incarnation = grant.agent_incarnation,
+        }, .recover);
+        var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, self.root, self.group, self.node);
+        defer layout.deinit(a);
+        const wal_path = try std.fs.path.join(a, &.{ layout.log_dir, "state-wal" });
+        defer a.free(wal_path);
+        try std.Io.Dir.cwd().access(io, wal_path, .{});
+        var wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+        defer wal.deinit();
+        if (!try wal.confirmsCommit(package.catalog_index, package.catalog_term)) return error.WrongApplicationHistory;
+        const log = wal.storage();
+        try verifyCatalogIdentity(a, log, package);
+        const first = try log.firstIndex();
+        if (first -| 1 > package.catalog_index) return error.WrongApplicationHistory;
+
+        const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, self.group, package.catalog_payload);
+        if (!std.meta.eql(binding.incarnation, @as(?@FieldType(Grant, "metadata_incarnation"), grant.metadata_incarnation)) or
+            !std.meta.eql(binding.grant, @as(?Grant, grant))) return error.AgentPlacementMismatch;
+
+        var cfg: metadata_storage.ApplyStoreConfig = .{ .root_dir = self.root };
+        if (@hasField(metadata_storage.ApplyStoreConfig, "context")) cfg.context = self.storage_context;
+        var projection = try metadata_storage.ApplyStore.init(a, cfg);
+        defer projection.deinit();
+        const builder = projection.snapshotBuilder();
+        const commit = wal.store.hard_state.commit_index;
+        var cursor = if (try projection.latestCheckpoint(self.group)) |existing| blk: {
+            if (existing.quepaxa_prefix != null or existing.commit_index > commit) return error.WrongApplicationHistory;
+            if (existing.commit_index < package.catalog_index) return error.ExistingApplicationSnapshot;
+            const identity = try projection.getMetadataIncarnation(self.group) orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(identity, grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+            break :blk existing.commit_index;
+        } else blk: {
+            if (!try builder.installSnapshot(a, self.group, package.catalog_index, package.catalog_payload)) return error.SnapshotInstallUnsupported;
+            break :blk package.catalog_index;
+        };
+        while (cursor < commit) {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const s = scratch.allocator();
+            const batch = try log.entries(s, cursor + 1, @min(commit, cursor +| 16) + 1, 4 * 1024 * 1024);
+            if (batch.len == 0 or batch[0].index != cursor + 1) return error.WrongApplicationHistory;
+            cursor = batch[batch.len - 1].index;
+            const payload = try @import("../raft/state_machine/mod.zig").encodeCommittedEntries(s, batch);
+            try builder.applyBatch(.{ .group_id = self.group, .commit_index = cursor, .entries_bytes = payload });
+        }
+        try wal.setAppliedIndex(cursor);
+        try wal.flushForShutdown();
+    }
+};
+
+fn verifyCatalogIdentity(a: std.mem.Allocator, log: @import("raft_engine").core.Storage, package: Package) !void {
+    var index = try log.firstIndex();
+    if (index > 1) {
+        var retained = try log.snapshot(a);
+        defer retained.deinit(a);
+        if (retained.metadata.index == 0 or retained.metadata.index > package.catalog_index) return error.WrongApplicationHistory;
+        const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, package.grant.metadata_group, retained.data);
+        if (binding.incarnation) |identity| {
+            if (!std.meta.eql(identity, package.grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+            return;
+        }
+        if (retained.metadata.index + 1 != index) return error.WrongApplicationHistory;
+    }
+    while (index <= package.catalog_index) {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const s = scratch.allocator();
+        const batch = try log.entries(s, index, @min(package.catalog_index, index +| 15) + 1, 4 * 1024 * 1024);
+        if (batch.len == 0 or batch[0].index != index) return error.WrongApplicationHistory;
+        for (batch) |entry| {
+            if (entry.entry_type != .normal or entry.data.len == 0) continue;
+            const command = (try metadata_storage.apply_store.decodeTransitionCommand(s, entry.data)) orelse continue;
+            if (command == .initialize_metadata_incarnation) {
+                if (!std.meta.eql(command.initialize_metadata_incarnation, package.grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+                return;
+            }
+        }
+        index = batch[batch.len - 1].index + 1;
+    }
+    return error.MissingMetadataIncarnation;
+}
 
 /// The second catalog ReadIndex confirms the catalog had the same durable
 /// prefix when the job group pinned its quorum-certified projection. Neither

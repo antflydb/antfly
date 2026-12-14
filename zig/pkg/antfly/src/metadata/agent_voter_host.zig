@@ -31,6 +31,9 @@ pub const Profile = struct {
     /// Rebuild a missing job projection from a paired backup and the voter's
     /// retained WAL before accepting peer or worker requests.
     recover_job_projection_from_backup: ?[]const u8 = null,
+    /// Recover both projections from one authenticated package and the
+    /// retained Raft and QuePaxa WALs before mounting either group.
+    recover_paired_projections_from_backup: ?[]const u8 = null,
 };
 
 const AgentProfile = Profile;
@@ -41,16 +44,20 @@ const Application = struct {
     pub const invalid_profile = error.InvalidAgentPlacement;
     pub const activate = activateAgent;
     pub const restoreProjection = restoreAgentProjection;
+    pub const RecoveryTarget = @import("agent_backup.zig").CatalogRecoveryTarget;
 };
 
 pub fn Host(comptime voters: usize) type {
     return replica.Host(voters, Application);
 }
 
-fn restoreAgentProjection(self: anytype, key: [32]u8) !void {
-    const path = self.profile.recover_job_projection_from_backup orelse return;
+fn restoreAgentProjection(self: anytype, key: [32]u8, target: ?Application.RecoveryTarget) !void {
+    const job_path = self.profile.recover_job_projection_from_backup;
+    const paired_path = self.profile.recover_paired_projections_from_backup;
+    if ((paired_path != null) != (target != null) or (paired_path != null and job_path != null)) return error.InvalidAgentBackupRecovery;
+    const path = paired_path orelse job_path orelse return;
     if (self.profile.mode != .recover or self.genesis.pending) return error.InvalidAgentBackupRecovery;
-    try jobs.restoreProjection(self.a, self.genesis.io, &self.log, &self.store, path, key);
+    try jobs.restoreProjection(self.a, self.genesis.io, &self.log, &self.store, path, key, target);
 }
 
 /// Idempotent on restart. Only a source leader provisions, and the
