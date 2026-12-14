@@ -8641,6 +8641,7 @@ fn insertWithMetadataTxnOptionsRouted(
         .centroid_only_routing = centroid_only_routing,
         .allow_quantized_routing = allow_quantized_routing,
         .assume_absent_ids = assume_absent_ids,
+        .recompute_coalesced_centroids = if (@hasField(Options, "recompute_coalesced_centroids")) options.recompute_coalesced_centroids else false,
         .coalesce_leaf_writes = coalesce_leaf_writes,
         .skip_vector_store = skip_vector_store,
         .bulk_ingest = bulk_ingest,
@@ -9483,7 +9484,10 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
 // Decode only for k-means routing. Keep the original scoring origin and all
 // code planes. Never put approximate coordinates in the exact vector store.
 fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
-    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or !options.skip_vector_store or options.suppress_quantized_payload_persist or
+    // A delete/reinsert transaction can promote assume_absent_ids after
+    // applying deletes. It is never an append-only source batch.
+    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or options.recompute_coalesced_centroids or
+        !options.skip_vector_store or options.suppress_quantized_payload_persist or
         !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
         self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
         leaf.parent == 0 or self.quantizer.ex_bits != 4 or
@@ -14278,6 +14282,15 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
     opts.assume_absent_ids = false;
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     opts.assume_absent_ids = true;
+    opts.recompute_coalesced_centroids = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.recompute_coalesced_centroids = false;
+    idx.config.quantization_bits = 1;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    idx.config.quantization_bits = 4;
+    var root = node;
+    root.parent = 0;
+    try std.testing.expect(try prepareSplitReuse(&idx, &root, opts, &matrix) == null);
     idx.update = true;
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     idx.update = false;
