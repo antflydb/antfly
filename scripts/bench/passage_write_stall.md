@@ -6344,6 +6344,24 @@ default, then set `ANTFLY_HBC_SPLIT_REUSE=0` to run the exact control.
 Use the generated fixture's `probes` in `receipts` and pass the
 diagnostic name only for that mode.
 
+The generated seven-copy fixture gave the following v0.3.x Debug
+results. Each entry reports hits at 10 and at 100 out of 80 and 800.
+
+| Insertion order | Exact | Default | All groups | All groups prefix requests |
+| --- | ---: | ---: | ---: | ---: |
+| 17 | 48 / 476 | 53 / 540 | 48 / 476 | 1,568 of 5,481 |
+| 31 | 60 / 465 | 60 / 538 | 60 / 465 | 1,556 of 5,619 |
+| 83 | 56 / 542 | 44 / 465 | 56 / 542 | 1,462 of 4,949 |
+
+All groups matched exact hit counts on each query and order. It
+requested 4,586 of 16,049 prefix vectors. Default reuse lost seven
+hits at 10 and gained 60 at 100. Neither synthetic fixture supports
+a universal preference for one routing method. The representative
+experiment remains disabled outside the standalone diagnostic.
+Use `clustered_recall(..., diagnostic="all_groups")` when pairing
+that mode with an exact control. The verifier rejects diagnostic
+receipts passed as defaults.
+
 ### Admission limits on the four-bit cold wave
 
 On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals

@@ -140,6 +140,16 @@ class SplitQuality(unittest.TestCase):
         self.assertEqual(report[100]["questions"], 3)
         self.assertEqual(report[100]["paired_pp_95"], [1.0, 1.0])
         self.assertEqual(report[10]["paired_pp_95"], [0.0, 0.0])
+        diagnostics = {
+            k: (a, "split_diagnostic exact_route\n" + b) for k, (a, b) in pairs.items()
+        }
+        with self.assertRaises(ValueError):
+            clustered_recall(diagnostics, probes, draws=100)
+        result = clustered_recall(
+            diagnostics, probes, diagnostic="exact_route", draws=100
+        )
+        self.assertNotIn("default_pct", result[10])
+        self.assertEqual(result[100]["exact_route_pct"], report[100]["default_pct"])
 
     def test_expanded_questions_require_known_predicates_and_anchors(self):
         queries = [
