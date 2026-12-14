@@ -5561,3 +5561,90 @@ Subsequent fixtures retry transient page residency before restart with
 They also report `quantized_append_load_ms` separately. Older append
 compute timings included the existing quantized posting lookup and
 clone. These are wall times and can include storage waits.
+
+#### Mapped posting deltas
+
+The immutable base advised mandatory quantized checksum ranges, but
+directories borrowed from a mapped delta omitted that advice. The
+regression in `native posting initial acceleration` failed on v0.3.x
+`9fc477034c` because the directory did not inherit its segment's
+mapping state. The companion heap-backed replacement test requires
+advice to remain off. Verification still runs on first use.
+
+One matched pair with shared writer images on v0.3.x compared
+`9fc477034c` (SHA-256
+`c8c0da89c26edb03e92f86fcc9eae15be7d2b8ae94bd0c221a3a12863063c9b2`)
+with `dcbd395f3b` (SHA-256
+`f76f8f55542d48cd362ea9e75ad2201ed0218dcb5fe9b082efae447e19a7f50f`).
+Both ran with open profiling, 8,161 split redirects, the same
+4-bit retained source, 16,384 writes and the same 300-read/s limit.
+The candidate opened 1,781 delta scan directories across two deltas.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Offline image reconstruction | 92.58 s | 76.76 s |
+| Existing quantized posting loads, both batches | 44.647 s | 4.768 s |
+| Quantized compute, both batches | 158 ms | 151 ms |
+| Split vector load, both batches | 38.97 s | 47.61 s |
+| Replay reads | 25,805 | 15,400 |
+| Replay bytes | 266,248,192 | 230,649,856 |
+| First broad replacement probe | 67.52 s | 41.64 s |
+| Write p95 | 238.9 ms | 214.4 ms |
+| Same-process catch-up | 94.38 s | 62.87 s |
+| Broad rank one | 96.30 s | 64.03 s |
+| Cold DB open | 32.20 s | 32.21 s |
+
+Both matched the previous control's timed and fixed-route digests.
+All four tenant and projection checks across the two trials passed,
+and both verified 100 ordered HBC hits after cold restart. Only the
+candidate met the deadline. The broad replacement probe is a single
+request under replay load and does not measure the scheduled wave.
+This experiment isolates mapped delta advice with sharing enabled.
+It cannot qualify the shipping storage configuration.
+
+The reverse pair ran the identical candidate first and control second.
+Both met 90 s and matched both earlier result digests. All 100 ordered
+HBC hits survived verified cold restart in both runs.
+
+| Measurement | After (first) | Before (second) |
+| --- | ---: | ---: |
+| Offline image reconstruction | 90.96 s | 110.18 s |
+| Existing quantized posting loads | 8.131 s | 38.668 s |
+| Split vector load | 43.38 s | 38.71 s |
+| Replay reads | 16,859 | 22,755 |
+| Replay bytes | 275,496,960 | 261,373,952 |
+| First broad replacement probe | 43.27 s | 55.54 s |
+| Write p95 | 245.3 ms | 265.1 ms |
+| Same-process catch-up | 70.68 s | 88.13 s |
+| Broad rank one | 72.15 s | 89.35 s |
+| Cold DB open | 32.07 s | 32.20 s |
+
+Both candidates beat both controls on physical read count, posting load
+time, first broad probe latency and catch-up. Bytes read and write p95
+overlapped. These are two observations per arm. They do not measure
+the independent eight-query serving wave or the live writer cost.
+
+On the same `dcbd395f3b` binary, omit writer images, sharing and
+persisted metadata. Set `ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA`
+to 0, 1, 1 and 0. The first default used the unset value. These are
+direct embedded calls with a deliberate backlog, diagnostics and a
+small separate active reader. Keep the original timed arrival plan
+for the independent HTTP test.
+
+| Arm | Location s | Payload s | Replay reads | Replay MB | First broad s | Write p95 ms | Catch-up s | Rank one s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 31.633 | 60.125 | 28,091 | 335.23 | 54.21 | 329.0 | 109.61 | 110.89 |
+| Resident | 0.051 | 60.715 | 19,334 | 353.86 | 48.16 | 185.2 | 86.85 | 89.10 |
+| Resident | 0.052 | 68.169 | 19,093 | 299.04 | 50.07 | 280.5 | 92.65 | 93.77 |
+| Default | 37.012 | 66.241 | 30,361 | 390.67 | 63.33 | 340.4 | 125.75 | 128.31 |
+
+Location and payload are the summed native timings for the two split
+matrix loads. The resident runs admitted all 2,688 source blocks and
+reported 137,799,680 compact bytes before dispatch. This excludes
+page rounding and ownership costs. Both beat both defaults on read
+count and catch-up. Payload time overlapped. Only one met 90 s.
+Replays acknowledged all writes and verified projections, tenant scope
+and rank one. Every restart recovered all 100 ordered HBC results.
+The child in this binary used default residency in every arm. Subsequent
+fixtures forward the residency option so restart cost can be measured
+with the same policy. Do not use this series to claim a restart benefit.
