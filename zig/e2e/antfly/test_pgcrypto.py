@@ -904,6 +904,29 @@ Expire-Date: 0
     return public, private
 
 
+def _fragment_rsa_subkey(public, width):
+    # The disposable GnuPG fixture has one v4 RSA encryption subkey with
+    # exponent 65537. Reframe its packet, leaving the signed bytes intact.
+    size = 6 + 2 + width // 8 + 5
+    header = b"\xb9" + size.to_bytes(2, "big")
+    if header not in public:
+        header = bytes([0xCE, 192 + ((size - 192) >> 8), (size - 192) & 255])
+    start = public.index(header + b"\x04")
+    end = start + len(header) + size
+    body = public[start + len(header) : end]
+    assert body[5] in (1, 2) and int.from_bytes(body[6:8], "big") == width
+    assert body.endswith(b"\x00\x11\x01\x00\x01")
+    split = 512 if width == 4096 else 256
+    return (
+        public[:start]
+        + bytes([0xCE, 224 + split.bit_length() - 1])
+        + body[:split]
+        + bytes([size - split])
+        + body[split:]
+        + public[end:]
+    )
+
+
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("primary,width", [("RSA", 3072), ("RSA", 4096), ("DSA", 3072)])
@@ -935,10 +958,29 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
         ):
             reference.execute("CREATE EXTENSION pgcrypto")
             expected = reference.execute("SELECT pgp_key_id(%s)", (public,)).fetchone()
+            fragmented = _fragment_rsa_subkey(public, width)
+            for db in (reference, antfly):
+                assert (
+                    db.execute(
+                        "SELECT pgp_key_id(%s)", (fragmented,), prepare=True
+                    ).fetchone()
+                    == expected
+                )
             for suffix, value in (
                 ("", "snow 雪-" + secrets.token_hex(16)),
                 ("_bytea", bytes(range(256)) * 32),
             ):
+                for db in (reference, antfly):
+                    ciphertext = db.execute(
+                        f"SELECT pgp_pub_encrypt{suffix}(%s,%s)",
+                        (value, fragmented),
+                        prepare=True,
+                    ).fetchone()[0]
+                    assert reference.execute(
+                        f"SELECT pgp_pub_decrypt{suffix}(%s,%s)",
+                        (ciphertext, private),
+                        prepare=True,
+                    ).fetchone() == (value,)
                 for profile in (
                     None,
                     "cipher-algo=aes192,compress-algo=1",

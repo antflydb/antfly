@@ -344,6 +344,33 @@ fn encryptionSubkey(body: []const u8, work: *Context) !?[8]u8 {
     return fingerprint[12..20].*;
 }
 
+// Borrow a contiguous packet or assemble its fragments in bounded scratch.
+// Key identification can discard everything beyond the public prefix. Key
+// selection must instead validate the entire packet, including its final MPI.
+fn publicPacketBody(input: *[]const u8, first: Length, scratch: []u8, mode: enum { prefix, complete }, work: *Context) ![]const u8 {
+    var length = first;
+    var written: usize = 0;
+    var body: []const u8 = &.{};
+    while (true) {
+        const part = try consume(input, length.n);
+        try work.charge(1 + part.len / 64);
+        if (!first.partial) return part;
+        if (mode == .complete and part.len > scratch.len - written) return error.InvalidPgpMessage;
+        if (scratch.len == 0) {
+            // The first fragment already covers the requested prefix, or
+            // the caller is skipping a non-key packet (e.g. a User ID).
+            if (body.len == 0) body = part;
+        } else {
+            const take = @min(scratch.len - written, part.len);
+            @memcpy(scratch[written..][0..take], part[0..take]);
+            written += take;
+            body = scratch[0..written];
+        }
+        if (!length.partial) return body;
+        length = try Length.read(input);
+    }
+}
+
 // Envelope inspection stops at encrypted data without authenticating it.
 pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
     var input = data;
@@ -362,7 +389,7 @@ pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
         try work.charge(1);
         const header = (try consume(&input, 1))[0];
         const tag = packetTag(header) orelse return error.InvalidPgpMessage;
-        var length = try packetLength(&input, header);
+        const length = try packetLength(&input, header);
         if (tag == 9 or tag == 18) break;
 
         // A fragmented subkey contains at most four public MPIs, each
@@ -375,22 +402,8 @@ pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
         const fragmented = length.partial and needed > length.n;
         if (fragmented and scratch.len == 0)
             scratch = try work.alloc.alloc(u8, @min(input.len, max_public_prefix));
-        var body: []const u8 = &.{};
-        var written: usize = 0;
-        var first = true;
-        while (true) {
-            const part = try consume(&input, length.n);
-            try work.charge(1 + part.len / 64);
-            if (fragmented) {
-                const take = @min(@min(needed, scratch.len) - written, part.len);
-                @memcpy(scratch[written..][0..take], part[0..take]);
-                written += take;
-                body = scratch[0..written];
-            } else if (first) body = part;
-            if (!length.partial) break;
-            first = false;
-            length = try Length.read(&input);
-        }
+        const prefix = scratch[0..if (fragmented) @min(needed, scratch.len) else 0];
+        const body = try publicPacketBody(&input, length, prefix, .prefix, work);
         switch (tag) {
             1 => {
                 if (recipient != null or body.len < 9 or body[0] != 3) return error.InvalidPgpMessage;
@@ -747,7 +760,9 @@ fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kin
 // public certificate. Do not infer trust from self-signatures or key IDs.
 const Recipient = struct {
     id: [8]u8,
-    modulus: []const u8,
+    // A later signing-only subkey can reuse the packet scratch.
+    modulus: [512]u8 = undefined,
+    width: usize,
     algorithm: u8,
 };
 
@@ -787,28 +802,31 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
     var input = key;
     var primary = false;
     var result: ?Recipient = null;
+    // The largest supported key is a DSA signing packet with 3072-bit
+    // p, g and y and a 256-bit q, each with a two-byte MPI length.
+    var scratch: [6 + 4 * 2 + 3 * 384 + 32]u8 = undefined;
     while (input.len != 0) {
         const header = (try consume(&input, 1))[0];
         const tag = packetTag(header) orelse return error.InvalidPgpMessage;
-        const length = try packetLength(&input, header);
-        if (length.partial) return error.UnsupportedPgpProfile;
-        const body = try consume(&input, length.n);
-        try work.charge(1 + body.len / 64);
         if (!primary and tag != 6 and tag != 10) return error.InvalidPgpMessage;
+        const length = try packetLength(&input, header);
         switch (tag) {
             6 => {
                 if (primary) return error.InvalidPgpMessage;
+                const body = try publicPacketBody(&input, length, &scratch, .complete, work);
                 if (!try signingOnlyDsa(body)) _ = try rsaPublicParts(body);
                 primary = true;
             },
             14 => {
+                const body = try publicPacketBody(&input, length, &scratch, .complete, work);
                 if (try signingOnlyDsa(body)) continue;
                 const modulus = try rsaPublicParts(body);
                 if (body[5] == 3) continue;
                 if (result != null) return error.InvalidPgpMessage;
-                result = .{ .modulus = modulus, .algorithm = body[5], .id = (try encryptionSubkey(body, work)) orelse return error.InvalidPgpMessage };
+                result = .{ .width = modulus.len, .algorithm = body[5], .id = (try encryptionSubkey(body, work)) orelse return error.InvalidPgpMessage };
+                @memcpy(result.?.modulus[0..modulus.len], modulus);
             },
-            2, 10, 12, 13, 17 => {},
+            2, 10, 12, 13, 17 => _ = try publicPacketBody(&input, length, &.{}, .prefix, work),
             else => return error.InvalidPgpMessage,
         }
     }
@@ -817,11 +835,11 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
 
 // RFC 4880 section 5.1. Keep RSA confined to public exponentiation
 // of a freshly padded session key. No secret RSA material enters SQL.
-fn publicSession(packet: *[524]u8, recipient: Recipient, cipher: Cipher, session: []const u8, io: std.Io, work: *Context) ![]const u8 {
+fn publicSession(packet: *[524]u8, recipient: *const Recipient, cipher: Cipher, session: []const u8, io: std.Io, work: *Context) ![]const u8 {
     try work.charge(8192);
     var scratch: [512]u8 = undefined;
     defer std.crypto.secureZero(u8, &scratch);
-    const block = scratch[0..recipient.modulus.len];
+    const block = scratch[0..recipient.width];
     block[0] = 0;
     block[1] = 2;
     const separator = block.len - session.len - 4;
@@ -848,7 +866,7 @@ fn publicSession(packet: *[524]u8, recipient: Recipient, cipher: Cipher, session
     std.mem.writeInt(u16, block[block.len - 2 ..][0..2], checksum, .big);
 
     const M = std.crypto.ff.Modulus(4096);
-    const modulus = M.fromBytes(recipient.modulus, .big) catch return error.InvalidPgpMessage;
+    const modulus = M.fromBytes(recipient.modulus[0..recipient.width], .big) catch return error.InvalidPgpMessage;
     var encoded = M.Fe.fromBytes(modulus, block, .big) catch return error.InvalidPgpMessage;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&encoded));
     const ciphertext = modulus.powWithEncodedPublicExponent(encoded, &.{ 1, 0, 1 }, .big) catch return error.InvalidPgpMessage;
@@ -868,7 +886,7 @@ pub fn encryptPublic(alloc: Allocator, options: Options, kind: Kind, data: []con
     if (key.len > max_bytes or data.len > max_bytes or data.len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
     const recipient = try publicRecipient(key, work);
     var packet: [524]u8 = undefined;
-    const body = try publicSession(&packet, recipient, options.cipher, entropy[25..][0..options.cipher.keyLen()], io, work);
+    const body = try publicSession(&packet, &recipient, options.cipher, entropy[25..][0..options.cipher.keyLen()], io, work);
     return encryptMessage(alloc, options, kind, data, "", body, entropy, max_bytes, work);
 }
 
@@ -1580,4 +1598,37 @@ test "pgcrypto public sessions require one canonical encryption subkey and bound
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&damaged, &work));
     work.remaining = 100;
     try std.testing.expectError(error.SqlProgramLimitExceeded, encryptPublic(alloc, .{}, .text, "hello", &cert, &entropy, std.testing.io, 4096, &work));
+}
+
+test "pgcrypto public encryption reads fragmented PostgreSQL certificates with bounded scratch" {
+    // Synthetic public MPIs. PostgreSQL 18.7 returns the same recipient IDs
+    // for these fragmented keys and their definite-length equivalents.
+    const rsa = [_]u8{ 4, 0, 0, 0, 1, 1, 12, 0 } ++ @as([384]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    const primary = [_]u8{ 0xc6, 232 } ++ rsa[0..256].* ++ [_]u8{141} ++ rsa[256..].*;
+    const subkey = [_]u8{ 0xce, 232 } ++ rsa[0..256].* ++ [_]u8{231} ++ rsa[256..384].* ++ [_]u8{13} ++ rsa[384..].*;
+    const wide = [_]u8{ 4, 0, 0, 0, 1, 1, 16, 0 } ++ @as([512]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    const wide_subkey = [_]u8{ 0xce, 233 } ++ wide[0..512].* ++ [_]u8{13} ++ wide[512..].*;
+    const user = [_]u8{ 0xcd, 234 } ++ @as([1024]u8, @splat('a')) ++ [_]u8{234} ++ @as([1024]u8, @splat('b')) ++ [_]u8{0};
+    const signing = [_]u8{ 0xce, 232, 4, 0, 0, 0, 1, 3, 12, 0 } ++ @as([248]u8, @splat(0x81)) ++ [_]u8{141} ++ @as([136]u8, @splat(0x81)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    const alloc = std.testing.allocator;
+    const entropy: [entropy_size]u8 = @splat(19);
+    var id: [16]u8 = undefined;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ &(primary ++ user ++ subkey ++ signing), "1AE1F88281748B86" },
+        .{ &(primary ++ wide_subkey ++ signing), "8D8B9A25E4A54239" },
+    }) |case| {
+        const recipient = try publicRecipient(case[0], &work);
+        try std.testing.expect(std.mem.allEqual(u8, recipient.modulus[0..recipient.width], 255));
+        const encrypted = try encryptPublic(alloc, .{}, .binary, "fixture", case[0], &entropy, std.testing.io, 4096, &work);
+        defer alloc.free(encrypted);
+        try std.testing.expectEqualStrings(case[1], try keyId(encrypted, &id, &work));
+    }
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ subkey ++ wide_subkey), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ subkey[0..257].*), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ subkey ++ user[0 .. user.len - 1].*), &work));
+    const oversized = [_]u8{ 0xce, 235 } ++ @as([2048]u8, @splat(0)) ++ [_]u8{0};
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ oversized), &work));
+    work.remaining = 10;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, publicRecipient(&(primary ++ user ++ subkey), &work));
 }
