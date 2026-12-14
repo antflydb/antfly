@@ -94,6 +94,10 @@ pub fn requiresPartitionMembership(bytes: []const u8) bool {
     return requiresMarker(bytes, "partition_membership") or requiresMarker(bytes, "partition_guards") or requiresMarker(bytes, "partition_parent") or requiresMarker(bytes, "partition_birth") or requiresMarker(bytes, "sql_partition");
 }
 
+pub fn requiresQuePaxaSchemaPrefix(bytes: []const u8) bool {
+    return requiresMarker(bytes, "quepaxa");
+}
+
 pub fn requiresTypeCohort(bytes: []const u8) bool {
     return requiresMarker(bytes, "type_change");
 }

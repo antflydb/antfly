@@ -55,8 +55,9 @@ pub fn requiresAdmissionAuthority(bytes: []const u8) bool {
 /// parseCommand still rejects them before any mutation is staged.
 pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
-    if (!requiresAdmissionAuthority(bytes)) return protocol.schema_validation_publication_version;
     const manifest = decoderJson(bytes) orelse return protocol.sql_sequence_retirement_version;
+    if (@import("../schema_reader_wire.zig").requiresQuePaxaSchemaPrefix(manifest)) return protocol.quepaxa_schema_prefix_version;
+    if (!requiresAdmissionAuthority(bytes)) return protocol.schema_validation_publication_version;
     if (@import("../schema_reader_wire.zig").requiresPartitionMembership(manifest)) return protocol.sql_partition_membership_version;
     if (@import("../schema_reader_wire.zig").requiresRetirementCohort(manifest)) return protocol.table_retirement_survivors_version;
     if (@import("../schema_reader_wire.zig").requiresObjectRenames(manifest)) return protocol.sql_object_annotations_version;
@@ -4702,6 +4703,7 @@ test "schema validation publication partition manifests require the partition de
         .{ .manifest = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"begin\":{\"plan\":{\"partition_guar\\u0064s\":{}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"annotation\":\"partition_membership\",\"partition_guards\":null}", .version = protocol.schema_validation_publication_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_prefix_version },
     };
     for (fixtures) |fixture| {
         var frame: [512]u8 = @splat(0);
@@ -4711,4 +4713,6 @@ test "schema validation publication partition manifests require the partition de
         @memcpy(frame[16..][0..fixture.manifest.len], fixture.manifest);
         try std.testing.expectEqual(fixture.version, requiredDecoderVersion(frame[0..length]));
     }
+    try std.testing.expectEqual(protocol.quepaxa_schema_prefix_version, requiredDecoderVersion("{\"ack\":{\"signed\":{\"raft\":{\"rooted\":{\"completed\":{\"que\\u0070axa\":{}}}}}}}"));
+    try std.testing.expectEqual(protocol.schema_validation_publication_version, requiredDecoderVersion("{\"ack\":{\"annotation\":\"quepaxa\",\"completed\":{\"quepaxa\":null}}}"));
 }

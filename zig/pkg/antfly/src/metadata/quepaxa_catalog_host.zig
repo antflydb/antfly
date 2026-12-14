@@ -51,7 +51,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.quepaxa_raft_fk_placement_version;
+    pub const decoder_version = topology_protocol.quepaxa_schema_prefix_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

@@ -6281,6 +6281,72 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             future_parent.value.completed.term += 1;
             future_parent.proof = try future_parent.proof.sign(root, try future_parent.evidenceDigest());
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, future_parent, null));
+
+            // A signed QuePaxa prefix can cover the same storage receipt
+            // only after the catalog proves a current QuePaxa placement.
+            var quepaxa = signed.raft;
+            quepaxa.rooted.completed = .{ .applied_index = 9, .quepaxa = .{
+                .incarnation = proof.identity.metadata_incarnation,
+                .configuration = 1,
+                .prefix = @splat(33),
+            } };
+            const position = local.storage_db_receipt_position.Position{ .raft = .{ .term = 1, .index = 5 } };
+            quepaxa.rooted.observation.applied = position.raft;
+            quepaxa.rooted.observation.header.?.admitted = position;
+            quepaxa.rooted.observation.header.?.updated = position;
+            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null));
+
+            var key: [256]u8 = undefined;
+            const placement_key = try placementKeyForGroup(&key, group, owner.group_id, current.node_id);
+            const placement = (try store.loadPlacementIntentTxn(&txn, placement_key)) orelse return error.TestUnexpectedResult;
+            defer raft_reconciler.freeIntentOwned(store.alloc, placement);
+            const roster = [_]u64{ current.node_id, current.node_id + 1, current.node_id + 2 };
+            var quepaxa_placement = placement;
+            quepaxa_placement.record.bootstrap_mode = .quepaxa_genesis;
+            quepaxa_placement.record.replica_id = 1;
+            quepaxa_placement.record.metadata_version = 1;
+            quepaxa_placement.peer_node_ids = &roster;
+            const encoded_placement = try encodePlacementIntent(store.alloc, quepaxa_placement);
+            defer store.alloc.free(encoded_placement);
+            try txn.put(placement_key, encoded_placement);
+            const genesis: initial_placement.Genesis = .{ .table_id = owner.namespace.table_id, .group_id = owner.group_id, .members = &.{
+                .{ .node_id = current.node_id, .store_id = current.store_id, .root_incarnation = current.replica_root_incarnation, .root_public_key = current.replica_root_public_key },
+                .{ .node_id = roster[1], .store_id = current.store_id + 1, .root_incarnation = current.replica_root_incarnation + 1, .root_public_key = @splat(34) },
+                .{ .node_id = roster[2], .store_id = current.store_id + 2, .root_incarnation = current.replica_root_incarnation + 2, .root_public_key = @splat(35) },
+            } };
+            const encoded_genesis = try std.json.Stringify.valueAlloc(store.alloc, genesis, .{});
+            defer store.alloc.free(encoded_genesis);
+            try txn.put(try placementGenesisKeyForGroup(&key, group, owner.group_id), encoded_genesis);
+            var quepaxa_status = status;
+            quepaxa_status.raft_term = 0;
+            quepaxa_status.raft_applied_index = 0;
+            quepaxa_status.local_leader = false;
+            quepaxa_status.local_voter = true;
+            quepaxa_status.voter_set_known = true;
+            quepaxa_status.voter_count = roster.len;
+            quepaxa_status.voter_set_fingerprint = metadata_table_manager.voterSetFingerprint(&roster, null);
+            var statuses = [_]metadata.GroupStatusReport{quepaxa_status};
+            var reporter = current;
+            reporter.group_statuses = &statuses;
+            _ = try store.updateListingStoreTxn(&txn, group, current.store_id, reporter);
+            quepaxa.proof.authority = .{ .raft = 1 };
+            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null);
+            const bootstrap = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = position }, proof.identity, proof.reporter_incarnation, quepaxa.proof.authority, proof.root_generation, quepaxa.rooted.completed, root);
+            try store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, bootstrap, null);
+
+            var invalid = quepaxa;
+            invalid.rooted.completed.?.quepaxa.?.prefix[0] ^= 1;
+            try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
+            invalid = quepaxa;
+            invalid.rooted.completed.?.quepaxa.?.configuration += 1;
+            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
+            invalid = quepaxa;
+            invalid.rooted.completed = null;
+            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try std.testing.expectError(error.InvalidControlReceiptPosition, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
         }
         {
             // Exercise the production owner-read authority adapter in the
@@ -27926,12 +27992,40 @@ pub const ApplyStore = struct {
     const OwnerRootProofOptions = struct {
         cleanup: bool = false,
         require_source_authority: bool = false,
+        allow_quepaxa_prefix: bool = false,
         allow_empty_preparation: bool = false,
         /// Only an independently signed native view with a certified shared
         /// prefix may have a genuinely empty data cut below that prefix.
         allow_empty_data_cut: bool = false,
         completed: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
     };
+
+    fn requireQuePaxaSchemaOwnerPlacementTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, placement: raft_reconciler.PlacementIntent, store: metadata.StoreRecord, incarnation: [32]u8, completed: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof) !void {
+        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        const shard = placement.record.group_id;
+        if (placement.record.bootstrap_mode != .quepaxa_genesis or
+            !std.mem.eql(u8, &cut.incarnation, &incarnation))
+            return error.IndexOwnerReceiptChanged;
+
+        var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, shard)) orelse
+            return error.IndexOwnerReceiptChanged;
+        defer genesis.deinit();
+        const active = try self.loadQuePaxaServingSuccessorTxn(self.alloc, txn, metadata_group, genesis.value);
+        defer if (active) |value| value.deinit();
+        const members = if (active) |successor| members: {
+            const current = successor.serving().genesis();
+            const sealed = successor.ready;
+            if (cut.configuration != sealed.predecessor_epoch + 1 or !current.matchesSuccessorPlacement(placement) or
+                completed.applied_index < sealed.cut.index or
+                (completed.applied_index == sealed.cut.index and !std.mem.eql(u8, &cut.prefix, &sealed.cut.hash)))
+                return error.IndexOwnerReceiptChanged;
+            break :members current.members;
+        } else members: {
+            if (cut.configuration != 1 or !genesis.value.matchesPlacement(placement)) return error.IndexOwnerReceiptChanged;
+            break :members genesis.value.members;
+        };
+        if (!members[@intCast(placement.record.replica_id - 1)].matchesStore(store)) return error.IndexOwnerReceiptChanged;
+    }
 
     /// Enrollment, placement, reporter and actual source-cut verification is
     /// shared across owner protocols. Callers MUST verify their domain-specific
@@ -27971,6 +28065,9 @@ pub const ApplyStore = struct {
         if (range.group_id != owner.group_id or range.table_id != owner.namespace.table_id or
             metadata_table_manager.rangeDocIdentityShardId(range) != owner.namespace.shard_id or
             metadata_table_manager.rangeDocIdentityRangeId(range) != owner.namespace.range_id) return error.IndexOwnerReceiptChanged;
+        const quepaxa_prefix = if (options.completed) |completed| completed.quepaxa != null else false;
+        if (quepaxa_prefix and !options.allow_quepaxa_prefix) return error.InvalidControlReceiptPosition;
+        var quepaxa_voter_fingerprint: ?metadata_table_manager.VoterSetFingerprint = null;
         switch (proof.authority) {
             .raft => |replica_id| {
                 const placement = (try self.loadPlacementIntentTxn(txn, try placementKeyForGroup(&buf, group_id, owner.group_id, proof.identity.node_id))) orelse return error.IndexOwnerReceiptChanged;
@@ -27978,6 +28075,12 @@ pub const ApplyStore = struct {
                 if (placement.store_id != proof.identity.store_id or placement.record.group_id != owner.group_id or
                     placement.record.local_node_id != proof.identity.node_id or placement.record.replica_id != replica_id or
                     placement.serving_state != .serving) return error.IndexOwnerReceiptChanged;
+                if (quepaxa_prefix) {
+                    try self.requireQuePaxaSchemaOwnerPlacementTxn(txn, group_id, placement, current, proof.identity.metadata_incarnation, options.completed.?);
+                    quepaxa_voter_fingerprint = metadata_table_manager.voterSetFingerprint(placement.peer_node_ids, null);
+                } else if (options.allow_quepaxa_prefix and placement.record.bootstrap_mode == .quepaxa_genesis) {
+                    return error.InvalidControlReceiptPosition;
+                }
             },
             .native => |binding_digest| {
                 const raw_binding = (try stagingGet(txn, try standalone_native_owner.key(&buf, group_id))) orelse return error.IndexOwnerReceiptChanged;
@@ -28009,6 +28112,11 @@ pub const ApplyStore = struct {
                 }
                 if (report.group_statuses.len != 1) return error.IndexOwnerReceiptChanged;
                 const status = report.group_statuses[0];
+                if (quepaxa_voter_fingerprint) |fingerprint| {
+                    if (!status.local_voter or !status.voter_set_known or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
+                        return error.IndexOwnerReceiptChanged;
+                    return;
+                }
                 // The report and completed-prefix proof have independent
                 // clocks from the last actual data entry. Recheck both in the
                 // accepting metadata transaction, never synthesize an entry.
@@ -28044,7 +28152,7 @@ pub const ApplyStore = struct {
             .group_id = binding.fence.owner_group_id,
             .namespace = binding.fence.namespace,
             .authority = binding.authority,
-        }, signed.value.position, signed.proof, requirements, .{ .require_source_authority = true, .allow_empty_preparation = true, .allow_empty_data_cut = signed.value.position == null and signed.completed != null, .completed = signed.completed });
+        }, signed.value.position, signed.proof, requirements, .{ .require_source_authority = true, .allow_quepaxa_prefix = true, .allow_empty_preparation = true, .allow_empty_data_cut = signed.value.position == null and signed.completed != null, .completed = signed.completed });
     }
 
     /// Pre-transfer source authentication for a durable parent grant. A later
@@ -28101,6 +28209,7 @@ pub const ApplyStore = struct {
                 }, cut, evidence.proof, requirements, .{
                     .cleanup = cancellation_cleanup,
                     .require_source_authority = true,
+                    .allow_quepaxa_prefix = true,
                     .completed = if (comptime @hasField(@TypeOf(evidence.rooted), "completed")) evidence.rooted.completed else null,
                 });
                 return .{
@@ -55988,6 +56097,35 @@ pub const ApplyStore = struct {
         return parsed;
     }
 
+    const QuePaxaServingSuccessor = struct {
+        ready: successor_plan.ReadyCut,
+        parsed_plan: std.json.Parsed(successor_plan.Plan),
+
+        fn deinit(self: QuePaxaServingSuccessor) void {
+            var parsed = self.parsed_plan;
+            parsed.deinit();
+        }
+
+        fn serving(self: QuePaxaServingSuccessor) successor_plan.Serving {
+            return .{ .ready = self.ready, .plan = self.parsed_plan.value };
+        }
+    };
+
+    fn loadQuePaxaServingSuccessorTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, genesis: initial_placement.Genesis) !?QuePaxaServingSuccessor {
+        const active = (try self.latestQuePaxaSuccessorCutTxn(txn, group, genesis.group_id)) orelse return null;
+        var key: [256]u8 = undefined;
+        const stored = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, group, genesis.group_id, active.predecessor_epoch))) orelse
+            return error.InvalidSuccessorReadiness;
+        var plan = try successor_plan.Plan.decode(a, stored);
+        errdefer plan.deinit();
+        const result: QuePaxaServingSuccessor = .{ .ready = active, .parsed_plan = plan };
+        const serving = result.serving();
+        try serving.validate();
+        if (serving.plan.metadata_group != group or serving.plan.group != genesis.group_id or serving.plan.table_id != genesis.table_id)
+            return error.InvalidInitialPlacement;
+        return result;
+    }
+
     /// Resolve the immutable genesis and the still-live local placement in
     /// one catalog transaction. A retained genesis alone cannot admit a voter.
     pub fn quepaxaReplicaAdmissionJson(self: *ApplyStore, a: std.mem.Allocator, metadata_group: u64, request: initial_placement.AdmissionRequest) ![]u8 {
@@ -56006,18 +56144,10 @@ pub const ApplyStore = struct {
         const intent = (try self.loadPlacementIntentTxn(&txn, try placementKeyForGroup(&key, metadata_group, request.group_id, request.node_id))) orelse return a.dupe(u8, "null");
         defer raft_reconciler.freeIntentOwned(self.alloc, intent);
         if (intent.store_id != request.store_id) return a.dupe(u8, "null");
-        const active = try self.latestQuePaxaSuccessorCutTxn(&txn, metadata_group, request.group_id);
-        const plan = if (active) |cut| parsed: {
-            const stored = (try stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, request.group_id, cut.predecessor_epoch))) orelse
-                return error.InvalidSuccessorReadiness;
-            break :parsed try successor_plan.Plan.decode(a, stored);
-        } else null;
-        defer if (plan) |parsed| parsed.deinit();
-        const successor: ?successor_plan.Serving = if (active) |cut| .{ .ready = cut, .plan = plan.?.value } else null;
+        const active = try self.loadQuePaxaServingSuccessorTxn(a, &txn, metadata_group, genesis.value);
+        defer if (active) |value| value.deinit();
+        const successor = if (active) |value| value.serving() else null;
         const serving = if (successor) |value| serving: {
-            try value.validate();
-            if (value.plan.metadata_group != metadata_group or value.plan.group != genesis.value.group_id or
-                value.plan.table_id != genesis.value.table_id) return error.InvalidInitialPlacement;
             const next = value.genesis();
             if (!next.matchesSuccessorPlacement(intent)) return error.InvalidInitialPlacement;
             break :serving next;

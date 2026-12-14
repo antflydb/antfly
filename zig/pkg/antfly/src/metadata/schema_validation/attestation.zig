@@ -46,6 +46,26 @@ pub fn bindingDigest(binding: job.Binding) !Digest {
     return hashValue("antfly/schema-validation-owner-binding/v1", binding);
 }
 
+const FrozenProof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+const Position = local.storage_db_receipt_position.Position;
+
+/// The physical owner stores ordered replay coordinates for both replicated
+/// engines. The signed completion retains the engine's own prefix identity.
+fn requireCompletedPosition(completed: FrozenProof, position: ?Position) !void {
+    if (completed.native != null or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
+    const epoch = if (completed.quepaxa) |cut| epoch: {
+        if (completed.incarnation != 0 or completed.term != 0 or cut.configuration == 0 or
+            std.mem.allEqual(u8, &cut.incarnation, 0) or std.mem.allEqual(u8, &cut.prefix, 0))
+            return error.InvalidControlReceiptPosition;
+        break :epoch cut.configuration;
+    } else epoch: {
+        if (completed.incarnation == 0 or completed.term == 0) return error.InvalidControlReceiptPosition;
+        break :epoch completed.term;
+    };
+    if (position) |applied| if (applied != .raft or applied.raft.term > epoch or applied.raft.index > completed.applied_index)
+        return error.InvalidControlReceiptPosition;
+}
+
 pub const PreparationProof = roots.ProofFor(
     "antfly/schema-validation-preparation/v1",
     "antfly/schema-validation-preparation-accepted-root/v1",
@@ -63,8 +83,8 @@ pub const SignedPreparation = struct {
         try self.value.validate();
         if (self.value.replication_pending) return error.ReplicationPublisherUnavailable;
         if (self.completed) |completed| {
-            if (self.value.binding.authority != .raft or completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
-            if (self.value.position) |position| if (position != .raft or position.raft.term > completed.term or position.raft.index > completed.applied_index) return error.InvalidControlReceiptPosition;
+            if (self.value.binding.authority != .raft) return error.InvalidControlReceiptPosition;
+            try requireCompletedPosition(completed, self.value.position);
         }
         var intent = self.value;
         intent.binding.plan_digest = @splat(0);
@@ -196,9 +216,7 @@ pub const RootedRaftObservation = struct {
     pub fn validateCompletion(self: @This()) !void {
         const completed = self.completed orelse return;
         const applied = self.observation.applied orelse return error.InvalidControlReceiptPosition;
-        if (completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0 or
-            applied.index > completed.applied_index or applied.term > completed.term)
-            return error.InvalidControlReceiptPosition;
+        try requireCompletedPosition(completed, .{ .raft = applied });
     }
 };
 
@@ -241,6 +259,9 @@ pub const RaftScope = struct {
             return error.SchemaValidationRuntimeRecoveryRequired;
         const applied = observed.observation.applied orelse return error.InvalidControlReceiptPosition;
         try observed.validateCompletion();
+        if (observed.completed) |completed| {
+            if (completed.quepaxa != null) return error.InvalidControlReceiptPosition;
+        }
         const completed_index = if (observed.completed) |completed| completed.applied_index else applied.index;
         const completed_term = if (observed.completed) |completed| completed.term else applied.term;
         if (completed_index < self.reported_applied_index or completed_term > self.reported_term)

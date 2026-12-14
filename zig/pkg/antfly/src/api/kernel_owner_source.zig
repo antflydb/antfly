@@ -6750,14 +6750,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         // may require an apply writer to acquire that same physical owner.
         // The immutable captured cut remains valid while concurrent rows advance.
         const completed: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = if (cut.value.binding.authority == .raft) prefix: {
-            const capture = self.read_safety_barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
-            const certify = self.read_safety_barrier.vtable.certify_completed_prefix orelse return error.ReadSafetyBarrierUnavailable;
-            const captured = try capture(self.read_safety_barrier.ptr, group);
+            const barrier = self.read_safety_barrier;
+            const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
+            const captured = try capture(barrier.ptr, group);
             const actual_index = if (cut.value.position) |position| actual: {
                 if (position != .raft) return error.InvalidControlReceiptPosition;
                 break :actual position.raft.index;
             } else 0;
-            break :prefix try certify(self.read_safety_barrier.ptr, group, captured.term, @max(1, @max(actual_index, captured.applied_index)), normalized.deadline_ns, normalized.cancellation);
+            if (captured.quepaxa != null) {
+                if (captured.applied_index < @max(1, actual_index)) return error.ReadUnavailable;
+                try barrier.validateRetainedProof(group, captured, normalized.deadline_ns, normalized.cancellation);
+                break :prefix captured;
+            }
+            const certify = barrier.vtable.certify_completed_prefix orelse return error.ReadSafetyBarrierUnavailable;
+            break :prefix try certify(barrier.ptr, group, captured.term, @max(1, @max(actual_index, captured.applied_index)), normalized.deadline_ns, normalized.cancellation);
         } else null;
         // A replacement during the wait invalidates this capture; ordinary row
         // churn does not. Reacquire only for this short identity check.
