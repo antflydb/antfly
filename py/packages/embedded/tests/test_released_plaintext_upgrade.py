@@ -15,11 +15,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 
@@ -429,3 +431,71 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, m
         assert_updated_rows(reader)
         assert reader.check()["valid"]
     assert_protected(recovered)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX FIFO to block the key provider")
+def test_released_directory_restart_during_staging(require_native, tmp_path, monkeypatch):
+    binary = os.environ.get("ANTFLY_BIN")
+    if not binary:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+    legacy = tmp_path / "legacy"
+    with zipfile.ZipFile(FIXTURE) as fixture:
+        fixture.extractall(legacy)
+    original = legacy / "directory"
+    sealed = tmp_path / "transfer.afe"
+    transfer = write_ring(tmp_path / "transfer.json")
+    destination = tmp_path / "migrated"
+    owner = "cutover"
+    subprocess.run(
+        [binary, "storage", "export-encrypted-directory", original, sealed, transfer], check=True, timeout=60
+    )
+    before = hashlib.sha256(sealed.read_bytes()).digest()
+    restore = [binary, "storage", "restore-encrypted-directory", sealed, destination, transfer, owner]
+
+    # Wait for the CLI to request the destination key while it holds the
+    # exclusive generation lease. No key bytes arrive before process death.
+    blocked = tmp_path / "blocked.json"
+    os.mkfifo(blocked, 0o600)
+    with subprocess.Popen([*restore, blocked]) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                assert process.poll() is None, "restore exited before requesting the directory key"
+                try:
+                    writer = os.open(blocked, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            with os.fdopen(writer, "wb"):
+                (stage,) = tmp_path.glob("migrated.restore-stage-*")
+                assert stage.is_dir()
+                process.kill()
+                assert process.wait(timeout=10) < 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+    assert not destination.exists()
+    assert stage.is_dir()
+    assert hashlib.sha256(sealed.read_bytes()).digest() == before
+    with af.open(original, storage=af.Storage.DIRECTORY, mode=af.OpenMode.READONLY) as reader:
+        assert_rows(reader)
+    shutil.rmtree(legacy)
+    recovery = write_ring(tmp_path / "recovery.json")
+    subprocess.run([*restore, recovery], check=True, timeout=60)
+    assert not list(tmp_path.glob("migrated.restore-stage-*"))
+    sealed.unlink()
+    transfer.unlink()
+    with af.open(
+        destination,
+        storage=af.Storage.DIRECTORY,
+        mode=af.OpenMode.READONLY,
+        directory_owner=owner,
+        directory_keyring=recovery,
+    ) as reader:
+        assert_rows(reader)
+    assert_protected(destination)

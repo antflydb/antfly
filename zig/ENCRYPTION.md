@@ -6112,6 +6112,15 @@ preserved the published store. After rewrapping only the root, recovery
 required both recipients. Rewrapping the two named tables preserved the
 store IDs and allowed cold document and SQL reads with only the replacement
 keyring. These were offline cutovers.
+
+All 14 upgrade cases passed with CLI `76acb4249e4e` and embedded library
+`ac40831fa9ef`. The POSIX interruption case killed the restore process
+while it waited for the destination key. The original v0.3.10 directory
+remained readable and no destination was published. After removal of the
+plaintext source, a retry from the unchanged sealed archive reclaimed the
+abandoned staging directory. The recovered database reopened with only
+the destination keyring.
+
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
 Keyring mounts for embedded databases and managed QuePaxa table directories require
