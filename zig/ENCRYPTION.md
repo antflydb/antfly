@@ -2580,6 +2580,14 @@ passed all five encrypted-volume cases for bound document, graph and
 query inputs, ranked snapshots and vector search. Its pgwire pgcrypto
 interoperability test against PostgreSQL 18.7 also passed with the Antfly
 fixture on encrypted APFS.
+
+Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
+source-authorization cases on both directory storage and encrypted APFS.
+A row-filtered reader first queried an alias backed by a public index.
+After the alias switched to the artifact index, that reader received
+neither highlights nor counts through the alias or the physical name.
+Both selectors enforced the same rules after restart and returned the
+artifact highlight to a reader with unrestricted source access.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
