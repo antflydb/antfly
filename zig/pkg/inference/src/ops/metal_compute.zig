@@ -2018,6 +2018,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     lightonocr3_weight_handles_reported: bool = false,
     pending_prefill_kv_device_seeds: std.ArrayListUnmanaged(PendingKvDeviceSeed) = .empty,
     timing_stats: ops.NativeQuantTimingStats = .{},
+    /// The open frame asked for the parallel row kernels
+    /// (`decoderRuntimeSetParallelRowKernels`).
+    frame_parallel_row_kernels: bool = false,
     boundary_scope: ops.gliner_boundary_device.ScopeAccounting = .{},
     boundary_scope_buffers: std.ArrayListUnmanaged(MetalTensor) = .empty,
     boundary_workspace: ?@import("gliner_boundary_resident.zig").Workspace.Borrow = null,
@@ -4223,7 +4226,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Staged runtime callers supply the actual bound current B. No epoch or
     /// operation is inferred from provider activity or retained for later quota.
     pub fn embeddingStageLeaseWithCleanup(cb: *const ops.ComputeBackend, acquire: bool, current: @import("../execution/cleanup_context.zig").Context) !void {
-        if (!owns(cb)) return;
+        // Another backend has no stage to lease. A Metal-kind backend that is
+        // not this one (a copied table, a wrapper) is refused before its
+        // context is read.
+        if (cb.kind() != .metal) return;
         if (!acceptsEmbeddingStage(cb)) return error.UnsupportedEmbeddingStage;
         if (!current.outside_execution and current.boundary == null) return error.MissingCurrentCleanupEpoch;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -26359,7 +26365,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         scale: f32,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!a4bHighMemoryFeatureEnabled(
+        // The fused kernel sums a head's squares in a different order than
+        // the row norm. Outside the A4B fast path only a frame that asked
+        // for the parallel row kernels takes it, and only for a single row.
+        const parallel_row = self.frame_parallel_row_kernels and rows == 1 and
+            !getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION");
+        if (!parallel_row and !a4bHighMemoryFeatureEnabled(
             "ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION",
             "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION",
         )) return null;
@@ -40820,6 +40831,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn decoderRuntimeSetParallelRowKernelsOp(ctx: *anyopaque, enabled: bool) void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        self.frame_parallel_row_kernels = enabled;
         metal_runtime.antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, @intFromBool(enabled));
     }
 
@@ -43352,8 +43364,158 @@ test "metal_compute: wide decode attention matches native over F16 paged KV" {
         .{ .num_heads = 4, .num_kv_heads = 2, .head_dim = 128, .total_tokens = 41 },
         .{ .num_heads = 4, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 300 },
         .{ .num_heads = 2, .num_kv_heads = 2, .head_dim = 32, .total_tokens = 1100 },
+        // The largest cache the single-chunk variants take.
+        .{ .num_heads = 9, .num_kv_heads = 3, .head_dim = 64, .total_tokens = 3072, .split_pages = true },
+        // Past one chunk of keys, where the ordered kernel does not reach:
+        // a second chunk of one key, and three chunks.
+        .{ .num_heads = 9, .num_kv_heads = 3, .head_dim = 64, .total_tokens = 3073, .split_pages = true },
+        .{ .num_heads = 4, .num_kv_heads = 1, .head_dim = 32, .total_tokens = 6200 },
     };
     for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
+}
+
+const QuantRowGemvCase = struct {
+    format: metal_runtime_mod.MetalQuantFormat,
+    in_dim: usize,
+    out_dim: usize,
+    /// Two matrices over one input in one dispatch.
+    pair: bool = false,
+};
+
+/// Raw blocks with every packed field taking arbitrary bits and the block
+/// scales small enough that the products stay well inside F32.
+fn quantRowGemvTestWeight(allocator: std.mem.Allocator, case: QuantRowGemvCase, seed: u32) ![]u8 {
+    const block_values: usize = if (case.format == .q4_0) 32 else 256;
+    const block_bytes: usize = switch (case.format) {
+        .q4_0 => 18,
+        .q4_k => 144,
+        .q6_k => 210,
+        else => unreachable,
+    };
+    const blocks = case.out_dim * case.in_dim / block_values;
+    const raw = try allocator.alloc(u8, blocks * block_bytes);
+    errdefer allocator.free(raw);
+    var state: u32 = seed;
+    for (raw) |*byte| {
+        state = state *% 1664525 +% 1013904223;
+        byte.* = @truncate(state >> 24);
+    }
+    for (0..blocks) |block| {
+        const bytes = raw[block * block_bytes ..][0..block_bytes];
+        const scale: f16 = @as(f16, @floatFromInt(1 + block % 5)) / 4096.0;
+        const minimum: f16 = @as(f16, @floatFromInt(1 + block % 3)) / 8192.0;
+        switch (case.format) {
+            .q4_0 => std.mem.writeInt(u16, bytes[0..2], @bitCast(scale), .little),
+            .q4_k => {
+                std.mem.writeInt(u16, bytes[0..2], @bitCast(scale), .little);
+                std.mem.writeInt(u16, bytes[2..4], @bitCast(minimum), .little);
+            },
+            .q6_k => std.mem.writeInt(u16, bytes[208..210], @bitCast(scale), .little),
+            else => unreachable,
+        }
+    }
+    return raw;
+}
+
+fn expectQuantRowGemvMatchesReference(metal_cb: ops.ComputeBackend, runtime: *metal_runtime_mod.RawMetalDecodeRuntime, case: QuantRowGemvCase, first_slot: usize) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("quantized row GEMV: format={s} in={d} out={d} pair={}\n", .{ @tagName(case.format), case.in_dim, case.out_dim, case.pair });
+    const tensor_type: gguf_tensor_types.TensorType = .{ .known = switch (case.format) {
+        .q4_0 => .Q4_0,
+        .q4_k => .Q4_K,
+        .q6_k => .Q6_K,
+        else => unreachable,
+    } };
+    const format = @backingInt(case.format);
+    const matrices: usize = if (case.pair) 2 else 1;
+
+    const input = try allocator.alloc(f32, case.in_dim);
+    defer allocator.free(input);
+    for (input, 0..) |*value, index| value.* = @sin(@as(f32, @floatFromInt(index)) * 0.37) * 0.5;
+
+    var expected: [2][]f64 = undefined;
+    var magnitude: [2][]f64 = undefined;
+    var prepared: usize = 0;
+    defer for (0..prepared) |index| {
+        allocator.free(expected[index]);
+        allocator.free(magnitude[index]);
+    };
+    for (0..matrices) |index| {
+        const raw = try quantRowGemvTestWeight(allocator, case, @intCast(0x9e3779b9 +% first_slot * 31 +% index));
+        defer allocator.free(raw);
+        const dense = try allocator.alloc(f32, case.out_dim * case.in_dim);
+        defer allocator.free(dense);
+        try quant_codec.dequantizeToFloat32(tensor_type, raw, dense);
+        expected[index] = try allocator.alloc(f64, case.out_dim);
+        errdefer allocator.free(expected[index]);
+        magnitude[index] = try allocator.alloc(f64, case.out_dim);
+        prepared += 1;
+        for (0..case.out_dim) |row| {
+            var sum: f64 = 0;
+            var absolute: f64 = 0;
+            for (dense[row * case.in_dim ..][0..case.in_dim], input) |weight, activation| {
+                const product = @as(f64, weight) * activation;
+                sum += product;
+                absolute += @abs(product);
+            }
+            expected[index][row] = sum;
+            magnitude[index][row] = absolute;
+        }
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, format, first_slot + index, raw.ptr, raw.len, case.in_dim, case.out_dim));
+    }
+
+    var outputs: [2][]f32 = undefined;
+    var allocated: usize = 0;
+    defer for (outputs[0..allocated]) |output| allocator.free(output);
+    for (0..matrices) |index| {
+        outputs[index] = try allocator.alloc(f32, case.out_dim);
+        allocated += 1;
+    }
+    // The ordered kernel first, then the family, against one reference.
+    for ([_]bool{ false, true }) |parallel| {
+        metal_cb.decoderRuntimeSetParallelRowKernels(parallel);
+        defer metal_cb.decoderRuntimeSetParallelRowKernels(false);
+        for (outputs[0..matrices]) |output| @memset(output, std.math.nan(f32));
+        const before = metal_runtime_mod.runtimeMemorySnapshot(runtime).quant_row_gemv_calls;
+        if (case.pair) {
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_apply_quantized_linear_pair_slots(runtime, format, first_slot, first_slot + 1, input.ptr, 1, case.in_dim, case.out_dim, outputs[0].ptr, outputs[1].ptr));
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_apply_quantized_linear_slot_host(runtime, format, first_slot, input.ptr, 1, case.in_dim, case.out_dim, outputs[0].ptr));
+        }
+        const after = metal_runtime_mod.runtimeMemorySnapshot(runtime).quant_row_gemv_calls;
+        try std.testing.expectEqual(@as(u64, @intFromBool(parallel)), after - before);
+        for (0..matrices) |index| {
+            for (expected[index], magnitude[index], outputs[index]) |want, scale, got| {
+                try std.testing.expectApproxEqAbs(want, @as(f64, got), scale * 2e-6 + 1e-6);
+            }
+        }
+    }
+}
+
+test "metal_compute: quantized row GEMV family matches the dequantized reference" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const metal_cb = compute.computeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // Odd output widths leave the last SIMD group one row, which reads a
+    // clamped row and must not write past the output.
+    const cases = [_]QuantRowGemvCase{
+        .{ .format = .q4_k, .in_dim = 256, .out_dim = 67 },
+        .{ .format = .q4_k, .in_dim = 1024, .out_dim = 130 },
+        .{ .format = .q4_k, .in_dim = 512, .out_dim = 51, .pair = true },
+        .{ .format = .q4_k, .in_dim = 256, .out_dim = 64, .pair = true },
+        .{ .format = .q6_k, .in_dim = 256, .out_dim = 33 },
+        .{ .format = .q6_k, .in_dim = 768, .out_dim = 96 },
+        .{ .format = .q4_0, .in_dim = 160, .out_dim = 45 },
+        .{ .format = .q4_0, .in_dim = 1024, .out_dim = 128 },
+    };
+    for (cases, 0..) |case, index| try expectQuantRowGemvMatchesReference(metal_cb, runtime, case, index * 2);
 }
 
 test "metal_compute: paged decode attention matches native on Gemma qLen1 f32 cache shape" {

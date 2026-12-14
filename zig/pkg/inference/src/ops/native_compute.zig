@@ -4857,6 +4857,7 @@ pub const NativeCompute = struct {
         var prepacked = self.prepacked_matrices.valueIterator();
         while (prepacked.next()) |bytes| self.allocator.free(bytes.*);
         self.prepacked_matrices.deinit(self.allocator);
+        self.prepacked_matrices = .empty;
         self.mapped_scans.deinit(self.allocator);
         self.mapped_scans = .empty;
         self.releaseMirrorSourceClaim();

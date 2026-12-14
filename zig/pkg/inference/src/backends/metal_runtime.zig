@@ -13997,6 +13997,7 @@ pub const RawRuntimeMemoryStats = extern struct {
     decode_gqa_split_below_min_kv_calls: u64 = 0,
     generated_attention_decode_1x_calls: u64 = 0,
     attention_decode_wide_calls: u64 = 0,
+    quant_row_gemv_calls: u64 = 0,
     generated_attention_flash_prefill_calls: u64 = 0,
     generated_attention_flash_prefill_hd512_calls: u64 = 0,
     attention_prefill_direct_kv_calls: u64 = 0,

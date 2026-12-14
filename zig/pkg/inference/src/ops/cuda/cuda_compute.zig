@@ -1345,6 +1345,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes: usize = 0,
     launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks: usize = 0,
     launch_attention_gqa_decode_fast: usize = 0,
+    launch_attention_gqa_decode_wide: usize = 0,
     launch_attention_gqa_decode_fast_fallbacks: usize = 0,
     launch_attention_gqa_prefill_fast: usize = 0,
     launch_attention_gqa_prefill_tiled: usize = 0,
@@ -30947,6 +30948,14 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
             self.stats.launch_attention_gqa_decode += 1;
             self.stats.launch_attention_gqa_decode_fast += 1;
         },
+        // The wide kernel is a schedule of the fast decode route, so it counts
+        // as that route and separately as itself.
+        .decode_wide => {
+            self.stats.launch_attention += 1;
+            self.stats.launch_attention_gqa_decode += 1;
+            self.stats.launch_attention_gqa_decode_fast += 1;
+            self.stats.launch_attention_gqa_decode_wide += 1;
+        },
         .decode_fast_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
@@ -31152,6 +31161,7 @@ fn gqaDenseAttention(
             .decode_generated_score_prework_tiled64_ineligible_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_ineligible_fallback_f32",
             .decode_generated_score_prework_tiled64_symbol_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_symbol_fallback_f32",
             .decode_fast => "antfly_gqa_attention_decode_fast_f32",
+            .decode_wide => "antfly_gqa_attention_decode_wide_f32",
             .decode_fast_fallback => "antfly_gqa_attention_decode_fast_fallback_f32",
             .none => "none",
         };
@@ -45557,14 +45567,9 @@ test "LightOn BF16 vision capability includes the portable artifact driver contr
     compute.ctx.info.compute_minor = 0;
     compute.ctx.info.driver_version = 12090;
     compute.cublaslt = @as(cublaslt_mod.CublasLt, undefined);
-    const Stub = struct {
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .cuda;
-        }
-    };
-    var table: ops.ComputeBackend.VTable = undefined;
-    table.backendKind = Stub.kind;
-    var cb = ops.ComputeBackend{ .ptr = &compute, .vtable = &table };
+    // The capability reads the context, so it asks for this backend's own
+    // table rather than anything reporting the CUDA kind.
+    const cb = ops.ComputeBackend{ .ptr = &compute, .vtable = &vtable };
     try std.testing.expect(!CudaCompute.lightOnBf16VisionEnabled(&cb));
     compute.ctx.info.driver_version = 13000;
     try std.testing.expect(CudaCompute.lightOnBf16VisionEnabled(&cb));

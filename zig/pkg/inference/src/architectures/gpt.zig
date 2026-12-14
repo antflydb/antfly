@@ -923,6 +923,76 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 
+fn populateHeadNorm(store: *native_compute_mod.WeightStore) !void {
+    try @import("../ops/media_residency_test.zig").putWeight(store, "head_norm", &.{128}, null);
+}
+
+/// The query norm of one token row as the model writes it: split the row
+/// into heads, normalize each, join them, rotate.
+fn headNormRopeRow(cb: *const ComputeBackend, a: std.mem.Allocator, row: []const f32, heads: usize, head_dim: usize, position: usize) ![]f32 {
+    const input = try cb.fromFloat32Shape(row, &.{ 1, @intCast(heads * head_dim) });
+    defer cb.free(input);
+    const weight = try cb.getWeight("head_norm");
+    defer cb.free(weight);
+    // The intermediates are released before the readback, as the model does:
+    // a result the caller still holds cannot be folded into a fused kernel.
+    const rotated = rotated: {
+        const split = (try cb.reshape2d(input, heads, head_dim)) orelse return error.ReshapeFailed;
+        defer cb.free(split);
+        const normed = try cb.rmsNorm(split, weight, head_dim, 1e-6);
+        defer cb.free(normed);
+        const joined = (try cb.cloneTensorShape(normed, &.{ 1, @intCast(heads * head_dim) })) orelse return error.ReshapeFailed;
+        defer cb.free(joined);
+        break :rotated try cb.rope(joined, 1, head_dim, head_dim, 1_000_000, 1, position, false);
+    };
+    defer cb.free(rotated);
+    return cb.toFloat32(rotated, a);
+}
+
+fn checkHeadNormRopeRewrite(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const heads = 6;
+    const head_dim = 128;
+    var row: [heads * head_dim]f32 = undefined;
+    for (&row, 0..) |*value, i| value.* = (@as(f32, @floatFromInt((i * 37 + 11) % 101)) - 50) * 0.02;
+    const plan = try plan_mod.PlanCompute.create(a, cb, plan_mod.optionsFor(&cb));
+    defer plan.destroy();
+    const planned = plan.backend();
+    for ([_]usize{ 0, 1, 7, 300, 4100 }, 0..) |position, step| {
+        const want = try headNormRopeRow(&cb, a, &row, heads, head_dim, position);
+        defer a.free(want);
+        const rewritten = plan.stats.rewritten_nodes;
+        plan.beginDynamic(plan_mod.key("head-norm-rope", &.{1}), &.{position});
+        const got = try headNormRopeRow(&planned, a, &row, heads, head_dim, position);
+        defer a.free(got);
+        try plan.end();
+        for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
+        // The first step asks the optional entries; every later one records
+        // the four nodes and runs them as one.
+        if (step != 0) try std.testing.expectEqual(rewritten + 4, plan.stats.rewritten_nodes);
+    }
+}
+
+fn checkHeadNormRopeRewriteOnDevice(cb: ComputeBackend, reference: ComputeBackend) !void {
+    // The model's row comes from a device projection; a host row would have
+    // the backend decline the join before the plan ever records it.
+    const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    metal.upload_f32_inputs = true;
+    try checkHeadNormRopeRewrite(cb, reference);
+}
+
+test "GPT head norm and RoPE of one row run as the fused kernel through a Metal plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHeadNorm, checkHeadNormRopeRewriteOnDevice);
+}
+
+test "GPT head norm and RoPE of one row run as the fused kernel through a CUDA plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(populateHeadNorm, checkHeadNormRopeRewrite);
+}
+
 test "Gemma4LayerSpecCache matches only exact spec shape" {
     var layers: [35]backend_contracts.DecoderRuntimeLayerSpec = undefined;
     var cache = Gemma4LayerSpecCache{
@@ -2501,10 +2571,11 @@ fn forwardFinalHiddenTensorFromEmbeddingsWithReplayLabel(
     replay_label: []const u8,
 ) !HiddenTensorResult {
     // Recurrent history needs capture-aware argument patching and lifetime
-    // tracking. This candidate explicitly declines CUDA replay until qualified.
-    if (cb.kind() == .cuda and config.family == .qwen3_5 and config.qwen35_has_linear_attention)
-        return forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden_input, batch, seq_len, decode_context, ple_vectors);
-    if (!cudaCaptureFinalHiddenProbeEnabled(cb, batch, seq_len, decode_context)) {
+    // tracking, so a linear-attention model declines the capture until that
+    // is qualified.
+    if ((config.family == .qwen3_5 and config.qwen35_has_linear_attention) or
+        !cudaCaptureFinalHiddenProbeEnabled(cb, batch, seq_len, decode_context))
+    {
         return forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden_input, batch, seq_len, decode_context, ple_vectors);
     }
 
