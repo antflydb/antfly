@@ -541,6 +541,7 @@ pub const CatalogProjectionRequest = union(enum) {
     table_retirement_receipt: @import("../retirement/table/receipt.zig").Request,
     scope_retirement_work: u64,
     store_report_basis: u64,
+    native_schema_migration_ready: u64,
     quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
     native_return_cutover_digest: u64,
     quepaxa_replacement_candidate: u64,

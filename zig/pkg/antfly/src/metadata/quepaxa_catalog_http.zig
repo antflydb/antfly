@@ -482,6 +482,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.quepaxa_index_delivery_version and
                     required_version != topology_protocol.fenced_initial_create_version and
                     required_version != topology_protocol.fenced_fk_generation_version and
+                    required_version != topology_protocol.native_schema_migration_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -1904,7 +1905,19 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
 /// attest it. A later first FK ALTER can use that durable activation with
 /// only a serving quorum.
 pub fn activateFencedFkGeneration(group: anytype, owner: WorkToken, request: operation.RequestContext) !void {
-    const version = topology_protocol.fenced_fk_generation_version;
+    try activateMaintenanceDecoder(group, owner, request, topology_protocol.fenced_fk_generation_version);
+}
+
+pub fn activateNativeSchemaMigration(group: anytype, owner: WorkToken, request: operation.RequestContext) !void {
+    try activateMaintenanceDecoder(group, owner, request, topology_protocol.native_schema_migration_version);
+}
+
+pub fn activateSchemaPublicationDecoders(group: anytype, owner: WorkToken, request: operation.RequestContext) !void {
+    try activateFencedFkGeneration(group, owner, request);
+    try activateNativeSchemaMigration(group, owner, request);
+}
+
+fn activateMaintenanceDecoder(group: anytype, owner: WorkToken, request: operation.RequestContext, version: u16) !void {
     const group_id = group.peer.log.config.group;
     const activation = try group.store.topologyActivation(group_id);
     if (activation) |current| if (current.satisfies(group.topologyActivation(version))) return;

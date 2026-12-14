@@ -302,7 +302,7 @@ pub fn Server(comptime voters: usize) type {
                     const now_ns = time.monotonicNs();
                     if (now_ns >= next_fk_activation_ns) {
                         next_fk_activation_ns = now_ns +| 5 * std.time.ns_per_s;
-                        if (catalog_http.activateFencedFkGeneration(&self.host.voter.catalog, token, .{
+                        if (catalog_http.activateSchemaPublicationDecoders(&self.host.voter.catalog, token, .{
                             .deadline_ns = now_ns +| std.time.ns_per_s,
                         })) {
                             last_fk_activation_error = null;
@@ -311,7 +311,7 @@ pub fn Server(comptime voters: usize) type {
                             error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataSnapshotUnavailable, error.TableTopologyProtocolUpgradeRequired => {},
                             else => {
                                 if (last_fk_activation_error == null or last_fk_activation_error.? != err)
-                                    std.log.warn("QuePaxa FK decoder activation deferred err={s}", .{@errorName(err)});
+                                    std.log.warn("QuePaxa schema decoder activation deferred err={s}", .{@errorName(err)});
                                 last_fk_activation_error = err;
                             },
                         }

@@ -23350,6 +23350,66 @@ pub const ApplyStore = struct {
             try @import("../retirement/scope/fence.zig").occupied(txn, group_id, "table", table_id);
     }
 
+    /// Native relations have one physical owner and no replicated placement
+    /// intents. Recheck a current owner observation rather than treating an
+    /// absent replica roster as either finished or permanently unready.
+    pub fn nativeSchemaMigrationReady(self: *ApplyStore, group: u64, table_id: u64) !bool {
+        var txn = try self.beginIndexedReportRead(group);
+        defer txn.abort();
+        if (!try self.nativeSchemaMigrationActiveTxn(&txn, group)) return false;
+        var key: [160]u8 = undefined;
+        const raw = (try stagingGet(&txn, try tableKeyForGroup(&key, group, table_id))) orelse return false;
+        const table = try decodeTableRecord(self.alloc, raw);
+        defer metadata_table_manager.freeTable(self.alloc, table);
+        return self.nativeSchemaMigrationReadyTxn(&txn, group, table);
+    }
+
+    fn nativeSchemaMigrationActiveTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+        _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.native_schema_migration_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn nativeSchemaMigrationReadyTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord) !bool {
+        const descriptor = table.sql_persistence orelse return false;
+        if (table.read_schema_json.len == 0 or try self.fkGenerationTableLockedTxn(txn, group, table.table_id)) return false;
+        const boot = self.requireReadySqlRelationTxn(txn, group, descriptor) catch |err| switch (err) {
+            error.SqlRelationOwnerUnavailable, error.SqlRelationRecoveryIncomplete, error.SqlRelationOwnerChanged, error.TableTopologyProtocolUpgradeRequired => return false,
+            else => return err,
+        };
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const lifetime = (try sql_relation_lifetimes.read(a, txn, group, table.table_id)) orelse return false;
+        const initialized = lifetime.initialized orelse return false;
+        if (!lifetime.descriptor.eql(descriptor) or initialized.boot_generation != boot.generation or
+            initialized.reporter_incarnation != boot.reporter_incarnation or
+            !std.mem.eql(u8, &initialized.binding.native_instance, &boot.instance)) return false;
+        const ids = try self.indexedTableRangeIdsBoundedTxn(a, txn, group, table.table_id, 1);
+        if (ids.len != 1) return false;
+        var key: [256]u8 = undefined;
+        const encoded = (try stagingGet(txn, try rangeKeyForGroup(&key, group, ids[0]))) orelse return false;
+        const range = try decodeRangeRecord(a, encoded);
+        if (range.table_id != table.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != initialized.binding.shard_id or
+            metadata_table_manager.rangeDocIdentityRangeId(range) != initialized.binding.range_id) return false;
+        const address = ReportAddress.active(a, txn, group, descriptor.owner_store_id) catch |err| switch (err) {
+            error.StoreReportBaseMismatch => return false,
+            else => return err,
+        };
+        const report = (try readStoreGroupReportTxn(a, txn, group, address, range.group_id, true)) orelse return false;
+        if (report.runtime_statuses.len != 1) return false;
+        const runtime = report.runtime_statuses[0];
+        const signed = (try sql_relation_lifetimes.schemaObservation(txn, group, initialized)) orelse return false;
+        if (!std.mem.eql(u8, &signed, &try @import("../sql/relation_lifecycle/attestation.zig").nativeReportDigest(runtime))) return false;
+        const authority = runtime.source_authority orelse return false;
+        const namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = table.table_id, .shard_id = initialized.binding.shard_id, .range_id = initialized.binding.range_id });
+        if (runtime.node_id != descriptor.owner_node_id or runtime.store_id != descriptor.owner_store_id or
+            !std.mem.eql(u8, runtime.table_name, table.name) or authority.kind != .native or !std.mem.eql(u8, &authority.namespace, &namespace)) return false;
+        return @import("../table_provisioner.zig").runtimeReadyForSchemaMigration(a, table, range, runtime);
+    }
+
     /// Recheck the reconciler's durable schema-progress predicate at apply
     /// time. A caller with generic compare-and-replace authority must not
     /// retire the old read layout before every placed owner acknowledges the
@@ -25077,7 +25137,11 @@ pub const ApplyStore = struct {
         if (authority.kind != .native or !std.mem.eql(u8, &authority.namespace, &@import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(namespace))) return error.SqlRelationOwnerChanged;
         const previous = try self.sqlRelationGroupReportDigestTxn(a, txn, group, request.observationQuery());
         const observation_digest = try @import("../sql/relation_lifecycle/attestation.zig").nativeReportDigest(runtime);
-        if (previous != null and std.mem.eql(u8, &previous.?, &observation_digest)) return;
+        const record_schema = table.read_schema_json.len != 0 and try self.nativeSchemaMigrationActiveTxn(txn, group);
+        if (previous != null and std.mem.eql(u8, &previous.?, &observation_digest)) {
+            if (record_schema) try sql_relation_lifetimes.stageSchemaObservation(txn, group, initialized, observation_digest);
+            return;
+        }
         const header = (try self.loadStoreHeaderTxn(txn, group, boot.identity.store_id)) orelse return error.SqlRelationOwnerChanged;
         defer metadata_table_manager.freeStore(self.alloc, header);
         const cursor = try reportCursorTxn(a, txn, group, header.store_id);
@@ -25105,6 +25169,7 @@ pub const ApplyStore = struct {
         try self.applyStoreReportUpdateTxn(txn, group, encoded);
         const accepted = (try self.sqlRelationGroupReportDigestTxn(a, txn, group, request.observationQuery())) orelse return error.SqlRelationOwnerChanged;
         if (!std.mem.eql(u8, &accepted, &observation_digest)) return error.SqlRelationOwnerChanged;
+        if (record_schema) try sql_relation_lifetimes.stageSchemaObservation(txn, group, initialized, observation_digest);
     }
 
     fn sqlRelationReadyHostTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, record: sql_relation_boots.Record) !bool {
@@ -47170,6 +47235,15 @@ pub const ApplyStore = struct {
         previous: metadata.TableRecord,
         next: metadata.TableRecord,
     ) !bool {
+        // Native finalization is an exact cleanup of the installed table
+        // image. It also requires current evidence when no FK was removed.
+        if (previous.sql_persistence != null and previous.read_schema_json.len != 0 and
+            next.read_schema_json.len == 0 and std.mem.eql(u8, previous.schema_json, next.schema_json) and
+            try self.nativeSchemaMigrationActiveTxn(txn, group_id))
+        {
+            if (!try @import("../schema_migration_finalization.zig").matchesPublishedDefinition(self.alloc, next, previous)) return false;
+            return self.nativeSchemaMigrationReadyTxn(txn, group_id, previous);
+        }
         if (try self.relationalDefinitionsRetained(previous, next)) return true;
         // A coordinated FK generation may already have published the new
         // schema while its old read layout remains live. Once every owner has
@@ -86265,6 +86339,43 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     try std.testing.expect(!store.relationProofNeutralCommand(.{ .apply_sql_relation_boot = "{invalid" }));
     try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral(try std.json.Stringify.valueAlloc(a, claim, .{})));
     try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral("{invalid"));
+
+    // A native table has no placement intent. Its retiring read layout must
+    // wait until the initialized owner reports the exact installed schema.
+    table.read_schema_json = table.schema_json;
+    table.schema_json = "{\"version\":2}";
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        var key: [256]u8 = undefined;
+        try txn.put(try tableKeyForGroup(&key, group, table.table_id), try encodeTableRecord(a, table));
+        try txn.commit();
+    }
+    var finalized = try metadata_table_manager.cloneTable(a, table);
+    try @import("../schema_migration_finalization.zig").apply(a, &finalized);
+    try std.testing.expect(!try store.nativeSchemaMigrationReady(group, table.table_id));
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(!try store.relationalDefinitionsRetainedForMutationTxn(&txn, group, table, finalized));
+    }
+
+    runtime.freshness = "fresh";
+    runtime.doc_identity = .{ .namespace_table_id = table.table_id, .namespace_shard_id = 11, .namespace_range_id = 11 };
+    runtime.updated_at_ns += 1;
+    try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = try Submit.request(a, successor, runtime, root) });
+    try std.testing.expect(!try store.nativeSchemaMigrationReady(group, table.table_id));
+    runtime.schema_epoch = 2;
+    runtime.updated_at_ns += 1;
+    try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = try Submit.request(a, successor, runtime, root) });
+    try std.testing.expect(try store.nativeSchemaMigrationReady(group, table.table_id));
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try store.relationalDefinitionsRetainedForMutationTxn(&txn, group, table, finalized));
+        finalized.description = "unrelated edit";
+        try std.testing.expect(!try store.relationalDefinitionsRetainedForMutationTxn(&txn, group, table, finalized));
+    }
 }
 
 test "SQL table trigger source physical query bindings retain incomplete and corrupt coverage refusal" {

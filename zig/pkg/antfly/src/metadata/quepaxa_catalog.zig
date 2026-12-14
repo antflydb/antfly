@@ -51,7 +51,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
         restore_activation_decoder_version
     else switch (version) {
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version => version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version => version,
         else => null,
     };
 }
@@ -291,7 +291,12 @@ pub fn Group(comptime Peer: type) type {
                     var readiness = try reconciler.SchemaMigrationReadiness.init(capture.a, current, tables);
                     defer readiness.deinit();
                     for (tables) |table| {
-                        if (!readiness.ready(table.table_id)) continue;
+                        if (table.read_schema_json.len == 0) continue;
+                        const ready = if (table.sql_persistence != null)
+                            try capture.store.nativeSchemaMigrationReady(capture.group, table.table_id)
+                        else
+                            readiness.ready(table.table_id);
+                        if (!ready) continue;
                         if ((try capture.store.getTableTransitionFence(capture.group, table.table_id)).active()) continue;
                         var final = try @import("table_manager.zig").cloneTable(capture.a, table);
                         try @import("schema_migration_finalization.zig").apply(capture.a, &final);

@@ -1318,6 +1318,9 @@ pub const RaftApplyStore = struct {
     pub fn storeReportBasis(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, store_id: u64) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         return self.catalogProjection(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, a, group, .{ .store_report_basis = store_id });
     }
+    pub fn nativeSchemaMigrationReady(self: *RaftApplyStore, group: u64, table_id: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, group, .{ .native_schema_migration_ready = table_id });
+    }
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
     }

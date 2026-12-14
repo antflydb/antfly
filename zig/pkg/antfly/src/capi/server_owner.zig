@@ -3088,6 +3088,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.storeReportBasis(a, group_id, store_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_schema_migration_ready => |table_id| {
+                    const value = handle.store.nativeSchemaMigrationReady(group_id, table_id) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_return_cutover_digest => |group| {
                     const value = handle.store.nativeReturnCutoverDigest(group_id, group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

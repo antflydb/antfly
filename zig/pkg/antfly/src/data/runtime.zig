@@ -16043,7 +16043,13 @@ pub const DataServer = struct {
             .applied_index = applied.index,
             .native_position = applied.native_position,
         };
-        if (native_lane) receipt = try self.attestFkGenerationSourceReceipt(scratch, group_id, table_name, native_scope, receipt, applied, context);
+        if (native_lane) {
+            receipt = try self.attestFkGenerationSourceReceipt(scratch, group_id, table_name, native_scope, receipt, applied, context);
+            // The native shard has no placement progress stream. Publish the
+            // installed schema and index state from the actual owner before
+            // acknowledging the install to the catalog.
+            if (request.action == .install) try self.publishNativeOwnerGroup(group_id, table_name, context);
+        }
         try receipt.validate(request);
         return receipt;
     }
