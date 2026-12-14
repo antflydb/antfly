@@ -9629,6 +9629,72 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
     }
 }
 
+// Test-only ceiling on split I/O savings. The prior rows keep their scoring
+// origin. Only the routing matrix contains decoded approximations.
+fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
+    if (!options.assume_absent_ids or !options.skip_vector_store or options.suppress_quantized_payload_persist or
+        !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
+        self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
+        leaf.parent == 0 or self.quantizer.ex_bits != 4 or
+        (options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options))) return null;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const prefix = try self.splitExperimentPrefix(tmp, leaf) orelse return null;
+    const n = prefix.member_ids.len;
+    if (n == 0 or n >= leaf.members.len or !std.mem.eql(u64, prefix.member_ids, leaf.members[0..n])) return null;
+    const batch = options.batch_vectors orelse return null;
+    for (prefix.member_ids) |id| if (batch.get(id) != null) return null;
+    const d: usize = self.config.dims;
+    for (leaf.members[n..], n..) |id, i| {
+        const source = batch.get(id) orelse return null;
+        if (source.len != d) return null;
+        _ = self.transformVector(source, matrix[i * d ..][0..d]);
+    }
+    if (prefix.quantized != .rabit or prefix.quantized.rabit.ex_bits != 4) return null;
+    validateQuantizedSet(self, &prefix.quantized, n) catch return null;
+    const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
+    const row = try tmp.alloc(u8, codec.rowBytes());
+    const codes = &prefix.quantized.rabit;
+    for (0..n) |i| {
+        @memcpy(row[0..codec.codeBytes()], codes.exCode(i));
+        for ([_]f32{ codes.centroid_distances[i], codes.ex_factors[2 * i], codes.ex_factors[2 * i + 1], codes.centroid_dot_products[i] }, 0..) |x, j|
+            std.mem.writeInt(u32, row[codec.codeBytes() + j * 4 ..][0..4], @bitCast(x), .little);
+        const out = matrix[i * d ..][0..d];
+        codec.decode(codes.centroid, row, out);
+        const norm = vec.normalize(out);
+        if (!(norm > 0) or !std.math.isFinite(norm)) return null;
+    }
+    var result = try prefix.quantized.clone(self.alloc);
+    errdefer result.deinit(self.alloc);
+    try self.quantizer.quantizeWithSet(&result.rabit, matrix[n * d ..], leaf.members.len - n);
+    try validateQuantizedSet(self, &result, leaf.members.len);
+    std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, n, leaf.members.len - n });
+    return result;
+}
+
+fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, members: []const u64, codes: *const hbc_runtime.QuantizedSet) !void {
+    const rows = try self.alloc.alloc(usize, node.members.len);
+    defer self.alloc.free(rows);
+    var cursor: usize = 0;
+    for (node.members, rows) |id, *row| {
+        while (cursor < members.len and members[cursor] != id) cursor += 1;
+        if (cursor == members.len) return error.InvalidPostingRows;
+        row.* = cursor;
+        cursor += 1;
+    }
+    var child = try codes.selectRows(self.alloc, rows);
+    defer child.deinit(self.alloc);
+    // The diameter of the unit sphere is safe for all cosine rows. Never
+    // publish a tight radius based on reconstructed points.
+    node.covering_radius = posting.conservativeCosineRadius(2);
+    try savePackedNodeValue(self, txn, node);
+    try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
+    clearDeferredQuantizedNode(self, node.id);
+    try self.cacheNode(node);
+    try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -9668,7 +9734,11 @@ pub fn splitLeafWithOptions(
     if (auditing) self.beginSplitAudit();
     defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
-    if (!try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
+    const can_experiment = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "splitExperimentPrefix") and @TypeOf(options) == hbc_runtime.BatchInsertOptions;
+    var reused = if (can_experiment) try prepareSplitReuse(self, leaf, options, vec_data) else @as(?hbc_runtime.QuantizedSet, null);
+    defer if (reused) |*set| set.deinit(self.alloc);
+    if (can_experiment) self.recordSplitExperiment(options, count, reused != null);
+    if (reused == null and !try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
@@ -9748,11 +9818,11 @@ pub fn splitLeafWithOptions(
     defer if (left_vectors.len > 0) self.alloc.free(left_vectors);
     var right_vectors: []f32 = &.{};
     defer if (right_vectors.len > 0) self.alloc.free(right_vectors);
-    if (publish_known_quantized_now or self.config.metric != .inner_product) {
+    if (reused == null and (publish_known_quantized_now or self.config.metric != .inner_product)) {
         left_vectors = try copyNodeMemberVectorsFromSource(self, &left_node, leaf.members, vec_data);
         right_vectors = try copyNodeMemberVectorsFromSource(self, &right_node, leaf.members, vec_data);
     }
-    if (self.config.metric != .inner_product) {
+    if (reused == null and self.config.metric != .inner_product) {
         left_node.covering_radius = coveringRadiusForMatrix(self.config.metric, left_node.centroid, left_vectors, left_node.members.len);
         right_node.covering_radius = coveringRadiusForMatrix(self.config.metric, right_node.centroid, right_vectors, right_node.members.len);
     }
@@ -9799,7 +9869,10 @@ pub fn splitLeafWithOptions(
 
         for (right_node.members) |vid| try self.putVecLeaf(txn, vid, right_id);
     } else if (leaf_parent != 0) {
-        if (publish_known_quantized_now) {
+        if (can_experiment and reused != null) {
+            try saveReusedSplitChild(self, txn, &left_node, leaf.members, &reused.?);
+            try saveReusedSplitChild(self, txn, &right_node, leaf.members, &reused.?);
+        } else if (publish_known_quantized_now) {
             try saveLeafNodeWithKnownVectors(self, txn, &left_node, left_vectors, now_fn, elapsed_fn);
             try saveLeafNodeWithKnownVectors(self, txn, &right_node, right_vectors, now_fn, elapsed_fn);
         } else {
@@ -14269,6 +14342,56 @@ fn checkEmeansLeafSplit(alloc: Allocator, identical: bool) !void {
 // Diagnostic only. Isolate the routing loss of one split from ANN scoring.
 // A query visits one child and reranks its members exactly; the oracle
 // scores the entire unsplit leaf. All arms share data, queries and RNG.
+test "four bit split reuse preserves scoring origin and rejects non-append membership" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        alloc: std.mem.Allocator,
+        config: types.HBCConfig,
+        quantizer: quantizer_mod.RaBitQuantizer,
+        prefix: hbc_runtime.NativeLeafScanView,
+        update: bool = false,
+        pub fn splitExperimentPrefix(m: *@This(), _: std.mem.Allocator, _: *const types.Node) !?hbc_runtime.NativeLeafScanView {
+            return m.prefix;
+        }
+        fn get(ptr: *const anyopaque, id: u64) ?[]const f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ptr));
+            return if (id == 3 or (id == 1 and m.update)) &.{ 0, 0, 1, 0 } else null;
+        }
+        fn transformVector(_: *@This(), src: []const f32, out: []f32) []const f32 {
+            @memcpy(out, src);
+            return out;
+        }
+    };
+    const origin = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
+    const data = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    var idx: Mock = .{ .alloc = a, .config = .{ .dims = 4, .metric = .cosine, .use_quantization = true, .quantization_bits = 4, .split_algo = .kmeans, .prefer_key_local_leaf_splits = false }, .quantizer = try quantizer_mod.RaBitQuantizer.init(a, 4, 42, .cosine), .prefix = undefined };
+    defer idx.quantizer.deinit();
+    idx.quantizer.ex_bits = 4;
+    idx.prefix = .{ .member_ids = &.{ 1, 2 }, .quantized = .{ .rabit = try idx.quantizer.quantize(&origin, data[0..8], 2) } };
+    defer idx.prefix.quantized.deinit(a);
+    var ids = [_]u64{ 1, 2, 3 };
+    const node: types.Node = .{ .id = 2, .is_leaf = true, .level = 1, .parent = 1, .centroid = &.{}, .children = &.{}, .members = &ids };
+    var matrix: [12]f32 = undefined;
+    var opts: hbc_runtime.BatchInsertOptions = .{ .skip_vector_store = true, .assume_absent_ids = true, .batch_vectors = .{ .ptr = &idx, .getFn = Mock.get } };
+    var reused = (try prepareSplitReuse(&idx, &node, opts, &matrix)) orelse return error.ExpectedSplitReuse;
+    defer reused.deinit(a);
+    var exact = try idx.quantizer.quantize(&origin, &data, 3);
+    defer exact.deinit(a);
+    try std.testing.expectEqualDeep(exact, reused.rabit);
+    try std.testing.expectEqualSlices(f32, data[8..], matrix[8..]);
+    try vec.validateUnitVectorSet(&.{ .dims = 4, .count = 3, .data = &matrix });
+    opts.assume_absent_ids = false;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.assume_absent_ids = true;
+    idx.update = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    idx.update = false;
+    ids = .{ 2, 1, 3 };
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    ids = .{ 1, 2, 4 };
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+}
+
 test "four bit split routing against exhaustive cosine" {
     const a = std.testing.allocator;
     const d = 768;
