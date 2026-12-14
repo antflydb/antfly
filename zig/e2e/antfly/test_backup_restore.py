@@ -3572,23 +3572,31 @@ def _exercise_encrypted_document_merge(cluster):
     )
     assert merged is not None, cluster.debug_logs()
 
-    def cold_reopen():
-        for process in cluster.data_procs:
-            assert process.poll() is None, cluster.debug_logs()
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
+    all_voters = tuple(range(len(cluster.data_procs)))
+    first = (0, 1, 2)
+    laggards = all_voters[3:]
+    stores = None
+
+    def audit():
+        nonlocal stores
         markers = [term.encode() for term in terms]
-        stores = _assert_quepaxa_table_protection(
+        observed = _assert_quepaxa_table_protection(
             cluster,
             merged[1],
             markers + [base64.b64encode(marker) for marker in markers],
             full_text=True,
         )
-        for index in range(len(cluster.data_procs)):
-            cluster.restart_crashed_node(metadata=False, index=index)
-        _assert_group_local_rows(cluster, merged, documents)
-        return stores
+        if stores is None:
+            stores = observed
+        else:
+            assert observed == stores
+
+    def cold_reopen(voters):
+        cluster.restart_cold_majority(
+            metadata=False, voters=voters, inspect_stopped=audit
+        )
+        _assert_group_local_rows(cluster, merged, documents, voters=voters)
+        verify_index(voters)
 
     def indexed(api_url, term, expected):
         response = session.post(
@@ -3607,8 +3615,9 @@ def _exercise_encrypted_document_merge(cluster):
             and [hit["_id"] for hit in replies[0]["hits"]["hits"]] == expected
         )
 
-    def verify_index():
-        for api_url in cluster.data_api_urls:
+    def verify_index(voters):
+        for index in voters:
+            api_url = cluster.data_api_urls[index]
             for term in terms:
                 expected = [
                     key for key, row in documents.items() if row["title"] == term
@@ -3618,20 +3627,27 @@ def _exercise_encrypted_document_merge(cluster):
                 ), cluster.debug_logs()
 
     with requests.Session() as session:
-        verify_index()
-        stores = cold_reopen()
-        verify_index()
+        verify_index(all_voters)
+        cluster.assert_processes_alive()
+        cold_reopen(first)
         # Rewrite a former donor row and the untouched range in one batch.
         # Retired terms must stay absent even after reopening old generations.
         updates = {}
         for key in ("0:small", "z:untouched"):
             terms.append(secrets.token_hex(24))
             updates[key] = {"title": terms[-1]}
-        _batch_cluster_docs_when_writable(cluster, session, table, inserts=updates)
+        _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=updates, offline_data=laggards
+        )
         documents.update(updates)
-        verify_index()
-        assert cold_reopen() == stores
-        verify_index()
+        verify_index(first)
+        cluster.assert_processes_alive(offline_data=laggards)
+        if laggards:
+            # Only one voter overlaps the committing majority. Require both
+            # laggards to catch up locally before the full roster restarts.
+            cold_reopen((first[-1], *laggards))
+            cluster.assert_processes_alive(offline_data=first[:-1])
+        cold_reopen(all_voters)
 
 
 def _assert_group_local_rows(cluster, topology, documents, *, voters=None):
