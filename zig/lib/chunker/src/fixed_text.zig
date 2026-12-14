@@ -134,18 +134,29 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
     var previous_start: usize = 0;
     var chunk_id: u32 = 0;
 
+    var cursor: usize = 0;
+    var section_index: u32 = 0;
+    var chunk_section: u32 = 0;
     for (sections) |section| {
         // Empty and tokenizer-empty sections (such as whitespace) are only
         // boundaries. They must not anchor a span or emit a chunk artifact.
         if (section.tokens == 0) continue;
+        // Walk the original bytes once, counting even empty sections.
+        while (std.mem.indexOfPos(u8, text[0..section.start], cursor, separator)) |pos| {
+            cursor = pos + separator.len;
+            section_index += 1;
+        }
+        cursor = section.start;
+        const boundary = cfg.hard_separator and chunk_section != section_index;
         const section_tokens = section.tokens;
         // Count the actual source span, including separators between sections.
-        const candidate_tokens = if (current.items.len > 0)
+        const candidate_tokens = if (!boundary and current.items.len > 0)
             try countTokens(alloc, tokenizer, text[current.items[0].start .. section.start + section.text.len])
         else
             section_tokens;
-        if (current.items.len > 0 and candidate_tokens > target_tokens) {
-            const chunk = buildChunk(text, current.items, chunk_id);
+        if (current.items.len > 0 and (boundary or candidate_tokens > target_tokens)) {
+            var chunk = buildChunk(text, current.items, chunk_id);
+            chunk.section_index = chunk_section;
             if (hasMinimumContent(chunk.text.?, cfg.min_chars)) {
                 try chunks.append(alloc, chunk);
                 chunk_id += 1;
@@ -156,7 +167,7 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
             previous_text = chunk.text.?;
             current.clearRetainingCapacity();
 
-            if (overlap_tokens > 0 and previous_text.len > 0) {
+            if (!boundary and overlap_tokens > 0 and previous_text.len > 0) {
                 // A full-size next section leaves no room for overlap.
                 const overlap_budget = @min(overlap_tokens, target_tokens -| section_tokens);
                 const overlap_start = try computeOverlapStart(alloc, tokenizer, previous_text, overlap_budget);
@@ -173,6 +184,7 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
             }
         }
 
+        if (current.items.len == 0) chunk_section = section_index;
         try current.append(alloc, .{
             .text = section.text,
             .start = section.start,
@@ -181,7 +193,8 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
     }
 
     if (current.items.len > 0 and (max_chunks == 0 or chunks.items.len < max_chunks)) {
-        const chunk = buildChunk(text, current.items, chunk_id);
+        var chunk = buildChunk(text, current.items, chunk_id);
+        chunk.section_index = chunk_section;
         if (hasMinimumContent(chunk.text.?, cfg.min_chars)) try chunks.append(alloc, chunk);
     }
 

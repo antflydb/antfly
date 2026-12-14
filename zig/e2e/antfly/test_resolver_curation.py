@@ -22,7 +22,6 @@ from uuid import uuid4
 import pytest
 import requests
 
-
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
@@ -898,3 +897,17 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
     assert migration["changed"]
     assert api._request("POST", path, graph).status_code == 201
     wait_for_graph("company")
+
+    artifact = f"/tables/{source}/documents/note/artifacts/resolved"
+    records = api.get(artifact)["resolution"]["entities"]
+    assert {item["doc_ref"]["key"] for item in records} == {
+        "company/juniper",
+        "product/ledger",
+    }
+    assert all("decision" in item and "confidence" in item for item in records)
+    raw = api.get(artifact + "?detail=raw")
+    assert raw["resolution"]["entities"] == records
+    response = api._request(
+        "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+    )
+    assert response.status_code == 202, response.text

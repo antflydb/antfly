@@ -17142,6 +17142,7 @@ pub const Node = struct {
                 .id = @intCast(chunk.id),
                 .mime_type = chunk.mime_type,
                 .text = chunk.text,
+                .section_index = if (chunk.section_index) |n| @intCast(n) else null,
                 .start_char = if (chunk.start_char) |v| @intCast(v) else null,
                 .end_char = if (chunk.end_char) |v| @intCast(v) else null,
                 .data = encoded_data,
@@ -25863,7 +25864,16 @@ pub const Node = struct {
                     }
                 }
                 if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
-                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
+                    var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
+                    var ctl = httpInferenceExecutionControl(self, ctx);
+                    ctl.document_diagnostic = &diagnostic;
+                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, ctl) catch |err| {
+                        if (err == error.InvalidDocumentSelection and diagnostic.page_count != null)
+                            return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Selected page exceeds the source page count", .page_count = diagnostic.page_count });
+                        if (err == error.DocumentOutputTooLarge and diagnostic.max_output_bytes != 0)
+                            return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Read smaller page ranges", .limit = .{ .name = "max_output_bytes", .maximum = diagnostic.max_output_bytes }, .page_count = diagnostic.page_count, .page_number = diagnostic.page_number, .output_bytes = diagnostic.output_bytes });
+                        return documentFailureResponse(ctx, err);
+                    };
                     defer ctx.allocator.free(result);
                     try ctx.setHeader("content-type", "application/json");
                     _ = ctx.response.body(result);
@@ -29437,6 +29447,12 @@ pub const Node = struct {
             if (failure.limit != null) return extractionV2FailureResponse(ctx, err, failure);
             if (err == error.UnsupportedEmbeddingDecisionKind)
                 return unsupportedFeatureResponse(ctx, request_json, err, .{}, "INVALID_REQUEST", "Embedding similarity supports single and multi label sets");
+            if (err == error.InvalidDecideRequest or err == error.UnsupportedDecideModel or err == error.ReservedExtractionMarker) {
+                var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer arena.deinit();
+                if (try @import("decision_diagnostics.zig").diagnose(arena.allocator(), request_json, err)) |problem|
+                    return ctx.status(400).json(problem);
+            }
             return decideFailureResponse(ctx, err);
         };
         defer ctx.allocator.free(response_json);
@@ -43414,7 +43430,10 @@ fn applyFixedChunkConfig(config: *lib_chunker.FixedChunkConfig, raw: api.ChunkCo
         if (text.overlap_tokens) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkOverlapTokens;
             candidate.text.overlap_tokens = @intCast(value);
+        } else if (candidate.text.overlap_tokens >= candidate.text.target_tokens) {
+            candidate.text.overlap_tokens = candidate.text.target_tokens / 10;
         }
+        if (text.hard_separator) |enabled| candidate.text.hard_separator = enabled;
         if (text.min_chars) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkMinChars;
             candidate.text.min_chars = @intCast(value);

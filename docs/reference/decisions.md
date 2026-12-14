@@ -423,3 +423,17 @@ Probabilities from different models are not calibrated against each other, so
 set each band on labelled examples for the models involved and measure how
 often inputs escalate. The trace has what an evaluation needs: the answering
 stage, whether each answer escalated, and per-stage usage.
+
+### GLiNER schema characters and validation
+
+GLiNER reserves `(` and `)` in classification schema strings, including
+question names, instructions, choice values, and descriptions. For an aside,
+write `yes [in favor]`. Ordinary input text can contain parentheses.
+GLiNER also reserves `[P]`, `[L]`, `[C]`, `[E]`, `[R]`, `[DESCRIPTION]`,
+`[EXAMPLE]`, `[OUTPUT]`, `[SEP_TEXT]`, and `[SEP_STRUCT]` in schema strings.
+
+For a choice question, supply `instructions` and an array of objects such
+as `[{"value":"yes"},{"value":"no"}]`. Check the HTTP 400 response's
+`path` for a JSON Pointer such as `/questions/0/choices/1/description`.
+A reserved marker appears in `reserved`. Trained models that reject choice
+examples report `UNSUPPORTED_FEATURE` with the model and examples path.

@@ -2941,6 +2941,11 @@ pub fn handleDocumentArtifactManifest(
     };
     defer manifest.deinit(alloc);
 
+    var resolution: ?std.json.Parsed(std.json.Value) = if (std.mem.eql(u8, manifest.content_type, "application/vnd.antfly.resolution+json"))
+        try std.json.parseFromSlice(std.json.Value, alloc, manifest.manifest_json, .{})
+    else
+        null;
+    defer if (resolution) |*parsed| parsed.deinit();
     const ChildRangeResponse = struct {
         range_id: []const u8,
         range_kind: []const u8,
@@ -2985,6 +2990,7 @@ pub fn handleDocumentArtifactManifest(
         merge_operation_count: usize,
         last_error_code: ?[]const u8,
         last_error_message: ?[]const u8,
+        resolution: ?std.json.Value = null,
         manifest_json: ?[]const u8 = null,
         state_json: ?[]const u8,
         reprocess: ?db_mod.types.DocumentArtifactReprocessStatus,
@@ -3040,6 +3046,7 @@ pub fn handleDocumentArtifactManifest(
             .last_error_code = manifest.last_error_code,
             .last_error_message = manifest.last_error_message,
             .reprocess = manifest.reprocess,
+            .resolution = if (resolution) |parsed| parsed.value else null,
             .manifest_json = if (opts.detail == .raw and (manifest.manifest_json.len != 0 or manifest.reprocess == null)) manifest.manifest_json else null,
             .state_json = if (opts.detail == .raw) manifest.state_json else null,
         }, .{ .emit_null_optional_fields = false }),
