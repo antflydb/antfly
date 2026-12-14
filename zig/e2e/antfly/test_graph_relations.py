@@ -98,3 +98,54 @@ def test_graph_operations_start_from_named_relations(stateful_api, num_shards):
         assert reached == {"c", "d"}, (name, graph[name])
     buckets = response["aggregations"]["cited"]["buckets"]
     assert buckets == [{"key": "cited", "doc_count": 2}], buckets
+
+
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_incoming_direct_edges_keep_target_table(stateful_api, num_shards):
+    suffix = time.time_ns()
+    tasks, people = f"tasks_{suffix}", f"people_{suffix}"
+    stateful_api.create_table(people, num_shards=1)
+    stateful_api.create_table(
+        tasks,
+        num_shards=num_shards,
+        indexes={"links": {"type": "graph", "edge_types": [{"name": "assigned"}]}},
+    )
+    assert wait_until(
+        lambda: ready_index_status(
+            stateful_api.get_index(tasks, "links"), until="queryable"
+        ),
+        timeout_s=120,
+        interval_s=0.5,
+        retry_not_found=True,
+    )
+    key = "person/ada"
+    stateful_api.batch_write(people, inserts={key: {"name": "Ada"}})
+    edges = {
+        "local": {"target": key},
+        "qualified": {"target": {"table": people, "key": key}},
+        "tagged": {"target": key, "target_table": people},
+        "legacy": {"target": key, "metadata": {"target_table": people}},
+    }
+    stateful_api.batch_write(
+        tasks,
+        inserts={
+            name: {"title": name, "_edges": {"links": {"assigned": [edge]}}}
+            for name, edge in edges.items()
+        },
+        sync_level="full_index",
+    )
+    for table, expected in (
+        (tasks, {"local"}),
+        (people, {"qualified", "tagged", "legacy"}),
+    ):
+        walk = {
+            "start": {"identities": [{"key": key, "table": table}]},
+            "direction": "in",
+            "max_depth": 1,
+        }
+        response = stateful_api.query_table(
+            tasks,
+            {"limit": 0, "graph_queries": {"n": {"index": "links", "traverse": walk}}},
+        )
+        nodes = response["responses"][0]["graph_results"]["n"]["nodes"]
+        assert {node["key"] for node in nodes} == expected

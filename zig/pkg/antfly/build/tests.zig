@@ -9104,7 +9104,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const resolver_candidate_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{ "SourceCandidateProvider", "resolver diagnostics cloning" },
+        .filters = &.{ "SourceCandidateProvider", "resolver diagnostics cloning", "document mapper normalizes qualified direct edges" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-resolver-candidate-test", "Verify bounded resolver candidate retrieval and provider batches")
