@@ -18448,6 +18448,64 @@ test "native restore manifest requirement survives snapshot recovery and fences 
     try std.testing.expect(try replica.nativeRestoreManifestRequired(group));
     const fresh = try jobs.key(a, 4);
     const unsigned_record = try jobs.encode(a, 4, unsigned, "queued");
+    const marker = ApplyStore.metadata_hot_standby;
+    var standby = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-standby", .{root}) });
+    defer standby.deinit();
+    try std.testing.expect(try standby.snapshotBuilder().installSnapshot(a, group, 1, before));
+    var policy_buf: [96]u8 = undefined;
+    const policy_key = try restore_inputs.nativeManifestRequiredKey(&policy_buf, group);
+    const effect = effect: {
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var journal = command_journal.Journal.init(alloc, &txn);
+        defer journal.deinit();
+        try journal.attach();
+        try std.testing.expectError(error.MetadataCommandMutationScope, journal.capture.touch("metadata:800000000000000g:native-restore-manifest-required"));
+        try journal.capture.touch(policy_key);
+        var key_buf: [256]u8 = undefined;
+        try journal.capture.touch(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3));
+        try journal.accept();
+        break :effect try marker.encode(a, &journal.capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
+    };
+    try expectStandbyPolicyEffect(a, &standby, effect);
+    try std.testing.expect(try standby.nativeRestoreManifestRequired(group));
+    for (0..4) |scenario| {
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
+        txn.mutation_capture = &capture;
+        var key_buf: [256]u8 = undefined;
+        switch (scenario) {
+            0 => try txn.delete(policy_key),
+            1 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 4), unsigned_record),
+            2 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, unsigned, "running")),
+            else => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 1), try jobs.encode(a, 1, unsigned, "running")),
+        }
+        txn.mutation_capture = null;
+        const payload = try marker.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 2, .group_id = group, .count = 0 });
+        const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(payload);
+        const frame = try ApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, payload);
+        const replay = standby.applyHotStandbyRecord(.{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 2, .previous_lsn = 1, .payload = frame });
+        if (scenario < 3) try std.testing.expectError(error.InvalidMetadataHAEffect, replay) else try replay;
+    }
+    const checkpoint_path = try std.fmt.allocPrint(a, "{s}-checkpoint", .{root});
+    const seed = try standby.exportHotStandbyCheckpoint(std.testing.io, checkpoint_path);
+    var recovered = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-recovered", .{root}) });
+    defer recovered.deinit();
+    try recovered.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, seed.size_bytes);
+    try std.testing.expect(try recovered.nativeRestoreManifestRequired(group));
+    try std.testing.expectEqualStrings(try jobs.encode(a, 1, unsigned, "running"), (try recovered.getRestoreJobRecord(a, group, legacy_job)).?);
+    try recovered.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = unsigned_record } });
+    try std.testing.expect((try recovered.getRestoreJobRecord(a, group, fresh)) == null);
+    {
+        var file = try std.Io.Dir.cwd().openFile(std.testing.io, checkpoint_path, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, "AFMCHK01", 0);
+    }
+    var stale = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-stale", .{root}) });
+    defer stale.deinit();
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, stale.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, seed.size_bytes));
     try replica.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = unsigned_record } });
     try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = fresh, .value = unsigned_record } });
     try std.testing.expect((try replica.getRestoreJobRecord(a, group, fresh)) == null);
@@ -20658,6 +20716,15 @@ pub const ApplyStore = struct {
         const root_prefix = try store_root_enrollment.prefix(&root_prefix_buf, descriptor.group_id);
         var mount_buf: [128]u8 = undefined;
         const mount_prefix = try native_readiness.mountPrefix(&mount_buf, descriptor.group_id);
+        var native_restore_buf: [128]u8 = undefined;
+        var native_publication_buf: [128]u8 = undefined;
+        const native_restore_prefix = try native_birth.VerifiedRestoreRange.prefix(&native_restore_buf, descriptor.group_id);
+        const native_publication_prefix = try native_birth.Publication.prefix(&native_publication_buf, descriptor.group_id);
+        var new_publication: ?native_birth.Publication = null;
+        var manifest_buf: [96]u8 = undefined;
+        const manifest_policy_key = try restore_inputs.nativeManifestRequiredKey(&manifest_buf, descriptor.group_id);
+        var jobs_buf: [128]u8 = undefined;
+        const jobs_prefix = try restoreJobPrefixForGroup(&jobs_buf, descriptor.group_id);
         var pending_root: StandbyEnrollment = .{};
         var seen_policies: metadata_hot_standby.ProofPolicies = .{};
         var floor_buf: [96]u8 = undefined;
@@ -20705,6 +20772,35 @@ pub const ApplyStore = struct {
                         requireMountAdvance(previous.position, candidate.position) catch return error.InvalidMetadataHAEffect;
                 }
             }
+            if (std.mem.startsWith(u8, row.key, native_restore_prefix)) {
+                const raw = row.value orelse return error.InvalidMetadataHAEffect;
+                _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, topology_protocol.native_primary_restore_verification_version);
+                validateNativeRestoreRangeSnapshot(self.alloc, descriptor.group_id, .{ .key = row.key, .value = raw }, &txn) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => return error.InvalidMetadataHAEffect,
+                };
+                if (try stagingGet(&txn, row.key)) |old| {
+                    const prior = try native_birth.VerifiedRestoreRange.parse(self.alloc, old);
+                    const observed_restore = try native_birth.VerifiedRestoreRange.parse(self.alloc, raw);
+                    if (!std.meta.eql(prior.expected, observed_restore.expected) or !std.meta.eql(prior.archive, observed_restore.archive) or
+                        !std.meta.eql(prior.binding, observed_restore.binding)) return error.InvalidMetadataHAEffect;
+                }
+            }
+            if (std.mem.startsWith(u8, row.key, native_publication_prefix)) {
+                const raw = row.value orelse return error.InvalidMetadataHAEffect;
+                if (try stagingGet(&txn, row.key)) |old| {
+                    if (!std.mem.eql(u8, old, raw)) return error.InvalidMetadataHAEffect;
+                } else {
+                    // One standalone publish command updates one table and
+                    // completes its restore job in the same transaction.
+                    if (new_publication != null) return error.InvalidMetadataHAEffect;
+                    const candidate = native_birth.Publication.decode(raw) catch return error.InvalidMetadataHAEffect;
+                    var key: [128]u8 = undefined;
+                    if (!std.mem.eql(u8, row.key, try native_birth.Publication.key(&key, descriptor.group_id, candidate.table_id)))
+                        return error.InvalidMetadataHAEffect;
+                    new_publication = candidate;
+                }
+            }
             if (std.mem.startsWith(u8, row.key, root_prefix)) {
                 pending_root.observe(self.alloc, &txn, descriptor.group_id, row.key, row.value) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
@@ -20715,6 +20811,20 @@ pub const ApplyStore = struct {
                     seen_policies.native_restore = true;
                 }
             } else if (store_root_enrollment.recordParent(row.key) != null) return error.InvalidMetadataHAEffect;
+            if (std.mem.eql(u8, row.key, manifest_policy_key)) {
+                const marker = row.value orelse return error.InvalidMetadataHAEffect;
+                if (!decoder.header.policies.signed_manifest or !std.mem.eql(u8, marker, restore_inputs.native_manifest_required_marker))
+                    return error.InvalidMetadataHAEffect;
+                seen_policies.signed_manifest = true;
+            } else if (restore_inputs.isNativeManifestRequiredKey(row.key)) return error.InvalidMetadataHAEffect;
+            if (isRestoreJobHeader(jobs_prefix, row.key)) {
+                if (row.value) |job| {
+                    self.validateStandbyNativeJob(&txn, descriptor.group_id, row.key, job, decoder.header.policies.signed_manifest) catch |err| switch (err) {
+                        error.OutOfMemory, error.Canceled => return err,
+                        else => return error.InvalidMetadataHAEffect,
+                    };
+                }
+            }
             if (std.mem.eql(u8, row.key, replication_policy_key)) {
                 const marker = row.value orelse return error.InvalidMetadataHAEffect;
                 if (!decoder.header.policies.replication_bootstrap or !std.mem.eql(u8, marker, replication_attest.pq_required_marker))
@@ -20743,6 +20853,15 @@ pub const ApplyStore = struct {
                 else => return err,
             };
         }
+        if (new_publication) |candidate| {
+            var key: [128]u8 = undefined;
+            const address = try native_birth.Publication.key(&key, descriptor.group_id, candidate.table_id);
+            const version = verifyRetainedNativePublication(self.alloc, &txn, descriptor.group_id, .{ .key = address, .value = &candidate.encode() }, true) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHAEffect,
+            };
+            _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, version);
+        }
         pending_root.verify(self.alloc, &txn, descriptor.group_id) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => return error.InvalidMetadataHAEffect,
@@ -20756,6 +20875,7 @@ pub const ApplyStore = struct {
             };
         }
         if (!std.meta.eql(seen_policies, decoder.header.policies) or
+            (seen_policies.signed_manifest and !try self.nativeRestoreManifestRequiredTxn(&txn, descriptor.group_id)) or
             (seen_policies.replication_bootstrap and !try self.replicationBootstrapPqActiveTxn(&txn, descriptor.group_id)) or
             (seen_policies.initial_child and !try self.initialChildMldsa87RequiredTxn(&txn, descriptor.group_id)))
             return error.InvalidMetadataHAEffect;
@@ -20927,9 +21047,27 @@ pub const ApplyStore = struct {
         return activation != null;
     }
 
+    fn validateStandbyNativeJob(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8, installs_floor: bool) !void {
+        const previous = try stagingGet(txn, key);
+        const version = try restore_inputs.nativeBackupVersion(self.alloc, raw);
+        if (version == null) {
+            if (previous) |prior| if (try restore_inputs.requiresNativeBackupVersion(self.alloc, prior)) return error.InvalidMetadataHAEffect;
+            return;
+        }
+        try restore_inputs.validateReference(self.alloc, raw, previous);
+        const signed = version.? == restore_inputs.signed_native_backup_job_version;
+        const activation = try self.requireTopologyActivationTxn(txn, group, if (signed) topology_protocol.signed_native_backup_restore_version else topology_protocol.native_primary_restore_verification_version);
+        if (previous != null) return; // Existing unsigned jobs retain their original recovery policy.
+        const pinned = try self.nativeRestoreManifestRequiredTxn(txn, group);
+        if (!signed and (pinned or installs_floor)) return error.InvalidMetadataHAEffect;
+        if (signed and activation.version >= topology_protocol.native_restore_manifest_required_version and !pinned and !installs_floor)
+            return error.InvalidMetadataHAEffect;
+    }
+
     fn hotStandbyProofPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn) !metadata_hot_standby.ProofPolicies {
         return .{
             .native_restore = try self.validateHotStandbyRootEnrollments(txn),
+            .signed_manifest = try self.nativeRestoreManifestRequiredTxn(txn, group_ids.main_metadata_group_id),
             .replication_bootstrap = try self.replicationBootstrapPqActiveTxn(txn, group_ids.main_metadata_group_id),
             .initial_child = try self.initialChildMldsa87RequiredTxn(txn, group_ids.main_metadata_group_id),
             .managed_checkpoint = self.validateStandbyCheckpointPolicies(txn, group_ids.main_metadata_group_id, true) catch |err| switch (err) {
@@ -20977,6 +21115,8 @@ pub const ApplyStore = struct {
         var magic: [8]u8 = undefined;
         if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
         const policies = try metadata_hot_standby.ProofPolicies.fromCheckpoint(&magic);
+        var manifest_buf: [96]u8 = undefined;
+        const manifest_key = try restore_inputs.nativeManifestRequiredKey(&manifest_buf, group_ids.main_metadata_group_id);
         var child_buf: [96]u8 = undefined;
         const child_key = try @import("../initial_child_root_attestation.zig").pqRequiredKey(&child_buf, group_ids.main_metadata_group_id);
         var policy_buf: [96]u8 = undefined;
@@ -21005,6 +21145,8 @@ pub const ApplyStore = struct {
                 if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
                 if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
+                if (restore_inputs.isNativeManifestRequiredKey(key) and (!policies.signed_manifest or !std.mem.eql(u8, key, manifest_key)))
+                    return error.InvalidMetadataHACheckpoint;
                 if (!policies.initial_child and std.mem.eql(u8, key, child_key)) return error.InvalidMetadataHACheckpoint;
                 if (!policies.replication_bootstrap and std.mem.eql(u8, key, policy_key)) return error.InvalidMetadataHACheckpoint;
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
@@ -70974,33 +71116,107 @@ fn verifyRetainedNativeMount(alloc: std.mem.Allocator, reader: anytype, group: u
     if (!std.mem.eql(u8, &mount.enrollment, &try plan.mountEnrollment(reader))) return error.InvalidCatalogRecord;
 }
 
-fn validateNativeRestoreRangeSnapshot(alloc: std.mem.Allocator, group: u64, row: docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8)) !void {
+fn validateNativeRestoreRangeSnapshot(alloc: std.mem.Allocator, group: u64, row: anytype, reader: anytype) !void {
     const record = try native_birth.VerifiedRestoreRange.parse(alloc, row.value);
     const expected = record.expected;
     const request = expected.request;
     var key: [256]u8 = undefined;
     if (!std.mem.eql(u8, row.key, try native_birth.VerifiedRestoreRange.key(&key, group, request.table_id, request.ordinal)))
         return error.InvalidMetadataSnapshot;
-    const header_bytes = values.get(try native_birth.tableKey(&key, group, request.table_id)) orelse return error.InvalidMetadataSnapshot;
+    const header_bytes = try reader.get(try native_birth.tableKey(&key, group, request.table_id));
     const parsed = try std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{});
     defer parsed.deinit();
     const header = parsed.value;
     const source = header.restore_source orelse return error.InvalidMetadataSnapshot;
-    if (!std.meta.eql(header.authority, expected.authority) or !std.meta.eql(source, request.source) or
+    if (expected.authority.metadata_group_id != group or
+        !group_ids.isDataGroupId(record.archive.source_group_id) or record.archive.source_range_id == 0 or
+        !std.meta.eql(header.authority, expected.authority) or !std.meta.eql(source, request.source) or
         header.table.table_id != request.table_id or request.ordinal >= header.table.min_ranges or
         header.transition_generation != expected.transition_generation or !std.mem.eql(u8, &header.reservation, &expected.reservation))
         return error.InvalidMetadataSnapshot;
     const a = parsed.arena.allocator();
     const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(a, header.table, header.transition_generation, request.ordinal);
     if (range.group_id != expected.group_id or range.range_id != expected.range_id) return error.InvalidMetadataSnapshot;
-    const admitted = values.get(try native_readiness.key(&key, group, expected.group_id)) orelse return error.InvalidMetadataSnapshot;
-    if (!std.mem.eql(u8, &try native_readiness.decodeDigest(admitted), &expected.plan) or
-        !values.contains(try native_readiness.mountKey(&key, group, expected.group_id))) return error.InvalidMetadataSnapshot;
+    const admitted = try reader.get(try native_readiness.key(&key, group, expected.group_id));
+    if (!std.mem.eql(u8, &try native_readiness.decodeDigest(admitted), &expected.plan)) return error.InvalidMetadataSnapshot;
+    // Mount position can advance independently after publication. The
+    // admitted plan and physical verifier roster must still agree.
+    const mounted = try native_readiness.MountRecord.decode(try reader.get(try native_readiness.mountKey(&key, group, expected.group_id)));
+    if (!std.mem.eql(u8, &mounted.plan, &expected.plan) or !std.mem.eql(u8, &mounted.enrollment, &record.enrollment))
+        return error.InvalidMetadataSnapshot;
     var schema = try local_tables.parseValidatedTableSchema(a, header.table.schema_json);
     defer schema.deinit(a);
     const digest = try native_birth.restoreSchemaDigest(a, schema);
     const scope = record.archive.scope(expected, digest).digest();
     if (!std.mem.eql(u8, &scope, &record.binding.scope)) return error.InvalidMetadataSnapshot;
+}
+
+/// A fresh publish must match the exact mount positions used to build
+/// its table digest. A later snapshot only retains the latest positions.
+fn verifyRetainedNativePublication(alloc: std.mem.Allocator, reader: anytype, group: u64, row: anytype, fresh: bool) !u16 {
+    const publication = try native_birth.Publication.decode(row.value);
+    var key: [256]u8 = undefined;
+    if (!std.mem.eql(u8, row.key, try native_birth.Publication.key(&key, group, publication.table_id)))
+        return error.InvalidMetadataSnapshot;
+    const header_bytes = try reader.get(try native_birth.tableKey(&key, group, publication.table_id));
+    const parsed = try std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const header = parsed.value;
+    try native_birth.validateTable(header.table);
+    if (!publication.matches(header) or header.authority.metadata_group_id != group) return error.InvalidMetadataSnapshot;
+    if (header.restore_source) |archive| {
+        if (try ApplyStore.relationOptional(reader, try native_birth.CanceledRestore.key(&key, group, publication.table_id)) != null)
+            return error.InvalidMetadataSnapshot;
+        if (archive.job_id) |job_id| {
+            if (try ApplyStore.relationOptional(reader, try ApplyStore.nativeRestoreJobKey(&key, group, job_id))) |job| {
+                if (!try restore_inputs.isCompletedNativeBackup(alloc, job)) return error.InvalidMetadataSnapshot;
+            } else if (fresh) return error.InvalidMetadataSnapshot;
+        }
+    }
+    const Member = struct {
+        group: u64,
+        digest: native_readiness.Digest,
+        fn less(_: void, left: @This(), right: @This()) bool {
+            return left.group < right.group;
+        }
+    };
+    const members: ?[]Member = if (fresh) try alloc.alloc(Member, header.table.min_ranges) else null;
+    defer if (members) |list| alloc.free(list);
+    var restored_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer restored_groups.deinit(alloc);
+    for (0..header.table.min_ranges) |ordinal| {
+        const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.table.name, @intCast(ordinal), header.table.min_ranges, publication.transition_generation);
+        const mount = try native_readiness.MountRecord.decode(try reader.get(try native_readiness.mountKey(&key, group, data_group)));
+        if (header.restore_source != null) {
+            const proof = try reader.get(try native_birth.VerifiedRestoreRange.key(&key, group, publication.table_id, @intCast(ordinal)));
+            const record = try native_birth.VerifiedRestoreRange.parse(alloc, proof);
+            if (record.expected.group_id != data_group or !std.mem.eql(u8, &record.enrollment, &mount.enrollment) or
+                (try restored_groups.getOrPut(alloc, record.archive.source_group_id)).found_existing)
+                return error.InvalidMetadataSnapshot;
+            if (members) |list| list[ordinal] = .{ .group = data_group, .digest = record.publicationDigest(mount) };
+        } else if (members) |list| list[ordinal] = .{ .group = data_group, .digest = mount.digest() };
+    }
+    if (members) |list| {
+        std.mem.sort(Member, list, {}, Member.less);
+        var plan = native_readiness.TablePlan.init(header.authority, publication.table_id, publication.transition_generation, list.len);
+        for (list) |member| plan.add(member.group, member.digest);
+        if (!std.mem.eql(u8, &publication.mount_plan, &plan.finish())) return error.InvalidMetadataSnapshot;
+    }
+    return if (header.restore_source != null) topology_protocol.native_primary_restore_verification_version else topology_protocol.native_primary_publication_version;
+}
+
+fn isRestoreJobHeader(prefix: []const u8, key: []const u8) bool {
+    return key.len == prefix.len + restore_job_logical_prefix.len + 16 and std.mem.startsWith(u8, key, prefix) and
+        std.mem.startsWith(u8, key[prefix.len..], restore_job_logical_prefix);
+}
+
+fn historicalNativeJobVersion(alloc: std.mem.Allocator, raw: []const u8) !u16 {
+    const version = (try restore_inputs.nativeBackupVersion(alloc, raw)) orelse return 0;
+    try restore_inputs.validateReference(alloc, raw, null);
+    return if (version == restore_inputs.signed_native_backup_job_version)
+        topology_protocol.signed_native_backup_restore_version
+    else
+        topology_protocol.native_primary_restore_verification_version;
 }
 
 fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
@@ -71097,21 +71313,10 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var required_version: u16 = if (placement != null) topology_protocol.agent_placement_version else 0;
     for (rows) |row| {
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
-        if (std.mem.startsWith(u8, row.key, restore_jobs_prefix) and
-            row.key.len == restore_jobs_prefix.len + restore_job_logical_prefix.len + 16 and
-            std.mem.startsWith(u8, row.key[restore_jobs_prefix.len..], restore_job_logical_prefix))
-        {
-            if (try restore_inputs.nativeBackupVersion(alloc, row.value)) |version| {
-                restore_inputs.validateReference(alloc, row.value, null) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return error.InvalidMetadataSnapshot,
-                };
-                const floor = if (version == restore_inputs.signed_native_backup_job_version)
-                    topology_protocol.signed_native_backup_restore_version
-                else
-                    topology_protocol.native_primary_restore_verification_version;
-                required_version = @max(required_version, floor);
-            }
+        if (isRestoreJobHeader(restore_jobs_prefix, row.key)) {
+            const floor = historicalNativeJobVersion(alloc, row.value) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, floor);
         }
         if (std.mem.startsWith(u8, row.key, managed_range_prefix)) received_managed_ranges += 1;
         if (std.mem.startsWith(u8, row.key, managed_publication_prefix)) {
@@ -71361,43 +71566,15 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             if (!std.mem.eql(u8, original, row.value)) return error.InvalidMetadataSnapshot;
             required_version = @max(required_version, topology_protocol.native_primary_retirement_version);
         } else if (std.mem.startsWith(u8, row.key, restore_verified_prefix)) {
-            validateNativeRestoreRangeSnapshot(alloc, group_id, row, values) catch |err| switch (err) {
+            validateNativeRestoreRangeSnapshot(alloc, group_id, row, ManagedRangeReader{ .values_by_key = values }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataSnapshot,
             };
             required_version = @max(required_version, topology_protocol.native_primary_restore_verification_version);
         } else if (std.mem.startsWith(u8, row.key, published_prefix)) {
-            const publication = native_birth.Publication.decode(row.value) catch return error.InvalidMetadataSnapshot;
-            var key: [256]u8 = undefined;
-            if (!std.mem.eql(u8, row.key, try native_birth.Publication.key(&key, group_id, publication.table_id)))
-                return error.InvalidMetadataSnapshot;
-            const header_bytes = values.get(try native_birth.tableKey(&key, group_id, publication.table_id)) orelse return error.InvalidMetadataSnapshot;
-            const header = std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
-            defer header.deinit();
-            if (!publication.matches(header.value)) return error.InvalidMetadataSnapshot;
-            if (header.value.restore_source) |archive| {
-                if (archive.job_id) |job_id| {
-                    if (values.get(try ApplyStore.nativeRestoreJobKey(&key, group_id, job_id))) |job| {
-                        if (!try restore_inputs.isCompletedNativeBackup(alloc, job)) return error.InvalidMetadataSnapshot;
-                    }
-                }
-            }
-            var restored_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            defer restored_groups.deinit(alloc);
-            for (0..header.value.table.min_ranges) |ordinal| {
-                const data_group = @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.value.table.name, @intCast(ordinal), header.value.table.min_ranges, publication.transition_generation) catch return error.InvalidMetadataSnapshot;
-                if (!values.contains(try native_readiness.mountKey(&key, group_id, data_group))) return error.InvalidMetadataSnapshot;
-                if (header.value.restore_source != null) {
-                    const proof = values.get(try native_birth.VerifiedRestoreRange.key(&key, group_id, publication.table_id, @intCast(ordinal))) orelse return error.InvalidMetadataSnapshot;
-                    const record = native_birth.VerifiedRestoreRange.parse(alloc, proof) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
-                    if ((try restored_groups.getOrPut(alloc, record.archive.source_group_id)).found_existing)
-                        return error.InvalidMetadataSnapshot;
-                }
-            }
-            required_version = @max(required_version, if (header.value.restore_source != null)
-                topology_protocol.native_primary_restore_verification_version
-            else
-                topology_protocol.native_primary_publication_version);
+            const version = verifyRetainedNativePublication(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, row, false) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, version);
         } else if (std.mem.startsWith(u8, row.key, mounted_prefix)) {
             verifyRetainedNativeMount(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, mounted_prefix, row) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
@@ -72191,6 +72368,27 @@ fn verifyManagedFileCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocSt
         if (!std.mem.startsWith(u8, row.key, mounts)) break;
         try verifyRetainedNativeMount(alloc, txn, group_id, mounts, row);
     }
+    const restores = try native_birth.VerifiedRestoreRange.prefix(&buf, group_id);
+    var restored = try cursor.seekAtOrAfter(restores);
+    var native_version: u16 = 0;
+    while (restored) |row| : (restored = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, restores)) break;
+        try validateNativeRestoreRangeSnapshot(alloc, group_id, row, txn);
+        native_version = topology_protocol.native_primary_restore_verification_version;
+    }
+    const publications = try native_birth.Publication.prefix(&buf, group_id);
+    var published = try cursor.seekAtOrAfter(publications);
+    while (published) |row| : (published = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, publications)) break;
+        native_version = @max(native_version, try verifyRetainedNativePublication(alloc, txn, group_id, row, false));
+    }
+    const jobs = try restoreJobPrefixForGroup(&buf, group_id);
+    var job = try cursor.seekAtOrAfter(jobs);
+    while (job) |row| : (job = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, jobs)) break;
+        if (isRestoreJobHeader(jobs, row.key)) native_version = @max(native_version, try historicalNativeJobVersion(alloc, row.value));
+    }
+    if (native_version != 0) _ = try ApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, native_version);
     // Scan cohorts directly, once per range instead of once per file.
     // The relation writer marker is not the authority for these proofs.
     const cohorts = managed_cohort.all_groups_prefix;
@@ -72619,6 +72817,63 @@ test "relational index publication terminal ACK snapshot key registry includes e
         ApplyStore.metadataSnapshotProjectionBit(.relation_candidates) |
         ApplyStore.metadataSnapshotProjectionBit(.relation_live);
     try std.testing.expectEqual(expected, mask);
+}
+
+fn testNativeRestoreProofRecovery(a: std.mem.Allocator, source: *ApplyStore, image: []const u8, index: u64, path: []const u8, publication: native_birth.Publication) !void {
+    const group = group_ids.main_metadata_group_id;
+    var follower = try ApplyStore.init(std.testing.allocator, .{ .root_dir = path });
+    defer follower.deinit();
+    try std.testing.expect(try follower.snapshotBuilder().installSnapshot(a, group, index, image));
+    var buf: [256]u8 = undefined;
+    const key = try native_birth.VerifiedRestoreRange.key(&buf, group, publication.table_id, 1);
+    const rows = try decodeMetadataSnapshotAlloc(a, image);
+    defer freeMetadataSnapshotRows(a, rows);
+    for (rows) |*row| {
+        if (!std.mem.eql(u8, row.key, key)) continue;
+        const old = row.value;
+        defer row.value = old;
+        var changed = try native_birth.VerifiedRestoreRange.parse(a, old);
+        changed.enrollment[0] ^= 1;
+        row.value = try std.json.Stringify.valueAlloc(a, changed, .{});
+        try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, rows));
+        break;
+    } else return error.TestUnexpectedResult;
+
+    for (0..5) |scenario| {
+        var txn = try source.store.beginWriteTxn();
+        defer txn.abort();
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
+        txn.mutation_capture = &capture;
+        switch (scenario) {
+            0 => {
+                var stale = try native_birth.VerifiedRestoreRange.parse(a, try txn.get(key));
+                stale.enrollment[0] ^= 1;
+                try txn.put(key, try std.json.Stringify.valueAlloc(a, stale, .{}));
+                try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+            },
+            1 => try txn.delete(key),
+            else => {
+                try source.publishNativePrimaryRoutesTxn(&txn, group, publication, true, 5, .apply);
+                if (scenario == 2) {
+                    try txn.delete(key);
+                    try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+                } else if (scenario == 3) {
+                    var changed = publication;
+                    changed.mount_plan[0] ^= 1;
+                    var addr: [128]u8 = undefined;
+                    try txn.put(try native_birth.Publication.key(&addr, group, publication.table_id), &changed.encode());
+                } else try verifyManagedFileCheckpointTxn(a, &txn);
+            },
+        }
+        txn.mutation_capture = null;
+        const effect = try ApplyStore.metadata_hot_standby.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
+        const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(effect);
+        const frame = try ApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, effect);
+        const replay = follower.applyHotStandbyRecord(.{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = frame });
+        if (scenario < 4) try std.testing.expectError(error.InvalidMetadataHAEffect, replay) else try replay;
+    }
+    try follower.nativeRestorePublicationControl(group, publication, true);
 }
 
 test "native primary readiness commits exact enrolled voters through Raft and survives snapshot" {
@@ -73946,6 +74201,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try proof_restored.nativeRestorePublicationControl(group, restored_publication, false);
 
     const before_restore_publication_image = try proof_restored.snapshotBuilder().buildSnapshot(a, group);
+    try testNativeRestoreProofRecovery(a, &proof_restored, before_restore_publication_image, @intCast(release_index + 15), try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-proof-follower", .{tmp.sub_path}), restored_publication);
     const canceled_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-canceled", .{tmp.sub_path});
     var canceled_restore = try ApplyStore.init(alloc, .{ .root_dir = canceled_path });
     defer canceled_restore.deinit();

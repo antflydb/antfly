@@ -30,44 +30,55 @@ pub const legacy_magic = "AFMH";
 pub const native_restore_pq_magic = "AFMP";
 /// Wire order is fixed. A reader must understand every proof policy in
 /// an effect or checkpoint before it can replay or promote that state.
-pub const ProofPolicies = packed struct(u4) {
+pub const ProofPolicies = packed struct(u5) {
     native_restore: bool = false,
     replication_bootstrap: bool = false,
     initial_child: bool = false,
     managed_checkpoint: bool = false,
+    signed_manifest: bool = false,
 
-    const effects = [_]*const [4]u8{ legacy_magic, native_restore_pq_magic, "AFMQ", "AFMR", "AFMT", "AFMU", "AFMV", "AFMW", "AFC0", "AFC1", "AFC2", "AFC3", "AFC4", "AFC5", "AFC6", "AFC7" };
-    const checkpoints = [_]*const [8]u8{ "AFMCHK01", "AFMCHK02", "AFMCHK03", "AFMCHK04", "AFMCHK05", "AFMCHK06", "AFMCHK07", "AFMCHK08", "AFMCHK09", "AFMCHK10", "AFMCHK11", "AFMCHK12", "AFMCHK13", "AFMCHK14", "AFMCHK15", "AFMCHK16" };
+    const effects = [_]*const [4]u8{
+        legacy_magic, native_restore_pq_magic, "AFMQ", "AFMR", "AFMT", "AFMU", "AFMV", "AFMW",
+        "AFC0",       "AFC1",                  "AFC2", "AFC3", "AFC4", "AFC5", "AFC6", "AFC7",
+        "AFR0",       "AFR1",                  "AFR2", "AFR3", "AFR4", "AFR5", "AFR6", "AFR7",
+        "AFR8",       "AFR9",                  "AFRa", "AFRb", "AFRc", "AFRd", "AFRe", "AFRf",
+    };
+    const checkpoints = blk: {
+        @setEvalBranchQuota(100_000);
+        var codes: [effects.len]*const [8]u8 = undefined;
+        for (&codes, 1..) |*code, index| code.* = std.fmt.comptimePrint("AFMCHK{d:0>2}", .{index});
+        break :blk codes;
+    };
 
     fn effectMagic(self: ProofPolicies) *const [4]u8 {
-        return effects[@as(u4, @bitCast(self))];
+        return effects[@as(u5, @bitCast(self))];
     }
 
     fn fromEffect(magic: *const [4]u8) !ProofPolicies {
-        for (effects, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u4, @intCast(i)));
+        for (effects, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u5, @intCast(i)));
         return error.InvalidMetadataHAEffect;
     }
 
     pub fn checkpointMagic(self: ProofPolicies) *const [8]u8 {
-        return checkpoints[@as(u4, @bitCast(self))];
+        return checkpoints[@as(u5, @bitCast(self))];
     }
 
     pub fn fromCheckpoint(magic: *const [8]u8) !ProofPolicies {
-        for (checkpoints, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u4, @intCast(i)));
+        for (checkpoints, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u5, @intCast(i)));
         return error.InvalidMetadataHACheckpoint;
     }
 };
 
 test "metadata HA proof policy wire combinations" {
-    for (0..16) |i| {
-        const flags: ProofPolicies = @bitCast(@as(u4, @intCast(i)));
+    for (0..32) |i| {
+        const flags: ProofPolicies = @bitCast(@as(u5, @intCast(i)));
         try std.testing.expectEqual(flags, try ProofPolicies.fromEffect(flags.effectMagic()));
         try std.testing.expectEqual(flags, try ProofPolicies.fromCheckpoint(flags.checkpointMagic()));
     }
     try std.testing.expectEqual(ProofPolicies{ .native_restore = true }, try ProofPolicies.fromEffect("AFMP"));
     try std.testing.expectEqual(ProofPolicies{ .replication_bootstrap = true }, try ProofPolicies.fromCheckpoint("AFMCHK03"));
     try std.testing.expectError(error.InvalidMetadataHAEffect, ProofPolicies.fromEffect("AFMS"));
-    try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK17"));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK33"));
 }
 
 pub const Header = struct {
@@ -101,6 +112,8 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
     var policies: ProofPolicies = .{};
+    var manifest_buf: [96]u8 = undefined;
+    const manifest_policy = try @import("../../api/restore_job_inputs.zig").nativeManifestRequiredKey(&manifest_buf, header.group_id);
     var child_buf: [96]u8 = undefined;
     const child_policy = try @import("../../metadata/initial_child_root_attestation.zig").pqRequiredKey(&child_buf, header.group_id);
     var key_buf: [96]u8 = undefined;
@@ -109,6 +122,7 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
         policies.native_restore = policies.native_restore or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
         policies.managed_checkpoint = policies.managed_checkpoint or @import("../../metadata/managed_checkpoint_rollout.zig").isRecordKey(key.*);
+        policies.signed_manifest = policies.signed_manifest or std.mem.eql(u8, key.*, manifest_policy);
         policies.initial_child = policies.initial_child or std.mem.eql(u8, key.*, child_policy);
         policies.replication_bootstrap = policies.replication_bootstrap or std.mem.eql(u8, key.*, replication_policy);
         keys[index] = key.*;

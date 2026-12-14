@@ -433,6 +433,7 @@ comptime {
     _ = @import("hot_standby/lifecycle_receipt_inventory_test.zig");
     _ = @import("hot_standby/local_generation_gc.zig");
     _ = @import("hot_standby/metadata_effect_chunks.zig");
+    _ = @import("hot_standby/metadata_effects.zig");
     _ = @import("../replication/hot_standby/replay_floor.zig");
     _ = @import("hot_standby/restore_terminal_ledger.zig");
     _ = @import("hot_standby/metrics.zig");

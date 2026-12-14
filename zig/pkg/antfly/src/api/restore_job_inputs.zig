@@ -27,6 +27,15 @@ pub fn nativeManifestRequiredKey(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:native-restore-manifest-required", .{group});
 }
 
+pub fn isNativeManifestRequiredKey(address: []const u8) bool {
+    const head = "metadata:";
+    const tail = ":native-restore-manifest-required";
+    if (address.len != head.len + 16 + tail.len or !std.mem.startsWith(u8, address, head) or !std.mem.endsWith(u8, address, tail)) return false;
+    const group = std.fmt.parseInt(u64, address[head.len..][0..16], 16) catch return false;
+    var buf: [96]u8 = undefined;
+    return group != 0 and std.mem.eql(u8, address, nativeManifestRequiredKey(&buf, group) catch return false);
+}
+
 pub const NativeBackupBinding = struct {
     source: @import("../metadata/native_primary_birth.zig").RestoreSource,
     destination_policy_id: [16]u8,

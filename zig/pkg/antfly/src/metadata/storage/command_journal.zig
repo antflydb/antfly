@@ -86,6 +86,7 @@ pub const Journal = struct {
         const self: *Journal = @ptrCast(@alignCast(ptr));
         if (!std.mem.startsWith(u8, key, "\x00\x00__metadata__:") and
             !std.mem.startsWith(u8, key, "\x00\x00__metadata_derived__:") and
+            !@import("../../api/restore_job_inputs.zig").isNativeManifestRequiredKey(key) and
             !@import("../initial_child_root_attestation.zig").isPqRequiredKey(key) and
             @import("../store_root_enrollment.zig").recordParent(key) == null and
             !@import("../managed_checkpoint_rollout.zig").isRecordKey(key) and
