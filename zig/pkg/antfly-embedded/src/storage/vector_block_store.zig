@@ -4524,6 +4524,60 @@ pub const MappedPayloadWindow = struct {
     }
 };
 
+// Experimental bulk split planner. Never change a mapping's policy for
+// other readers. Advice covers only small reference files, on repeated
+// cold matrix lookups, bounded per wave and per apply.
+pub const SplitReferenceAdvice = struct {
+    const wave_limit = 8 * 1024 * 1024;
+    const apply_limit = 256 * 1024 * 1024;
+    next: usize = 0,
+    issued: usize = 0,
+    cold_rows: usize = 0,
+
+    pub fn observe(self: *@This(), count: usize, elapsed: u64) void {
+        if (count != 0 and elapsed / count >= 100 * std.time.ns_per_us) self.cold_rows +|= count;
+    }
+
+    fn allowance(self: @This()) usize {
+        if (self.cold_rows < 512) return 0;
+        return @min(wave_limit, apply_limit - self.issued);
+    }
+
+    pub fn submit(self: *@This(), refs: *const Opened) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (refs.resource_manager) |manager| if (!manager.dense_read_cold_advice) return;
+        var left = self.allowance();
+        // Keep only a numeric cursor. Use the current lease for every
+        // lookup and never retain a mapping beyond the load.
+        const end = @min(refs.blocks.len, self.next +| 128);
+        while (left > 0 and self.next < end) : (self.next += 1) {
+            if (refs.readers[self.next].encoding != .artifact_reference) continue;
+            const payload = refs.blocks[self.next].shared.payload;
+            if (payload != .mapped) continue;
+            const map = payload.mapped.bytes;
+            const size = std.mem.alignForward(usize, map.len, std.heap.pageSize());
+            if (size > wave_limit) continue;
+            if (size > left) break;
+            std.posix.madvise(map.ptr, map.len, std.posix.MADV.WILLNEED) catch continue;
+            self.issued += size;
+            left -= size;
+        }
+    }
+};
+
+test "retained split matrix native lookup benchmark limits speculative reference reads" {
+    var advice: SplitReferenceAdvice = .{};
+    advice.observe(11717, 24 * std.time.ns_per_ms);
+    advice.observe(166, 5 * std.time.ns_per_s);
+    try std.testing.expectEqual(0, advice.allowance());
+    advice.observe(346, std.time.ns_per_s);
+    try std.testing.expectEqual(SplitReferenceAdvice.wave_limit, advice.allowance());
+    advice.issued = SplitReferenceAdvice.apply_limit - 4096;
+    try std.testing.expectEqual(4096, advice.allowance());
+    advice.issued += 4096;
+    try std.testing.expectEqual(0, advice.allowance());
+}
+
 test "retained split matrix native lookup benchmark activates advice after a warm prefix" {
     var state: MappedPayloadWindow = .{};
     const probe = state.plan(64, 100);
@@ -9367,6 +9421,7 @@ test "retained split matrix native lookup benchmark" {
     if (prefetch_mode.len != 0 and !adaptive and !prefetch) return error.InvalidPrefetchMode;
     const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
     const normal_refs = std.c.getenv("ANTFLY_BENCH_SPLIT_NORMAL_REFS") != null;
+    const bulk_refs = std.c.getenv("ANTFLY_BENCH_SPLIT_BULK_REFS") != null;
     if (normal_refs) {
         if (refs.readers.len == 0) return error.ExpectedMappedFixture;
         for (refs.readers) |r| if (r.encoding != .artifact_reference) return error.InvalidBenchmarkCombination;
@@ -9405,6 +9460,7 @@ test "retained split matrix native lookup benchmark" {
     const payload_only = std.c.getenv("ANTFLY_BENCH_SPLIT_LOCATIONS_READY") != null;
     if (payload_only and (require_control or cold_build or normal_refs)) return error.InvalidBenchmarkCombination;
     if (normal_refs and require_control) return error.InvalidBenchmarkCombination;
+    if (bulk_refs and (normal_refs or require_control or payload_only)) return error.InvalidBenchmarkCombination;
     if (normal_refs) std.debug.print("split_normal_refs blocks={d}\n", .{refs.readers.len});
     if (series and payload_only == writer_lookup_series) return error.InvalidBenchmarkCombination;
     const locations = if (payload_only) try alloc.alloc(LocatedValue, rows.len) else null;
@@ -9500,6 +9556,7 @@ test "retained split matrix native lookup benchmark" {
         var advised_windows: usize = 0;
         var location_ns: u64 = 0;
         var payload_ns: u64 = 0;
+        var advice: SplitReferenceAdvice = .{};
         var pos: usize = 0;
         const before = try bench.Device.baseline();
         const start = readWindowClock({});
@@ -9517,6 +9574,7 @@ test "retained split matrix native lookup benchmark" {
                 const Located = struct { located: LocatedValue, slot: usize };
                 var reads: [64]Located = undefined;
                 const locating = readWindowClock({});
+                if (bulk_refs) advice.submit(&refs);
                 for (work[begin..][0..count], reads[0..count]) |w, *r| {
                     if (locations) |values| {
                         const original = values[if (sharing) shared_slots.?[w.slot] else w.slot];
@@ -9537,6 +9595,7 @@ test "retained split matrix native lookup benchmark" {
                 }
                 const loading = readWindowClock({});
                 location_ns += loading - locating;
+                if (bulk_refs) advice.observe(count, loading - locating);
                 refs.orderPayloadReadsByLocation(Located, reads[0..count]);
                 var window: MappedPayloadWindow = .{};
                 var start_read: usize = 0;
@@ -9576,6 +9635,7 @@ test "retained split matrix native lookup benchmark" {
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
         if (checkpoint and redirected == 0) return error.ExpectedRedirect;
+        if (bulk_refs) std.debug.print("split_bulk_refs wave={} cold_rows={} advised_bytes={}\n", .{ wave, advice.cold_rows, advice.issued });
         std.debug.print("split_plan loads={d} wide={} sharing={} checkpoint={} redirects={}\n", .{ loads.len, wide, sharing, checkpoint, redirected });
         std.debug.print("retained_split locations_ready={} source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ payload_only, hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {

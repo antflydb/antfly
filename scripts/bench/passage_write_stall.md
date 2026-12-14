@@ -5088,3 +5088,46 @@ from 163–164 s to 88–89 s at the cost of 18.5% more bytes. The full
 apply that supplied these keys already had some pages resident and
 also ran concurrent probes. These forced-eviction times measure storage
 behavior independently of that scheduling.
+
+For the one-leaf control, preserve all 166 members of load one and
+set the expected totals to 1 and 166. Random reference advice took
+8.39 s twice (2,534 reads and 10,850,304 bytes). Normal advice took
+5.08–5.10 s (1,537 reads and 66,514,944 bytes). This sixfold increase
+in bytes motivates a separate bounded experiment.
+
+Set `ANTFLY_BENCH_SPLIT_BULK_REFS=1` alone with adaptive payload reads,
+or `ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE=1` in the DB loader. The
+Linux experiment counts rows in location waves averaging at least
+100 µs per row. After 512 such rows it advises up to 8 MiB of reference
+files per wave, capped at 256 MiB per load session. It skips oversized
+files and keeps the shared mapping policy unchanged. Look for
+`antfly_bench_split_reference_advice` with benchmark metrics enabled.
+Advice bytes measure submitted ranges. Use the device counters for
+actual I/O.
+
+Two cold storage replays took 155.78 and 155.88 s, each with 46,771 reads
+and 335,769,600 bytes. Both advised 153,255,936 bytes. The one-leaf
+control took 8.39 s with the original byte and read counts. All warm
+passes issued zero advice and zero reads. These trials preceded the
+128-descriptor scan bound and resource-manager opt-out check.
+Repeating with both guards took 156.39 s (46,940 reads, 335,769,600
+bytes) and 8.39 s (2,534 reads, 10,850,304 bytes) respectively.
+The guarded warm waves took 33.39 ms and 3.43 ms with no device reads.
+
+Separately, the offline `writer_lookup_series` comparison constructed
+141,598,960 bytes of images and admitted representative directories for
+1,405 of 2,688 blocks. Preparation took 82–117 s and reopening took
+455–459 ms. The process peak of about 3.56 GiB includes the offline
+scan. The shared arms redirected 2,534 vectors each. Every cold and
+warm pass checked all 11,717 vector hashes.
+
+| Resident compact metadata | Sharing | Cold seconds | Reads | Bytes |
+| --- | --- | ---: | ---: | ---: |
+| Random reference advice | Off | 121.70 twice | 36,531 | 183,468,032 |
+| Random reference advice | On | 113.72–113.81 | 34,139–34,148 | 165,576,704 |
+| Normal reference advice | Off | 46.09–46.22 | 13,861 | 235,835,392 |
+| Normal reference advice | On | 38.22 twice | 11,478 | 217,944,064 |
+
+Both controls in each series used the same images as the shared arms.
+Sharing and bounded advice remain opt-in. The tested cold waves omit
+primary-store contention and the other steps of HBC insertion.
