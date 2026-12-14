@@ -3452,7 +3452,7 @@ def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster)
     assert set().union(*rosters.values()) == set(cluster.data_node_ids), rosters
 
 
-def _assert_quepaxa_table_protection(cluster, groups, markers):
+def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=False):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
     projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
@@ -3483,6 +3483,14 @@ def _assert_quepaxa_table_protection(cluster, groups, markers):
             table_stores = _quepaxa_table_stores(root, group, identity)
             for path, owner in table_stores:
                 verify_store(path, owner, keyring, key_id)
+            if full_text:
+                index = table_stores[0][0] / "indexes" / "full_text_index_v0"
+                segments = list((index / "segments").glob("*.seg"))
+                assert segments, index
+                for segment in segments:
+                    with segment.open("rb") as stream:
+                        stream.seek(-84, os.SEEK_END)
+                        assert stream.read(5) == b"AFSR\x01", segment
             journal = root / f"group-{group}" / f"node-{node}" / "wal"
             assert (journal / "wal.protection").is_file()
             assert (journal / "directory.key").is_file()
@@ -3515,6 +3523,19 @@ def test_three_by_three_automatically_admits_online_document_merge(
         _exercise_online_document_merge(cluster)
         return
 
+    _exercise_encrypted_document_merge(cluster)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=5, protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_five_voter_merge_recovers_full_text(three_by_three_backup_cluster):
+    _exercise_encrypted_document_merge(three_by_three_backup_cluster)
+
+
+def _exercise_encrypted_document_merge(cluster):
     terms = [secrets.token_hex(24) for _ in range(4)]
     documents = {
         "0:large": {"title": terms[0], "payload": "x" * (2 * 1024 * 1024)},
@@ -3530,21 +3551,69 @@ def test_three_by_three_automatically_admits_online_document_merge(
     )
     assert merged is not None, cluster.debug_logs()
 
-    for process in cluster.data_procs:
-        process.kill()
-    for process in cluster.data_procs:
-        process.wait(timeout=10)
+    def cold_reopen():
+        for process in cluster.data_procs:
+            assert process.poll() is None, cluster.debug_logs()
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        markers = [term.encode() for term in terms]
+        stores = _assert_quepaxa_table_protection(
+            cluster,
+            merged[1],
+            markers + [base64.b64encode(marker) for marker in markers],
+            full_text=True,
+        )
+        for index in range(len(cluster.data_procs)):
+            cluster.restart_crashed_node(metadata=False, index=index)
+        _assert_group_local_rows(cluster, merged, documents)
+        return stores
 
-    _assert_quepaxa_table_protection(
-        cluster, merged[1], tuple(term.encode() for term in terms)
-    )
+    def indexed(api_url, term, expected):
+        response = session.post(
+            f"{api_url}/tables/{table}/query",
+            json={
+                "full_text_search": {"match": {"field": "title", "text": term}},
+                "limit": 8,
+            },
+            timeout=5,
+        )
+        if response.status_code in (404, 409, 503):
+            return False
+        replies = _check_response(response)["responses"]
+        return (
+            len(replies) == 1
+            and [hit["_id"] for hit in replies[0]["hits"]["hits"]] == expected
+        )
 
-    for index in range(len(cluster.data_procs)):
-        cluster.restart_crashed_node(metadata=False, index=index)
-    _assert_group_local_rows(cluster, merged, documents)
+    def verify_index():
+        for api_url in cluster.data_api_urls:
+            for term in terms:
+                expected = [
+                    key for key, row in documents.items() if row["title"] == term
+                ]
+                assert wait_until(
+                    lambda: indexed(api_url, term, expected), timeout_s=30
+                ), cluster.debug_logs()
+
+    with requests.Session() as session:
+        verify_index()
+        stores = cold_reopen()
+        verify_index()
+        # Rewrite a former donor row and the untouched range in one batch.
+        # Retired terms must stay absent even after reopening old generations.
+        updates = {}
+        for key in ("0:small", "z:untouched"):
+            terms.append(secrets.token_hex(24))
+            updates[key] = {"title": terms[-1]}
+        _batch_cluster_docs_when_writable(cluster, session, table, inserts=updates)
+        documents.update(updates)
+        verify_index()
+        assert cold_reopen() == stores
+        verify_index()
 
 
-def _assert_group_local_rows(cluster, topology, documents):
+def _assert_group_local_rows(cluster, topology, documents, *, voters=None):
     table_id, groups = topology
     snapshot = cluster.last_metadata_snapshots[0]
     assert snapshot is not None
@@ -3564,7 +3633,9 @@ def _assert_group_local_rows(cluster, topology, documents):
 
     with requests.Session() as session:
         session.headers.update(internal_service_headers())
-        for data_url in cluster.data_urls:
+        for index, data_url in enumerate(cluster.data_urls):
+            if voters is not None and index not in voters:
+                continue
             for key, expected in documents.items():
                 group = group_by_key[key]
                 url = (
@@ -3641,6 +3712,29 @@ def test_five_voter_split_recovers_and_accepts_cross_shard_write(
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        _quepaxa_backend(
+            automatic_split_bytes=32 * 1024,
+            data_voters=5,
+            protect_quepaxa_replica=True,
+        )
+    ],
+    indirect=True,
+)
+def test_encrypted_five_voter_split_recovers_on_cold_majorities(
+    three_by_three_backup_cluster,
+):
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster,
+        write_before_restart=False,
+        cold_catalog=True,
+        verify_protection=True,
+        rotate_quorum=True,
+    )
+
+
 def _create_full_roster_table(
     cluster: ThreeByThreeBackupCluster,
     session: requests.Session,
@@ -3676,6 +3770,7 @@ def _exercise_cold_split_writes(
     write_before_restart: bool,
     cold_catalog: bool = False,
     verify_protection: bool = False,
+    rotate_quorum: bool = False,
 ) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
@@ -3756,12 +3851,28 @@ def _exercise_cold_split_writes(
         data_count = len(cluster.data_node_ids)
         quorum = data_count // 2 + 1
 
+        if rotate_quorum:
+            for row in changes.values():
+                row["marker"] = secrets.token_hex(24)
+        store_ids = None
+
         def inspect_stopped():
+            nonlocal store_ids
             if verify_protection and cluster.backend == "quepaxa":
-                sentinels = tuple(
-                    rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
+                sentinels = [
+                    rows[key]["payload"][:48].encode() for key in ("doc:000", "doc:095")
+                ]
+                if rotate_quorum:
+                    sentinels.extend(row["marker"].encode() for row in changes.values())
+                observed = _assert_quepaxa_table_protection(
+                    cluster,
+                    split[1],
+                    sentinels + [base64.b64encode(value) for value in sentinels],
                 )
-                _assert_quepaxa_table_protection(cluster, split[1], sentinels)
+                if store_ids is None:
+                    store_ids = observed
+                else:
+                    assert observed == store_ids
 
         cluster.restart_cold_majority(
             metadata=False, voters=tuple(range(quorum)), inspect_stopped=inspect_stopped
@@ -3871,6 +3982,26 @@ def _exercise_cold_split_writes(
                 check_row(endpoint, key, expected)
             for key in deletes:
                 check_row(endpoint, key, None)
+
+        if rotate_quorum:
+            # Reopen both former laggards with just one member of the
+            # committing quorum. No other up-to-date voter can serve reads.
+            next_quorum = tuple(range(data_count - quorum, data_count))
+            cluster.restart_cold_majority(
+                metadata=False, voters=next_quorum, inspect_stopped=inspect_stopped
+            )
+            for voter in next_quorum:
+                for key, expected in changes.items():
+                    check_row(cluster.data_api_urls[voter], key, expected)
+                for key in deletes:
+                    check_row(cluster.data_api_urls[voter], key, None)
+            # Routed reads alone could all hit the overlapping voter.
+            _assert_group_local_rows(cluster, split, changes, voters=next_quorum)
+            for voter in next_quorum:
+                cluster.data_procs[voter].kill()
+            for voter in next_quorum:
+                cluster.data_procs[voter].wait(timeout=10)
+            inspect_stopped()
 
 
 @both_replication_backends
