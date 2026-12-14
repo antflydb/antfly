@@ -1141,6 +1141,19 @@ pub const Reader = struct {
     /// Logical float32 bytes when every row has a distinct 32-byte key and
     /// is a live vector. Computed during immutable block admission.
     distinct_digest_vector_bytes: ?u64 = null,
+    // Private to the lifetime of the admitted mapping. Never serialized.
+    digest_rows: []align(1) const DigestRow = &.{},
+
+    const DigestRow = extern struct {
+        hash: u64,
+        key: [32]u8,
+        sequence: u64,
+        revision: u64,
+        offset: u32,
+        dims: u32,
+        checksum: u32,
+        norm: f32,
+    };
 
     const Entry = struct {
         hash: u64,
@@ -1165,8 +1178,48 @@ pub const Reader = struct {
     /// walk and never touches the vector payload.
     pub fn digestMetadataSize(self: Reader) ?usize {
         if (self.count == 0 or self.encoding != .float32 or self.distinct_digest_vector_bytes == null) return null;
-        const size = header_size +| self.count *| (4 + 32) +| (self.data.len - self.index_offset);
-        return if (size <= std.math.maxInt(u32)) size else null;
+        if (self.index_offset > std.math.maxInt(u32)) return null;
+        return self.count * @sizeOf(DigestRow);
+    }
+
+    pub fn residentDigestBytes(self: Reader) usize {
+        return self.digest_rows.len * @sizeOf(DigestRow);
+    }
+
+    /// Only called after validateAndCount proved unique hashes, fixed keys
+    /// and live rows. Keep the original bytes for integrity checks and export.
+    pub fn withDigestMetadata(self: Reader, bytes: []u8) !Reader {
+        if (bytes.len != (self.digestMetadataSize() orelse return error.InvalidMetadataSize)) return error.InvalidMetadataSize;
+        const rows = std.mem.bytesAsSlice(DigestRow, bytes);
+        for (rows, 0..) |*row, i| {
+            const e = self.entryAssumeValidated(i);
+            if (e.vector_scale != 1 or @as(u32, @bitCast(e.quantization_error_norm.?)) != 0) return error.UnsupportedDigestMetadata;
+            row.* = .{
+                .hash = e.hash,
+                .key = self.metadata()[e.key_offset..][0..32].*,
+                .sequence = e.source_sequence,
+                .revision = e.revision,
+                .offset = @intCast(e.vector_offset),
+                .dims = e.dims,
+                .checksum = e.vector_checksum,
+                .norm = e.decoded_norm_lower_bound.?,
+            };
+        }
+        var result = self;
+        result.digest_rows = rows;
+        return result;
+    }
+
+    fn digestIndex(self: Reader, key: []const u8, hash: u64) ?usize {
+        var lo: usize = 0;
+        var hi = self.digest_rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.digest_rows[mid].hash < hash) lo = mid + 1 else hi = mid;
+        }
+        if (lo == self.digest_rows.len or self.digest_rows[lo].hash != hash or
+            !std.mem.eql(u8, &self.digest_rows[lo].key, key)) return null;
+        return lo;
     }
 
     /// Append header, packed key offsets, keys and the unchanged native
@@ -1312,6 +1365,13 @@ pub const Reader = struct {
     /// vector arena. Storage layers can use the returned offsets with pread.
     pub fn locateHashed(self: Reader, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
         if ((hash & (@as(u64, self.shard_count) - 1)) != self.shard_id) return .missing;
+        if (self.digest_rows.len != 0) {
+            const index = self.digestIndex(key, hash) orelse return .missing;
+            const row = &self.digest_rows[index];
+            if (row.sequence > max_source_sequence) return .missing;
+            if (expected_revision) |rev| if (row.revision != rev) return error.VectorBlockRevisionMismatch;
+            return self.locationAt(index);
+        }
         var lo: usize = 0;
         var hi = self.count;
         while (lo < hi) {
@@ -1340,6 +1400,25 @@ pub const Reader = struct {
     /// still occurs at read time, exactly as for a checked key lookup.
     pub fn locationAt(self: Reader, index: usize) !LocatedLookup {
         if (index >= self.count) return error.CorruptedVectorBlock;
+        if (self.digest_rows.len != 0) {
+            const row = &self.digest_rows[index];
+            return .{ .vector = .{
+                .index_row = index,
+                .source_sequence = row.sequence,
+                .revision = row.revision,
+                .dims = row.dims,
+                .encoding = .float32,
+                .scale = 1,
+                .quantization_error_norm = 0,
+                .decoded_norm_lower_bound = row.norm,
+                .vector_offset = row.offset,
+                .vector_len = @as(usize, row.dims) * 4,
+                .vector_checksum = row.checksum,
+                .residual_offset = 0,
+                .residual_len = 0,
+                .residual_checksum = 0,
+            } };
+        }
         const found = self.entryAssumeValidated(index);
         if ((found.flags & tombstone_flag) != 0) return .{ .tombstone = .{
             .source_sequence = found.source_sequence,
@@ -1367,6 +1446,7 @@ pub const Reader = struct {
 
     pub fn indexHashAt(self: Reader, row: usize) u64 {
         std.debug.assert(row < self.count);
+        if (self.digest_rows.len != 0) return self.digest_rows[row].hash;
         return readU64(self.indexBytes()[row * index_entry_size ..][0..8]);
     }
 
@@ -1374,12 +1454,17 @@ pub const Reader = struct {
     /// validated index ordering and keys; payload checksums remain required
     /// when verifying/copying a marked value.
     pub fn sourceIdentityAt(self: Reader, index: usize) struct { key: []const u8, hash: u64, source_sequence: u64, revision: u64, dims: u32, vector: bool } {
+        if (self.digest_rows.len != 0) {
+            const row = &self.digest_rows[index];
+            return .{ .key = &row.key, .hash = row.hash, .source_sequence = row.sequence, .revision = row.revision, .dims = row.dims, .vector = true };
+        }
         const found = self.entryAssumeValidated(index);
         return .{ .key = self.metadata()[found.key_offset..][0..found.key_len], .hash = found.hash, .source_sequence = found.source_sequence, .revision = found.revision, .dims = found.dims, .vector = (found.flags & tombstone_flag) == 0 };
     }
 
     pub fn sourceIndex(self: Reader, key: []const u8, hash: u64) ?usize {
         if ((hash & (@as(u64, self.shard_count) - 1)) != self.shard_id) return null;
+        if (self.digest_rows.len != 0) return self.digestIndex(key, hash);
         var lo: usize = 0;
         var hi: usize = self.count;
         while (lo < hi) {

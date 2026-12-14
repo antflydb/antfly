@@ -1513,9 +1513,10 @@ pub const Store = struct {
             var compact_blocks: usize = 0;
             var compact_bytes: u64 = 0;
             for (result.opened.readers) |reader| {
-                if (reader.compact.len == 0) continue;
+                const bytes = reader.compact.len + reader.residentDigestBytes();
+                if (bytes == 0) continue;
                 compact_blocks += 1;
-                compact_bytes += reader.compact.len;
+                compact_bytes += bytes;
             }
             std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
                 result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,
