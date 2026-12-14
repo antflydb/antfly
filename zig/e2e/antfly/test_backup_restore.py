@@ -3456,15 +3456,23 @@ def _assert_quepaxa_table_protection(cluster, groups, markers):
     key_id = json.loads(keyring.read_text())["active"]
     projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
     projection_key_id = json.loads(projection_keyring.read_text())["active"]
-    stores = set()
+    # Keep the owner binding so a restart cannot silently swap two stores.
+    stores = {}
+
+    def verify_store(path, owner, ring, expected_id):
+        verified = _verify_directory_key(
+            cluster.cli_binary, path, owner, ring, expected_id=expected_id
+        )
+        assert owner not in stores, path
+        stores[owner] = verified["store_id"]
+
     overlap = max(map(len, markers)) - 1
     for node, volume in enumerate(cluster.data_volumes, start=4):
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
         assert identity.startswith(b"AFROOTI1") and len(identity) == 32
         projection_owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
-        _verify_directory_key(
-            cluster.cli_binary,
+        verify_store(
             root / "data-apply-store",
             f"{projection_owner}/root",
             projection_keyring,
@@ -3473,17 +3481,12 @@ def _assert_quepaxa_table_protection(cluster, groups, markers):
         for group in groups:
             table_stores = _quepaxa_table_stores(root, group, identity)
             for path, owner in table_stores:
-                verified = _verify_directory_key(
-                    cluster.cli_binary, path, owner, keyring, expected_id=key_id
-                )
-                assert verified["store_id"] not in stores, path
-                stores.add(verified["store_id"])
+                verify_store(path, owner, keyring, key_id)
             journal = root / f"group-{group}" / f"node-{node}" / "wal"
             assert (journal / "wal.protection").is_file()
             assert (journal / "directory.key").is_file()
             projection = root / "data-apply-groups" / f"group-{group}"
-            _verify_directory_key(
-                cluster.cli_binary,
+            verify_store(
                 projection,
                 f"{projection_owner}/group-{group}",
                 projection_keyring,
@@ -3498,6 +3501,8 @@ def _assert_quepaxa_table_protection(cluster, groups, markers):
                     window = tail + block
                     assert all(marker not in window for marker in markers), path
                     tail = window[-overlap:]
+    assert len(stores) == len(set(stores.values())), "duplicate directory store ID"
+    return stores
 
 
 @_replication_backends(protect_quepaxa_replica=True)

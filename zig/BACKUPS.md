@@ -430,8 +430,16 @@ before replay and checks for unresolved index repairs before publication.
 A stripped Debug regression injected a full-text failure after the first
 batch, verified that the encrypted destination remained empty, and
 retried the same archive successfully. A named search found the restored
-document after cold reopen. Large indexed portable restore remains
-unqualified.
+document after cold reopen.
+
+The stripped Debug CLI `5b8a8c4df92a` repeated the 32,768-document
+restore from a fresh 96,319,625-byte AES-256-GCM archive into an encrypted
+Lite file under an independent key. The archive digest and reserved
+scratch file were unchanged. After removing the archive and its key, a
+keyless open failed. A cold SDK scan verified every payload and search
+term, and 512 named searches each returned the expected document on
+both passes. The restored file and its sidecars contained none of the
+sampled plaintext markers. This run checks correctness only.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
@@ -750,7 +758,13 @@ engine-level storage encryption on the source and destination voters. The
 benchmark authenticates the primary, change-journal, and projection
 envelopes and checks the stopped data roots for a plaintext value canary
 per shard. It checks the journal's enrollment files and verifies every
-restored row after cold reopen. The storage audit runs outside the timers.
+restored row after cold reopen. It then stops the data voters and repeats
+the envelope and canary checks. For each authenticated owner, the store
+ID must match the one observed before restart. Every portable restore must
+use distinct store IDs from the protected source and earlier restores.
+The JSON report counts verified directories without collecting key
+material. These checks establish store identity and successful key unwrap.
+They do not compare raw data keys. The audits run outside the timers.
 For larger snapshots, `--backup-deadline-seconds` passes an explicit
 deadline to the backup CLI and server. The CLI allows the usual socket
 read window for delivery after that deadline.
@@ -1185,6 +1199,15 @@ formats then restored and verified all 108 cold replica reads each.
 The next 3,072-document run on the same stripped ReleaseFast CLI
 completed all three shards in 505.68, 760.59 and 747.74 seconds with
 22, 33 and 36 identified batch retries. Snapshot capture succeeded.
+
+A separate 36-document verification run on `514f09a803d6` checked 30
+directory store IDs on each of the source, AFE restore and AFB restore
+clusters. Across the three voters these covered three root projections,
+nine group projections, nine primaries and nine change journals. Both
+restores passed all 108 cold replica reads and the second stopped-store
+audit. All 90 store IDs were distinct across those clusters. The
+consensus WAL enrollment files were checked separately and are excluded
+from the ID count.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem

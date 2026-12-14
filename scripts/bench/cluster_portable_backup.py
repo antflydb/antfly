@@ -258,6 +258,7 @@ def seed_identified_batch(cluster, session, table, group, offset, documents):
 def run(args, root, report):
     source = "source"
     restored = "restored"
+    seen_store_ids = set()
     protect_source = args.protect_quepaxa_replicas
     protect_restore = protect_source or args.protect_quepaxa_restore_replicas
     random_data = random.Random(1)
@@ -428,7 +429,9 @@ def run(args, root, report):
         )
         if protect_source:
             stop_data_voters(cluster)
-            _assert_quepaxa_table_protection(cluster, groups, markers)
+            source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
+            seen_store_ids.update(source_stores.values())
+            report["source_verified_directory_stores"] = len(source_stores)
 
     samples = {"afb": [], "afe": []}
     failed_samples = []
@@ -532,7 +535,13 @@ def run(args, root, report):
                     assert archive_sha256(archive) == digest
                     stop_data_voters(cluster)
                     if protect_restore:
-                        _assert_quepaxa_table_protection(cluster, topology[1], markers)
+                        restored_stores = _assert_quepaxa_table_protection(
+                            cluster, topology[1], markers
+                        )
+                        assert seen_store_ids.isdisjoint(restored_stores.values()), (
+                            "portable restore reused a previous directory store ID"
+                        )
+                        seen_store_ids.update(restored_stores.values())
                     archive.unlink()
                     if recovery_key is not None:
                         recovery_key.unlink()
@@ -543,6 +552,14 @@ def run(args, root, report):
                     cold_recovery_seconds = time.monotonic() - started
                     _assert_group_local_rows(cluster, topology, documents)
                     verified_replica_rows = len(documents) * len(cluster.data_procs)
+                    if protect_restore:
+                        stop_data_voters(cluster)
+                        cold_stores = _assert_quepaxa_table_protection(
+                            cluster, topology[1], markers
+                        )
+                        assert cold_stores == restored_stores, (
+                            "cold restart changed a restored directory store ID"
+                        )
                 sample = {
                     "trial": trial + 1,
                     "archive_bytes": size,
@@ -551,6 +568,8 @@ def run(args, root, report):
                     "cold_recovery_seconds": cold_recovery_seconds,
                     "verified_replica_rows": verified_replica_rows,
                 }
+                if protect_restore:
+                    sample["verified_directory_stores_after_restart"] = len(cold_stores)
                 samples[mode].append(sample)
                 del report["incomplete_sample"]
                 print(
