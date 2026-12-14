@@ -276,6 +276,17 @@ class MetadataCluster:
             raise AssertionError(f"node {node}: expected HTTP {expected}, got {status}")
         return row
 
+    def wait_for_catalog_commit(self, node, index):
+        url = self.cluster[str(node)]["orchestration_url"] + "/metadata/v1/status"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                status = json.load(response)
+            if status["metadata_raft_commit_index"] >= index:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"voter {node} did not learn catalog commit {index}")
+
 
 def exercise(binary, root):
     job_path = "/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef"
@@ -411,8 +422,10 @@ def exercise_paired_backup(binary, root):
         host.start(3, "recover", write_agent_backup=backup)
         host.wait_for(3, f"paired agent backup written path={backup}")
         with backup.open("rb") as artifact:
-            if artifact.read(8) != b"AFAGBKP1":
+            header = artifact.read(96)
+            if len(header) != 96 or header[:8] != b"AFAGBKP1":
                 raise AssertionError("unexpected paired backup format")
+            catalog_cut = int.from_bytes(header[88:96], "big")
         if backup.stat().st_mode & 0o077:
             raise AssertionError("paired backup is accessible to other users")
 
@@ -422,6 +435,7 @@ def exercise_paired_backup(binary, root):
         for node in (2, 3):
             if host.check_read(node, job_path, 200, origin) != terminal:
                 raise AssertionError(f"node {node} missed cancellation before shutdown")
+            host.wait_for_catalog_commit(node, catalog_cut)
         for node in (1, 2, 3):
             host.stop(node)
         for node in (2, 3):

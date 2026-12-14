@@ -199,10 +199,27 @@ pub const CatalogRecoveryTarget = struct {
         var projection = try metadata_storage.ApplyStore.init(a, cfg);
         defer projection.deinit();
         const builder = projection.snapshotBuilder();
-        const commit = wal.store.hard_state.commit_index;
-        var cursor = if (try projection.latestCheckpoint(self.group)) |existing| blk: {
-            if (existing.quepaxa_prefix != null or existing.commit_index < retained_base or existing.commit_index > commit)
+        const checkpoint_cursor = try projection.latestCheckpoint(self.group);
+        const local_commit = wal.store.hard_state.commit_index;
+        const commit = @max(local_commit, package.catalog_index);
+        if (checkpoint_cursor == null or local_commit < package.catalog_index) {
+            // The authenticated backup was captured at an applied, quorum
+            // certified index. A crash can lose a commit-only Ready while
+            // retaining the entries it acknowledged. Bind that proof to this
+            // WAL before advancing the local commit cursor.
+            if (package.catalog_index < retained_base or package.catalog_index > try log.lastIndex() or
+                try log.term(package.catalog_index) != package.catalog_term)
+            {
+                std.log.err("paired backup catalog cut does not match retained Raft entries group={d} backup_index={d} backup_term={d} retained_base={d} commit={d}", .{ self.group, package.catalog_index, package.catalog_term, retained_base, local_commit });
                 return error.WrongApplicationHistory;
+            }
+            try verifyCatalogIdentity(a, log, grant, package.catalog_index);
+        }
+        var cursor = if (checkpoint_cursor) |existing| blk: {
+            if (existing.quepaxa_prefix != null or existing.commit_index < retained_base or existing.commit_index > commit) {
+                std.log.err("paired backup catalog cursor outside retained Raft history group={d} cursor={d} retained_base={d} commit={d}", .{ self.group, existing.commit_index, retained_base, commit });
+                return error.WrongApplicationHistory;
+            }
             if (existing.commit_index < package.catalog_index) return error.ExistingApplicationSnapshot;
             // Compaction can retire the backup cut after a successful restore.
             // Validate the live projection at its own retained cursor.
@@ -214,9 +231,6 @@ pub const CatalogRecoveryTarget = struct {
             if (!std.meta.eql(try Grant.decode(placement), grant)) return error.AgentPlacementMismatch;
             break :blk existing.commit_index;
         } else blk: {
-            if (retained_base > package.catalog_index or !try wal.confirmsCommit(package.catalog_index, package.catalog_term))
-                return error.WrongApplicationHistory;
-            try verifyCatalogIdentity(a, log, grant, package.catalog_index);
             const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, self.group, package.catalog_payload);
             const identity = binding.incarnation orelse return error.MissingMetadataIncarnation;
             const placement = binding.grant orelse return error.MissingAgentPlacement;
@@ -233,6 +247,11 @@ pub const CatalogRecoveryTarget = struct {
             cursor = batch[batch.len - 1].index;
             const payload = try @import("../raft/state_machine/mod.zig").encodeCommittedEntries(s, batch);
             try builder.applyBatch(.{ .group_id = self.group, .commit_index = cursor, .entries_bytes = payload });
+        }
+        if (local_commit < commit) {
+            var hard_state = wal.store.hard_state;
+            hard_state.commit_index = commit;
+            try wal.groupStorage().persistReady(self.group, .{ .hard_state = hard_state });
         }
         try wal.setAppliedIndex(cursor);
         try wal.flushForShutdown();
