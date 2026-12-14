@@ -9365,6 +9365,63 @@ test "retained split matrix native lookup benchmark rejects discontinuous captur
     try std.testing.expectError(error.InvalidPlan, splitOracleWidths(rows[0..834], &widths, 1334));
 }
 
+// Linux may retain pages while writeback or read-ahead completes. Only
+// retry that specific observation, and always require a clean mincore.
+fn evictReconstructedFile(file: anytype) !void {
+    for ([_]u64{ 1, 4, 16, 64 }) |delay| {
+        file.evict() catch |err| switch (err) {
+            error.FixturePagesStillResident => {
+                try file.wait(delay);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+    try file.evict();
+}
+
+const ReconstructedFile = struct {
+    alloc: Allocator,
+    file: std.Io.File,
+    map: []align(std.heap.page_size_min) u8,
+
+    fn evict(self: @This()) !void {
+        _ = try @import("benchmark_device_io.zig").evictMappedFile(self.alloc, self.file, self.map);
+    }
+
+    fn wait(self: @This(), delay: u64) !void {
+        try self.file.sync(std.testing.io);
+        try std.testing.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+    }
+};
+
+test "cold reconstructed files require verified eviction even after transient residency" {
+    const Probe = struct {
+        remaining: usize,
+        waited: u64 = 0,
+        unavailable: bool = false,
+        fn evict(self: *@This()) !void {
+            if (self.unavailable) return error.ResidencyUnavailable;
+            if (self.remaining == 0) return;
+            self.remaining -= 1;
+            return error.FixturePagesStillResident;
+        }
+        fn wait(self: *@This(), delay: u64) !void {
+            self.waited += delay;
+        }
+    };
+    var transient = Probe{ .remaining = 1 };
+    try evictReconstructedFile(&transient);
+    try std.testing.expectEqual(1, transient.waited);
+    var pinned = Probe{ .remaining = 5 };
+    try std.testing.expectError(error.FixturePagesStillResident, evictReconstructedFile(&pinned));
+    try std.testing.expectEqual(85, pinned.waited);
+    var unavailable = Probe{ .remaining = 0, .unavailable = true };
+    try std.testing.expectError(error.ResidencyUnavailable, evictReconstructedFile(&unavailable));
+    try std.testing.expectEqual(0, unavailable.waited);
+}
+
 // Offline replay only. Write the same optional metadata as a streaming
 // checkpoint from an already populated, disposable benchmark copy.
 pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, writer_series: bool) !u64 {
@@ -9418,7 +9475,9 @@ pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, w
         defer f.close(io);
         const map = try std.posix.mmap(null, @intCast(try storage.fileSize(image)), .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
         defer std.posix.munmap(map);
-        _ = try bench.evictMappedFile(alloc, f, map);
+        if (destination == &original.store) {
+            try evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = f, .map = map });
+        } else _ = try bench.evictMappedFile(alloc, f, map);
     }
     if (destination == &original.store) {
         // The private DB copy must not inherit warm payloads from reconstruction.
@@ -9429,7 +9488,7 @@ pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, w
             const file = try std.Io.Dir.cwd().openFile(io, path, .{});
             defer file.close(io);
             try file.sync(io);
-            _ = try bench.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+            try evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = file, .map = block.shared.payload.mapped.bytes });
         }
     }
     if (writer_series) std.debug.print("split_writer live={} matches={} peak_bytes={}\n", .{ live, matches, peak });
