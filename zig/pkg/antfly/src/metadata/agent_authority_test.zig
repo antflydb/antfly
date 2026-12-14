@@ -214,6 +214,40 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectEqual(200, forwarded.status);
         const current = servers[2].server.owned_public_http_server.?;
         try std.testing.expectEqual(.cancelled, (try current.research_job_store.load(a, key, "")).?.state);
+
+        const end_row = (try successor.store.getJobState(a, grant.agent_group, row_key)) orelse return error.MissingJob;
+        const job_root = try std.fmt.allocPrint(a, "{s}.quepaxa-agents", .{servers[2].replica_root_dir});
+        const projection = try std.fs.path.join(a, &.{ job_root, "metadata" });
+        const parked_projection = try std.fs.path.join(a, &.{ job_root, "parked-metadata" });
+        drivers[2].deinit();
+        active -= 1;
+        servers[2].deinit();
+        opened -= 1;
+        const cwd = std.Io.Dir.cwd();
+        try std.Io.Dir.renamePreserve(cwd, projection, cwd, parked_projection, io);
+
+        const agent_host = @import("agent_voter_host.zig");
+        const Host = agent_host.Host(3);
+        var profile: agent_host.Profile = .{ .group = grant.agent_group, .incarnation = grant.agent_incarnation };
+        try std.testing.expectError(error.MissingMetadataCheckpoint, Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null));
+        profile.recover_job_projection_from_backup = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-backup", .{tmp.sub_path});
+        var wrong_key = backup_key;
+        wrong_key[0] ^= 1;
+        try std.testing.expectError(error.InvalidAgentBackup, Host.open(alloc, io, profile, 3, &endpoints, job_root, wrong_key, null));
+        const end_index = replay: {
+            const recovered = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
+            defer recovered.deinit();
+            try std.testing.expectEqual(package.jobs.index, try recovered.voter.jobs.appliedIndex(grant.agent_group));
+            try std.testing.expectEqualSlices(u8, at_cut, (try recovered.store.getJobState(a, grant.agent_group, row_key)).?);
+            const end_index = recovered.log.committed;
+            try std.testing.expect(end_index > package.jobs.index);
+            try recovered.voter.peer.applyThrough(end_index, &recovered.voter.jobs, 128);
+            try std.testing.expectEqualSlices(u8, end_row, (try recovered.store.getJobState(a, grant.agent_group, row_key)).?);
+            break :replay end_index;
+        };
+        const reopened = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
+        defer reopened.deinit();
+        try std.testing.expectEqual(end_index, try reopened.voter.jobs.appliedIndex(grant.agent_group));
         return;
     }
     if (scenario == .external_placement) {

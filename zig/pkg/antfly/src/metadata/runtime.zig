@@ -1218,8 +1218,11 @@ pub fn runFromIterator(
         const profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
-        break :blk .{ .io = setup_io.io(), .profile = profile.value, .key = key };
+        var config = profile.value;
+        if (config.recover_job_projection_from_backup) |backup| config.recover_job_projection_from_backup = try alloc.dupe(u8, backup);
+        break :blk .{ .io = setup_io.io(), .profile = config, .key = key };
     } else null;
+    defer if (agent_cfg) |cfg| if (cfg.profile.recover_job_projection_from_backup) |backup| alloc.free(backup);
     // A new external namespace needs to publish its sealed source root
     // before a catalog or snapshot directory creates that root implicitly.
     if (agent_cfg == null and cli.catalog_profile_path == null) {

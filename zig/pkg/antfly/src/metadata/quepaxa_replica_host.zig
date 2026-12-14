@@ -88,6 +88,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
             self.store = try storage.ApplyStore.init(a, store_cfg);
             errdefer self.store.deinit();
+            if (@hasDecl(Application, "restoreProjection")) try Application.restoreProjection(self, key);
             self.http = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true });
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{

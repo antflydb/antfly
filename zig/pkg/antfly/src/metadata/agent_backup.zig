@@ -107,6 +107,33 @@ pub const Package = struct {
     catalog_payload: []const u8,
     jobs: metadata_snapshot.Snapshot,
 
+    pub const FileImage = struct {
+        io: std.Io,
+        mapping: std.Io.File.MemoryMap,
+        package: Package,
+
+        pub fn deinit(self: *FileImage) void {
+            const file = self.mapping.file;
+            self.mapping.destroy(self.io);
+            file.close(self.io);
+        }
+    };
+
+    pub fn openFile(io: std.Io, path: []const u8, expected: Grant, key: [32]u8, limit: u64) !FileImage {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+        errdefer file.close(io);
+        const size = try file.length(io);
+        if (size > limit) return error.SnapshotTooLarge;
+        if (size <= header_size + tag_size) return error.InvalidAgentBackup;
+        var mapping = try file.createMemoryMap(io, .{
+            .len = std.math.cast(usize, size) orelse return error.SnapshotTooLarge,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        });
+        errdefer mapping.destroy(io);
+        return .{ .io = io, .mapping = mapping, .package = try open(mapping.memory, expected, key, limit) };
+    }
+
     /// Borrows the authenticated bytes. Callers must independently verify
     /// each consensus history before installing either projection.
     pub fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {

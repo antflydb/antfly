@@ -41,6 +41,44 @@ fn verifiedHistory(app: u64) bool {
     return app == history_application_id or app == bound_application_id;
 }
 
+fn decodeSourceGrant(entry: anytype, cfg: anytype) !SourceGrant {
+    const raw = entry.content.bytes();
+    if (entry.slot.index != 1 or entry.disposition != .execute or !std.mem.startsWith(u8, raw, source_magic)) return error.InvalidAgentPlacement;
+    const grant = try SourceGrant.decode(raw[source_magic.len..]);
+    try checkDestination(cfg, grant);
+    return grant;
+}
+
+fn checkDestination(cfg: anytype, grant: SourceGrant) !void {
+    if (cfg.application != bound_application_id) return error.WrongJobApplication;
+    if (grant.agent_group != cfg.group or !std.meta.eql(grant.agent_incarnation, cfg.incarnation orelse return error.InvalidConfiguration)) return error.AgentPlacementMismatch;
+}
+
+/// The host holds the replica root lock and has no registered peer yet.
+/// A backup supplies application rows only after the retained WAL proves the
+/// source grant and the exact committed job cut. An existing cursor never goes
+/// backward, including on retries after the recovered voter accepts writes.
+pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplyStore, path: []const u8, key: [32]u8) !void {
+    const first = try log.next(a, 0) orelse return error.MissingAgentSource;
+    defer first.content.deinit(a);
+    const grant = try decodeSourceGrant(first, log.config);
+    const limit = 2 * @as(u64, @TypeOf(log.*).PeerProtocol.max_handoff_snapshot_bytes) + 4096;
+    var image = try @import("agent_backup.zig").Package.openFile(io, path, grant, key, limit);
+    defer image.deinit();
+    const group = grant.agent_group;
+    const cut = image.package.jobs;
+    if (!std.meta.eql(cut.prefix, try log.prefixHash(cut.index))) return error.WrongApplicationHistory;
+
+    if (try store.latestCheckpoint(group)) |cursor| {
+        const hash = cursor.quepaxa_prefix orelse return error.WrongApplicationHistory;
+        if (!std.meta.eql(hash, try log.prefixHash(cursor.commit_index))) return error.WrongApplicationHistory;
+        if (cursor.commit_index >= cut.index) return;
+        if (cursor.commit_index != 0) return error.ExistingApplicationSnapshot;
+    }
+    try store.enrollQuePaxaGroup(group);
+    try store.installQuePaxaSnapshot(a, group, cut.index, cut.payload, null, cut.prefix);
+}
+
 const owner_key = "quepaxa/job-owner-v1";
 
 pub const Owner = @import("quepaxa_owner.zig").Owner;
@@ -94,7 +132,7 @@ pub fn Group(comptime Peer: type) type {
             const app = self.peer.log.config.application;
             const a = self.peer.alloc;
             const grant = if (app == bound_application_id and entry.slot.index == 1)
-                try self.decodeSourceEntry(entry)
+                try decodeSourceGrant(entry, self.peer.log.config)
             else
                 null;
             // Project the destination incarnation from the first grant. The
@@ -168,24 +206,10 @@ pub fn Group(comptime Peer: type) type {
             return true;
         }
 
-        fn checkDestination(self: *Self, grant: SourceGrant) !void {
-            const cfg = self.peer.log.config;
-            if (cfg.application != bound_application_id) return error.WrongJobApplication;
-            if (grant.agent_group != cfg.group or !std.meta.eql(grant.agent_incarnation, cfg.incarnation orelse return error.InvalidConfiguration)) return error.AgentPlacementMismatch;
-        }
-
-        fn decodeSourceEntry(self: *Self, entry: anytype) !SourceGrant {
-            const raw = entry.content.bytes();
-            if (entry.slot.index != 1 or entry.disposition != .execute or !std.mem.startsWith(u8, raw, source_magic)) return error.InvalidAgentPlacement;
-            const grant = try SourceGrant.decode(raw[source_magic.len..]);
-            try self.checkDestination(grant);
-            return grant;
-        }
-
         fn recoverSourceLocked(self: *Self) !void {
             const first = try self.peer.log.next(self.peer.alloc, 0) orelse return error.MissingAgentSource;
             defer first.content.deinit(self.peer.alloc);
-            const grant = try self.decodeSourceEntry(first);
+            const grant = try decodeSourceGrant(first, self.peer.log.config);
             const id = try self.store.getMetadataIncarnation(grant.agent_group) orelse return error.MissingMetadataIncarnation;
             if (!std.meta.eql(id, grant.agent_incarnation)) return error.ConflictingIncarnation;
             self.source_grant = grant;
@@ -201,7 +225,7 @@ pub fn Group(comptime Peer: type) type {
         /// Provision a fresh destination for exactly one source history. An
         /// interrupted operation can retry the same grant on any voter.
         pub fn provisionSource(self: *Self, grant: SourceGrant) !void {
-            try self.checkDestination(grant);
+            try checkDestination(self.peer.log.config, grant);
             const bytes = source_magic.* ++ try grant.encode();
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
@@ -219,7 +243,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn verifySource(self: *Self, grant: SourceGrant) !void {
-            try self.checkDestination(grant);
+            try checkDestination(self.peer.log.config, grant);
             const actual = try self.appliedSource() orelse blk: {
                 try self.mutex.lock(self.peer.io);
                 defer self.mutex.unlock(self.peer.io);
@@ -230,7 +254,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn pinBackup(self: *Self, grant: SourceGrant) !metadata_snapshot.Pinned {
-            try self.checkDestination(grant);
+            try checkDestination(self.peer.log.config, grant);
             const Capture = struct {
                 group: *Self,
                 expected: SourceGrant,
