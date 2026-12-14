@@ -534,6 +534,25 @@ were active on the host. [Paired restore benchmark](../scripts/bench/lite_backup
 | 256 | 5,643,000 | 7.92 s | 6.74 s | 385.3 MiB | 313.8 MiB |
 | 1,024 | 22,556,627 | 33.03 s | 28.43 s | 680.5 MiB | 606.1 MiB |
 
+On encrypted APFS, the stripped ReleaseFast CLI `e80145ea31fc` and
+reader library `2ad758313db8` ran three alternating pairs with 32,768
+documents of 2 KiB each. Creating the deferred text index took 2.95 s.
+Draining the build took 297.04 s and peaked at 1,425.8 MiB RSS.
+The file grew from 218,402,816 to 867,229,696 bytes. All six restores
+read the same 96,319,625-byte AES-256-GCM archive without scratch,
+verified every value and checked the named index with 512 queries per
+batch. The encrypted destinations used an independent file key.
+
+| Destination | Restore times in seconds | Highest restore RSS | Median first 512 searches | Median repeat |
+| --- | --- | ---: | ---: | ---: |
+| Plaintext | 98.06, 64.25, 34.07 | 2,006.4 MiB | 90 ms | 63 ms |
+| AES-256-GCM | 246.55, 113.19, 102.84 | 1,980.4 MiB | 226 ms | 63 ms |
+
+Other builds and storage tests shared the host. The wide timing spread
+limits comparisons of cipher overhead. Restore memory near 2 GiB and
+the index build's footprint remain performance work.
+[Lite benchmark](../scripts/bench/lite_backup_encryption.py)
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
@@ -3551,6 +3570,18 @@ graph, lake, partition-family and dynamic snapshot scans remain excluded.
 On encrypted APFS, CLI `006902cef94f` joined ordinary scores to protected
 binary values before and after replacing a data leader and denied the
 same prepared query after revocation.
+
+When only one side of a direct join projects protected values, the
+executor builds the hash table from the public side. It streams the
+protected input in batches sized to the SQL page budget. A 15 MiB input
+previously exhausted the default 32 MiB Pgwire connection budget while
+returning two matched rows. Stripped Debug CLI `3ed65bbe1aec` passed
+the same mixed-storage query and managed join after leader replacement,
+with 256 additional 60 KiB protected values on the two shards. The run
+also checked an eight-second reader pause, interrupted delivery after
+revocation, and absence of the private markers on all three replicas.
+Both sides projecting large private values can still exhaust memory.
+Spilling protected data to disk remains disabled.
 
 The focused Pgwire test joined two scans of one managed table with two
 shards. It checked that all four captures preceded the confirmations and

@@ -1463,6 +1463,16 @@ fn Engine(comptime Context: type) type {
             const left_ordered = try self.hasOrderedEffects(left);
             const right_ordered = try self.hasOrderedEffects(right);
             if (left_ordered != right_ordered) return right_ordered;
+            // A managed projection can contain a full private frame per row.
+            // Probe with that input so unmatched plaintext is discarded with
+            // its batch instead of being retained in the hash table.
+            if (left.operation == .scan and right.operation == .scan) {
+                if (self.context.binding.relation) |relation| {
+                    const left_private = relation.scans[left.operation.scan.index].table.managed_private_projections.len != 0;
+                    const right_private = relation.scans[right.operation.scan.index].table.managed_private_projections.len != 0;
+                    if (left_private != right_private) return right_private;
+                }
+            }
             // A native exact probe avoids opening source pages altogether.
             // Preserve that access path before comparing scan/build sizes;
             // scan-only estimates do not price index seeks or covering payloads.
@@ -1784,6 +1794,15 @@ fn Engine(comptime Context: type) type {
             fn nextRowsBatch(self: *Iterator, a: Allocator, maximum: usize, failure: ?*?anyerror) anyerror!@import("execution_batch.zig").Batch {
                 var rows: std.ArrayList([]const Datum) = .empty;
                 var retained: usize = 0;
+                const limits = self.engine.context.limits;
+                var target = limits.retained_bytes / 32;
+                if (self.node.operation == .scan) {
+                    if (self.engine.context.binding.relation) |relation| {
+                        const scan = relation.scans[self.node.operation.scan.index];
+                        if (scan.table.managed_private_projections.len != 0)
+                            target = @min(target, limits.page_bytes);
+                    }
+                }
                 while (rows.items.len < maximum) {
                     const values = (self.nextDemand(a, maximum - rows.items.len) catch |err| blk: {
                         if (failure) |out| {
@@ -1798,7 +1817,7 @@ fn Engine(comptime Context: type) type {
                         retained +|= try operators.datumBytes(value);
                     }
                     try rows.append(a, owned);
-                    if (retained >= self.engine.context.limits.retained_bytes / 32) break;
+                    if (retained >= target) break;
                 }
                 return .{ .rows = rows.items };
             }

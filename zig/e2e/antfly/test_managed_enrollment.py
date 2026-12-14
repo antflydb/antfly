@@ -5615,7 +5615,24 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_rows() == [("z-upper", 5)]
         assert private_rows() == rows
 
-        assert mixed_rows() == expected_mixed
+        # Native scores have their own Raft election. The managed leader
+        # probes above do not establish read readiness for that group.
+        def mixed_after_election():
+            try:
+                return mixed_rows()
+            except psycopg.errors.TooManyConnections as exc:
+                if not json.loads(exc.diag.message_detail or "{}").get("retryable"):
+                    raise
+                return None
+
+        assert (
+            wait_until(
+                mixed_after_election,
+                ready_when=lambda value: value is not None,
+                timeout_s=30,
+            )
+            == expected_mixed
+        )
         assert joined_private() == expected_private
         assert joined_rows() == expected_join
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
