@@ -199,6 +199,41 @@ class MetadataCluster:
                 raise AssertionError(f"cancel returned HTTP {response.status}")
             return json.load(response)
 
+    def mcp_task(self, node, method, params):
+        version = "2026-07-28"
+        headers = {
+            "Content-Type": "application/json",
+            "Mcp-Protocol-Version": version,
+            "Mcp-Method": method,
+        }
+        if method == "tools/call":
+            headers["Mcp-Name"] = params["name"]
+        params = {
+            **params,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/tasks": {}}
+                },
+            },
+        }
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        url = self.cluster[str(node)]["orchestration_url"] + "/mcp/v1"
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers=headers
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                reply = json.load(response)
+        except urllib.error.HTTPError as err:
+            with err:
+                raise AssertionError(
+                    f"{method} on node {node} returned HTTP {err.code} {err.read(4096)!r}"
+                ) from err
+        if "error" in reply or reply.get("id") != body["id"]:
+            raise AssertionError(f"unexpected MCP reply {reply!r}")
+        return reply["result"]
+
     def check_worker_unavailable(self, node, path):
         for operation, args in (
             (self.create_job, (node,)),
@@ -246,9 +281,9 @@ def exercise(binary, root):
             host.wait_for(node, "agent placement verified")
             host.check_read(node, job_path, 404)
         host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
-        # Submit through the designated worker using the public HTTP API.
-        # No inference endpoint is needed to accept a queued request.
-        accepted, job_path = host.create_job(2)
+        # Submit through a follower. The receipt and Location must survive
+        # forwarding to the assigned worker.
+        accepted, job_path = host.create_job(1)
         for node in host.processes:
             host.check_read(node, job_path, 200, accepted)
         host.stop(1)
@@ -273,19 +308,85 @@ def exercise(binary, root):
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
         host.check_read(2, job_path, 200, accepted)
-        host.check_worker_unavailable(2, job_path)
         for node in (1, 2, 3):
             if host.check_read(node, job_path, 200, accepted)["cancel_requested"]:
-                raise AssertionError("an isolated or retired worker cancelled the job")
-        cancellation = host.cancel_job(3, job_path)
+                raise AssertionError("the isolated worker cancelled the job")
+        # The former worker has rejoined. An ordinary request sent there must
+        # now reach the successor under the successor's committed assignment.
+        cancellation = host.cancel_job(2, job_path)
         if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
             raise AssertionError("successor failed to cancel the queued job")
         for node in (1, 2, 3):
             if host.check_read(node, job_path, 200, accepted) != cancellation:
                 raise AssertionError(f"node {node} lost the successor's cancellation")
-        accepted, job_path = host.create_job(3)
+        accepted, job_path = host.create_job(2)
         for node in (1, 2, 3):
             host.check_read(node, job_path, 200, accepted)
+        cancelled_task = host.mcp_task(
+            2,
+            "tasks/cancel",
+            {
+                "taskId": f"research:{accepted['job_id']}",
+            },
+        )
+        if cancelled_task["resultType"] != "complete":
+            raise AssertionError(f"unexpected MCP cancellation {cancelled_task!r}")
+        for node in (1, 2, 3):
+            row = host.check_read(node, job_path, 200, accepted)
+            if not row["cancel_requested"] or row["state"] != "cancelled":
+                raise AssertionError(
+                    f"node {node} missed the forwarded MCP cancellation"
+                )
+
+        created_task = host.mcp_task(
+            1,
+            "tools/call",
+            {
+                "name": "research",
+                "arguments": {
+                    "query": "forwarded MCP research",
+                    "tableName": "docs",
+                    "generator": {
+                        "provider": "ollama",
+                        "model": "qualification",
+                        "url": "http://127.0.0.1:1",
+                    },
+                },
+            },
+        )
+        if created_task["resultType"] != "task" or not created_task[
+            "taskId"
+        ].startswith("research:"):
+            raise AssertionError(f"unexpected MCP task receipt {created_task!r}")
+        job_id = created_task["taskId"].split(":", 1)[1]
+        task_path = f"/db/v1/agents/research/jobs/{job_id}"
+        accepted_task = host.check_read(3, task_path, 200)
+        if accepted_task["query"] != "forwarded MCP research":
+            raise AssertionError("the assigned worker lost the forwarded MCP request")
+        for node in (1, 2):
+            host.check_read(node, task_path, 200, accepted_task)
+        retrieval_task = host.mcp_task(
+            1,
+            "tools/call",
+            {
+                "name": "retrieval",
+                "arguments": {"query": "forwarded MCP retrieval", "tableName": "docs"},
+            },
+        )
+        if retrieval_task["resultType"] != "task" or not retrieval_task[
+            "taskId"
+        ].startswith("retrieval:"):
+            raise AssertionError(
+                f"unexpected retrieval task receipt {retrieval_task!r}"
+            )
+        for node in (3, 1, 2):
+            host.stop(node)
+        for node in (1, 2):
+            host.start(node, "recover")
+        for node in (1, 2):
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, task_path, 200, accepted_task)
+            host.mcp_task(node, "tasks/get", {"taskId": retrieval_task["taskId"]})
 
 
 def exercise_rolling(candidate, previous, root):
@@ -345,8 +446,18 @@ def exercise_rolling(candidate, previous, root):
             check_receipts(node)
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
-        host.check_worker_unavailable(2, receipts[-1][1])
         check_receipts(2)
+        _, path = receipts[-1]
+        cancelled = host.cancel_job(2, path)
+        if not cancelled["cancel_requested"] or cancelled["state"] != "cancelled":
+            raise AssertionError(
+                "the candidate failed to forward to the rolled-back worker"
+            )
+        if any(
+            host.check_read(node, path, 200, cancelled) != cancelled
+            for node in (1, 2, 3)
+        ):
+            raise AssertionError("the mixed cohort lost the forwarded cancellation")
         return len(receipts)
 
 

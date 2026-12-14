@@ -11367,11 +11367,13 @@ pub const ApiHttpServer = struct {
 
     pub const agent_worker_hop_header = "X-Antfly-Agent-Worker-Hop";
 
-    pub fn forwardAgentWorkerRequest(self: *ApiHttpServer, request: http_common.HttpRequest) !?contextual_operations.OwnedResponse {
+    pub fn forwardAgentWorkerRequest(self: *ApiHttpServer, request: http_common.HttpRequest, context: api_operation.RequestContext) !?contextual_operations.OwnedResponse {
         const group = self.dedicated_agent_group orelse return null;
         if (group.worker_node == null) return null;
+        try context.ensureActive();
         const router = self.cfg.session_router orelse return error.RestoreJobPersistenceUnavailable;
         const node = (try group.assignedWorker()) orelse return error.NotLeader;
+        try context.ensureActive();
         if (node == router.localNodeId()) return null;
         if (request.header(agent_worker_hop_header) != null) return error.TopologyChanged;
         const transport = self.cfg.session_executor orelse return error.RestoreJobPersistenceUnavailable;
@@ -11379,17 +11381,23 @@ pub const ApiHttpServer = struct {
         defer self.alloc.free(base);
         const uri = try @import("../common/http/url_path.zig").join(self.alloc, base, request.uri);
         defer self.alloc.free(uri);
-        var headers: [2]http_common.RequestHeader = .{
-            .{ .name = agent_worker_hop_header, .value = "1" }, undefined,
-        };
+        const forwarded_headers = [_][]const u8{ trusted_principal_header, mcp.protocol_version_header, mcp.method_header, mcp.name_header };
+        var headers: [forwarded_headers.len + 2]http_common.RequestHeader = undefined;
+        headers[0] = .{ .name = agent_worker_hop_header, .value = "1" };
         var count: usize = 1;
-        if (request.header(trusted_principal_header)) |principal| {
-            headers[count] = .{ .name = trusted_principal_header, .value = principal };
+        for (forwarded_headers) |name| {
+            const value = request.header(name) orelse continue;
+            headers[count] = .{ .name = name, .value = value };
             count += 1;
         }
+        const timeout = @min(try context.remainingTimeoutMs() orelse 30_000, @as(u32, public_limits.Execution.max_timeout_ms));
+        var timeout_buffer: [10]u8 = undefined;
+        headers[count] = .{ .name = public_limits.Execution.timeout_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout}) };
+        count += 1;
         var outgoing = request;
         outgoing.uri = uri;
         outgoing.headers = headers[0..count];
+        outgoing.timeout_ms = timeout;
         var response = transport.execute(self.alloc, outgoing) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
             else => return error.RestoreJobPersistenceUnavailable,

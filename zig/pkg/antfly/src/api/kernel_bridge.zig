@@ -381,6 +381,7 @@ const OpaqueHttpxHandler = struct {
         all,
         all_without_probes,
         generated_with_probes,
+        generated_with_probes_and_agent_mcp,
         restore,
     };
 
@@ -408,8 +409,8 @@ const OpaqueHttpxHandler = struct {
         return self.registerRoutesWithOptions(server, .all_without_probes);
     }
 
-    pub fn registerGeneratedRoutesWithProbes(self: *OpaqueHttpxHandler, server: *httpx.Server) !void {
-        return self.registerRoutesWithOptions(server, .generated_with_probes);
+    pub fn registerGeneratedRoutesWithProbes(self: *OpaqueHttpxHandler, server: *httpx.Server, agent_mcp: bool) !void {
+        return self.registerRoutesWithOptions(server, if (agent_mcp) .generated_with_probes_and_agent_mcp else .generated_with_probes);
     }
 
     fn installHostInternalServiceAuth(self: *OpaqueHttpxHandler, server: *httpx.Server) !void {
@@ -495,6 +496,8 @@ const OpaqueHttpxHandler = struct {
                 .all => {},
                 .all_without_probes => if (is_probe) continue,
                 .generated_with_probes => if (!is_generated and !is_probe) continue,
+                .generated_with_probes_and_agent_mcp => if (!is_generated and !is_probe and
+                    !std.mem.eql(u8, path, @import("http_routes.zig").Routes.mcp_v1)) continue,
                 .restore => {
                     const routes = @import("http_routes.zig");
                     const schema_mutation = (entry.method == .patch or entry.method == .put) and routes.isPublicTableSchemaPath(path);

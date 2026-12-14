@@ -1088,7 +1088,7 @@ const MetadataAdminHttpRuntime = struct {
         // kernel archive, so install its service-principal policy explicitly on
         // the host server before either route set becomes reachable.
         try public_api_kernel.installHostInternalServiceAuth(&runtime.handler, &runtime.server);
-        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server);
+        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server, runtime.mux.svc.agent_job_mount != null);
         try runtime.mux.admin.registerRoutes(&runtime.server);
         return runtime;
     }

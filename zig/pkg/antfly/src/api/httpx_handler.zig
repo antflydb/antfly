@@ -1271,9 +1271,10 @@ pub const AntflyApiHandler = struct {
 
     /// Metadata owns a distinct administration surface and must not expose
     /// data-node protocol or internal-group routes on its admin listener.
-    pub fn registerGeneratedRoutesWithProbes(self: *AntflyApiHandler, server: *httpx.Server) !void {
+    pub fn registerGeneratedRoutesWithProbes(self: *AntflyApiHandler, server: *httpx.Server, agent_mcp: bool) !void {
         try self.installMiddleware(server);
         try self.registerRoutesWithOptions(server, false, true);
+        if (agent_mcp) try self.registerMcpRoutes(server, routes.mcp_v1);
         try self.registerRaftAdminRoutes(server);
     }
 
@@ -1893,6 +1894,13 @@ pub const AntflyApiHandler = struct {
         }
     }
 
+    fn registerMcpRoutes(self: *AntflyApiHandler, server: anytype, comptime path: []const u8) !void {
+        const handler = httpx.Handler.bind(self, mcpRoute);
+        try server.get(path, handler);
+        try server.post(path, handler);
+        try server.delete(path, handler);
+    }
+
     /// Hand-written protocol, operational, administrative, and internal
     /// routes share this registrar in every runtime role. The generated data
     /// API remains available only below `/db/v1`; historical root aliases are
@@ -1910,12 +1918,7 @@ pub const AntflyApiHandler = struct {
         try server.post("/db/v1/changefeeds/:feed_id/renew", httpx.Handler.bind(self, renewChangefeed));
 
         const mcp_paths = [_][]const u8{ routes.mcp_v1, routes.mcp_v1_prefix ++ "*", routes.memory_mcp_v1, routes.memory_mcp_v1_agent };
-        const mcp_handler = httpx.Handler.bind(self, mcpRoute);
-        inline for (mcp_paths) |path| {
-            try server.get(path, mcp_handler);
-            try server.post(path, mcp_handler);
-            try server.delete(path, mcp_handler);
-        }
+        inline for (mcp_paths) |path| try self.registerMcpRoutes(server, path);
         if (self.api_server.cfg.experimental) {
             try server.post(routes.a2a, httpx.Handler.bind(self, a2aRoute));
             const a2a_card_handler = httpx.Handler.bind(self, a2aCardRoute);
@@ -2766,6 +2769,12 @@ pub const AntflyApiHandler = struct {
             endpoint_path = ctx.request.uri.raw;
         }
         const body = (try ctx.body()) orelse "";
+        if (!is_memory and extension_name == null and self.api_server.dedicated_agent_group != null and
+            method == .post and std.mem.eql(u8, ctx.header(mcp.protocol_version_header) orelse "", mcp.modern_protocol_version) and
+            try isMcpAgentWorkerMutation(ctx.allocator, body, ctx.header(mcp.method_header)))
+        {
+            if (try self.forwardAgentJobRequest(ctx, body)) |response| return response;
+        }
         const request = protocol_adapters.McpRequest{
             .context = operationContext(ctx, authenticated_identity),
             .method = method,
@@ -2791,6 +2800,31 @@ pub const AntflyApiHandler = struct {
         for (response.headers) |header| try ctx.setHeader(header.name, header.value);
         _ = ctx.response.body(response.body);
         return ctx.response.build();
+    }
+
+    fn isMcpAgentWorkerMutation(a: std.mem.Allocator, body: []const u8, header_method: ?[]const u8) !bool {
+        const method = header_method orelse return false;
+        const is_call = std.mem.eql(u8, method, "tools/call");
+        if (!is_call and !std.mem.eql(u8, method, "tasks/cancel")) return false;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const value = @import("antfly-json").parseValueLosslessLeaky(arena.allocator(), body) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        if (value != .object) return false;
+        const request_method = value.object.get("method") orelse return false;
+        if (request_method != .string or !std.mem.eql(u8, request_method.string, method)) return false;
+        const params = value.object.get("params") orelse return false;
+        if (params != .object) return false;
+        if (is_call) {
+            const name = params.object.get("name") orelse return false;
+            return name == .string and (std.mem.eql(u8, name.string, "research") or std.mem.eql(u8, name.string, "retrieval"));
+        }
+        const task_id = params.object.get("taskId") orelse return false;
+        if (task_id != .string) return false;
+        const task = ApiHttpServer.parseAgentTaskId(task_id.string) orelse return false;
+        return task.kind != .restore and research_jobs.validJobId(task.job_id);
     }
 
     fn authorizeStorageMaintenance(
@@ -10672,15 +10706,15 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
-    fn forwardResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, body: []const u8) !?httpx.Response {
+    fn forwardAgentJobRequest(self: *AntflyApiHandler, ctx: *httpx.Context, body: []const u8) !?httpx.Response {
         if (self.api_server.dedicated_agent_group == null) return null;
         const target = try ctx.request.uri.requestPath(ctx.allocator);
         defer ctx.allocator.free(target);
         const cancellation = requestCancellation(ctx);
-        const timeout = try operationContext(ctx, null).remainingTimeoutMs();
-        var headers: [2]http_common.RequestHeader = undefined;
+        const forwarding_headers = [_][]const u8{ ApiHttpServer.agent_worker_hop_header, http_server_mod.trusted_principal_header, mcp.protocol_version_header, mcp.method_header, mcp.name_header };
+        var headers: [forwarding_headers.len]http_common.RequestHeader = undefined;
         var count: usize = 0;
-        for ([_][]const u8{ ApiHttpServer.agent_worker_hop_header, http_server_mod.trusted_principal_header }) |name| {
+        for (forwarding_headers) |name| {
             if (ctx.header(name)) |value| {
                 headers[count] = .{ .name = name, .value = value };
                 count += 1;
@@ -10697,9 +10731,8 @@ pub const AntflyApiHandler = struct {
             .authorization = ctx.header("authorization"),
             .content_type = ctx.header("content-type"),
             .body = body,
-            .timeout_ms = timeout orelse 30_000,
             .cancellation = &cancellation,
-        }) catch |err| return try researchErrorResponse(ctx, err)) orelse return null;
+        }, operationContext(ctx, null)) catch |err| return try researchErrorResponse(ctx, err)) orelse return null;
         return try respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
     }
 
@@ -10710,7 +10743,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
         const body_data = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
-        if (try self.forwardResearchJob(ctx, body_data)) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, body_data)) |response| return response;
         if (try self.acquirePublicOperation(ctx, "startResearchJob")) |response| return response;
         defer self.releasePublicOperation("startResearchJob");
 
@@ -10795,7 +10828,7 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
         const request_body = try ctx.body();
-        if (try self.forwardResearchJob(ctx, request_body orelse "")) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, request_body orelse "")) |response| return response;
         var phases: usize = 1;
         if (request_body) |body| if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
             const parsed = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobAdvanceRequest, arena, body, .{ .ignore_unknown_fields = true }) catch
@@ -10834,7 +10867,7 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
-        if (try self.forwardResearchJob(ctx, "")) |response| return response;
+        if (try self.forwardAgentJobRequest(ctx, "")) |response| return response;
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
         const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
