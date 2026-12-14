@@ -1240,6 +1240,16 @@ Run the shared test with `ANTFLY_E2E_QUEPAXA=1` and point
 `ANTFLY_E2E_PHASE_TIMINGS=1` reports drain observation, route removal, safe
 termination, and cold recovery times.
 
+QuePaxa retries a conflicting catalog prefix from a fresh ownership-checked
+cut before returning to the worker's regular wait. In three alternating
+QuePaxa pairs with the same stripped data binary, drain-to-safe-termination
+times were 4.43, 4.45, and 17.28 s with the previous metadata binary and
+3.87, 3.93, and 3.97 s with the retry. The updated worker logged a successful
+replan after a prefix conflict. All six cold-quorum checks passed. In the
+17.28 s run, the retiring voter was already out of the catalog routes at
+3.94 s, and its local store reporter logged repeated status-generation
+conflicts. The trial did not establish the cause of that entire delay.
+
 Use `--cross-shard-voter-replacement` to exercise the same drain on two
 shards. Each public transaction reads versions from both tables and writes a
 unique pair of documents. The fixture requires committed requests during

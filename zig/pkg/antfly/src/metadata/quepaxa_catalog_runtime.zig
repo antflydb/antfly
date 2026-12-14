@@ -469,7 +469,7 @@ pub fn Server(comptime voters: usize) type {
 
         fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
             const catalog = &self.host.voter.catalog;
-            return cursor.step(catalog, try catalog.acquireWork(), client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
+            return cursor.reconcile(catalog, client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
         }
 
         pub fn currentAuthority(self: *const Self) !?SchemaScope {

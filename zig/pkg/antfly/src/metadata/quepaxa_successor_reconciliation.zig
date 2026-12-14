@@ -154,7 +154,32 @@ pub const Reconciler = struct {
     probe_owner: ?jobs.WorkToken = null,
     last_probe_ns: ?u64 = null,
 
-    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
+    pub fn reconcile(self: *Reconciler, group: anytype, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
+        for (0..4) |attempt| {
+            const work = try group.acquireWork();
+            if (self.step(group, work, client, repair_placements, repair_failed_stores)) |worked| {
+                if (worked and attempt != 0)
+                    std.log.debug("QuePaxa voter replacement replanned after catalog changes retries={d}", .{attempt});
+                return worked;
+            } else |err| switch (err) {
+                error.PrefixChanged => {
+                    // Resume from durable pending plans on the new cut. A
+                    // concurrent mutation can affect a range behind any of
+                    // these cursors. Keep transport failure observations.
+                    self.pending = .{};
+                    self.saw_pending = false;
+                    self.repairs = .{};
+                    self.balance = .{};
+                },
+                else => return err,
+            }
+        }
+        // Let the worker's regular delay bound traffic under sustained
+        // contention rather than spinning on the catalog.
+        return error.PrefixChanged;
+    }
+
+    fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
         var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
         defer arena.deinit();
         const a = arena.allocator();
