@@ -61847,17 +61847,25 @@ pub const DB = struct {
         return null;
     }
 
+    // Both the locked planner and the snapshot planner consume the JSON
+    // predicate. Bind the frozen fixture before either lowers it, and borrow
+    // its immutable selection only after verifying the owner and identity cut.
+    fn bindPassageFilter(self: *DB, req: *types.SearchRequest) !?*const doc_set.ResolvedDocFilter {
+        if (req.filter_query_json.len == 0) return null;
+        const selection = db_query_search.passage_filter orelse return null;
+        try selection.bind(self, req.*);
+        if (selection.preparing or selection.resolved == null) return null;
+        req.filter_query_json = "";
+        req.resolved_doc_filter = &selection.resolved.?;
+        req.resolved_doc_filter_owned = false;
+        return &selection.resolved.?;
+    }
+
     fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
-        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
-            try selection.bind(self, req);
-            if (!selection.preparing and selection.resolved != null) {
-                var next = req;
-                next.filter_query_json = "";
-                next.resolved_doc_filter = &selection.resolved.?;
-                next.resolved_doc_filter_owned = false;
-                return .{ .req = next };
-            }
-        };
+        if (builtin.is_test and db_query_search.passage_filter != null) {
+            var bound = req;
+            if (try self.bindPassageFilter(&bound) != null) return .{ .req = bound };
+        }
         if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
         if (try self.resolvePrimaryOrTextFilterAlloc(req)) |direct| return direct;
         const entry = self.core.index_manager.algebraicIndex(null) orelse {
@@ -62458,6 +62466,14 @@ pub const DB = struct {
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
+        fn hitOrdinals(ctx: ?*anyopaque, alloc: Allocator, keys: []const []const u8, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+            const self = from(ctx);
+            // Admission proved all rows visible at this generation. After
+            // releasing apply, only the pinned primary can supply identities
+            // from the same cut as the dense candidates.
+            if (generation != self.identity_generation) return error.DenseSnapshotNeedsPrimary;
+            return doc_identity.lookupOrdinalsTxnAlloc(alloc, try self.snapshot.documentReadTxn(), keys);
+        }
         fn allVisible(ctx: ?*anyopaque, generation: ?u64) anyerror!bool {
             return generation == from(ctx).identity_generation;
         }
@@ -62507,7 +62523,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -62557,7 +62573,12 @@ pub const DB = struct {
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer scope.deinit();
-        if (structured_scope) {
+        const frozen_filter: ?*const doc_set.ResolvedDocFilter = if (builtin.is_test) try self.bindPassageFilter(&scope.req) else null;
+        if (frozen_filter) |resolved| {
+            // The test fixture owns this set for the entire wave. Never
+            // transfer it to scope.deinit or admit a legacy selection.
+            if (resolved.hasLegacy()) return declineDenseSnapshot("filter_residual");
+        } else if (structured_scope) {
             if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
                 if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
                 scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
@@ -83528,6 +83549,7 @@ test "db native document filters preserve paged totals across representations" {
             try std.testing.expectEqual(public.hits.len, ordinal.hits.len);
             for (public.hits, ordinal.hits) |expected, actual| {
                 try std.testing.expectEqualStrings(expected.id, actual.id);
+                if (shape == .dense) try std.testing.expect(expected.doc_ordinal != null);
                 try std.testing.expectEqual(expected.doc_ordinal, actual.doc_ordinal);
                 try std.testing.expect(!std.mem.eql(u8, actual.id, "doc:d"));
                 try std.testing.expect(!std.mem.eql(u8, actual.id, "doc:e"));
@@ -166255,9 +166277,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
         db_query_search.passage_filter = &selection;
         defer db_query_search.passage_filter = null;
         try std.testing.expectError(error.PassageFilterPrepared, db.search(a, req));
+        try std.testing.expect(selection.owner == @as(*const anyopaque, &db));
+        try std.testing.expect(selection.identity != null);
         selection.preparing = false;
         var hits = try db.search(a, req);
         defer hits.deinit();
+        try std.testing.expect(selection.hits.load(.monotonic) > 0);
         try std.testing.expectEqual(100, hits.hits.len);
         for (hits.hits) |hit| {
             const num = try std.fmt.parseInt(usize, hit.id[4..], 10);
