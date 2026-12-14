@@ -5073,9 +5073,8 @@ fn canonicalGraphSelectionInMemory(alloc: std.mem.Allocator, reader: Distributed
     const scratch_alloc = memory.tracked.allocator();
     var table_scratch = graph_traversal_mod.MetadataScratch.init(scratch_alloc, null);
     errdefer table_scratch.deinit();
-    // Selectors carry public logical names; durable edge metadata carries
-    // physical identities. Compare only after the same authorization/cache
-    // used to route and hydrate these nodes has bound both table names.
+    // Selectors and routing tags may come from different catalog layers.
+    // Compare in the physical namespace used for authorization and routing.
     const current_table_name = (try reader.admission.ensureTable(current_table)).table_name;
     const expansion_table_name = (try reader.admission.ensureTable(expansion_table)).table_name;
     var edge_bytes: usize = 0;
@@ -5087,7 +5086,18 @@ fn canonicalGraphSelectionInMemory(alloc: std.mem.Allocator, reader: Distributed
         const evaluated = try reader.admission.evaluateEdge(params.edge_filter, edge, &table_scratch);
         if (!evaluated.matched) continue;
         if (!std.math.isFinite(edge.weight)) return error.InvalidGraphEdgeValue;
-        const endpoint = @import("antfly_local_sources").graph_metadata_tables.adjacentInTables(edge, key, current_table_name, evaluated.source_table orelse expansion_table_name, evaluated.target_table orelse expansion_table_name, params.direction);
+        // Direct writes may retain a logical target tag. Bind only the
+        // endpoint being tested, once per distinct table through the
+        // admission cache. Keep the neighbor's public name for hydration.
+        var target_table = evaluated.target_table orelse expansion_table_name;
+        if (params.direction != .out and evaluated.target_table != null and
+            std.mem.eql(u8, key, edge.target) and !std.mem.eql(u8, target_table, current_table_name) and
+            !std.mem.startsWith(u8, target_table, "table:"))
+        {
+            const bound = try reader.admission.ensureTable(target_table);
+            if (bound.allowed) target_table = bound.table_name;
+        }
+        const endpoint = @import("antfly_local_sources").graph_metadata_tables.adjacentInTables(edge, key, current_table_name, evaluated.source_table orelse expansion_table_name, target_table, params.direction);
         if (!endpoint.connected) continue;
         if (memory.descriptors.items.len == limit) {
             if (reader.count_expansion_nodes and work_budget.remaining_nodes <= work_budget.remaining_edges)
