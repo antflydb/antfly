@@ -25,6 +25,7 @@ const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const magic = "AFAGBKP1";
 const header_size = 160;
 const tag_size = 32;
+pub const max_package_bytes = 2 * @as(u64, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes) + header_size + tag_size;
 
 fn startTag(key: [32]u8) Hmac {
     var mac = Hmac.init(&key);

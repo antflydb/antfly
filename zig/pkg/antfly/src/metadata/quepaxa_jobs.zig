@@ -62,8 +62,8 @@ pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplySt
     const first = try log.next(a, 0) orelse return error.MissingAgentSource;
     defer first.content.deinit(a);
     const grant = try decodeSourceGrant(first, log.config);
-    const limit = 2 * @as(u64, @TypeOf(log.*).PeerProtocol.max_handoff_snapshot_bytes) + 4096;
-    var image = try @import("agent_backup.zig").Package.openFile(io, path, grant, key, limit);
+    const backup = @import("agent_backup.zig");
+    var image = try backup.Package.openFile(io, path, grant, key, backup.max_package_bytes);
     defer image.deinit();
     const group = grant.agent_group;
     const cut = image.package.jobs;

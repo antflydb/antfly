@@ -150,6 +150,7 @@ const catalog_voter = @import("quepaxa_catalog_host.zig");
 
 const CliConfig = struct {
     agent_profile_path: ?[]const u8 = null,
+    write_agent_backup_path: ?[]const u8 = null,
     catalog_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
@@ -1078,6 +1079,7 @@ pub fn runFromIterator(
         return;
     }
     if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
+    if (cli.write_agent_backup_path != null and cli.agent_profile_path == null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
     var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
@@ -1465,7 +1467,7 @@ pub fn runFromIterator(
     defer raft_progress.deinit();
     try raft_progress.start();
 
-    var activation: AgentActivation = .{ .source = server.server.svc };
+    var activation: AgentActivation = .{ .server = &server, .backup_path = cli.write_agent_backup_path };
     var activation_tasks: std.Io.Group = .init;
     defer activation_tasks.cancel(setup_io.io());
     if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
@@ -1714,21 +1716,23 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
 }
 
 const AgentActivation = struct {
-    source: *antfly.metadata_service.MetadataHttpService,
+    server: *Server,
+    backup_path: ?[]const u8,
     failure: std.atomic.Value(u16) = .init(0),
 
     fn run(self: *@This(), host: *AgentHost) void {
         var last: ?anyerror = null;
         while (true) {
-            host.activate(self.source) catch |err| {
+            host.activate(self.server.server.svc) catch |err| {
                 if (err == error.Canceled) return;
                 if (err == error.AgentPlacementRejected) {
                     std.log.err("metadata declined external agent placement group={d}. Inspect the source job namespace before retrying provisioning", .{host.profile.group});
+                    if (self.backup_path != null) self.failure.store(@intFromError(err), .release);
                     return;
                 }
                 if (err == error.JobOwnerChanged) {
                     std.log.info("agent voter retained the newer committed worker assignment group={d}", .{host.profile.group});
-                    return;
+                    break;
                 }
                 if (!isExpectedControlRoundError(err)) switch (err) {
                     // Both decisions and the worker's expected generation are
@@ -1755,6 +1759,36 @@ const AgentActivation = struct {
                 continue;
             };
             std.log.info("agent placement verified group={d} local_node={d}", .{ host.profile.group, host.log.config.node });
+            break;
+        }
+        const path = self.backup_path orelse return;
+        self.writeBackup(host.genesis.io, path) catch |err| {
+            if (err == error.Canceled) return;
+            std.log.err("paired agent backup failed path={s} err={s}", .{ path, @errorName(err) });
+            self.failure.store(@intFromError(err), .release);
+        };
+    }
+
+    fn writeBackup(self: *@This(), io: std.Io, path: []const u8) !void {
+        const parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        defer parent.close(io);
+        const limit = @import("agent_backup.zig").max_package_bytes;
+        while (true) {
+            self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, .{}) catch |err| switch (err) {
+                error.AgentBackupCatalogChanged,
+                error.MetadataLinearizableReadTimeout,
+                error.QuorumUnavailable,
+                error.ReadSlotUnavailable,
+                error.PayloadUnavailable,
+                error.ProposalBudgetExhausted,
+                error.ReadApplyBudgetExhausted,
+                => {
+                    try std.Io.sleep(io, .fromSeconds(1), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            std.log.info("paired agent backup written path={s}", .{path});
             return;
         }
     }
@@ -1771,6 +1805,11 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--quepaxa-agents")) {
             if (cfg.agent_profile_path != null) return error.InvalidArguments;
             cfg.agent_profile_path = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--write-agent-backup")) {
+            if (cfg.write_agent_backup_path != null) return error.InvalidArguments;
+            cfg.write_agent_backup_path = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-catalog")) {
@@ -2283,6 +2322,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
+        \\  --write-agent-backup <file>    Write a paired catalog and agent backup after quorum startup
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --replica-root-dir <path>      Replica root directory

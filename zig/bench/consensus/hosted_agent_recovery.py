@@ -72,6 +72,8 @@ class MetadataCluster:
         repair_placements=False,
         repair_failed_stores=False,
         automatic_split_bytes=None,
+        write_agent_backup=None,
+        recover_agent_backup=None,
     ):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
@@ -124,10 +126,16 @@ class MetadataCluster:
                 profile["repair_failed_stores"] = True
             if claim is not None:
                 profile["claim_from_generation"] = claim
+            if recover_agent_backup is not None:
+                profile["recover_paired_projections_from_backup"] = str(
+                    recover_agent_backup
+                )
             path = home / "profile.json"
             path.write_text(json.dumps(profile))
             flag = "--quepaxa-catalog" if catalog else "--quepaxa-agents"
             command.extend([flag, str(path)])
+        if write_agent_backup is not None:
+            command.extend(["--write-agent-backup", str(write_agent_backup)])
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
         self.logs[node] = (
@@ -389,6 +397,52 @@ def exercise(binary, root):
             host.mcp_task(node, "tasks/get", {"taskId": retrieval_task["taskId"]})
 
 
+def exercise_paired_backup(binary, root):
+    backup = root / "agent-backup.bin"
+    with MetadataCluster(binary, root) as host:
+        for node in (1, 2, 3):
+            host.start(node, "provision", 0 if node == 2 else None)
+        for node in (1, 2, 3):
+            host.wait_for(node, "agent placement verified")
+        origin, job_path = host.create_job(2, "captured before cancellation")
+        host.check_read(3, job_path, 200, origin)
+
+        host.stop(3)
+        host.start(3, "recover", write_agent_backup=backup)
+        host.wait_for(3, f"paired agent backup written path={backup}")
+        with backup.open("rb") as artifact:
+            if artifact.read(8) != b"AFAGBKP1":
+                raise AssertionError("unexpected paired backup format")
+        if backup.stat().st_mode & 0o077:
+            raise AssertionError("paired backup is accessible to other users")
+
+        terminal = host.cancel_job(1, job_path)
+        if terminal["state"] != "cancelled":
+            raise AssertionError("cancellation after backup did not commit")
+        for node in (2, 3):
+            if host.check_read(node, job_path, 200, origin) != terminal:
+                raise AssertionError(f"node {node} missed cancellation before shutdown")
+        for node in (1, 2, 3):
+            host.stop(node)
+        for node in (2, 3):
+            metadata = root / str(node) / "metadata"
+            for projection in (
+                metadata / "replicas" / "metadata-apply-store",
+                metadata / "replicas.quepaxa-agents" / "metadata",
+            ):
+                projection.rename(projection.with_name(projection.name + ".parked"))
+            host.start(node, "recover", recover_agent_backup=backup)
+        for node in (2, 3):
+            host.wait_for(node, "agent placement verified")
+            if host.check_read(node, job_path, 200, origin) != terminal:
+                raise AssertionError(
+                    f"cold voter {node} lost the post-backup cancellation"
+                )
+        new, new_path = host.create_job(3, "committed by the recovered majority")
+        for node in (2, 3):
+            host.check_read(node, new_path, 200, new)
+
+
 def exercise_rolling(candidate, previous, root):
     with MetadataCluster(candidate, root) as host:
         for node in (1, 2, 3):
@@ -465,6 +519,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument(
+        "--paired-backup",
+        action="store_true",
+        help="also export a paired backup and recover a cold majority from its retained WALs",
+    )
+    parser.add_argument(
         "--previous-binary",
         type=Path,
         help="also exercise a rolling upgrade and cold rollback from this build",
@@ -475,6 +534,12 @@ if __name__ == "__main__":
     print(
         "Production metadata agent provisioning, quorum loss and cold worker handoff passed."
     )
+    if args.paired_backup:
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_paired_backup(args.binary.resolve(), Path(tmp))
+        print(
+            "A cold majority recovered both projections and replayed post-backup writes."
+        )
     if args.previous_binary:
         with tempfile.TemporaryDirectory() as tmp:
             count = exercise_rolling(

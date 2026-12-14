@@ -1458,6 +1458,14 @@ python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --p
 
 The rolling test starts three previous-build processes and upgrades them one at a time on their original disks. It temporarily stops the third voter so that the previous writer must commit with the candidate follower, then the candidate writer must commit with the previous follower. After the last upgrade, the candidate cancels a job and the controller kills all three processes. The previous executable reopens the two non-writers, transfers ownership and accepts another job. The test checks every acknowledged job and the exact terminal cancellation on the cold majority. The returning candidate reads those rows and refuses both mutations under its stale nomination.
 
+Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one authenticated catalog and job backup after both quorums are available. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
+
+The hosted fixture exercises the executable flag and starts a cold majority with both projections missing on each voter.
+
+```sh
+python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --paired-backup
+```
+
 ### Native synced append
 
 Four ReleaseSafe pairs at each concurrency interleaved the previous executable from the Raft comparison with the native synced-append candidate. The workload and host were the same. Each row reports medians across four trials. [Per-cluster results and binary digests](results/hosted-agents-synced-append-macos-arm64.jsonl)
