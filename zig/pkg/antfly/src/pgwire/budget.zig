@@ -58,6 +58,19 @@ pub const Budget = struct {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
+    /// Snapshot the ordinary credit still available through the retained
+    /// portal, connection and listener. This is a sizing hint only. Every
+    /// allocation still goes through charge, including concurrent consumers.
+    pub fn ordinaryHeadroom(a: std.mem.Allocator) ?usize {
+        if (a.vtable.alloc != alloc) return null;
+        const self: *Budget = @ptrCast(@alignCast(a.ptr));
+        self.lock();
+        var available = self.limit -| self.control_limit -| self.used;
+        if (self.shared) |shared| available = @min(available, shared.limit -| shared.used.load(.monotonic));
+        self.mutex.unlock();
+        return @min(available, ordinaryHeadroom(self.child) orelse available);
+    }
+
     // Called under the connection lock. Cleanup credit is fungible within
     // this connection and is returned first when any backing memory retires.
     fn charge(self: *Budget, bytes: usize) bool {
@@ -150,6 +163,22 @@ pub const Budget = struct {
         self.refund(memory.len);
     }
 };
+
+test "pgwire memory admission snapshots nested ordinary capacity without cleanup credit" {
+    const a = std.testing.allocator;
+    var listener: Shared = .{ .limit = 4096 };
+    var connection: Budget = .{ .child = a, .limit = 2048, .control_limit = 256, .shared = &listener };
+    var retained: Budget = .{ .child = connection.allocator(), .limit = 4096 };
+    const portal = retained.allocator();
+    try std.testing.expect(Budget.ordinaryHeadroom(a) == null);
+    try std.testing.expectEqual(1792, Budget.ordinaryHeadroom(portal).?);
+    const memory = try portal.alloc(u8, 1024);
+    defer portal.free(memory);
+    try std.testing.expectEqual(768, Budget.ordinaryHeadroom(portal).?);
+    try std.testing.expect(listener.reserve(3000));
+    defer listener.release(3000);
+    try std.testing.expectEqual(72, Budget.ordinaryHeadroom(portal).?);
+}
 
 test "pgwire memory admission bounds and reclaims connection storage" {
     var budget = Budget{ .child = std.testing.allocator, .limit = 16 };

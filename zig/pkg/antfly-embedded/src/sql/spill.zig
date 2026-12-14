@@ -2799,6 +2799,8 @@ pub const Sequential = struct {
     write_arena: std.heap.ArenaAllocator,
     read_arena: std.heap.ArenaAllocator,
     pending: std.ArrayList(Row) = .empty,
+    /// Logical row width before compression, for sizing parallel readers.
+    max_row_bytes: usize = 0,
     pending_bytes: usize = 0,
     read_rows: []const Row = &.{},
     read_single: [1]Row = undefined,
@@ -2832,6 +2834,7 @@ pub const Sequential = struct {
         var bytes: usize = @sizeOf(Row);
         for (row.values) |value| bytes +|= try operators.datumBytes(value);
         for (row.keys) |value| bytes +|= try operators.datumBytes(value);
+        self.max_row_bytes = @max(self.max_row_bytes, bytes);
         if (self.pending.items.len != 0 and (self.pending.items.len >= 256 or bytes > self.block_bytes -| self.pending_bytes or row.values.len != self.pending.items[0].values.len or row.keys.len != self.pending.items[0].keys.len)) try self.flush();
         if (bytes > self.block_bytes / 2) {
             try self.flush();
@@ -2894,6 +2897,7 @@ pub const Sequential = struct {
                 var cost: usize = 8;
                 for (physical_values, 0..) |view, column| cost +|= if (view) |native| try native.bytes(end) else try values.cellBytes(sizing.allocator(), end, column);
                 for (physical_keys, 0..) |view, column| cost +|= if (view) |native| try native.bytes(end) else try keys.cellBytes(sizing.allocator(), end, column);
+                self.max_row_bytes = @max(self.max_row_bytes, cost);
                 if (end != begin and cost > self.block_bytes -| estimated) break;
                 estimated +|= cost;
                 end += 1;

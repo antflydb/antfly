@@ -386,7 +386,17 @@ pub const Grouped = struct {
     }
     fn startReductions(self: *Grouped, exact: bool) !void {
         try self.sealInputs();
-        if (self.reduction_lanes == 0) self.reduction_lanes = @import("parallel_scheduler.zig").global().fanout(self.partition_count, self.bytes, 256 * 1024);
+        if (self.reduction_lanes == 0) {
+            // Size each reducer for a logical output batch, even when a
+            // compressed partition occupies only a few bytes on disk.
+            var width: usize = 0;
+            for (&self.partitions, &self.partition_inputs) |*file, *inputs| {
+                if (file.*) |*run| width = @max(width, run.max_row_bytes);
+                for (inputs.items) |*input| width = @max(width, input.file.max_row_bytes);
+            }
+            const room = @import("memory_budget.zig").headroom(self.a) orelse self.bytes;
+            self.reduction_lanes = @import("parallel_scheduler.zig").global().fanout(self.partition_count, @min(room, self.bytes), @max(256 * 1024, width *| 64));
+        }
         const workspace = self.bytes / self.reduction_lanes;
         for (self.reductions[0..self.reduction_lanes]) |*slot| {
             if (slot.* != null) continue;

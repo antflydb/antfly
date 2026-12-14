@@ -2655,7 +2655,7 @@ const OwnedRead = struct {
         opening.install(&stream_backend);
         const managed_plaintext = self.native_adapter.managed_plaintext_projections.len != 0;
         const default_limits: @import("antfly_local_sources").sql_runtime.Limits = .{};
-        const limits = server.cfg.sqlLimits(.{
+        var limits = server.cfg.sqlLimits(.{
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
             .page_rows = 256,
             // Bound retained plaintext while amortizing authority checks on large binary reads.
@@ -2664,6 +2664,7 @@ const OwnedRead = struct {
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });
+        if (self.native_adapter.managed_group_keys.len != 0) try boundGroupMemory(&limits, alloc);
         const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, limits);
         if (opened == null) {
             if (self.native_cut) |cut| cut.release();
@@ -4249,7 +4250,15 @@ const Job = struct {
             }
         }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (managed_relation.requiresInMemoryRead(&native_adapter)) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
+        var limits: native.Limits = .{
+            .result_rows = self.request.limit,
+            .native_result = true,
+            .parameter_cells = self.request.parameter_cells,
+            .parameter_owner = self.request.parameter_owner,
+        };
+        if (managed_relation.requiresInMemoryRead(&native_adapter)) limits.spill_bytes = 0;
+        if (native_adapter.managed_group_keys.len != 0) try boundGroupMemory(&limits, result_allocator);
+        var result = native_adapter.execute(result_allocator, compiled, parameters, limits, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
                 diagnostic.set("40003", if (managed_write != null)
@@ -7820,4 +7829,74 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, slots.readOwned(alloc, "docs_slot", .{}));
     try std.testing.expect(fixture.slot_reads > 4);
     try std.testing.expectEqual(@as(usize, 3), fixture.writes);
+}
+
+// A hidden grouping key may be much wider than every result cell. A
+// retained portal can also have substantially less space than the SQL
+// default. Size hash state, scan pages and result batches before admitting
+// the statement so skewed input can spill while there is still room.
+fn boundGroupMemory(limits: *native.Limits, alloc: std.mem.Allocator) !void {
+    const available = @import("../../../pgwire/budget.zig").Budget.ordinaryHeadroom(alloc) orelse return;
+    limits.retained_bytes = @min(limits.retained_bytes, available);
+    const working = try limits.workingMemory();
+    const row_bytes = @import("../../../data/managed_row_log.zig").max_private_value;
+    const rows = @max(1, working / 16 / row_bytes);
+    limits.page_rows = @intCast(@min(limits.page_rows, rows));
+    limits.execution_batch_rows = @intCast(@min(limits.execution_batch_rows, rows));
+}
+
+test "pgwire protected grouped keys spill under a shared retained portal allowance" {
+    const local = @import("antfly_local_sources");
+    const pg = @import("../../../pgwire/budget.zig");
+    const Fixture = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var connection: pg.Budget = .{ .child = std.heap.page_allocator, .limit = 32 << 20, .control_limit = 1 << 20 };
+    var shared: pg.Shared = .{ .limit = 16 << 20 };
+    try std.testing.expect(shared.reserve(64 << 10));
+    defer shared.release(64 << 10);
+    var retained: pg.Budget = .{ .child = connection.allocator(), .limit = shared.limit, .shared = &shared };
+    var limits: native.Limits = .{};
+    try boundGroupMemory(&limits, retained.allocator());
+    try std.testing.expectEqual((16 << 20) - (64 << 10), limits.retained_bytes);
+    try std.testing.expectEqual(15, limits.executionRows());
+    var statement: local.sql_memory_budget = .{ .backing = retained.allocator(), .limit = try limits.workingMemory(), .erase_on_free = true };
+    const a = statement.allocator();
+    {
+        var marker: u8 = 0;
+        var manager: local.sql_spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Fixture.check, .protect_pages = true, .max_record_bytes = limits.retained_bytes };
+        defer manager.deinit();
+        const group = try local.sql_operators.Grouped.create(a, &.{ .{ .kind = .count }, .{ .kind = .sum, .input_type = .integer, .input_element = .int32 } }, .{ .bytes = limits.retained_bytes / 2, .spill = &manager });
+        defer group.deinit();
+        const Datum = local.sql_scalar.Datum;
+        const page = try a.alloc(u8, @as(usize, @min(limits.page_rows, 32)) * 60 * 1024);
+        defer a.free(page);
+        @memset(page, 'P');
+        for (0..256) |index| {
+            const input = page[0 .. 60 * 1024];
+            std.mem.writeInt(u64, input[33..41], index, .big);
+            const key = local.sql_scalar.ByteaValue{ .bytes = input };
+            try group.add(&.{Datum.typedBytes(&key)}, &.{ Datum.json(.{ .integer = 1 }), Datum.json(.{ .integer = -1 - @as(i64, @intCast(index)) }) });
+        }
+        var seen: [256]bool = @splat(false);
+        while (true) {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const alloc = scratch.allocator();
+            const batch = (try group.nextResultBatch(alloc, limits.executionRows(), false)) orelse break;
+            for (0..batch.ordinals.len) |row| {
+                const key = (try batch.keys.cell(alloc, row, 0)).bytes().?;
+                const index = std.mem.readInt(u64, key[33..41], .big);
+                try std.testing.expect(!seen[index]);
+                seen[index] = true;
+                try std.testing.expectEqual(@as(i64, 1), (try batch.aggregates.cell(alloc, row, 0)).value.integer);
+                try std.testing.expectEqual(-1 - @as(i64, @intCast(index)), (try batch.aggregates.cell(alloc, row, 1)).value.integer);
+            }
+        }
+        for (seen) |found| try std.testing.expect(found);
+        try std.testing.expect(manager.written_bytes > 0);
+    }
+    try std.testing.expectEqual(0, statement.live);
+    try std.testing.expectEqual(0, retained.used);
+    try std.testing.expectEqual(0, connection.used);
 }
