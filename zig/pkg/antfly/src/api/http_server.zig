@@ -19959,7 +19959,7 @@ pub const ApiHttpServer = struct {
         const host = @import("context_host.zig");
         const tables = try self.contextTablesAlloc(a);
         const owner = host.findByName(tables, table_name) orelse return error.CatalogGenerationChanged;
-        if (owner.table_id != table.table_id or !std.mem.eql(u8, owner.indexes_json, table.indexes_json))
+        if (owner.table_id != table.table_id or !try scope.matchesQueryCatalog(a, owner.indexes_json, table.indexes_json))
             return error.CatalogGenerationChanged;
         const producers = scope.producerScopeAlloc(a, tables, owner, selected.roots) catch |err| switch (err) {
             error.ContextSourceTableUnavailable => return error.Forbidden,

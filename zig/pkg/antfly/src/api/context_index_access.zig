@@ -26,6 +26,15 @@ fn same(lhs: []const u8, rhs: []const u8) bool {
     return std.mem.eql(u8, lhs, rhs);
 }
 
+pub fn matchesQueryCatalog(a: Allocator, owner_indexes: []const u8, query_indexes: []const u8) !bool {
+    if (same(owner_indexes, query_indexes)) return true;
+    // Compare the same projection that query admission reads from the catalog.
+    const aliases = local.api_index_metadata.aliases;
+    const projected = (try aliases.queryProjectionIfNeeded(a, owner_indexes)) orelse return false;
+    defer a.free(projected);
+    return same(projected, query_indexes);
+}
+
 fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
     return switch (indexes.inferIndexType(name, config) orelse return false) {
         .full_text => blk: {
@@ -190,6 +199,26 @@ pub fn producerScopeAlloc(
 
 pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
+}
+
+test "auth row filter search scopes compare the projected alias catalog" {
+    const a = std.testing.allocator;
+    const owner =
+        \\{"text":{"type":"full_text","sources":[{"artifact":"summary"}]},"_index_aliases":{"live":{"index":"text","readiness":{"complete":true}}},"_index_alias_receipts":{}}
+    ;
+    const query =
+        \\{"text":{"type":"full_text","sources":[{"artifact":"summary"}]},"_index_aliases":{"live":{"index":"text"}}}
+    ;
+    const changed_alias =
+        \\{"text":{"type":"full_text","sources":[{"artifact":"summary"}]},"_index_aliases":{"live":{"index":"other"}}}
+    ;
+    const changed_producer =
+        \\{"text":{"type":"full_text","sources":[{"artifact":"other"}]},"_index_aliases":{"live":{"index":"text"}}}
+    ;
+    try std.testing.expect(try matchesQueryCatalog(a, owner, owner));
+    try std.testing.expect(try matchesQueryCatalog(a, owner, query));
+    try std.testing.expect(!try matchesQueryCatalog(a, owner, changed_alias));
+    try std.testing.expect(!try matchesQueryCatalog(a, owner, changed_producer));
 }
 
 test "auth row filter search scopes follow registered artifact producer inputs" {

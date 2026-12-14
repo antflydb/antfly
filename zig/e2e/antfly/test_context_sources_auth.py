@@ -33,6 +33,7 @@ import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers, resolve_binary_path
 from encrypted_volumes import encrypted_image
+from index_alias_qualification import swap
 from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
     AuthApi,
@@ -1084,7 +1085,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         },
     )
     api.create_table("ranked_outputs", {"num_shards": 1})
-    api.create_table("ranked_descendants", {"num_shards": 1})
+    api.create_table(
+        "ranked_descendants",
+        {
+            "num_shards": 1,
+            "indexes": {"public_search": {"type": "full_text", "field": "statement"}},
+        },
+    )
     api.batch_write(
         "ranked_inputs",
         {
@@ -1146,7 +1153,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     api.batch_write(
         "ranked_descendants",
         {
-            "inserts": {"leaf": {"body": "public descendant", "upstream": "origin"}},
+            "inserts": {
+                "leaf": {
+                    "body": "public descendant",
+                    "statement": "ordinary descendant",
+                    "upstream": "origin",
+                }
+            },
             "sync_level": "enrichments",
         },
     )
@@ -1170,9 +1183,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         "highlight": {"fields": ["statement"]},
         "limit": 1,
     }
+    alias_search = {**search, "full_text_index": "live"}
 
-    def ranked_index_ready():
-        response = api.request_raw("POST", query_path, json=search)
+    def ranked_index_ready(query):
+        response = api.request_raw("POST", query_path, json=query)
         if response.status_code == 503:
             return None
         assert response.status_code == 200, response.text
@@ -1180,16 +1194,37 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         return result if result["responses"][0]["hits"]["hits"] else None
 
     def assert_ranked_denied():
-        for query in (search, {**search, "count": True, "limit": 0}):
-            response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, response.text
-            assert "_highlights" not in response.text
-            assert "public descendant" not in response.text.lower()
+        for selected in (search, alias_search):
+            for query in (selected, {**selected, "count": True, "limit": 0}):
+                response = api.request_raw("POST", query_path, json=query)
+                assert response.status_code == 403, response.text
+                assert "_highlights" not in response.text
+                assert "public descendant" not in response.text.lower()
 
     def assert_ranked_allowed():
-        ranked = _wait_until(ranked_index_ready, timeout=30)
-        assert ranked is not None, api._server.debug_logs()
-        _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
+        for query in (search, alias_search):
+            ranked = _wait_until(lambda: ranked_index_ready(query), timeout=30)
+            assert ranked is not None, (
+                query,
+                api.request_raw("POST", query_path, json=query).text,
+                api._server.debug_logs(),
+            )
+            _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
+
+    swap(api.s, api.url, "ranked_descendants", "public_search", "public-alias")
+    _as(api, reader, reader)
+    public = _wait_until(lambda: ranked_index_ready(alias_search), timeout=30)
+    assert public is not None, api._server.debug_logs()
+    assert public["responses"][0]["hits"]["hits"][0]["_id"] == "leaf"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    swap(
+        api.s,
+        api.url,
+        "ranked_descendants",
+        "digest_search",
+        "artifact-alias",
+        previous="public_search",
+    )
 
     warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/ranked_inputs"
     for restart in (False, True):

@@ -2555,7 +2555,10 @@ while its derived artifact and dependency report are withheld, including
 after a cold restart. The ranked snapshot regression checks the same
 withholding even when the row filter allows the returned hit. The
 reader's access to that hit does not establish access to the corpus that
-determined its ranking. The stripped macOS arm64 CLI `3a8d76f1fbb7`
+determined its ranking. Artifact index admission compares the query's
+catalog to the same projection of the current owner record. The table
+identity, alias targets, and producer definitions must match the versions
+that admitted the query. The stripped macOS arm64 CLI `3a8d76f1fbb7`
 passed the five projection, row-image and ranked cases in one run.
 The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
