@@ -50,12 +50,16 @@ from verify_retained_backup_keys import (
     MANIFEST_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     ORDINARY_STATE_FORMAT,
+    RAFT_ARTIFACT_FIELDS,
     RAFT_COHORT_ROLES,
     RAFT_DIRECTORY_FORMATS,
     RETIREMENT_CIPHERS,
     RUN_CIPHERS,
     WAL_CIPHERS,
     current_generations,
+    directory_artifact_identity,
+    index_control_members,
+    reconcile_index_control_members,
     inventory as local_inventory,
     managed_table_inventory,
     native_primary_ciphers,
@@ -341,6 +345,7 @@ class FleetEvidence:
         self.gcs_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
         self.matches = []
         self.unresolved = []
+        self.envelopes = {}
 
     def record(self, references, **resource):
         if any(
@@ -364,6 +369,19 @@ def fleet_status(targets, reports, results):
         key: {"key": key, "dependencies": [], "unresolved": []}
         for key in sorted(targets)
     }
+    # Copies on different voters or retained volumes can share the exact
+    # envelope bytes. Their independently authenticated identities must agree.
+    bindings, conflicts = {}, set()
+    for _, _, scan in reports.values():
+        for digest, binding in scan.envelopes.items():
+            if bindings.setdefault(digest, binding) != binding:
+                conflicts.add(digest)
+    if conflicts:
+        for scope_id, (_, _, scan) in reports.items():
+            if not conflicts.isdisjoint(scan.envelopes):
+                results[scope_id].update(
+                    status=UNVERIFIED, reason="conflicting fleet envelope bindings"
+                )
     missing = []
     for identity, result in results.items():
         if result["status"] == UNVERIFIED:
@@ -656,11 +674,45 @@ def match_report(entry, report, start, end, now, fleet):
     return status
 
 
+def match_local_artifact(item, row):
+    """Compare authenticated identifiers without coercing boolean or float IDs."""
+    fmt = item["format"]
+    if fmt in RAFT_ARTIFACT_FIELDS:
+        fields = RAFT_ARTIFACT_FIELDS[fmt]
+        if fmt == "raft_cohort_selection" and row.get("phase") not in (
+            "selected",
+            "fenced",
+        ):
+            raise ValueError("invalid retained selection phase")
+    elif fmt == "directory_index_checkpoint":
+        fields = ("envelope_sha256", "lsm_scope", "index_name")
+    elif fmt.startswith("directory_") and fmt not in (
+        "directory_key",
+        "directory_primary_checkpoint",
+    ):
+        _, _, identifiers = directory_artifact_identity(item)
+        fields = ("envelope_sha256", *identifiers)
+        for optional in ("lsm_scope", "index_name", "shard", "control_ref"):
+            if (optional in item) != (optional in row):
+                raise ValueError("unexpected or missing directory artifact qualifier")
+        if "control_ref" in item:
+            fields += ("control_ref",)
+        if fmt == "directory_index_control":
+            index_control_members(item, row)
+    else:
+        return
+    for field in fields:
+        if type(row.get(field)) is not type(item[field]) or row[field] != item[field]:
+            raise ValueError(f"retained {fmt} {field} differs from inventory")
+
+
 def match_local_inventory(raw, report):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
+    envelopes = {}
+    controls, members = [], []
     for item in expected:
         row = copies[item["ref"]]
         destroyed = item.get("disposition") == "destroyed"
@@ -683,6 +735,25 @@ def match_local_inventory(raw, report):
             )
         if destroyed:
             continue
+        match_local_artifact(item, row)
+        if item["format"] == "directory_index_control" or "control_ref" in item:
+            controls.append(item)
+            members.append(row.copy())
+        if item["format"] == "directory_key" or (
+            item["format"].startswith("directory_") and "envelope_sha256" in item
+        ):
+            # The same authenticated envelope cannot resolve to different
+            # stores or wrapping keys across checkpoint, WAL and index scans.
+            digest = (
+                item["sha256"]
+                if item["format"] == "directory_key"
+                else item["envelope_sha256"]
+            )
+            if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+                raise ValueError("invalid directory store identity")
+            identity = (item["owner"], row["object_id"], row["wrapping_key_id"])
+            if envelopes.setdefault(digest, identity) != identity:
+                raise ValueError("inconsistent directory envelope evidence")
         if row["format"] == "managed_afe":
             actual = managed_table_inventory(
                 {**row, "tables": [table["table"] for table in row["tables"]]}
@@ -699,6 +770,13 @@ def match_local_inventory(raw, report):
                 descriptor = {"cohort": None, "scope": None, **descriptor}
             if row["descriptor"] != descriptor:
                 raise ValueError("Raft generation differs from inventory")
+
+    # Replay control membership in inventory order. Never modify the supplied
+    # evidence when the local auditor invalidates a control or a linked file.
+    reconcile_index_control_members(controls, members)
+    if any(row["status"] == UNVERIFIED for row in members):
+        raise ValueError("retained index control membership differs from inventory")
+    return envelopes
 
 
 def match_inventory(entry, report, raw):
@@ -790,7 +868,9 @@ def reconcile(plan_path, clock):
             sources = [source]
             if "inventory" in entry:
                 inventory = recovery_generation(entry["inventory"])
-                match_inventory(entry, report, inventory[0].read_bytes())
+                bindings = match_inventory(entry, report, inventory[0].read_bytes())
+                if bindings:
+                    fleet.envelopes = bindings
                 sources.append(inventory)
                 result["inventory_sha256"] = entry["inventory_sha256"]
             result["status"] = status

@@ -1047,9 +1047,38 @@ def valid_checksum(value):
     return type(value) is int and 0 <= value < 2**32
 
 
-def verify_directory_artifact(
-    copy, args, source, keyring, profile_generation, verified_sources
-):
+def index_control_members(copy, report):
+    active = report["active_extent"]
+    sealed = report["sealed_extents"]
+    if (
+        not valid_wal_extent(active, 0)
+        or not isinstance(sealed, list)
+        or not all(valid_wal_extent(extent, 1) for extent in sealed)
+    ):
+        raise ValueError("invalid index control identity")
+    generations = [extent["generation"] for extent in sealed]
+    if list(sorted(set(generations))) != generations or (
+        generations and generations[-1] >= active["generation"]
+    ):
+        raise ValueError("invalid index control identity")
+    segments = report["segments"]
+    sharded = copy["kind"] != "hbc_posting"
+    if (
+        not isinstance(segments, list)
+        or (not sharded and not segments)
+        or not all(valid_control_segment(segment, sharded) for segment in segments)
+    ):
+        raise ValueError("invalid index control identity")
+    segment_ids = [
+        (segment["generation"], segment.get("shard")) for segment in segments
+    ]
+    if len(set(segment_ids)) != len(segment_ids):
+        raise ValueError("invalid index control identity")
+    return dict(active_extent=active, sealed_extents=sealed, segments=segments)
+
+
+def directory_artifact_identity(copy):
+    """Use the same positional and optional identifiers for CLI and fleet audits."""
     is_index_wal = copy["format"] == "directory_index_wal"
     is_index_control = copy["format"] == "directory_index_control"
     is_source_control = copy["format"] == "directory_source_control"
@@ -1087,7 +1116,6 @@ def verify_directory_artifact(
             "verify-directory-manifest",
             ("kind", "manifest_id", "sequence"),
         )
-    envelope = args.inventory.parent / copy["envelope"]
     lsm_scope = copy.get("lsm_scope")
     identity_fields = position_fields
     if lsm_scope is not None:
@@ -1095,6 +1123,21 @@ def verify_directory_artifact(
     named_index_log = (is_index_wal or is_index_control) and "index_name" in copy
     if named_index_log:
         identity_fields += ("index_name",)
+    return command_name, position_fields, identity_fields
+
+
+def verify_directory_artifact(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    is_index_wal = copy["format"] == "directory_index_wal"
+    is_index_control = copy["format"] == "directory_index_control"
+    is_source_control = copy["format"] == "directory_source_control"
+    is_wal = copy["format"] == "directory_wal_segment" or is_index_wal
+    is_index = copy["format"] == "directory_index_artifact"
+    command_name, position_fields, identity_fields = directory_artifact_identity(copy)
+    envelope = args.inventory.parent / copy["envelope"]
+    lsm_scope = copy.get("lsm_scope")
+    named_index_log = (is_index_wal or is_index_control) and "index_name" in copy
     try:
         observed = [recovery_generation(Path(keyring))]
         if profile_generation is not None:
@@ -1163,38 +1206,10 @@ def verify_directory_artifact(
             counts = {suite: 1}
             details = {"control_cipher": suite}
             if is_index_control:
-                active = report["active_extent"]
-                sealed = report["sealed_extents"]
-                if (
-                    not valid_wal_extent(active, 0)
-                    or not isinstance(sealed, list)
-                    or not all(valid_wal_extent(extent, 1) for extent in sealed)
-                ):
+                try:
+                    details.update(index_control_members(copy, report))
+                except ValueError:
                     return {"status": "unverified", "reason": "invalid_identity"}
-                generations = [extent["generation"] for extent in sealed]
-                if list(sorted(set(generations))) != generations or (
-                    generations and generations[-1] >= active["generation"]
-                ):
-                    return {"status": "unverified", "reason": "invalid_identity"}
-                segments = report["segments"]
-                sharded = copy["kind"] != "hbc_posting"
-                if (
-                    not isinstance(segments, list)
-                    or (not sharded and not segments)
-                    or not all(
-                        valid_control_segment(segment, sharded) for segment in segments
-                    )
-                ):
-                    return {"status": "unverified", "reason": "invalid_identity"}
-                segment_ids = [
-                    (segment["generation"], segment.get("shard"))
-                    for segment in segments
-                ]
-                if len(set(segment_ids)) != len(segment_ids):
-                    return {"status": "unverified", "reason": "invalid_identity"}
-                details.update(
-                    active_extent=active, sealed_extents=sealed, segments=segments
-                )
         elif is_index:
             suite = report["index_cipher"]
             if suite not in RUN_CIPHERS.values():
@@ -1248,10 +1263,19 @@ def verify_directory_artifact(
     }
 
 
+RAFT_ARTIFACT_FIELDS = {
+    MANAGED_PRIMARY_FORMAT: ("kind", "primary_binding", "file_id"),
+    "raft_cohort_snapshot": ("owner", *RAFT_COHORT_IDS, "cohort", "scope"),
+    "raft_rotation_capture": (*RAFT_COHORT_IDS, "cohort", "scope", "sequence"),
+    "raft_cohort_selection": ("group", "enrollment", "cohort", "file_id"),
+}
+
+
 def verify_raft_retention_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
     fmt = copy["format"]
+    fields = RAFT_ARTIFACT_FIELDS[fmt]
     is_capture = fmt == "raft_rotation_capture"
     command = [args.antfly, "storage", f"verify-{fmt.replace('_', '-')}", source]
     transfer_profile = copy.get("transfer_recovery_profile")
@@ -1261,7 +1285,6 @@ def verify_raft_retention_artifact(
         field = managed_field_keyring(copy, args)
         if field is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
-        fields = ("kind", "primary_binding", "file_id")
         roles = ("primary_file", "primary_field")
         command.extend((keyring, field, *(copy[field_name] for field_name in fields)))
         recovery_paths.append(Path(field))
@@ -1273,7 +1296,6 @@ def verify_raft_retention_artifact(
         )
         if transfer_keyring is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
-        fields = ("owner", *RAFT_COHORT_IDS, "cohort", "scope")
         command.extend(
             (
                 copy["owner"],
@@ -1286,10 +1308,8 @@ def verify_raft_retention_artifact(
         roles = RAFT_COHORT_ROLES
     else:
         if is_capture:
-            fields = (*RAFT_COHORT_IDS, "cohort", "scope", "sequence")
             roles = ("manifest", "projection", "primary")
         else:
-            fields = ("group", "enrollment", "cohort", "file_id")
             roles = ("selection",)
         command.extend((keyring, *(str(copy[field]) for field in fields)))
     identity = {field: copy[field] for field in fields}
@@ -2189,7 +2209,9 @@ def reconcile_index_control_members(copies, results):
                 expected_segments.keys() != actual_segments.keys()
                 or len(actual_segments) != len(segments)
                 or any(
-                    actual_segments[identity].get(field) != descriptor[field]
+                    type(actual_segments[identity].get(field))
+                    is not type(descriptor[field])
+                    or actual_segments[identity][field] != descriptor[field]
                     for identity, descriptor in expected_segments.items()
                     for field in (
                         "logical_bytes",

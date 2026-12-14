@@ -647,7 +647,7 @@ def inventories(retirement, tmp_path):
         size_bytes=64, sha256="ab" * 32, kms_key_arn=key, recovery_profile="cold"
     )
     local = reports["local"]["copies"][0]
-    local.update(expected_sha256="cc" * 32)
+    local.update(expected_sha256="cc" * 32, object_id="dd" * 16)
     gcs_scope = dict(project_number="123", bucket="test", prefix="cold/")
     gcs_key = "projects/123/locations/us/keyRings/r/cryptoKeys/k"
     plan["fleet_retiring_keys"].append(gcs_key)
@@ -872,5 +872,179 @@ def test_local_inventory_binds_components_and_destruction(
     row.update(actual)
     evidence.match_local_inventory(raw, {"copies": [row]})
     row.update(incomplete)
+    with pytest.raises(ValueError):
+        evidence.match_local_inventory(raw, {"copies": [row]})
+
+
+@pytest.mark.parametrize("changed", ["object_id", "wrapping_key_id", "owner"])
+def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed):
+    from copy import deepcopy
+
+    plan, reports, write, now = inventories
+    original = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    scope = deepcopy(original)
+    root = str(tmp_path / "replica-two")
+    scope.update(id="second", inventory="second.inventory.json", report="second.json")
+    scope["scope"]["directory_envelope_roots"] = [root]
+    plan["scopes"].append(scope)
+    report = reports["second"] = deepcopy(reports["local"])
+    report["directory_envelope_coverage"][0]["path"] = root
+    raw = (tmp_path / original["inventory"]).read_bytes()
+    path = tmp_path / scope["inventory"]
+    path.write_bytes(raw)
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if changed == "owner":
+        inventory = json.loads(raw)
+        inventory["copies"][0]["owner"] = "another voter"
+        raw = json.dumps(inventory).encode()
+        path.write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    else:
+        report["copies"][0][changed] = "ff" * 16
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "second"}
+    assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["extent", "control", "shard", "length", "store", "missing", "duplicate", "type"],
+)
+def test_replay_control_against_retained_members(change):
+    copies, rows = [], []
+
+    def add(ref, fmt, **fields):
+        copies.append(
+            dict(
+                ref=ref,
+                format=fmt,
+                path=ref,
+                owner="node",
+                envelope="directory.key",
+                envelope_sha256="bb" * 32,
+                sha256="ab" * 32,
+                **fields,
+            )
+        )
+        row = dict(
+            ref=ref,
+            format=fmt,
+            status="verified_other_key",
+            expected_sha256="ab" * 32,
+            wrapping_key_id="current",
+            object_id="ff" * 16,
+            envelope_sha256="bb" * 32,
+            **fields,
+        )
+        rows.append(row)
+        return row
+
+    control = add("ctrl", "directory_index_control", kind="exact_vector")
+    control.update(
+        active_extent=dict(generation=1, committed_bytes=64),
+        sealed_extents=[],
+        segments=[dict(generation=2, shard=0, logical_bytes=42, admission_checksum=19)],
+    )
+    wal = add(
+        "wal",
+        "directory_index_wal",
+        kind="exact_vector",
+        generation=1,
+        committed_bytes=64,
+        control_ref="ctrl",
+    )
+    block = add(
+        "block",
+        "directory_index_artifact",
+        kind="exact_vector_block",
+        artifact_id=2,
+        shard=0,
+        control_ref="ctrl",
+    )
+    block.update(logical_bytes=42, admission_checksum=19)
+
+    def verify():
+        raw = json.dumps(dict(version=1, copies=copies)).encode()
+        evidence.match_local_inventory(raw, {"copies": rows[::-1]})
+
+    verify()
+    if change == "extent":
+        control["active_extent"]["committed_bytes"] += 1
+    elif change == "control":
+        wal["control_ref"] = "other"
+    elif change == "shard":
+        block["shard"] = 1
+    elif change == "length":
+        block["logical_bytes"] += 1
+    elif change == "store":
+        block["object_id"] = "ee" * 16
+    elif change == "missing":
+        # Both the inventory and the report omit an authenticated member.
+        rows.pop()
+        copies.pop()
+    elif change == "duplicate":
+        control["segments"] *= 2
+    else:
+        wal["generation"] = True
+    with pytest.raises(ValueError):
+        verify()
+    assert control["status"] == "verified_other_key"
+    assert wal["status"] == "verified_other_key"
+
+
+@pytest.mark.parametrize(
+    "fmt,fields,change",
+    [
+        (
+            "raft_cohort_snapshot",
+            dict(
+                owner="node",
+                group=1,
+                term=2,
+                index=3,
+                donor=4,
+                cohort="aa" * 32,
+                scope="bb" * 16,
+            ),
+            dict(donor=5),
+        ),
+        (
+            "raft_cohort_selection",
+            dict(group=1, enrollment="aa" * 32, cohort="bb" * 32, file_id="cc" * 16),
+            dict(phase="unknown"),
+        ),
+        (
+            "raft_rotation_capture",
+            dict(
+                group=1,
+                term=2,
+                index=3,
+                donor=4,
+                cohort="aa" * 32,
+                scope="bb" * 16,
+                sequence=1,
+            ),
+            dict(sequence=True),
+        ),
+        (
+            "raft_managed_primary",
+            dict(kind="document", primary_binding="aa" * 32, file_id="bb" * 16),
+            dict(file_id="cc" * 16),
+        ),
+    ],
+)
+def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
+    identity = dict(ref="generation", format=fmt, **fields)
+    raw = json.dumps(
+        dict(version=1, copies=[dict(**identity, path="copy", sha256="ab" * 32)])
+    ).encode()
+    row = dict(**identity, status="verified_other_key", expected_sha256="ab" * 32)
+    if fmt == "raft_cohort_selection":
+        row["phase"] = "selected"
+    evidence.match_local_inventory(raw, {"copies": [row]})
+    row.update(change)
     with pytest.raises(ValueError):
         evidence.match_local_inventory(raw, {"copies": [row]})

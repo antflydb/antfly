@@ -483,7 +483,19 @@ generation identities including state and restore token. For local
 copies it checks references, formats, digests, destruction dispositions
 and recovery profile names. It also checks managed table names,
 native primary groups and physical Raft generation descriptors when
-applicable. Keep the inventories and reports stable through reconciliation.
+applicable. Each retained Raft snapshot, selection, rotation capture and
+managed primary must match its inventory identity. The verifier checks
+directory artifact positions and envelope digests and reconciles each
+index control record with its committed WAL extents and segments. A
+missing member makes the scope unverified even if both the report and
+the inventory omitted it.
+
+Across local scopes, copies of the same directory envelope must agree
+on the owner, authenticated store ID and wrapping key ID. Conflicting
+reports make all scopes containing that envelope unverified. Different
+envelope digests for one store are expected after rewrapping. Inventory
+each retained generation separately. Keep the inventories and reports
+stable through reconciliation.
 The verifier checks their file generations again before publishing the result.
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check
