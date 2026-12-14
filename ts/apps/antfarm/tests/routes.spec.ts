@@ -52,11 +52,10 @@ function address(page: Page): string {
 }
 
 /**
- * True when the page is at the path of `expected` and its query string holds
+ * True when `url` is at the path of `expected` and its query string holds
  * everything `expected` has. A page may add its own defaults to the query.
  */
-function isAt(page: Page, expected: string): boolean {
-  const url = new URL(page.url());
+function isAt(url: URL, expected: string): boolean {
   const want = new URL(expected, url.origin);
   if (url.pathname !== want.pathname) return false;
   return [...want.searchParams].every(([name, value]) => url.searchParams.get(name) === value);
@@ -116,14 +115,13 @@ test.describe("addresses", () => {
     await installApiMocks(page);
   });
 
-  test("every moved address redirects to its new route", async ({ page }) => {
-    for (const [from, to] of moved) {
+  // Each address loads the app afresh, so each is a test of its own, with a test's time to load.
+  for (const [from, to] of moved) {
+    test(`the moved address ${from} redirects to ${to}`, async ({ page }) => {
       await page.goto(from);
-      await expect
-        .poll(() => isAt(page, to), { message: `${from} leads to ${to}, not ${address(page)}` })
-        .toBe(true);
-    }
-  });
+      await expect(page, `${from} leads to ${to}`).toHaveURL((url) => isAt(url, to));
+    });
+  }
 
   test("a removed route lands on Tables", async ({ page }) => {
     for (const from of removed) {
