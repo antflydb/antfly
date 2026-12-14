@@ -50,6 +50,12 @@ def assert_rows(db):
     ]
 
 
+def assert_released_index(db):
+    with db.open_table("entries") as table:
+        result = table.search({"full_text_search": {"match": "legacycodevermilion", "field": "code"}, "limit": 4})
+        assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
+
+
 def assert_protected(path):
     files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
     assert files
@@ -101,9 +107,7 @@ def test_released_plaintext_upgrade(require_native, tmp_path, source, target):
         af.open(path, storage=target, mode=af.OpenMode.READONLY)
     with af.open(path, storage=target, mode=af.OpenMode.READONLY, **credentials) as reader:
         assert_rows(reader)
-        with reader.open_table("entries") as table:
-            result = table.search({"full_text_search": {"match": "legacycodevermilion", "field": "code"}, "limit": 4})
-            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
+        assert_released_index(reader)
         if target == af.Storage.LITE:
             assert reader.check()["valid"]
     with af.open(path, storage=target, **credentials) as writer:
@@ -502,7 +506,8 @@ def test_released_directory_restart_during_staging(require_native, tmp_path, mon
 
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
-def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("retention", ["original", "rewrap", "rekey"])
+def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, source, retention):
     """Recover a released store from the first backup made between table rewraps."""
     binary = os.environ.get("ANTFLY_BIN")
     if not binary:
@@ -574,8 +579,61 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, sour
     for ring in (old, new, both):
         ring.unlink()
 
+    def verify_retained(path, ring):
+        evidence = json.loads(cli("--no-agent", "backup", "verify", "--input", path, "--keyring", ring))
+        assert evidence["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert evidence["size_bytes"] == path.stat().st_size
+        assert evidence["wrapping_key_id"] == json.loads(ring.read_text())["active"]
+        assert evidence["payload_format"] == "embedded"
+        assert evidence["payload_bytes"] > 0
+        return evidence
+
     restored = tmp_path / "restored"
     recovery = write_ring(tmp_path / "recovery.json")
+    original = verify_retained(backup, archive_ring)
+    if retention != "original":
+        # Replace the archive key after all live keys have been retired.
+        # Prove recovery from this copy alone, including the released indexes.
+        retained = tmp_path / "retained.afe"
+        successor = write_ring(tmp_path / "retained.json")
+        config = json.loads(successor.read_text())
+        config["active"] = config["keys"][0]["id"] = "retained"
+        successor.write_text(json.dumps(config))
+        cli(
+            "--no-agent",
+            "backup",
+            retention,
+            "--input",
+            backup,
+            "--out",
+            retained,
+            "--keyring",
+            archive_ring,
+            "--new-keyring",
+            successor,
+        )
+        rotated = verify_retained(retained, successor)
+        assert rotated["sha256"] != original["sha256"]
+        assert (rotated["stream_id"] == original["stream_id"]) == (retention == "rewrap")
+        assert rotated["payload_bytes"] == original["payload_bytes"]
+        assert verify_retained(backup, archive_ring) == original
+        assert_protected(retained)
+        cli(
+            "storage",
+            "restore-encrypted-directory",
+            retained,
+            restored,
+            archive_ring,
+            "recovery",
+            recovery,
+            failure=b"error.Unavailable",
+        )
+        assert not restored.exists()
+        assert not list(tmp_path.glob("restored.restore-stage-*"))
+        backup.unlink()
+        archive_ring.unlink()
+        backup, archive_ring = retained, successor
+
     cli("storage", "restore-encrypted-directory", backup, restored, archive_ring, "recovery", recovery)
     backup.unlink()
     archive_ring.unlink()
@@ -597,3 +655,4 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, sour
         directory_keyring=recovery,
     ) as reader:
         assert_rows(reader)
+        assert_released_index(reader)

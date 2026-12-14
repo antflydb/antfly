@@ -2833,6 +2833,15 @@ reading individual documents. Upgrade workers first. Older workers reject
 the all-producer operation and named requests retain their wire format.
 A literal hint also pins the requested text index to the query catalog.
 
+Stripped Debug CLI `89e2df812d54` passed the five-voter QuePaxa
+replacement matrix on encrypted APFS. Live drain and outage each covered
+document full-text and relational secondary indexes. After replacement,
+one batch changed an indexed label and deleted another row. Overlapping
+cold majorities and the full roster recovered the new label without the
+old or deleted labels, including after replay of the original receipt.
+Local reads checked deletion on every successor. Each drill checked all
+25 successor envelopes.
+
 Stripped Debug CLI `446138dab685` passed six packaged graph and vector
 search cases in directories and on encrypted APFS. Tests covered explicit
 and wildcard graph fields, public MATCH documents in both directions,
@@ -6392,6 +6401,16 @@ mid-rotation paths. That build predates the fixes for comparing released
 schema metadata and retaining the original schema digest on replay.
 SDK `ac40831fa9ef` also read the original v0.3.10 plaintext directory
 before migration. Verify the intended reader build before retirement.
+
+All 20 offline v0.3.10 upgrade cases passed on encrypted APFS with
+stripped Debug CLI `89e2df812d54` and SDK `ac40831fa9ef`. For directory
+and v7 Lite export sources, the expanded cases rewrapped or rekeyed a
+backup taken during partial live rotation. Rewrap preserved stream
+identity and rekey replaced it. The original archive remained unchanged.
+The old archive key failed without publishing a restore or leaving staging
+files. Cold recovery with only the replacement copy and keys verified
+documents, SQL rows and the released full-text index. Rolling cluster
+upgrades require separate qualification.
 
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 

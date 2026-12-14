@@ -3523,11 +3523,13 @@ def assert_initial_placement(
         assert application != 0 and int.from_bytes(cursor[20:28], "little") > 0
         return application
 
-    def require_relational_index_rows(endpoint, expected):
+    def require_relational_index_rows(endpoint, expected, absent_labels=()):
         status, body = json_request(endpoint + "/db/v1/tables/placed", "GET")
         assert status == 200, (status, body)
         schema_version = json.loads(body)["schema"]["version"]
-        for key, row in expected.items():
+        probes = [(row["label"], (key, row["count"])) for key, row in expected.items()]
+        probes.extend((label, None) for label in absent_labels)
+        for label, match in probes:
             deadline = time.monotonic() + 15
             while True:
                 status, body = json_request(
@@ -3537,8 +3539,8 @@ def assert_initial_placement(
                         "schema_version": schema_version,
                         "index": "by_label",
                         "fields": ["label", "count"],
-                        "lower": {"values": [row["label"]]},
-                        "upper": {"values": [row["label"]]},
+                        "lower": {"values": [label]},
+                        "upper": {"values": [label]},
                         "limit": 2,
                     },
                 )
@@ -3547,14 +3549,18 @@ def assert_initial_placement(
                 time.sleep(0.2)
             assert status == 200, (status, body)
             hits = [json.loads(line) for line in body.splitlines()]
-            expected_columns = {"label": row["label"], "count": row["count"]}
+            if match is None:
+                assert not hits, hits
+                continue
+            key, count = match
+            expected_columns = {"label": label, "count": count}
             assert [(hit["_id"], hit["row"]) for hit in hits] == [
                 (key, expected_columns)
             ], hits
 
-    def require_recovered_index(group, voter, endpoint, rows):
+    def require_recovered_index(group, voter, endpoint, rows, *, absent_labels=()):
         if relational_replacement:
-            require_relational_index_rows(endpoint, rows)
+            require_relational_index_rows(endpoint, rows, absent_labels)
             return
 
         index_root = (
@@ -3567,7 +3573,9 @@ def assert_initial_placement(
             / "indexes"
             / "full_text_index_v0"
         )
-        for key, row in rows.items():
+        probes = [(row["label"], [key]) for key, row in rows.items()]
+        probes.extend((label, []) for label in absent_labels)
+        for label, expected in probes:
             deadline = time.monotonic() + 15
             while True:
                 status, body = json_request(
@@ -3575,18 +3583,18 @@ def assert_initial_placement(
                     "POST",
                     {
                         "full_text_search": {
-                            "match": {"field": "label", "text": row["label"]}
+                            "match": {"field": "label", "text": label}
                         },
                         "limit": 5,
                     },
                 )
-                if status == 200 and any(
-                    hit["_id"] == key
-                    for response in json.loads(body)["responses"]
-                    for hit in (response.get("hits") or {}).get("hits", [])
-                ):
-                    break
-                assert time.monotonic() < deadline, (status, body)
+                if status == 200:
+                    (response,) = json.loads(body)["responses"]
+                    assert not response.get("error"), response
+                    hits = (response.get("hits") or {}).get("hits", [])
+                    if [hit["_id"] for hit in hits] == expected:
+                        break
+                assert time.monotonic() < deadline, (voter, status, body)
                 time.sleep(0.2)
         segments = list((index_root / "segments").glob("*.seg"))
         assert segments, index_root
@@ -3647,6 +3655,8 @@ def assert_initial_placement(
         first = payload["inserts"]["first"]
         if verify_encrypted_replacement:
             first["label"] = secrets.token_hex(24)
+            removed = {"count": 3, "label": secrets.token_hex(24)}
+            payload["inserts"]["removed"] = removed
         headers = {"Idempotency-Key": f"{group}:before-five-voter-replacement"}
         status, body = json_request(
             stores[ids[0]]["api_url"] + batch_path,
@@ -3935,7 +3945,7 @@ def assert_initial_placement(
             for voter in cold:
                 recovered.update(verify_member(voter, 2))
                 require_recovered_index(
-                    group, voter, restarted[voter]["api_url"], {"first": first}
+                    group, voter, restarted[voter]["api_url"], payload["inserts"]
                 )
             recovered_ids = {entry["store_id"] for entry in recovered.values()}
             assert len(recovered_ids) == len(recovered) == 5 * len(cold)
@@ -3957,12 +3967,14 @@ def assert_initial_placement(
         )
         assert status == 409 and b"already used" in body, (status, body)
         updated = {"count": 2}
+        mutation = {"inserts": {"first": updated}, "sync_level": "write"}
         if verify_encrypted_replacement:
+            mutation["deletes"] = ["removed"]
             updated["label"] = secrets.token_hex(24)
         status, body = json_request(
             writer,
             "POST",
-            {"inserts": {"first": updated}, "sync_level": "write"},
+            mutation,
             timeout=35,
         )
         assert status == 201 and json.loads(body)["status"] == "committed", (
@@ -3975,12 +3987,15 @@ def assert_initial_placement(
             )
 
         if verify_encrypted_replacement:
+            assert json.loads(body)["deleted"] == 1, body
             (physical_name,) = [
                 quote(row["name"], safe="")
                 for row in view["tables"]
                 if row["table_id"] == plan["table_id"]
             ]
-            local_path = f"/internal/v1/groups/{group}/tables/{physical_name}/documents/first?read_consistency=stale"
+            local_documents = (
+                f"/internal/v1/groups/{group}/tables/{physical_name}/documents/"
+            )
 
             def verify_successors(voters, endpoints):
                 envelopes = {}
@@ -3989,18 +4004,17 @@ def assert_initial_placement(
                     assert_mixed_document(
                         endpoint, "first", 2, True, cold=True, label=updated["label"]
                     )
+                    local_headers = {
+                        "X-Antfly-Trusted-Principal": service_token(cluster.credentials)
+                    }
                     # ReadIndex may route to the overlapping voter. Require
                     # the new row to be present on this voter's own projection.
                     deadline = time.monotonic() + 30
                     while True:
                         status, body = json_request(
-                            endpoint + local_path,
+                            endpoint + local_documents + "first?read_consistency=stale",
                             "GET",
-                            headers={
-                                "X-Antfly-Trusted-Principal": service_token(
-                                    cluster.credentials
-                                )
-                            },
+                            headers=local_headers,
                         )
                         if status == 200:
                             row = json.loads(body)
@@ -4015,7 +4029,22 @@ def assert_initial_placement(
                             body[:256] if status != 200 else "row mismatch",
                         )
                         time.sleep(0.2)
-                    require_recovered_index(group, voter, endpoint, {"first": updated})
+                    # A retried predecessor batch must neither resurrect its
+                    # deleted row nor restore the superseded secondary key.
+                    status, body = json_request(
+                        endpoint + local_documents + "removed?read_consistency=stale",
+                        "GET",
+                        headers=local_headers,
+                    )
+                    assert status == 404, (voter, status, body)
+                    assert_mixed_document(endpoint, "removed", None, False, cold=True)
+                    require_recovered_index(
+                        group,
+                        voter,
+                        endpoint,
+                        {"first": updated},
+                        absent_labels=(first["label"], removed["label"]),
+                    )
                     envelopes.update(verify_member(voter, 2))
                 return envelopes
 
@@ -4072,11 +4101,11 @@ def assert_initial_placement(
                 archive_ids
             )
             require_encrypted_contents(
-                reopened | archived, first["label"], updated["label"]
+                reopened | archived, first["label"], updated["label"], removed["label"]
             )
             print(
                 f"Authenticated {len(reopened)} five-voter successor envelopes and recovered "
-                "the index on overlapping cold majorities and the full cold roster after a replacement write.",
+                "the updated index without superseded or deleted labels on overlapping cold majorities and the full cold roster.",
                 flush=True,
             )
 
