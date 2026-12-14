@@ -2756,6 +2756,11 @@ const QuePaxaWorkHandoff = struct {
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
+        const Results = @import("quepaxa/results.zig").Results;
+        const restored_results = lagging.replica.checkpoint.results.?;
+        try std.testing.expectEqual(cut, restored_results.archive.?.index);
+        try std.testing.expectEqual(100 + cut * 84, try restored_results.archive.?.file.length(io));
+        try std.testing.expectEqual(0, try restored_results.file.length(io));
         try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
         try lagging.expectRow(io, "{\"count\":3}");
@@ -2774,6 +2779,8 @@ const QuePaxaWorkHandoff = struct {
         defer replica_dir.close(io);
         const restored = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(restored.checkpoint == .install_snapshot);
+        const restored_dir = try restored.openDir(io, replica_dir);
+        defer restored_dir.close(io);
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, voter_wal.wal_name, .{}));
         var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
         reopened_options.mode = .recover;
@@ -2833,13 +2840,15 @@ const QuePaxaWorkHandoff = struct {
             // The pin must fail if its previously validated prefix changes,
             // even if the file retains its original length.
             const verified = try pin.results.validate();
-            const journal = lagging.replica.checkpoint.results.?.file;
+            const journal = try restored_dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });
+            defer journal.close(io);
             var byte: [1]u8 = undefined;
-            try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, 64));
-            try journal.writePositionalAll(io, &.{byte[0] ^ 1}, 64);
+            const archived_receipt = 100 + 64;
+            try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, archived_receipt));
+            try journal.writePositionalAll(io, &.{byte[0] ^ 1}, archived_receipt);
             var discarded = std.Io.Writer.Discarding.init(&.{});
             try std.testing.expectError(error.InvalidApplicationResult, verified.writePackedTo(&discarded.writer));
-            try journal.writePositionalAll(io, &byte, 64);
+            try journal.writePositionalAll(io, &byte, archived_receipt);
             try journal.sync(io);
         }
         try std.testing.expect(staged_cut < recompaction_cut);
@@ -2853,8 +2862,8 @@ const QuePaxaWorkHandoff = struct {
         const results = lagging.replica.checkpoint.results.?;
         try std.testing.expectEqual(.compact, results.format);
         const old_receipts = try results.file.stat(io);
-        try std.testing.expectEqual(recompaction_cut * 128, old_receipts.size);
-        const receipt_name = @import("quepaxa/results.zig").Results.filenameFor(results.format);
+        try std.testing.expectEqual((recompaction_cut - cut) * 128, old_receipts.size);
+        const receipt_name = Results.filenameFor(results.format);
         try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
@@ -2865,7 +2874,7 @@ const QuePaxaWorkHandoff = struct {
         const new_receipts = try compacted_dir.statFile(io, receipt_name, .{});
         try std.testing.expectEqual((recompaction_cut - image_cut) * 128, new_receipts.size);
         try std.testing.expect(new_receipts.size < old_receipts.size);
-        const archive = try compacted_dir.statFile(io, @import("quepaxa/results.zig").Results.Archive.filename, .{});
+        const archive = try compacted_dir.statFile(io, Results.Archive.filename, .{});
         try std.testing.expectEqual(100 + image_cut * 84, archive.size);
         {
             // Reopen must authenticate the full file even though local
@@ -2922,7 +2931,7 @@ const QuePaxaWorkHandoff = struct {
         const next = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         const next_dir = try next.openDir(io, replica_dir);
         defer next_dir.close(io);
-        const reused_archive = try next_dir.statFile(io, @import("quepaxa/results.zig").Results.Archive.filename, .{});
+        const reused_archive = try next_dir.statFile(io, Results.Archive.filename, .{});
         try std.testing.expectEqual(archive.inode, reused_archive.inode);
         lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
         lagging.host.publish(group, .{ .three = lagging.replica }, null);

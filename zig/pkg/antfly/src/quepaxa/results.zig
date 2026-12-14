@@ -449,10 +449,35 @@ pub const Results = struct {
     /// private generation. Its scoped header certifies the cut, and each
     /// record independently checks its position, decision, and outcome.
     pub fn stageArchive(log: anytype, index: u64, io: std.Io, dir: std.Io.Dir, source: std.Io.File, position: usize, len: usize, encoding: SnapshotEncoding, observer: Observer) !void {
-        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
-        if (index <= base or observer.compact_tags == null) return error.InvalidApplicationResult;
+        var input_buffer: [64 * 1024]u8 = undefined;
+        var input = source.reader(io, &input_buffer);
+        try input.seekTo(position);
         const file = try dir.createFile(io, Archive.filename, .{ .exclusive = true });
         defer file.close(io);
+        writeArchive(log, index, io, file, &input.interface, len, encoding, observer) catch |err|
+            return journalReadError(input, err);
+    }
+
+    /// Build the archive before publishing the restored cursor. On recovery,
+    /// a pending claim can replace an archive left by the same snapshot.
+    pub fn installSnapshotArchive(self: *Results, dir: std.Io.Dir, log: anytype, index: u64, bytes: []const u8, encoding: SnapshotEncoding) !void {
+        var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .replace = true });
+        defer atomic.deinit(self.io);
+        var input = std.Io.Reader.fixed(bytes);
+        try writeArchive(log, index, self.io, atomic.file, &input, bytes.len, encoding, self.observer);
+        try atomic.replace(self.io);
+        const archive = try Archive.open(self.io, dir, log);
+        errdefer archive.file.close(self.io);
+        // A pending claim may have been written by a process that populated
+        // the journal before archive installation was supported.
+        try self.file.setLength(self.io, 0);
+        try self.file.sync(self.io);
+        self.archive = archive;
+    }
+
+    fn writeArchive(log: anytype, index: u64, io: std.Io, file: std.Io.File, input: *std.Io.Reader, len: usize, encoding: SnapshotEncoding, observer: Observer) !void {
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (index <= base or observer.compact_tags == null) return error.InvalidApplicationResult;
         var header: [Archive.header_size]u8 = undefined;
         header[0..4].* = "QRA1".*;
         std.mem.writeInt(u64, header[4..12], log.config.group, .little);
@@ -465,14 +490,10 @@ pub const Results = struct {
         var output = file.writer(io, &output_buffer);
         const writer: JournalWriter = .{ .writer = &output.interface, .format = .compact, .tags = observer.compact_tags, .archive = true };
         output.interface.writeAll(&header) catch |err| return output.err orelse err;
-        var input_buffer: [64 * 1024]u8 = undefined;
-        var input = source.reader(io, &input_buffer);
-        try input.seekTo(position);
         (switch (encoding) {
-            .frames => verifySnapshotReader(log, index, len, &input.interface, observer.rejection, writer),
-            .outcomes => unpackSnapshot(log, index, len, &input.interface, observer.rejection, writer),
+            .frames => verifySnapshotReader(log, index, len, input, observer.rejection, writer),
+            .outcomes => unpackSnapshot(log, index, len, input, observer.rejection, writer),
         }) catch |err| switch (err) {
-            error.ReadFailed, error.EndOfStream => return journalReadError(input, err),
             error.WriteFailed => return output.err orelse err,
             else => return err,
         };
@@ -916,5 +937,15 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const damaged_archive = try dir.dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });
     defer damaged_archive.close(io);
     try damaged_archive.writePositionalAll(io, &.{0xff}, Results.Archive.header_size);
+    try std.testing.expectError(error.InvalidApplicationResult, rotated.outcome(5, 10, try log.prefixHash(5)));
+
+    var pending = compact_results;
+    try std.testing.expectError(error.InvalidApplicationResult, pending.installSnapshotArchive(dir.dir, log, 7, packed_buffer[0 .. packed_buffer.len - 1], .outcomes));
+    try std.testing.expectEqual(384, try pending.file.length(io));
+    try pending.installSnapshotArchive(dir.dir, log, 7, &packed_buffer, .outcomes);
+    defer pending.archive.?.file.close(io);
+    try std.testing.expectEqual(0, try pending.file.length(io));
+    try std.testing.expect(!(try pending.recover(log, 7, try log.prefixHash(7))));
+    try std.testing.expect((try pending.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
     try std.testing.expectError(error.InvalidApplicationResult, rotated.outcome(5, 10, try log.prefixHash(5)));
 }

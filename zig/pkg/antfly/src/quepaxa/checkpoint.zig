@@ -159,7 +159,11 @@ pub const CheckpointedApply = struct {
                 if (format == .compact and obs.compact_tags == null) return error.UnsupportedApplicationResult;
                 const file = try dir.openFile(io, results_mod.Results.filenameFor(format), .{ .mode = .read_write, .follow_symlinks = false });
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
-                if (archived) self.results.?.archive = try results_mod.Results.Archive.open(io, dir, log);
+                if (archived) {
+                    self.results.?.archive = try results_mod.Results.Archive.open(io, dir, log);
+                    if (self.snapshot_state == .restored and self.results.?.archive.?.index < self.snapshot_state.restored.index)
+                        return error.InvalidApplicationCheckpoint;
+                }
                 if (self.snapshot_state != .pending) self.resume_result = try self.results.?.recover(log, self.index, self.hash);
             }
             // A previous process may have stopped after rename and before
@@ -399,7 +403,7 @@ pub const CheckpointedApply = struct {
         const index = snapshot.cut.index;
         const claim = snapshotClaim(snapshot.cut, snapshot.tag);
         const io = self.io;
-        const results = self.results.?;
+        const results = &self.results.?;
         try results.validateEncodedPrefix(log, index, snapshot.results, snapshot.results_encoding);
         switch (self.snapshot_state) {
             .restored => return,
@@ -415,7 +419,13 @@ pub const CheckpointedApply = struct {
         // The installer can resume a partially published image of this cut.
         // Do not make the result journal or shared cursor visible first.
         try installer.install(installer.ptr, snapshot.images);
-        try results.installSnapshotPrefix(log, index, snapshot.results, snapshot.results_encoding);
+        if (results.format == .compact and snapshot.images.native_manifest != null and index > self.base_index) {
+            try results.installSnapshotArchive(self.dir, log, index, snapshot.results, snapshot.results_encoding);
+            // The archived prefix must survive before the cursor can refer to it.
+            try fs.syncDirectoryHandlePortable(io, self.dir);
+        } else {
+            try results.installSnapshotPrefix(log, index, snapshot.results, snapshot.results_encoding);
+        }
         self.snapshot_state = .{ .restored = claim };
         try self.publish(index, snapshot.cut.prefix, true);
         self.index = index;
