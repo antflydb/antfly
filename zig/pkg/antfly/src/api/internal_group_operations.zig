@@ -1594,6 +1594,7 @@ fn mapLookupError(err: anyerror) Error {
         error.ReadUnavailable,
         => error.GroupLeaderUnavailable,
         error.ResourceBudgetExceeded,
+        error.GroupedSourceBaselinePending,
         error.WriterLocked,
         error.LsmRootWriterAlreadyOpen,
         error.ResidentDbRetryRequired,

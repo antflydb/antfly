@@ -1908,10 +1908,11 @@ def assert_native_owner_recovery(
     assert status != 200 and result["code"] == "23503", (status, result)
 
 
-def assert_grouped_source_publication(cluster, writer, reader, group):
-    path = f"/internal/v1/groups/{group}/tables/placed/documents/%00relational_control"
-
-    def query(endpoint, value):
+def assert_grouped_source_publication(cluster, shards):
+    def query(endpoint, group, value):
+        path = (
+            f"/internal/v1/groups/{group}/tables/placed/documents/%00relational_control"
+        )
         return json_request(
             endpoint
             + path
@@ -1922,7 +1923,7 @@ def assert_grouped_source_publication(cluster, writer, reader, group):
         )
 
     status, body = json_request(
-        writer + "/db/v1/tables/placed/artifacts/turns/enrichment",
+        shards[0]["writer"] + "/db/v1/tables/placed/artifacts/turns/enrichment",
         "PUT",
         {
             "kind": "group",
@@ -1935,47 +1936,40 @@ def assert_grouped_source_publication(cluster, writer, reader, group):
         },
     )
     assert status in (200, 201, 204), (status, body)
-    deadline = time.monotonic() + 45
-    while True:
-        status, body = query(writer, {"action": "definitions"})
-        if status == 200:
-            definition = next(
-                (
-                    entry["definition"]
-                    for entry in json.loads(body)
-                    if entry["artifact"] == "turns"
-                ),
-                None,
+    for shard in shards:
+        deadline = time.monotonic() + 45
+        while True:
+            status, body = query(
+                shard["writer"], shard["group_id"], {"action": "definitions"}
             )
-            if definition is not None:
-                status, body = query(
-                    writer,
-                    {
-                        "action": "activation",
-                        "artifact": "turns",
-                        "definition": definition,
-                    },
+            if status == 200:
+                definition = next(
+                    (
+                        entry["definition"]
+                        for entry in json.loads(body)
+                        if entry["artifact"] == "turns"
+                    ),
+                    None,
                 )
-                if status == 200 and json.loads(body) is True:
-                    break
-        assert time.monotonic() < deadline, ("grouped source activation", status, body)
-        time.sleep(0.2)
-
-    batch = writer + "/db/v1/tables/placed/batch"
-    inserts = {
-        f"grouped-{ordinal}": {
-            "count": ordinal,
-            "thread_id": "thread",
-            "turn_id": "a",
-            "ordinal": ordinal,
-            "text": text,
-        }
-        for ordinal, text in enumerate(("alpha", "beta"), start=1)
-    }
-    status, body = json_request(
-        batch, "POST", {"inserts": inserts, "sync_level": "write"}, timeout=20
-    )
-    assert status == 201 and json.loads(body)["inserted"] == 2, (status, body)
+                if definition is not None:
+                    status, body = query(
+                        shard["writer"],
+                        shard["group_id"],
+                        {
+                            "action": "activation",
+                            "artifact": "turns",
+                            "definition": definition,
+                        },
+                    )
+                    if status == 200 and json.loads(body) is True:
+                        break
+            assert time.monotonic() < deadline, (
+                "grouped source activation",
+                shard["group_id"],
+                status,
+                body,
+            )
+            time.sleep(0.2)
 
     status_query = {
         "action": "status",
@@ -1985,16 +1979,74 @@ def assert_grouped_source_publication(cluster, writer, reader, group):
         "segment": "a",
         "cell": 0,
     }
-    deadline = time.monotonic() + 45
-    while True:
-        status, body = query(reader, status_query)
-        if status == 200:
-            publication = json.loads(body).get("snapshot")
-            if publication and publication["units"]:
-                assert len(publication["units"]) == 1, publication
-                return
-        assert time.monotonic() < deadline, ("grouped source publication", status, body)
-        time.sleep(0.2)
+
+    def await_publication(after):
+        deadline = time.monotonic() + 45
+        while True:
+            for shard in shards:
+                status, body = query(shard["reader"], shard["group_id"], status_query)
+                if status == 200:
+                    publication = json.loads(body).get("snapshot")
+                    if (
+                        publication
+                        and publication["revision"] > after
+                        and publication["units"]
+                    ):
+                        assert len(publication["units"]) == 1, publication
+                        return publication
+            if time.monotonic() >= deadline:
+                progress = [
+                    query(
+                        shard["reader"],
+                        shard["group_id"],
+                        {
+                            "action": "backfill",
+                            "artifact": "turns",
+                            "definition": definition,
+                        },
+                    )
+                    for shard in shards
+                ]
+                raise AssertionError(
+                    ("grouped source publication", after, status, body, progress)
+                )
+            time.sleep(0.2)
+
+    def write(shard, payload, counter):
+        status, body = json_request(
+            shard["writer"] + "/db/v1/tables/placed/batch",
+            "POST",
+            {**payload, "sync_level": "write"},
+            timeout=20,
+        )
+        assert status == 201 and json.loads(body)[counter] == 1, (status, body)
+
+    def insert(shard, key, ordinal, value):
+        document = {
+            "count": ordinal,
+            "thread_id": "thread",
+            "turn_id": "a",
+            "ordinal": ordinal,
+            "text": value,
+        }
+        write(shard, {"inserts": {key: document}}, "inserted")
+
+    left, right = shards
+    right_key = right["start_key"] + "-grouped"
+    insert(left, "00-grouped", 1, "alpha")
+    first = await_publication(0)
+    insert(right, right_key, 2, "beta")
+    combined = await_publication(first["revision"])
+    assert (
+        combined["units"] == first["units"]
+        and combined["input_digest"] != first["input_digest"]
+    ), combined
+    write(right, {"deletes": [right_key]}, "deleted")
+    restored = await_publication(combined["revision"])
+    assert (
+        restored["units"] == first["units"]
+        and restored["input_digest"] == first["input_digest"]
+    ), restored
 
 
 def assert_public_sql_recovery(
@@ -7109,7 +7161,10 @@ def assert_initial_placement(
                         "POST",
                         route,
                         {
-                            "custom_schema": {"schema": schema},
+                            "custom_schema": {
+                                "schema": schema,
+                                **({"num_shards": 2} if grouped_source else {}),
+                            },
                             "default_no_indexes": {"indexes": {}},
                             "default_full_text": {},
                             "named_full_text": {
@@ -7133,6 +7188,46 @@ def assert_initial_placement(
                 table_created = True
                 continue
             intents = last["placement_intents"]
+            if grouped_source:
+                if len(intents) != 6:
+                    time.sleep(0.2)
+                    continue
+                shards = []
+                for range_ in sorted(last["ranges"], key=lambda row: row["start_key"]):
+                    group = range_["group_id"]
+                    members = sorted(
+                        intent["record"]["local_node_id"]
+                        for intent in intents
+                        if intent["record"]["group_id"] == group
+                    )
+                    assert len(members) == 3, intents
+                    if not all(
+                        any(
+                            row["group_id"] == group
+                            and row["local_voter"]
+                            and row["voter_count"] == 3
+                            for row in stores[member].get("group_statuses", [])
+                        )
+                        for member in members
+                    ):
+                        break
+                    shards.append(
+                        {
+                            "group_id": group,
+                            "start_key": range_["start_key"],
+                            "members": members,
+                            "writer": stores[members[0]]["api_url"],
+                            "reader": stores[members[1]]["api_url"],
+                        }
+                    )
+                if len(shards) != 2:
+                    time.sleep(0.2)
+                    continue
+                assert set(shards[0]["members"]).isdisjoint(shards[1]["members"]), (
+                    shards
+                )
+                assert_grouped_source_publication(cluster, shards)
+                return intents
             if intents:
                 if mixed_profile != "custom_schema":
                     placed = next(t for t in last["tables"] if t["name"] == "placed")
@@ -7157,14 +7252,6 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
-                        if grouped_source:
-                            assert_grouped_source_publication(
-                                cluster,
-                                stores[100]["api_url"],
-                                stores[101]["api_url"],
-                                next(iter(groups)),
-                            )
-                            return intents
                         if data_voters == 5:
                             shard = next(iter(groups))
                             if not all(
@@ -7395,16 +7482,6 @@ def assert_initial_placement(
                     if report and report["local_leader"]
                 ]
                 if all(members.values()) and len(leaders) == 1:
-                    if grouped_source:
-                        leader = leaders[0]
-                        follower = next(i for i in ids if i != leader)
-                        assert_grouped_source_publication(
-                            cluster,
-                            stores[leader]["api_url"],
-                            stores[follower]["api_url"],
-                            next(iter(groups)),
-                        )
-                        return intents
                     if voter_rejoin:
                         assert_voter_rejoin(stores, next(iter(groups)), leaders[0])
                         return intents
@@ -9059,7 +9136,7 @@ if __name__ == "__main__":
     qualification.add_argument(
         "--grouped-source",
         action="store_true",
-        help="Verify grouped-source activation and publication through the hosted shard workers",
+        help="Verify grouped-source publication across disjoint hosted data shards",
     )
     qualification.add_argument(
         "--sql-schema-validation",
@@ -9476,7 +9553,11 @@ if __name__ == "__main__":
                 voter_replacement=five_voter_modes.get(
                     args.voter_replacement, args.voter_replacement
                 ),
-                data_voters=5 if args.voter_replacement in five_voter_modes else 3,
+                data_voters=6
+                if args.grouped_source
+                else 5
+                if args.voter_replacement in five_voter_modes
+                else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
                 wal_disk_full=args.quepaxa_wal_disk_full,
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
@@ -9546,7 +9627,7 @@ if __name__ == "__main__":
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
     if args.grouped_source:
         print(
-            f"{args.metadata_backend} published a grouped source unit visible from a second data voter."
+            f"{args.metadata_backend} published a grouped source across two disjoint shards, visible from a second coordinator voter."
         )
         raise SystemExit(0)
     if args.sql_temp:

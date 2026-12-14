@@ -7632,17 +7632,60 @@ pub const DataServer = struct {
         try checkGroupSourceJob(job);
         const catalog = @import("../api/table_catalog.zig");
         const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(job.budget));
-        const selected = route.route orelse return error.TopologyChanged;
-        var source = job.server.read_source.source();
-        source.route_fence = route.fence();
+        const fence = route.fence() orelse return error.TopologyChanged;
         // First discovery is a local hint on QuePaxa. Confirm definitions
         // at a safe read cut once the shard has work and an assigned owner.
         const consistency: antfly.raft.ReadConsistency = if (job.authority == null and job.server.quepaxa_shards != null and
-            job.server.quepaxa_shards.?.route(selected.group_id) == .mounted) .stale else .read_index;
-        var response = (try source.lookupGroupLocal(a, selected.group_id, job.table, logical, .{ .group_source_query_json = request, .execution_deadline_ns = job.budget.deadline_ns, .execution_io = job.budget.io, .cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, consistency)) orelse return error.NotFound;
+            job.server.quepaxa_shards.?.route(fence.route.group_id) == .mounted) .stale else .read_index;
+        return readGroupSource(job, a, fence, logical, request, consistency);
+    }
+
+    fn readGroupSource(job: *GroupSourceJob, a: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, key: []const u8, request: []const u8, consistency: antfly.raft.ReadConsistency) ![]const u8 {
+        const server = job.server;
+        const group_id = fence.route.group_id;
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+        const max_response_bytes = 8 * 1024 * 1024;
+        const routed = server.read_source.distributed_router orelse if (server.remote_metadata != null) server.dataReadGroupRouter() else null;
+        if (routed) |router| if (consistency == .read_index) routed_read: {
+            const local_quepaxa = if (server.quepaxa_shards) |host| host.route(group_id) == .mounted else false;
+            if (router.localStatus(group_id) == .active and
+                (local_quepaxa or router.groupLeaderNodeId(group_id) == router.localNodeId())) break :routed_read;
+            const budget: antfly.public_api.table_router.RouteBudget = .{ .clock = job.budget, .cancellation = cancellation };
+            var target = (try antfly.public_api.table_router.resolveCapturedGroupRoute(a, server.read_source.catalog, router.withBudget(budget), fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+            defer target.deinit(a);
+            if (target == .remote) {
+                var signal = antfly.common.http.http_common.RequestCancellation.fromToken(cancellation);
+                var lane = try server.acquireDataRaftForwardLaneUntil(group_id, job.budget.deadline_ns.?, .{ .discovery = .cached, .cancellation = &signal });
+                defer lane.release();
+                var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+                defer executor.deinit();
+                var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
+                _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
+                var reply = client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, job.table, key, null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                    .catalog_route_fence = fence,
+                    .group_source_query_json = request,
+                    .max_response_bytes = max_response_bytes,
+                }) catch |err| {
+                    std.log.debug("grouped source lookup deferred group={d} node={d} err={s}", .{ group_id, target.remote.node_id, @errorName(err) });
+                    if (@import("../api/read_operational_errors.zig").isReadEndpointFailure(err)) {
+                        if (router.vtable.observe_read_endpoint_failure) |observe| observe(router.ptr, target.remote.base_uri);
+                    }
+                    return err;
+                };
+                defer reply.deinit(a);
+                const body = reply.body;
+                reply.body = &.{};
+                return body;
+            }
+        };
+        var source = server.read_source.source();
+        source.route_fence = fence;
+        var response = (try source.lookupGroupLocal(a, group_id, job.table, key, .{ .group_source_query_json = request, .execution_deadline_ns = job.budget.deadline_ns, .execution_io = job.budget.io, .cancellation = cancellation }, consistency)) orelse return error.NotFound;
         defer response.deinit(a);
-        if (response.json.len > 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
-        return a.dupe(u8, response.json);
+        if (response.json.len > max_response_bytes) return error.ResourceBudgetExceeded;
+        const body = response.json;
+        response.json = &.{};
+        return body;
     }
     fn groupSourceSubmit(ptr: *anyopaque, command: @import("antfly_local_sources").storage_db_group_source_contract.Command) !void {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
@@ -7712,7 +7755,7 @@ pub const DataServer = struct {
         var routes = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(job.budget));
         defer routes.deinit(a);
         if (routes.routes.len == 0 or routes.routes.len > 256 or routes.table_id != definition.definition.table_incarnation) return error.GroupedSourceTopologyUnavailable;
-        const collected = try @import("group_source_fan_in.zig").collect(job, a, definition, partition, ordinal, routes, job.server.dataRaftIo() orelse return error.BackendRuntimeUnavailable, checkGroupSourceJob);
+        const collected = try @import("group_source_fan_in.zig").collect(job, a, definition, partition, ordinal, routes, job.server.dataRaftIo() orelse return error.BackendRuntimeUnavailable, checkGroupSourceJob, readGroupSource);
         // A topology replacement during the scatter invalidates even a
         // successful set of pages; absence is certified by every current owner.
         var after = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(job.budget));
