@@ -452,6 +452,14 @@ ChaCha20 runs. The primary checkpoint format covers one sealed LSM
 primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
+The retention auditor also records the SHA-256 digest of the primary
+checkpoint's embedded `directory.key`. Refresh older version 3 or 4
+reports that include primary checkpoints before evaluating retirement.
+The fleet verifier compares matching envelopes across live stores,
+checkpoints and retained archives. Conflicting owners, store IDs or
+wrapping keys block retirement. Keep each reported dependency until
+the conflicting copies have been reconciled and audited again.
+
 For a sealed index LSM checkpoint, run
 `antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
 Use a `directory_index_checkpoint` inventory entry with `owner`,

@@ -1812,3 +1812,84 @@ def test_native_primary_binding_survives_archive_reencryption(
         assert previous["dependencies"] == [
             dict(scope_id="archive", ref="rewrapped", format="native_primary_afe")
         ]
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "malformed", "store", "key", "owner", "mirror"]
+)
+@pytest.mark.parametrize("index", [False, True])
+def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change, index):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    copies = reports["local"]["copies"]
+    live = copies[0]
+    for ref in ("cut", "mirror"):
+        item = dict(
+            ref=ref,
+            format="directory_index_checkpoint"
+            if index
+            else "directory_primary_checkpoint",
+            owner="node",
+            path=ref,
+            sha256="ab" * 31 + "01",
+        )
+        document["copies"].append(item)
+        row = dict(
+            ref=ref,
+            format=item["format"],
+            expected_sha256=item["sha256"],
+            object_id=live["object_id"],
+            envelope_sha256=live["expected_sha256"],
+            wrapping_key_id=live["wrapping_key_id"],
+            status="verified_other_key",
+        )
+        if index:
+            item.update(
+                envelope="directory.key",
+                lsm_scope="text_catalog",
+                index_name="profiles",
+                envelope_sha256=row["envelope_sha256"],
+            )
+            row.update(lsm_scope=item["lsm_scope"], index_name=item["index_name"])
+        copies.append(row)
+
+    def reconcile():
+        inventory.write_text(json.dumps(document))
+        scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = (
+            hashlib.sha256(inventory.read_bytes()).hexdigest()
+        )
+        return evidence.reconcile(write(), lambda: now)
+
+    assert reconcile()["status"] == evidence.CLEAR
+    if change == "missing":
+        del row["envelope_sha256"]
+    elif change == "malformed":
+        row["envelope_sha256"] = "invalid"
+    elif change == "store":
+        row["object_id"] = "fe" * 16
+    elif change == "key":
+        row["wrapping_key_id"] = "previous"
+    elif change == "owner":
+        item["owner"] = "another-owner"
+    elif change == "mirror":
+        row["envelope_sha256"] = "fa" * 32
+        if index:
+            item.update(
+                envelope="replacement.key", envelope_sha256=row["envelope_sha256"]
+            )
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    if change == "key":
+        previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [
+            dict(scope_id="local", ref="mirror", format=item["format"])
+        ]
+    if change == "mirror":
+        # Rewrapping a checkpoint changes its aggregate digest, even if its
+        # store identity, encrypted runs and manifest remain unchanged.
+        item["sha256"] = row["expected_sha256"] = "fb" * 32
+        row["wrapping_key_id"] = "replacement"
+        assert reconcile()["status"] == evidence.CLEAR

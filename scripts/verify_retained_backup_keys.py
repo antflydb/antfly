@@ -956,6 +956,12 @@ def verify_directory_checkpoint(
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
+        # The primary checkpoint digest covers its embedded directory.key.
+        # Record that component separately while its file generation is pinned
+        # so the fleet verifier can join it to independently audited copies.
+        if not is_index:
+            with envelope.open("rb") as stream:
+                envelope_digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:
@@ -1008,7 +1014,7 @@ def verify_directory_checkpoint(
                 for field in ("envelope_sha256", "lsm_scope", "index_name")
             }
             if is_index
-            else {}
+            else {"envelope_sha256": envelope_digest}
         ),
     }
 

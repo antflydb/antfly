@@ -791,6 +791,11 @@ def test_directory_checkpoint_audits_manifest_and_runs(
     if mode == "complete":
         assert result["manifest_cipher"] == "aes256-gcm"
         assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
+        if not scope:
+            assert (
+                result["envelope_sha256"]
+                == hashlib.sha256(envelope.read_bytes()).hexdigest()
+            )
         for field, value in identity.items():
             assert result[field] == value
         assert result["matched_archive_ciphers"] == (

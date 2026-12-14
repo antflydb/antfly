@@ -846,7 +846,7 @@ def match_local_inventory(raw, report, directory_paths=None):
     expected = local_inventory(raw)
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
-    envelopes = {}
+    envelopes = set()
     bindings = []
     controls, members = [], []
     for item in expected:
@@ -881,21 +881,43 @@ def match_local_inventory(raw, report, directory_paths=None):
         if item["format"] == "directory_index_control" or "control_ref" in item:
             controls.append(item)
             members.append(row.copy())
-        if item["format"] == "directory_key" or (
-            item["format"].startswith("directory_") and "envelope_sha256" in item
+        if item["format"] in (
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
         ):
-            # The same authenticated envelope cannot resolve to different
-            # stores or wrapping keys across checkpoint, WAL and index scans.
+            digest = row["envelope_sha256"]
+            if not re.fullmatch("[0-9a-f]{64}", digest) or digest != item.get(
+                "envelope_sha256", digest
+            ):
+                raise ValueError("invalid checkpoint envelope digest")
+            # Both checkpoint formats hash the envelope into the cut. Two
+            # mirrors cannot name different envelopes for the same digest.
+            bindings.append(
+                (
+                    item["sha256"],
+                    (
+                        item["format"],
+                        digest,
+                        item.get("lsm_scope"),
+                        item.get("index_name"),
+                    ),
+                )
+            )
+        if item["format"] == "directory_key" or (
+            item["format"].startswith("directory_") and "envelope_sha256" in row
+        ):
+            # Compare all claims at fleet reconciliation, including distinct
+            # claims in this scope, so a conflict preserves known dependencies.
             digest = (
                 item["sha256"]
                 if item["format"] == "directory_key"
-                else item["envelope_sha256"]
+                else row["envelope_sha256"]
             )
             if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
                 raise ValueError("invalid directory store identity")
-            identity = (item["owner"], row["object_id"], row["wrapping_key_id"])
-            if envelopes.setdefault(digest, identity) != identity:
-                raise ValueError("inconsistent directory envelope evidence")
+            envelopes.add(
+                (digest, item["owner"], row["object_id"], row["wrapping_key_id"])
+            )
         if row["format"] == "managed_afe":
             actual = managed_table_inventory(
                 {**row, "tables": [table["table"] for table in row["tables"]]}
@@ -929,7 +951,7 @@ def match_local_inventory(raw, report, directory_paths=None):
         raise ValueError("retained index control membership differs from inventory")
     # The native inspector authenticates owner and key but does not expose
     # the store ID. Compare that additional identity across direct copies.
-    for digest, (owner, store_id, key_id) in envelopes.items():
+    for digest, owner, store_id, key_id in envelopes:
         bindings.append((digest, ("directory_key", owner, key_id)))
         bindings.append((("store_id", digest), store_id))
     return bindings
