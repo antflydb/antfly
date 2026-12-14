@@ -11168,8 +11168,29 @@ pub const DataServer = struct {
         if (entry.descriptor.kind != .temporary) return error.InvalidSqlBackendResponse;
     }
 
+    fn attestNativeBinding(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request {
+        const proof = request.bindingProof() orelse return source.attestRelationBoot(request, root);
+        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = request.identity.node_id }, context.deadline_ns);
+        const boot = observed.record orelse return error.SqlRelationOwnerChanged;
+        if (!observed.registration_current or boot.generation != proof.boot_generation or
+            boot.reporter_incarnation != request.reporter_incarnation or !std.meta.eql(boot.identity, request.identity) or
+            !std.mem.eql(u8, &boot.instance, &request.native_instance)) return error.SqlRelationOwnerChanged;
+        var outgoing = request;
+        if (observed.sql_binding_pq_key_id) |id| {
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.mem.eql(u8, &id, &pq.key_id)) return error.StoreRootEnrollmentChanged;
+            try outgoing.countersign(root, &pq);
+        }
+        try context.ensureActive();
+        return source.attestRelationBoot(outgoing, root);
+    }
+
     fn submitNativeRelationBoot(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
-        const signed = try source.attestRelationBoot(request, root);
+        const signed = try self.attestNativeBinding(a, source, request, root, context);
         const encoded = try std.json.Stringify.valueAlloc(a, signed, .{});
         defer a.free(encoded);
         const bytes = try self.status_source.systemCatalog(a, .{ .setting_admin = true, .deadline_ns = context.deadline_ns, .deadline_io = context.deadline_io, .cancellation = context.cancellation }, .{ .sql_relation_boot_submit = encoded });
@@ -33745,7 +33766,7 @@ pub const DataServer = struct {
         diagnostic.stage = .actual_initializer;
         const proof = try source.initializedRelationBindingForDescriptorAtRoot(a, metadata_group, group, table, path, descriptor, scope, boot, root, context);
         diagnostic.stage = .sign_request;
-        const request = try source.attestRelationBoot(.{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = proof } }, root);
+        const request = try self.attestNativeBinding(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = proof } }, root, context);
         const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
         defer a.free(encoded);
         diagnostic.stage = .publish_binding;
@@ -48446,8 +48467,10 @@ fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16,
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = if (topology_version >= topology.native_restore_mldsa87_version)
+        .native_restore = if (topology_version >= topology.sql_binding_pq_version)
             manager.native_generation_restore_protocol_version
+        else if (topology_version >= topology.native_restore_mldsa87_version)
+            manager.native_generation_restore_mldsa87_version
         else
             manager.native_generation_restore_finalization_version,
         .artifact_sources = manager.artifact_sources_protocol_version,
@@ -57709,6 +57732,12 @@ fn consumerTests() type {
                 },
                 .{
                     topology.native_restore_mldsa87_version,
+                    manager.relational_topology_protocol_version,
+                    manager.native_generation_restore_mldsa87_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.sql_binding_pq_version,
                     manager.relational_topology_protocol_version,
                     manager.native_generation_restore_protocol_version,
                     manager.artifact_sources_protocol_version,

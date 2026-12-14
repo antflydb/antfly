@@ -560,7 +560,9 @@ pub const node_lifecycle_finalizing = "finalizing";
 pub const native_generation_restore_finalization_version: u16 = 3;
 /// Version 4 emits ML-DSA-87 native acceptance under the metadata proof floor.
 pub const native_generation_restore_mldsa87_version: u16 = 4;
-pub const native_generation_restore_protocol_version = native_generation_restore_mldsa87_version;
+/// Owners can countersign SQL image initialization and adoption.
+pub const native_sql_binding_pq_version: u16 = 5;
+pub const native_generation_restore_protocol_version = native_sql_binding_pq_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 

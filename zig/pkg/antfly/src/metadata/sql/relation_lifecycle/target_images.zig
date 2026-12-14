@@ -79,6 +79,17 @@ pub const Attempt = struct {
                 return error.InvalidSqlRelationPersistence;
         } else if (self.initialized != null) return error.InvalidSqlRelationPersistence;
     }
+    // Adoption can replace the process receipt without replacing the first
+    // image. Check both bindings against the same retained metadata cut.
+    fn verifyRetainedPq(self: *const Attempt, reader: anytype, group: u64) !void {
+        try self.previous_initialized.verifyRetainedPq(reader, group);
+        if (self.image) |image| try image.verifyRetainedPq(reader, group);
+        if (self.initialized) |current| {
+            if (self.image == null or !std.meta.eql(current, self.image.?))
+                try current.verifyRetainedPq(reader, group);
+        }
+    }
+
     pub fn requireInitialized(self: Attempt, proof: attestation.SignedBinding) !void {
         try proof.verify();
         const before = self.previous_initialized;
@@ -178,6 +189,7 @@ pub fn currentAttempt(reader: anytype, group: u64, scope: attestation.CreationSc
     try attempt.validate();
     if (attempt.number != head.number or !std.meta.eql(attempt.scope, scope) or attempt.previous_initialized.metadata_group_id != group or attempt.previous_initialized.binding.table_id != table or
         !std.mem.eql(u8, &try attempt.digest(), &head.digest)) return error.InvalidSqlRelationPersistence;
+    try attempt.verifyRetainedPq(reader, group);
     if (attempt.image) |image| try requireImage(reader, group, scope, image, attempt.number, head.digest);
     return attempt;
 }
@@ -188,6 +200,7 @@ pub fn effectiveAttempt(a: A, reader: anytype, group: u64, scope: attestation.Cr
     const before = try std.json.parseFromSliceLeaky(attestation.SignedBinding, a, raw, .{});
     if (before.metadata_group_id != group or before.binding.table_id != table) return error.InvalidSqlRelationPersistence;
     const digest = try originalAttemptDigest(scope, before);
+    try before.verifyRetainedPq(reader, group);
     try requireImage(reader, group, scope, before, 1, digest);
     return .{ .number = 1, .digest = digest, .initialized = before };
 }
@@ -363,6 +376,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             const raw_original = (try optional(reader, try staging.nativeBindingKey(&key, group, scope.plan_id, current_table))) orelse return error.InvalidSqlRelationPersistence;
             original = try std.json.parseFromSliceLeaky(attestation.SignedBinding, row_alloc, raw_original, .{});
             try original.?.verify();
+            try original.?.verifyRetainedPq(reader, group);
             if (original.?.metadata_group_id != group or original.?.binding.table_id != current_table or !original.?.binding.descriptor.eql(target.table.sql_persistence.?)) return error.InvalidSqlRelationPersistence;
             try requireImage(reader, group, scope, original.?, 1, try originalAttemptDigest(scope, original.?));
             if (current_head != null and ((try staging.nativeEmptyOriginForTarget(current_plan.?.plan, scope.plan_digest, target)) == null or !target.empty_generation)) return error.InvalidSqlRelationPersistence;
@@ -379,6 +393,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
                 const head = current_head orelse return error.InvalidSqlRelationPersistence;
                 const attempt = try AttemptRecord.decode(item.value);
                 try attempt.validate();
+                try attempt.verifyRetainedPq(reader, group);
                 if (selected.ordinal < 2 or selected.ordinal > head.number or attempt.number != selected.ordinal or !std.meta.eql(attempt.scope, scope) or
                     attempt.previous_initialized.metadata_group_id != group or attempt.previous_initialized.binding.table_id != current_table or
                     !attempt.previous_initialized.binding.descriptor.eql(target.table.sql_persistence.?) or !std.mem.eql(u8, item.key, try attemptKey(&key, group, scope, current_table, selected.ordinal))) return error.InvalidSqlRelationPersistence;

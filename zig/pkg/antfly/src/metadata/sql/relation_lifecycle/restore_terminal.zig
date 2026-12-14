@@ -90,6 +90,13 @@ pub fn read(a: A, reader: anytype, group: u64, incarnation: [32]u8, query: Query
 }
 
 test "SQL native restore terminal delivery rejoins published job and exact irreversible image loss across cold reopen" {
+    try testTerminalReopen(false);
+    try testTerminalReopen(true);
+}
+
+fn testTerminalReopen(hybrid: bool) !void {
+    const signing = local.storage_db_root_signing_identity;
+    const enrollment = @import("../../store_root_enrollment.zig");
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -111,7 +118,15 @@ test "SQL native restore terminal delivery rejoins published job and exact irrev
     const creation: attest.CreationScope = .{ .plan_id = plan.id, .plan_digest = try plan.digest(working) };
     const owner_scope = try stages.ownerScope(working, plan, creation.plan_digest, targets[0], ranges[0]);
     const query: Query = .{ .creation_scope = creation, .table_id = namespace.table_id, .group_id = 202, .scope_digest = owner_scope.digest() };
-    const initialized = try attest.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = .{ .metadata_incarnation = incarnation, .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 1, .creation_scope = creation, .binding = .{ .descriptor = descriptor, .native_instance = @splat(1), .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .physical_root_incarnation = std.math.maxInt(u128) - 17, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(6) } }, root);
+    var initialized = try attest.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = .{ .metadata_incarnation = incarnation, .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 1, .creation_scope = creation, .binding = .{ .descriptor = descriptor, .native_instance = @splat(1), .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .physical_root_incarnation = std.math.maxInt(u128) - 17, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(6) } }, root);
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    const signature = if (hybrid) try initialized.signHybrid(root, &pq) else null;
+    var enrolled = initialized.identity;
+    enrolled.pq_key_id = pq.key_id;
     const pin = try p.PhysicalPin.fromBinding(initialized.binding);
     const guard: loss.Guard = .{ .before = initialized, .source_group_id = 202, .lost_boot_generation = 2, .lost_native_instance = @splat(2), .catalog_revision = 1 };
     var successor = table;
@@ -148,6 +163,12 @@ test "SQL native restore terminal delivery rejoins published job and exact irrev
         errdefer txn.abort();
         var cut: ReadOnly = .{ .txn = &txn };
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query));
+        if (signature) |*sig| {
+            try txn.put(try initialized.proofKey(&buffer), sig);
+            try txn.put(try attest.floorKey(&buffer, 1, enrolled.store_id), &.{2});
+            try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
+            try txn.put(try enrollment.pqKey(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        }
         try txn.put(try stages.jobKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Job{ .plan = plan, .plan_digest = creation.plan_digest }, .{}));
         try txn.put(try stages.progressKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Progress{}, .{}));
         try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, namespace.table_id), try std.json.Stringify.valueAlloc(working, initialized, .{}));
@@ -181,9 +202,27 @@ test "SQL native restore terminal delivery rejoins published job and exact irrev
         var cut: ReadOnly = .{ .txn = &txn };
         const proof = (try read(working, &cut, 1, incarnation, query)).?;
         try proof.require(query, descriptor);
+        if (signature) |*sig| {
+            try txn.delete(try initialized.proofKey(&buffer));
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));
+            var damaged = sig.*;
+            damaged[0] ^= 1;
+            try txn.put(try initialized.proofKey(&buffer), &damaged);
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));
+            try txn.put(try initialized.proofKey(&buffer), sig);
+            var foreign = enrolled;
+            foreign.pq_key_id.?[0] ^= 1;
+            try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, foreign, .{}));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, read(working, &cut, 1, incarnation, query));
+            try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
+        }
         var other = initialized;
         other.binding.physical_root_incarnation -= 1;
         other = try other.sign(root);
+        if (hybrid) {
+            const other_sig = try other.signHybrid(root, &pq);
+            try txn.put(try other.proofKey(&buffer), &other_sig);
+        }
         try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, namespace.table_id), try std.json.Stringify.valueAlloc(working, other, .{}));
         _ = try images.stageImage(&txn, 1, creation, other, 1, try images.originalAttemptDigest(creation, other));
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query)); // Old loss cannot cover a different real image.

@@ -7516,11 +7516,33 @@ qualification in other deployment environments remains open.
 [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
-policy. In particular, SQL native relation initialization and adoption
-still use Ed25519 in [SignedBinding](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig).
-The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
-verifies the initialization proof. A hybrid archive signature alone does
-not establish an ML-DSA signature on that underlying image binding.
+policy.
+
+Native SQL relation initialization, empty replacement and adoption use
+[version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)
+when metadata has activated topology version 340, the store reports native
+restore capability 5 and the physical root has enrolled its ML-DSA-87 key.
+Re-enroll roots staged during a rolling upgrade to advance activation.
+The first accepted hybrid binding pins the requirement for that store
+across reporter and physical-root changes. Earlier version 1 receipts keep
+their Ed25519 verification policy.
+
+The 4 KiB relation lifetime row cannot hold a 4,627-byte ML-DSA signature.
+Metadata stores the raw signature separately under the binding digest.
+The signature covers the verifier fingerprint, versioned binding digest
+and Ed25519 signature. Keep these rows and the original root enrollment
+with the metadata. Snapshot replacement and standby replay preserve the
+pins. The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
+checks the historical evidence on cold reads. Detached signatures currently
+accumulate with binding history. Qualify reclamation and mixed-version
+cluster recovery before depending on bounded retention.
+
+The focused Debug suite checks hybrid admission, lost-reply retry,
+snapshot retention and cold recovery with missing or corrupted evidence.
+The stripped Debug CLI `89e2df812d54` also passed the four
+[standalone unlogged lifecycle cases](e2e/antfly/test_sql_unlogged_lifecycle.py)
+on encrypted APFS. Those standalone cases exercise clean restart and
+process loss without establishing cluster-wide hybrid enrollment.
 
 ### Operator and hosted acceptance
 

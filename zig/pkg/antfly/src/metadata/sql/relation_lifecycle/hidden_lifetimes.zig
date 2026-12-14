@@ -165,6 +165,7 @@ pub fn requireProjected(a: A, reader: anytype, metadata_group: u64, ref: Referen
         defer parsed.deinit();
         const proof = parsed.value;
         try proof.verify();
+        try proof.verifyRetainedPq(reader, metadata_group);
         if (proof.metadata_group_id != metadata_group or proof.creation_scope == null or !std.meta.eql(proof.creation_scope.?, ref.plan) or
             !proof.binding.descriptor.eql(descriptor) or proof.binding.table_id != namespace.table_id or
             proof.binding.shard_id != namespace.shard_id or proof.binding.range_id != namespace.range_id) return error.InvalidSqlRelationPersistence;

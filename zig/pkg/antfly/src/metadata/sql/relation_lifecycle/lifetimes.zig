@@ -88,6 +88,7 @@ pub fn read(a: A, reader: anytype, group: u64, table: u64) !?Entry {
     const entry = parsed.value;
     try entry.validate();
     if (entry.table_id != table or (entry.initialized != null and entry.initialized.?.metadata_group_id != group)) return error.InvalidSqlRelationPersistence;
+    if (entry.initialized) |proof| try proof.verifyRetainedPq(reader, group);
     return entry;
 }
 

@@ -42,6 +42,7 @@ const scope_retirement = @import("../retirement/scope/ledger.zig");
 const scope_retirement_wire = @import("../retirement/scope/wire.zig");
 const sql_relation_lifetimes = @import("../sql/relation_lifecycle/lifetimes.zig");
 const sql_relation_boots = @import("../sql/relation_lifecycle/boots.zig");
+const sql_binding_auth = @import("../sql/relation_lifecycle/attestation.zig");
 const sql_relation_boot_wire = @import("../sql/relation_lifecycle/boot_wire.zig");
 const trigger_catalog = @import("../trigger_catalog.zig");
 const view_leases = @import("../../system_catalog/view_leases.zig");
@@ -20763,7 +20764,15 @@ pub const ApplyStore = struct {
         const replication_policy_key = try replication_attest.pqRequiredKey(&replication_key_buf, descriptor.group_id);
         var proof_activation_buf: [160]u8 = undefined;
         const proof_activation_key = try topologyActivationKeyForGroup(&proof_activation_buf, descriptor.group_id);
+        var sql_buf: [96]u8 = undefined;
+        const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
+            if (std.mem.startsWith(u8, row.key, sql_prefix)) {
+                _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, topology_protocol.sql_binding_pq_version);
+                const next = row.value orelse return error.InvalidMetadataHAEffect;
+                if (!sql_binding_auth.validProofRow(row.key[sql_prefix.len..], next)) return error.InvalidMetadataHAEffect;
+                if (try stagingGet(&txn, row.key)) |old| if (!std.mem.eql(u8, old, next)) return error.InvalidMetadataHAEffect;
+            }
             if (std.mem.startsWith(u8, row.key, topology_protocol.activation_prefix)) {
                 if (!std.mem.eql(u8, row.key, proof_activation_key)) return error.InvalidMetadataHAEffect;
                 topology_protocol.requireRetainedProofActivation(self.alloc, try stagingGet(&txn, row.key), row.value) catch |err| switch (err) {
@@ -25402,6 +25411,47 @@ pub const ApplyStore = struct {
         return boot;
     }
 
+    // Negotiate with the registered reporter, then pin the requirement
+    // across later reporter and root changes for the same store.
+    fn sqlBindingVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, claim: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        var buf: [160]u8 = undefined;
+        const marker = try stagingGet(txn, try sql_binding_auth.floorKey(&buf, group, claim.store_id));
+        const required = marker != null;
+        if (marker) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.sql_relation_persistence_version);
+        if (activation.version < topology_protocol.sql_binding_pq_version) {
+            if (required) return error.TableTopologyProtocolUpgradeRequired;
+            return null;
+        }
+        const current = (try self.loadStoreHeaderTxn(txn, group, claim.store_id)) orelse return error.StoreRootEnrollmentChanged;
+        defer metadata_table_manager.freeStore(self.alloc, current);
+        if (current.native_generation_restore_version < metadata_table_manager.native_sql_binding_pq_version) {
+            if (required) return error.TableTopologyProtocolUpgradeRequired;
+            return null;
+        }
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, claim)) orelse return error.StoreRootEnrollmentChanged;
+        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        if (required and public == null) return error.StoreRootEnrollmentChanged;
+        return public;
+    }
+
+    fn stageSqlBindingProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, request: *const sql_relation_boot_wire.Request) !void {
+        const proof = request.bindingProof() orelse return;
+        const public = (try self.sqlBindingVerifierTxn(txn, group, proof.identity)) orelse {
+            if (proof.version != 1) return error.TableTopologyProtocolUpgradeRequired;
+            return;
+        };
+        const signature = try request.decodeBindingSignature();
+        try proof.verifyPq(public, &signature);
+        var buf: [256]u8 = undefined;
+        const key = try proof.proofKey(&buf);
+        if (try stagingGet(txn, key)) |old| {
+            if (!std.mem.eql(u8, old, &signature)) return error.InvalidSqlRelationPersistence;
+        } else try txn.put(key, &signature);
+        const marker = try sql_binding_auth.floorKey(&buf, group, proof.identity.store_id);
+        if (try stagingGet(txn, marker) == null) try txn.put(marker, &.{2});
+    }
+
     fn requireSqlRelationRegistrationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, registration: sql_relation_boots.Registration) !void {
         try self.requireStoreRootEnrollmentTxn(txn, group, registration.identity);
         var buffer: [256]u8 = undefined;
@@ -25728,6 +25778,11 @@ pub const ApplyStore = struct {
         const value = try sql_relation_boots.read(alloc, &txn, group, query.node.?);
         var current = value != null;
         if (value) |record| current = try self.sqlRelationRegistrationCurrentTxn(&txn, group, record);
+        if (current and query.binding_table == null and query.report_group == null and query.published_restore == null) {
+            if (try self.sqlBindingVerifierTxn(&txn, group, value.?.identity)) |public| {
+                return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = value, .registration_current = true, .sql_binding_pq_key_id = StoreRootSigning.pqKeyId(public) }, .{});
+            }
+        }
         const initialized = try self.sqlRelationInitializedBindingTxn(alloc, &txn, group, query);
         var report_arena = std.heap.ArenaAllocator.init(alloc);
         defer report_arena.deinit();
@@ -25904,6 +25959,7 @@ pub const ApplyStore = struct {
             if (try stagingGet(txn, receipt_key)) |before_raw| {
                 const before = try std.json.parseFromSliceLeaky(@import("../sql/relation_lifecycle/attestation.zig").SignedBinding, a, before_raw, .{});
                 try before.verify();
+                try before.verifyRetainedPq(txn, group);
                 if (!std.mem.eql(u8, &try before.digest(), &try proof.digest())) return error.SqlRelationOwnerChanged;
                 return;
             }
@@ -26273,6 +26329,7 @@ pub const ApplyStore = struct {
         if (request.metadata_group_id != group) return error.SqlRelationOwnerChanged;
         const registration: sql_relation_boots.Registration = .{ .identity = request.identity, .reporter_incarnation = request.reporter_incarnation, .instance = request.native_instance };
         try self.requireSqlRelationRegistrationTxn(txn, group, registration);
+        try self.stageSqlBindingProofTxn(txn, group, &request);
         switch (request.command) {
             .group_report => try self.stageSqlRelationGroupReportTxn(txn, group, request),
             .initialized => |proof| try self.stageSqlRelationInitializedBindingTxn(txn, group, proof),
@@ -69420,7 +69477,13 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     const activation_key = try topology_protocol.activationKey(&activation_buf, group);
     var before_activation: ?[]const u8 = null;
     var after_activation: ?[]const u8 = null;
+    var sql_buf: [96]u8 = undefined;
+    const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, group);
     for (existing) |row| {
+        if (std.mem.startsWith(u8, row.key, sql_prefix)) {
+            try pins.put(alloc, row.key, row.value);
+            continue;
+        }
         if (std.mem.eql(u8, row.key, activation_key)) {
             before_activation = row.value;
             continue;
@@ -69489,26 +69552,37 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
     defer seen.deinit(alloc);
     try seen.ensureTotalCapacity(alloc, @intCast(rows.len));
+    var sql_buf: [96]u8 = undefined;
+    const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, group_id);
+    var has_sql_proofs = false;
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (!metadataSnapshotKeyBelongsToGroup(group_id, row.key)) return error.InvalidMetadataSnapshot;
+        if (std.mem.startsWith(u8, row.key, sql_prefix)) {
+            if (!sql_binding_auth.validProofRow(row.key[sql_prefix.len..], row.value)) return error.InvalidMetadataSnapshot;
+            has_sql_proofs = true;
+        }
         const result = try seen.getOrPut(alloc, row.key);
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
     }
     var policy_buf: [256]u8 = undefined;
+    var minimum_version: u16 = if (has_sql_proofs) topology_protocol.sql_binding_pq_version else 0;
     for (metadata_snapshot_group_policy_floors) |policy| if (seen.get(try policy.key(&policy_buf, group_id))) |marker| {
         if (!std.mem.eql(u8, marker, policy.marker)) return error.InvalidMetadataSnapshot;
+        minimum_version = @max(minimum_version, policy.version);
+    };
+    if (minimum_version != 0) {
         const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const cluster_raw = seen.get(try metadataIncarnationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        if (activation.value.version < policy.version or
+        if (activation.value.version < minimum_version or
             activation.value.version > topology_protocol.current_version or
             activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
             !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(cluster_raw)).incarnation))
             return error.InvalidMetadataSnapshot;
-    };
+    }
     var checkpoint_floor_buf: [96]u8 = undefined;
     var checkpoint_rollout_buf: [96]u8 = undefined;
     const floor_prefix = try checkpoint_policy.keyPrefix(&checkpoint_floor_buf, group_id);
@@ -94537,6 +94611,34 @@ test "SQL native recovery captures same-cut catalog intent while ordinary servin
     try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootJson(a, group, .{ .node = 1, .recovery_capture = .{ .table_id = table.table_id } }));
 }
 
+test "SQL relation boot proof snapshot retains the signature and store floor" {
+    const a = std.testing.allocator;
+    const group = group_ids.main_metadata_group_id;
+    var buf: [192]u8 = undefined;
+    var prefix_buf: [96]u8 = undefined;
+    const prefix = try sql_binding_auth.proofPrefix(&prefix_buf, group);
+    var marker = [_]u8{2};
+    var sig = @as(StoreRootSigning.PqSignature, @splat(1));
+    var sig_buf: [192]u8 = undefined;
+    const rows = [_]docstore.OwnedKVPair{
+        .{ .key = @constCast(try sql_binding_auth.floorKey(&buf, group, 1)), .value = &marker },
+        .{ .key = try std.fmt.bufPrint(&sig_buf, "{s}signature:{s}", .{ prefix, &@as([64]u8, @splat(97)) }), .value = &sig },
+    };
+    for (rows) |row| {
+        try std.testing.expect(sql_binding_auth.validProofRow(row.key[prefix.len..], row.value));
+        try std.testing.expect(!sql_binding_auth.validProofRow(row.key[prefix.len..], row.value[1..]));
+    }
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, &rows));
+    try requireSnapshotRetainsPqEnrollments(a, group, &rows, &rows);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, rows[1..]));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, rows[0..1]));
+    var changed = rows;
+    var altered = sig;
+    altered[0] ^= 1;
+    changed[1].value = &altered;
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, &rows, &changed));
+}
+
 test "SQL native runtime reports preserve catalog projection and publication proofs across observation time" {
     const backing = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(backing);
@@ -94565,7 +94667,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     {
         var txn = try store.store.beginWriteTxn();
         errdefer txn.abort();
-        const reporter: metadata.StoreRecord = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
+        const reporter: metadata.StoreRecord = .{ .native_generation_restore_version = metadata_table_manager.native_sql_binding_pq_version, .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
         _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
         var key: [256]u8 = undefined;
         try txn.put(try store_root_enrollment.key(&key, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(a, boot.identity, .{}));
@@ -94575,14 +94677,28 @@ test "SQL native runtime reports preserve catalog projection and publication pro
         try txn.commit();
     }
     const Accept = struct {
-        fn bindingObservation(alloc: std.mem.Allocator, target: *ApplyStore, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
-            const request = try (sql_relation_boot_wire.Request{
+        fn bindingObservation(alloc: std.mem.Allocator, target: *ApplyStore, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: ?*const StoreRootSigning.PqIdentity) !void {
+            var input = sql_relation_boot_wire.Request{
                 .metadata_group_id = group_ids.main_metadata_group_id,
                 .identity = proof.identity,
                 .reporter_incarnation = proof.reporter_incarnation,
                 .native_instance = proof.binding.native_instance,
                 .command = if (proof.kind == .initialized) .{ .initialized = proof } else .{ .adopted = proof },
-            }).sign(signer);
+            };
+            if (pq) |signing_key| {
+                const legacy = try std.json.Stringify.valueAlloc(alloc, try input.sign(signer), .{});
+                try std.testing.expect(std.mem.indexOf(u8, legacy, "sql_binding_mldsa87") == null);
+                try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, legacy));
+                try input.countersign(signer, signing_key);
+                var stripped = input;
+                stripped.sql_binding_mldsa87 = null;
+                try std.testing.expectError(error.InvalidSqlRelationPersistence, stripped.sign(signer));
+                var damaged = input;
+                damaged.sql_binding_mldsa87.?[0] = if (damaged.sql_binding_mldsa87.?[0] == 'A') 'B' else 'A';
+                const wrong = try std.json.Stringify.valueAlloc(alloc, try damaged.sign(signer), .{});
+                try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, wrong));
+            }
+            const request = try input.sign(signer);
             const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
             const command: TransitionCommand = .{ .apply_sql_relation_boot = bytes };
             // These writes retain the stronger namespace/source-scan fence;
@@ -94635,7 +94751,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     try std.testing.expectEqualDeep(refused_cut, try store.standaloneRevisionState());
     bad_request.signature[0] ^= 1;
     try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral(try std.json.Stringify.valueAlloc(a, bad_request, .{})));
-    try Accept.bindingObservation(a, &store, binding, root);
+    try Accept.bindingObservation(a, &store, binding, root, null);
     var runtime: metadata.RuntimeGroupStatusReport = .{ .table_id = table.table_id, .table_name = table.name, .group_id = range.group_id, .store_id = 1, .node_id = 1, .updated_at_ns = 101, .schema_epoch = 1, .source_authority = .{ .kind = .native, .namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = table.table_id, .shard_id = 11, .range_id = 11 }), .sequence = 1 } };
     const Submit = struct {
         fn request(alloc: std.mem.Allocator, value: sql_relation_boots.Record, report: metadata.RuntimeGroupStatusReport, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State) ![]const u8 {
@@ -94699,7 +94815,28 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     adopted.previous_descriptor_fingerprint = try binding.binding.descriptor.fingerprint();
     adopted.previous_binding_digest = try binding.digest();
     adopted = try adopted.sign(root);
-    try Accept.bindingObservation(a, &store, adopted, root);
+    // The initial v1 receipt remains readable after the same root enrolls
+    // its verifier. Only the new adoption requires a countersignature.
+    const pq_seed: [32]u8 = @splat(71);
+    var keys = try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys.secret_key));
+    const public = keys.public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = StoreRootSigning.pqKeyId(&public) };
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        var enrolled = boot.identity;
+        enrolled.pq_key_id = pq.key_id;
+        var key: [256]u8 = undefined;
+        try txn.put(try store_root_enrollment.key(&key, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(a, enrolled, .{}));
+        try txn.put(try store_root_enrollment.pqKey(&key, group, 1, root.root_incarnation), &public);
+        try txn.commit();
+    }
+    const policy = try store.sqlRelationBootJson(a, group, .{ .node = 1 });
+    const observed_policy = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, policy, .{});
+    try std.testing.expectEqualDeep(pq.key_id, observed_policy.sql_binding_pq_key_id.?);
+    try Accept.bindingObservation(a, &store, adopted, root, &pq);
+    _ = try adopted.signHybrid(root, &pq);
     // Durable binding and distinct routing watermark both survive a real
     // close/reopen, rather than relying on in-process decoded state.
     const cold_cut = try store.standaloneRevisionState();

@@ -536,7 +536,9 @@ pub const quepaxa_graph_registry_version: u16 = 337;
 pub const managed_file_installation_pq_version: u16 = 338;
 /// Enrolled retirement workers must countersign fresh physical unlink ACKs.
 pub const initial_fk_retirement_pq_version: u16 = 339;
-pub const current_version: u16 = initial_fk_retirement_pq_version;
+/// SQL relation boot requests can carry an ML-DSA-87 binding countersignature.
+pub const sql_binding_pq_version: u16 = 340;
+pub const current_version: u16 = sql_binding_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -794,6 +796,11 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = initial_fk_retirement_pq_version;
     const retirement = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(retirement);
+    value.version = sql_binding_pq_version;
+    const binding = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(binding);
+    try requireRetainedProofActivation(a, retirement, binding);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, binding, retirement));
     try requireRetainedProofActivation(a, null, historic);
     try requireRetainedProofActivation(a, historic, installation);
     try requireRetainedProofActivation(a, installation, retirement);
@@ -805,7 +812,7 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.membership_fingerprint = @splat(9);
     const expanded = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(expanded);
-    try requireRetainedProofActivation(a, retirement, expanded);
+    try requireRetainedProofActivation(a, binding, expanded);
     value.incarnation[0] = '2';
     const foreign = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(foreign);

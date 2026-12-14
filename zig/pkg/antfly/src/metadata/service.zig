@@ -4173,7 +4173,7 @@ fn tableTriggersRequiredDecoderVersion(command: metadata_storage.TransitionComma
 
 fn relationPersistenceRequiredDecoderVersion(command: metadata_storage.TransitionCommand) u16 {
     const required = switch (command) {
-        .apply_sql_relation_boot => true,
+        .apply_sql_relation_boot => |bytes| return @import("schema_reader_wire.zig").sqlRelationBootDecoderVersion(bytes),
         .upsert_table => |table| table.sql_persistence != null,
         .compare_and_replace_table => |value| value.expected.sql_persistence != null or value.replacement.sql_persistence != null,
         .apply_table_topology => |value| switch (value) {
@@ -4192,7 +4192,15 @@ fn relationPersistenceRequiredDecoderVersion(command: metadata_storage.Transitio
 
 test "SQL relation persistence decoder leaves incarnation bootstrap unguarded and gates only owned rows" {
     try std.testing.expectEqual(@as(u16, 0), (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .initialize_metadata_incarnation = "0123456789abcdef0123456789abcdef".* })));
-    try std.testing.expectEqual(metadata_topology_protocol.sql_relation_persistence_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = "signed" })));
+    try std.testing.expectEqual(metadata_topology_protocol.sql_relation_persistence_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = "{\"signature\":\"sql_binding_mldsa87\"}" })));
+    for ([_][]const u8{
+        "{\"sql_binding_mldsa87\":{}}",
+        "{\"sql_binding_mldsa87\":null}",
+        "{\"sql_binding_mldsa\\u00387\":{}}",
+        "{",
+    }) |bytes| {
+        try std.testing.expectEqual(metadata_topology_protocol.sql_binding_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = bytes }));
+    }
     try std.testing.expectEqual(@as(u16, 0), relationPersistenceRequiredDecoderVersion(.{ .upsert_table = .{ .table_id = 7, .name = "ordinary" } }));
     try std.testing.expectEqual(metadata_topology_protocol.sql_gin_index_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .upsert_table = .{ .table_id = 7, .name = "ordinary", .sql_native_indexes_json = "owned" } })));
 }

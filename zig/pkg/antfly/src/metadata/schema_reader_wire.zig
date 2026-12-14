@@ -76,6 +76,11 @@ pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
     return requiresMarkerProjection(bytes, "audience_bindings", .single_item_array);
 }
 
+pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "sql_binding_mldsa87")) protocol.sql_binding_pq_version else protocol.sql_relation_persistence_version;
+}
+
 pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_restore_mldsa87");
 }
@@ -515,7 +520,9 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
                             return .none;
                         }
-                        return if (std.mem.eql(u8, name, marker_name)) .non_null else .none;
+                        if (!std.mem.eql(u8, name, marker_name)) return .none;
+                        // Legacy boot decoders reject the unknown key even when explicitly null.
+                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87")) .present else .non_null;
                     }
                 };
                 const marker = switch (key) {

@@ -54,6 +54,36 @@ pub const CreationScope = struct {
     }
 };
 
+// Keep the signature outside the 4 KiB lifetime row and every copy of an
+// image in the recovery ledger. Version 2 commits to the additional proof
+// in the classical digest and in all dependent image and adoption digests.
+const pq_context = "antfly/sql-relation-native-durable-binding/mldsa87/v1";
+pub const pq_prefix = "\x00\x00__metadata__:system_catalog:";
+pub fn proofPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, pq_prefix ++ "{d}:sql_binding_pq:", .{group});
+}
+fn requiredBytes(reader: anytype, key: []const u8) ![]const u8 {
+    return reader.get(key) catch |err| return if (err == error.NotFound) error.InvalidSqlRelationPersistence else err;
+}
+
+pub fn validProofRow(suffix: []const u8, value: []const u8) bool {
+    const floor = std.mem.startsWith(u8, suffix, "required:");
+    const hex = if (floor) suffix["required:".len..] else if (std.mem.startsWith(u8, suffix, "signature:")) suffix["signature:".len..] else return false;
+    if (floor) {
+        if (hex.len != 16 or std.mem.allEqual(u8, hex, '0') or !std.mem.eql(u8, value, &.{2})) return false;
+    } else if (hex.len != 64 or value.len != @sizeOf(signing.PqSignature)) return false;
+    for (hex) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn floorKey(buf: []u8, group: u64, store: u64) ![]const u8 {
+    var prefix: [96]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s}required:{x:0>16}", .{ try proofPrefix(&prefix, group), store });
+}
+
 pub const SignedBinding = struct {
     version: u8 = 1,
     kind: enum { initialized, adopted },
@@ -72,7 +102,7 @@ pub const SignedBinding = struct {
     pub fn digest(self: SignedBinding) ![32]u8 {
         try self.identity.validate();
         try self.binding.validate();
-        if (self.version != 1 or self.metadata_group_id == 0 or self.boot_generation == 0 or self.reporter_incarnation == 0 or
+        if ((self.version != 1 and self.version != 2) or self.metadata_group_id == 0 or self.boot_generation == 0 or self.reporter_incarnation == 0 or
             self.identity.node_id != self.binding.descriptor.owner_node_id or self.identity.store_id != self.binding.descriptor.owner_store_id or
             ((self.kind == .adopted) != (self.previous_descriptor_fingerprint != null)) or
             ((self.kind == .adopted) != (self.previous_binding_digest != null)) or
@@ -113,6 +143,64 @@ pub const SignedBinding = struct {
         return result;
     }
 
+    pub fn proofKey(self: *const SignedBinding, buf: []u8) ![]const u8 {
+        var prefix: [96]u8 = undefined;
+        return std.fmt.bufPrint(buf, "{s}signature:{s}", .{ try proofPrefix(&prefix, self.metadata_group_id), std.fmt.bytesToHex(try self.digest(), .lower) });
+    }
+
+    fn transcript(self: *const SignedBinding, key_id: [32]u8) ![48]u8 {
+        if (self.version != 2) return error.InvalidSqlRelationPersistence;
+        var hash = std.crypto.hash.sha2.Sha384.init(.{});
+        hash.update(pq_context ++ "\x00");
+        hash.update(&key_id);
+        hash.update(&try self.digest());
+        hash.update(&self.signature);
+        return hash.finalResult();
+    }
+
+    pub fn signHybrid(self: *SignedBinding, root: signing.State, pq: *const signing.PqIdentity) !signing.PqSignature {
+        try self.verify();
+        if (pq.root_incarnation != root.root_incarnation) return error.SqlRelationOwnerChanged;
+        var next = self.*;
+        next.version = 2;
+        next = try next.sign(root);
+        const signature = try pq.sign(&try next.transcript(pq.key_id), pq_context);
+        self.* = next;
+        return signature;
+    }
+
+    pub fn verifyPq(self: *const SignedBinding, public: *const signing.PqPublicKey, signature_bytes: *const signing.PqSignature) !void {
+        try self.verify();
+        signing.verifyPq(public, &try self.transcript(signing.pqKeyId(public)), pq_context, signature_bytes) catch return error.InvalidSqlRelationPersistence;
+    }
+
+    // The physical enrollment is immutable. A successor reporter's key
+    // must never be used to authenticate an earlier boot's image.
+    pub fn verifyRetainedPq(self: *const SignedBinding, reader: anytype, group: u64) !void {
+        if (self.version == 1) return;
+        if (self.version != 2 or self.metadata_group_id != group) return error.InvalidSqlRelationPersistence;
+        var buf: [256]u8 = undefined;
+        const identity = self.identity;
+        const floor = try requiredBytes(reader, try floorKey(&buf, group, identity.store_id));
+        if (!std.mem.eql(u8, floor, &.{2})) return error.InvalidSqlRelationPersistence;
+        const raw = try requiredBytes(reader, try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation));
+        if (raw.len > 4096) return error.InvalidSqlRelationPersistence;
+        var scratch: [8192]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const enrolled = try std.json.parseFromSliceLeaky(enrollment.Identity, fixed.allocator(), raw, .{});
+        if (!enrolled.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
+        const id = enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged;
+        const bytes = try requiredBytes(reader, try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
+        if (bytes.len != @sizeOf(signing.PqPublicKey)) return error.StoreRootEnrollmentChanged;
+        const public = bytes[0..@sizeOf(signing.PqPublicKey)].*;
+        if (!std.mem.eql(u8, &id, &signing.pqKeyId(&public))) return error.StoreRootEnrollmentChanged;
+        const sig = try requiredBytes(reader, try self.proofKey(&buf));
+        if (sig.len != @sizeOf(signing.PqSignature)) return error.InvalidSqlRelationPersistence;
+        try self.verifyPq(&public, sig[0..@sizeOf(signing.PqSignature)]);
+    }
+
+    // Local structural and classical verification. A v2 admission additionally
+    // calls verifyPq and durable metadata readers call verifyRetainedPq.
     pub fn verify(self: SignedBinding) !void {
         signing.verify(self.identity.public_key, &try self.digest(), self.signature) catch return error.InvalidSqlRelationPersistence;
     }

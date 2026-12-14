@@ -978,6 +978,45 @@ pub fn mutateSqlView(svc: anytype, alloc: std.mem.Allocator, context: operation.
     return result;
 }
 
+// Re-enrollment also advances the proof policy for roots staged during a
+// rolling upgrade. Only a decoder incompatibility permits an older policy.
+fn activateStoreRootProofDecoders(svc: anytype, context: operation.RequestContext) !void {
+    const service = @import("../metadata/service.zig");
+    for ([_]u16{ protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version }) |version| {
+        service.ensureDurableDecoderActivation(svc, context, version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => continue,
+            else => return err,
+        };
+        return;
+    }
+    try service.activateNativeRestorePqWithContext(svc, context);
+}
+
+test "store root enrollment activates the newest supported proof policy" {
+    const Probe = struct {
+        ceiling: u16,
+        attempts: [3]u16 = @splat(0),
+        count: usize = 0,
+
+        pub fn ensureCatalogDecoderActivation(self: *@This(), _: operation.RequestContext, required: u16) !void {
+            self.attempts[self.count] = required;
+            self.count += 1;
+            if (self.ceiling == 0) return error.ReadUnavailable;
+            if (required > self.ceiling) return error.TableTopologyProtocolUpgradeRequired;
+        }
+    };
+    const versions = [_]u16{ protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version, protocol.native_restore_mldsa87_version };
+    const context: operation.RequestContext = .{ .deadline_ns = 1 };
+    for (versions, 1..) |ceiling, expected| {
+        var probe: Probe = .{ .ceiling = ceiling };
+        try activateStoreRootProofDecoders(&probe, context);
+        try std.testing.expectEqualSlices(u16, versions[0..expected], probe.attempts[0..probe.count]);
+    }
+    var unavailable: Probe = .{ .ceiling = 0 };
+    try std.testing.expectError(error.ReadUnavailable, activateStoreRootProofDecoders(&unavailable, context));
+    try std.testing.expectEqual(@as(usize, 1), unavailable.count);
+}
+
 pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     const enroll = input == .store_root_enroll;
     if (enroll and !context.setting_admin) return error.Forbidden;
@@ -985,15 +1024,7 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     try context.ensureActive();
     const pq = enroll and input.store_root_enroll.mldsa87 != null;
     const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
-    if (pq) {
-        // Re-enrollment is idempotent, including roots staged before rollout.
-        // Keep the older enrollment path available during a rolling upgrade.
-        const service = @import("../metadata/service.zig");
-        service.ensureDurableDecoderActivation(svc, context, protocol.initial_fk_retirement_pq_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => try service.activateNativeRestorePqWithContext(svc, context),
-            else => return err,
-        };
-    }
+    if (pq) try activateStoreRootProofDecoders(svc, context);
     const required = if (hybrid_ack) protocol.initial_fk_retirement_pq_version else if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
