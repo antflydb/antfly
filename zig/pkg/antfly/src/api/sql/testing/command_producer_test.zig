@@ -86,6 +86,7 @@ const Native = struct {
                     .admit => .admit,
                     .cancel_admission => .cancel,
                     .acknowledge_receipt => .ack,
+                    .reject_unadmitted_graph => null,
                     .replication_admit, .replication_advance, .replication_checkpoint, .replication_ack_publish => null,
                     .advance => |change| switch (change.action) {
                         .prepare => .prepare,
