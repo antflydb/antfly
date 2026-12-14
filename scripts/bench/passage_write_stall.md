@@ -5486,3 +5486,35 @@ The active reader used a separate small DB. These runs isolate restart
 cost on a populated replacement shard and do not qualify HTTP serving.
 The text stage accounts for 23,656 of the 23,735 fewer reads during
 DB open. A single pair cannot establish a write or convergence speedup.
+
+#### Isolate shared reads during replacement
+
+Run the populated Linux fixture with the same 4-bit source, worker
+pause, process restart, metrics and device counters on every arm.
+Set all three switches in both arms.
+
+```sh
+export ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES=1
+export ANTFLY_EXPERIMENT_VECTOR_METADATA=1
+export ANTFLY_EXPERIMENT_SOURCE_SHARING=1
+```
+
+Set `ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS` to 1, 0, 0 and 1 in four
+separate processes. Each reconstructs the same writer decisions in a
+fresh scratch DB. The control validates and uses the compact directory
+but ignores the shared locations attached from disk. Live checkpoint
+writers run with identical settings. Use the single replacement suite
+filter. The control would deliberately disable redirection in other
+on-disk sharing tests. Omit the control switch for ordinary runs.
+
+Check `passage_image_admission` for complete compact coverage before
+dispatch. Compare `native_redirects` in the matrix reports and require
+zero on controls and positive counts on candidates. Keep the private
+`passage_image_results` digests for comparison. Require identical
+ordered IDs and projected pages for the fixed HBC route and check
+the timed result separately. Report mismatches even if adaptive routing
+differs. Compare replay device reads and bytes, split location and
+payload time, cold broad latency, convergence, close and recovery.
+Do not count late observations as passes. The active reader and cold
+restart checks are unchanged. Offline generation reconstruction remains
+outside replay timing and must be reported separately.
