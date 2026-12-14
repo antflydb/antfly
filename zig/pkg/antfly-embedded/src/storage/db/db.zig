@@ -122388,6 +122388,9 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
 }
 
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
+    const previous_level = std.testing.log_level;
+    if (types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_level;
     // Preserve the short CI fixture. The larger schedule admits the same
     // 97-record replay window as the retained 4-bit run, plus a tail.
     const large = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_LARGE");
@@ -122715,7 +122718,14 @@ test "passage replacement times final acknowledgement through autonomous dense c
             return DB.independentMaintenanceRun(raw, work);
         }
     };
-    const scheduled_maintenance = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_MAINTENANCE");
+    // Test DBs configure background checkpoint admission but do not
+    // schedule the resident owner. At 128 x 128 with a populated shard
+    // that would shift checkpoint preparation onto the foreground writer.
+    const scheduled_maintenance = if (platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_MAINTENANCE") != null)
+        platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_MAINTENANCE")
+    else
+        large;
+    if (timing) std.debug.print("passage_replacement_schedule maintenance={} batch_size={d} batches={d}\n", .{ scheduled_maintenance, batch_size, batch_count });
     if (scheduled_maintenance) {
         Maintenance.repair_turns.store(0, .monotonic);
         Maintenance.longest_ns.store(0, .monotonic);
