@@ -31,7 +31,7 @@ const PrepareCatalogRace = struct {
     const gid = "lifetime_definite_prepare_abort";
     // Preserve the actual four-lane metadata client pool. Collapsing every
     // request onto one original executor would change unrelated scheduling.
-    forwarders: [4]Forward = undefined,
+    forwarders: [4]fixture.MetadataForwarder(@This()) = undefined,
     context: ?*fixture.Context = null,
     armed: std.atomic.Value(bool) = .init(false),
     txn_id: ?[16]u8 = null,
@@ -39,38 +39,7 @@ const PrepareCatalogRace = struct {
     capture_ready: std.atomic.Value(bool) = .init(false),
     cancellation_seen: std.atomic.Value(bool) = .init(false),
 
-    const Forward = struct {
-        inner: http.RequestExecutor,
-        owner: *PrepareCatalogRace,
-        vtable: http.RequestExecutor.VTable,
-        fn init(inner: http.RequestExecutor, owner: *PrepareCatalogRace) @This() {
-            return .{ .inner = inner, .owner = owner, .vtable = .{
-                .execute = forward,
-                .execute_stream = if (inner.vtable.execute_stream != null) stream else null,
-                .supports_concurrent_requests = if (inner.vtable.supports_concurrent_requests != null) concurrent else null,
-            } };
-        }
-        fn executor(self: *@This()) http.RequestExecutor {
-            return .{ .ptr = self, .vtable = &self.vtable, .clock_io = self.inner.clock_io, .realtime_ns_fn = if (self.inner.realtime_ns_fn != null) realtime else null };
-        }
-        fn concurrent(ptr: *const anyopaque) bool {
-            const self: *const @This() = @ptrCast(@alignCast(ptr));
-            return self.inner.supportsConcurrentRequests();
-        }
-        fn realtime(ptr: *anyopaque) i128 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.inner.realtimeNs().?;
-        }
-        fn stream(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest, writer: http.StreamWriter) !bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return (try self.inner.executeStream(a, request, writer)) orelse error.TestUnexpectedResult;
-        }
-        fn forward(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.owner.intercept(self.inner, a, request);
-        }
-    };
-    fn intercept(self: *@This(), inner: http.RequestExecutor, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+    pub fn intercept(self: *@This(), inner: http.RequestExecutor, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
         if (request.method != .POST or !std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"))
             return inner.execute(a, request);
         const body = request.body;
@@ -125,18 +94,7 @@ const Campaign = struct {
     prepare_race: PrepareCatalogRace = .{},
     connection: [32]u8 = undefined,
     pub fn configureData(self: *@This(), data: *@import("../../../../data/runtime.zig").DataServer, _: std.Io) !void {
-        const remote = data.remote_metadata orelse return error.TestUnexpectedResult;
-        // Install before ingress/background progress. Preserve the original
-        // executor and its opaque pointer for every forwarded request. Remote
-        // owns the allocated slice; this campaign owns the proxy through close.
-        try std.testing.expectEqual(@as(usize, 0), remote.request_executors.len);
-        try std.testing.expectEqual(@as(usize, self.prepare_race.forwarders.len), remote.http_executors.len);
-        const executors = try remote.alloc.alloc(@import("../../../../raft/transport/http_common.zig").RequestExecutor, remote.http_executors.len);
-        for (remote.http_executors, executors, 0..) |*inner, *out, i| {
-            self.prepare_race.forwarders[i] = PrepareCatalogRace.Forward.init(inner.executor(), &self.prepare_race);
-            out.* = self.prepare_race.forwarders[i].executor();
-        }
-        remote.request_executors = executors;
+        try fixture.installMetadataForwarders(data, &self.prepare_race);
     }
     fn rejectedPrepare(self: *@This(), ctx: *fixture.Context) !void {
         const id = try open(ctx);
@@ -515,7 +473,7 @@ const ExplicitNativePrimaryKey = struct {
                     try std.testing.expectEqual(expected_table, try requireNativeDefinition(ctx));
                     return;
                 }
-            } else if (response.status != 503 and response.status != 504) {
+            } else if (!fixture.retryConstraintStatus(response.status)) {
                 std.debug.print("native explicit PK activation status={d} body={s}\n", .{ response.status, response.body });
                 return error.NativePrimaryKeyActivationFailed;
             }
@@ -556,13 +514,21 @@ const ExplicitNativePrimaryKey = struct {
             };
             break :one found orelse return error.UnknownGroup;
         };
-        const report_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true }, .{ .sql_relation_boot_read = .{ .node = native.owner_node_id, .report_group = owner_group } });
-        defer ctx.alloc.free(report_bytes);
-        var reported = try std.json.parseFromSlice(@import("../../../../metadata/sql/relation_lifecycle/boots.zig").Observation, ctx.alloc, report_bytes, .{});
-        defer reported.deinit();
-        _ = try reported.value.requireReady();
-        try std.testing.expect(reported.value.report_digest != null);
-        return relation.owner.table_id;
+        // A ready Boot can precede publication of this group's runtime
+        // report, especially after a cold restart. Observe the same group.
+        const time = @import("antfly_platform").time;
+        const deadline = time.monotonicNs() +| 30 * std.time.ns_per_s;
+        while (time.monotonicNs() < deadline) {
+            try ctx.checkDrivers();
+            const report_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .deadline_ns = deadline }, .{ .sql_relation_boot_read = .{ .node = native.owner_node_id, .report_group = owner_group } });
+            defer ctx.alloc.free(report_bytes);
+            var reported = try std.json.parseFromSlice(@import("../../../../metadata/sql/relation_lifecycle/boots.zig").Observation, ctx.alloc, report_bytes, .{});
+            defer reported.deinit();
+            _ = try reported.value.requireReady();
+            if (reported.value.report_digest != null) return relation.owner.table_id;
+            try ctx.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.NativePrimaryKeyReportTimeout;
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {

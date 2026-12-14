@@ -137,6 +137,12 @@ fn dataControl(ptr: *anyopaque) !void {
 pub fn request(alloc: std.mem.Allocator, transport: http.RequestExecutor, headers: []const http.RequestHeader, base: []const u8, suffix: []const u8, method: http.Method, body: ?[]const u8) !http.HttpResponse {
     return requestWithTimeout(alloc, transport, headers, base, suffix, method, body, if (method == .GET) 1_000 else null);
 }
+/// Constraint status GETs can race an ownership change. Re-read within the
+/// caller's deadline without resubmitting the index or table command.
+pub fn retryConstraintStatus(status: u16) bool {
+    return status == 409 or status == 503 or status == 504;
+}
+
 pub fn requestWithTimeout(alloc: std.mem.Allocator, transport: http.RequestExecutor, headers: []const http.RequestHeader, base: []const u8, suffix: []const u8, method: http.Method, body: ?[]const u8, timeout_ms: ?u32) !http.HttpResponse {
     const uri = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base, suffix });
     defer alloc.free(uri);
@@ -661,4 +667,54 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     try campaign.afterRestart(&context);
     try context.checkDrivers();
     succeeded = true;
+}
+
+/// Keep the transport pool intact when a campaign injects a metadata outcome.
+pub fn MetadataForwarder(comptime Owner: type) type {
+    return struct {
+        inner: http.RequestExecutor,
+        owner: *Owner,
+        vtable: http.RequestExecutor.VTable,
+        fn init(inner: http.RequestExecutor, owner: *Owner) @This() {
+            return .{ .inner = inner, .owner = owner, .vtable = .{
+                .execute = forward,
+                .execute_stream = if (inner.vtable.execute_stream != null) stream else null,
+                .supports_concurrent_requests = if (inner.vtable.supports_concurrent_requests != null) concurrent else null,
+            } };
+        }
+        fn executor(self: *@This()) http.RequestExecutor {
+            return .{ .ptr = self, .vtable = &self.vtable, .clock_io = self.inner.clock_io, .realtime_ns_fn = if (self.inner.realtime_ns_fn != null) realtime else null };
+        }
+        fn concurrent(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.inner.supportsConcurrentRequests();
+        }
+        fn realtime(ptr: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.realtimeNs().?;
+        }
+        fn stream(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return (try self.inner.executeStream(a, req, writer)) orelse error.TestUnexpectedResult;
+        }
+        fn forward(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.owner.intercept(self.inner, a, req);
+        }
+    };
+}
+
+pub fn installMetadataForwarders(data: *data_runtime.DataServer, owner: anytype) !void {
+    const remote = data.remote_metadata orelse return error.TestUnexpectedResult;
+    // Install before ingress/background progress. Preserve the original
+    // executor and its opaque pointer for every forwarded request. Remote
+    // owns the allocated slice; this campaign owns the proxy through close.
+    try std.testing.expectEqual(@as(usize, 0), remote.request_executors.len);
+    try std.testing.expectEqual(@as(usize, owner.forwarders.len), remote.http_executors.len);
+    const executors = try remote.alloc.alloc(http.RequestExecutor, remote.http_executors.len);
+    for (remote.http_executors, executors, 0..) |*inner, *out, i| {
+        owner.forwarders[i] = MetadataForwarder(@TypeOf(owner.*)).init(inner.executor(), owner);
+        out.* = owner.forwarders[i].executor();
+    }
+    remote.request_executors = executors;
 }

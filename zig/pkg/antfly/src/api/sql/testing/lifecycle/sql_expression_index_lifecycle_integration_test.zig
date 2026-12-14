@@ -619,8 +619,33 @@ test "mounted SQL original partial column indexes maintain NULL covering and con
 }
 
 const UnsupportedOwnerCampaign = struct {
+    const http = @import("../../../../raft/transport/http_common.zig");
+    forwarders: [4]fixture.MetadataForwarder(@This()) = undefined,
     id: u64 = 0,
     definition_digest: [32]u8 = undefined,
+    rejections: std.atomic.Value(usize) = .init(0),
+
+    pub fn configureData(self: *@This(), data: *@import("../../../../data/runtime.zig").DataServer, _: std.Io) !void {
+        try fixture.installMetadataForwarders(data, self);
+    }
+
+    // Raft now supports this index. Model an older metadata owner at the
+    // prepare boundary, before any work is admitted. All other calls,
+    // including the post-restart reads, reach the mounted owner.
+    pub fn intercept(self: *@This(), inner: http.RequestExecutor, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+        if (request.method == .POST and std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog") and
+            std.mem.indexOf(u8, request.body, "relational_index_prepare") != null)
+        {
+            var parsed = try std.json.parseFromSlice(@import("../../../../system_catalog/server_call.zig").Call, alloc, request.body, .{});
+            defer parsed.deinit();
+            if (parsed.value == .relational_index_prepare) {
+                _ = self.rejections.fetchAdd(1, .monotonic);
+                return .{ .status = 501, .body = try alloc.dupe(u8, "UnsupportedNativeIndexOwner") };
+            }
+        }
+        return inner.execute(alloc, request);
+    }
+
     fn unchanged(self: *@This(), ctx: *fixture.Context) !void {
         const definition = try lifecycle.snapshotDefinition(ctx, profiles[0].namespace);
         defer ctx.alloc.free(definition);
@@ -657,6 +682,7 @@ const UnsupportedOwnerCampaign = struct {
         // Unsupported SQL features use HTTP 501; constraint/input errors use
         // 400. Preserve the existing public contract rather than masking it.
         try failure(ctx, profile, original.sql, "0A000", .never, 501);
+        try std.testing.expectEqual(@as(usize, 1), self.rejections.load(.monotonic));
         try self.unchanged(ctx);
         try rows(ctx, profile, &.{.{ .id = 1, .email = "Owner@Example.com", .status = "old-start" }});
     }

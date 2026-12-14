@@ -219,7 +219,10 @@ fn collect(alloc: std.mem.Allocator, step: *std.Build.Step, visited: *std.AutoHa
 fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg) ?Selection {
     var lists = [_]std.ArrayList([]const u8){ .empty, .empty, .empty };
     var partitioned = false;
-    var i: usize = 0;
+    // The partition launcher and its executable are not positional filters.
+    var i: usize = for (argv, 0..) |arg, index| {
+        if (arg == .bytes and std.mem.eql(u8, arg.bytes, "--executable")) break index + 2;
+    } else 0;
     while (i < argv.len) : (i += 1) {
         if (argv[i] != .bytes) continue;
         const raw = argv[i].bytes;
@@ -285,11 +288,15 @@ test "partition complement is scoped to storage and preserves common exclusions"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const selection = parseSelection(arena.allocator(), &.{
+        .{ .bytes = @constCast("python3") },
+        .{ .bytes = @constCast("--executable") },
+        .{ .bytes = @constCast("test-binary") },
         .{ .bytes = @constCast("--partition-filter") },
         .{ .bytes = @constCast("db restore") },
         .{ .bytes = @constCast("--common-skip-filter") },
         .{ .bytes = @constCast("slow") },
     }).?;
+    try std.testing.expectEqual(@as(usize, 0), selection.include.len);
     try std.testing.expectEqual(@as(usize, 2), selection.suite.len);
     try std.testing.expectEqualStrings("storage.", selection.suite[0]);
     try std.testing.expectEqualStrings("db restore", selection.suite[1]);

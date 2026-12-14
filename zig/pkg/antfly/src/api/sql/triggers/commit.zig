@@ -692,8 +692,12 @@ pub const Broker = struct {
     fn beforeImpl(raw: *anyopaque, _: A, input: catalog.trigger_provider.Input) !catalog.trigger_provider.Prepared {
         const self: *Broker = @ptrCast(@alignCast(raw));
         try self.root.context.ensureActive();
-        if (input.adopt_existing) {
-            const entry = try self.load(input.table);
+        const entry = try self.load(input.table);
+        // The broker spans the entire writable CTE, but SQL pre-stages only
+        // targets with triggers or incoming FK actions. Plain sibling targets
+        // enter the integrity overlay here for the first time. Require exact
+        // adoption whenever the captured owner can run a program or action.
+        if (input.adopt_existing and (entry.binding.has_triggers or entry.incoming_tables.len != 0)) {
             var digest: ?catalog.trigger_handoff.Digest = null;
             if (input.after) |value| {
                 var scratch: std.heap.ArenaAllocator = .init(self.a);
@@ -720,7 +724,6 @@ pub const Broker = struct {
         }
         try self.begin(input.table, input.event, input.update_columns);
         if (self.stages.items.len >= catalog.trigger_handoff.max_rows) return error.SqlProgramLimitExceeded;
-        const entry = try self.load(input.table);
         const ids = try self.updateIds(entry, input.update_columns);
         if ((input.before != null and (input.before_typed != null or input.before_parsed != null)) or (input.before_typed != null and input.before_parsed != null)) return error.InvalidSqlTriggerManifest;
         const old = if (input.before_parsed) |source| try entry.owner.sourceRow(input.key, source.value, source.json_null_fields, source.version, source.digest) else if (input.before_typed) |source| try entry.owner.sourceTypedRow(source.*) else if (input.before) |source| old: {

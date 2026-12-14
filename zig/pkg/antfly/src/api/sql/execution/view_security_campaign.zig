@@ -28,7 +28,7 @@ fn command(ctx: *fixture.Context, sql: []const u8) !void {
     var authenticated = ctx.*;
     authenticated.headers = ctx.admin_headers;
     authenticated.base = ctx.metadata_uri;
-    var response = try client.execute(&authenticated, sql, .read);
+    var response = try client.execute(&authenticated, sql, .write_admission);
     defer response.deinit(ctx.alloc);
     if (response.status != 200 and response.status != 202) {
         std.debug.print("view security command status={d} sql={s} body={s}\n", .{ response.status, sql, response.body });

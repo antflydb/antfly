@@ -182,7 +182,7 @@ fn waitTerminalActivation(ctx: *fixture.Context, namespace: []const u8) !Constra
                 .enforced, .invalid => return status.value.state,
                 .validating => {},
             }
-        } else if (response.status != 503) {
+        } else if (!fixture.retryConstraintStatus(response.status)) {
             std.debug.print("SQL index activation status={d} body={s}\n", .{ response.status, response.body });
             return error.SqlIndexCampaignStatusFailed;
         }
