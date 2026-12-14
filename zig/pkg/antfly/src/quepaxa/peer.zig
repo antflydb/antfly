@@ -356,7 +356,7 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn handleHandoffSnapshot(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
-            const limit = @min(req.message.handoff_snapshot, self.config.max_frame_bytes -| Wire.handoff_image_overhead);
+            const limit = @min(req.message.handoff_snapshot, self.config.max_frame_bytes -| Wire.handoff_image_overhead, Wire.max_inline_handoff_snapshot_bytes);
             const image = if (inherited or self.handoff_archive_dir != null) blk: {
                 const file = (try self.retainedSnapshot(a, req, inherited)) orelse break :blk null;
                 defer file.close(self.io);

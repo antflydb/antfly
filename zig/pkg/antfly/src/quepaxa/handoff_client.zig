@@ -98,7 +98,7 @@ pub fn Client(comptime Log: type) type {
         /// serves only the installed snapshot for its inherited history.
         pub fn applicationSnapshot(self: *const Self, a: std.mem.Allocator, terminal: u64) !?ApplicationImage {
             if (self.max_bytes <= Wire.handoff_image_overhead) return null;
-            const limit: u32 = @intCast(@min(self.max_bytes - Wire.handoff_image_overhead, std.math.maxInt(u32)));
+            const limit: u32 = @intCast(@min(self.max_bytes - Wire.handoff_image_overhead, Wire.max_inline_handoff_snapshot_bytes));
             var received = self.call(a, terminal, .{ .handoff_snapshot = limit }) catch |err| switch (err) {
                 error.HandoffSnapshotUnsupported => return null,
                 else => return err,
@@ -121,7 +121,7 @@ pub fn Client(comptime Log: type) type {
             }
             var image = (try self.applicationSnapshot(a, terminal)) orelse return false;
             defer image.deinit(a);
-            if (image.bytes.len > Wire.max_handoff_snapshot_bytes) return false;
+            if (image.bytes.len > Wire.max_inline_handoff_snapshot_bytes) return false;
             try file.writePositionalAll(io, image.bytes, 0);
             return true;
         }
@@ -162,8 +162,13 @@ pub fn Client(comptime Log: type) type {
             var total: u64 = 0;
             while (true) {
                 var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), chunk)) catch |err| {
-                    if (err == error.HandoffSnapshotUnsupported and chunk.offset != 0) return error.IncompleteApplicationSnapshot;
-                    return err;
+                    if (err != error.HandoffSnapshotUnsupported) return err;
+                    if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
+                    if (chunk.max_total == Wire.max_inline_handoff_snapshot_bytes) return err;
+                    // Negotiate the older chunk limit before a spool has any
+                    // bytes. An in-progress transfer must keep its exact cut.
+                    chunk.max_total = Wire.max_inline_handoff_snapshot_bytes;
+                    continue;
                 };
                 defer received.response.deinit(a);
                 if (received.message == .handoff_snapshot_unavailable) {
@@ -283,4 +288,101 @@ pub fn Client(comptime Log: type) type {
             return .{ .slot = .{ .group = self.group, .configuration = e.epoch, .index = index }, .value = e.content.value, .disposition = if (control) .reconfigure else .execute, .content = .{ .request = e.content.request, .data = e.content.bytes, .owned = r.response } };
         }
     };
+}
+
+test "QuePaxa streams and authenticates a native package above the inline limit" {
+    const Wire = @import("quepaxa").wire.Protocol(3);
+    const Download = Client(struct {
+        pub const PeerProtocol = Wire;
+    });
+    const Snapshot = @import("application_snapshot.zig").Snapshot;
+    const Native = struct {
+        const size = Wire.max_inline_handoff_snapshot_bytes;
+        fn len(_: *anyopaque) u64 {
+            return size;
+        }
+        fn stream(_: *anyopaque, writer: *std.Io.Writer) !void {
+            const format = @import("../replication/native_snapshot_delegate.zig");
+            const header = format.snapshot_magic ++ [_]u8{format.native_version};
+            try writer.writeAll(header);
+            try writer.splatByteAll(0x5a, size - header.len);
+        }
+        fn noInline(_: *anyopaque, _: std.mem.Allocator) ![]u8 {
+            return error.UnexpectedInlineSnapshot;
+        }
+        fn deinit(_: *anyopaque) void {}
+    };
+    const Donor = struct {
+        const frame_limit = 1024 * 1024;
+        const transport_key: [32]u8 = @splat(2);
+        io: std.Io,
+        file: std.Io.File,
+        image: Snapshot.NativeFile,
+        transferred: u64 = 0,
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&transport_key, frame_limit, req.body);
+            const chunk = frame.message.handoff_snapshot_chunk;
+            try std.testing.expectEqual(self.transferred, chunk.offset);
+            try std.testing.expectEqual(@as(u64, Wire.max_handoff_snapshot_bytes), chunk.max_total);
+            if (chunk.offset != 0) try std.testing.expectEqual(self.image.tag, chunk.image_id.?);
+            const bytes = try a.alloc(u8, @min(chunk.limit, self.image.length - chunk.offset));
+            defer a.free(bytes);
+            try std.testing.expectEqual(bytes.len, try self.file.readPositionalAll(self.io, bytes, chunk.offset));
+            self.transferred += bytes.len;
+            return .{ .status = 200, .body = try Wire.encode(a, &transport_key, frame_limit, .{
+                .from = frame.to,
+                .to = frame.from,
+                .slot = frame.slot,
+                .correlation = try Wire.tag(req.body),
+                .message = .{ .handoff_snapshot_piece = .{
+                    .image_id = self.image.tag,
+                    .total = self.image.length,
+                    .offset = chunk.offset,
+                    .bytes = bytes,
+                } },
+            }) };
+        }
+    };
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(io, "archive", .{ .read = true });
+    defer archive.close(io);
+    const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
+    defer spool.close(io);
+    const results = try tmp.dir.createFile(io, "results", .{ .read = true });
+    defer results.close(io);
+    try results.writePositionalAll(io, "results", 0);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("results", &digest, .{});
+    var native: u8 = 0;
+    const cut: Snapshot.Cut = .{ .group = 4, .application = 7, .index = 11, .prefix = @splat(3) };
+    const key: [32]u8 = @splat(4);
+    try Snapshot.writeNativeFile(io, archive, cut, .{
+        .ptr = &native,
+        .vtable = &.{ .len = Native.len, .write_to = Native.stream, .read_all = Native.noInline, .deinit = Native.deinit },
+    }, .{ .file = results, .io = io, .len = "results".len, .digest = digest }, key, null, Wire.max_handoff_snapshot_bytes);
+
+    var donor: Donor = .{
+        .io = io,
+        .file = archive,
+        .image = try Snapshot.openNativeFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
+    };
+    try std.testing.expect(donor.image.length > Wire.max_inline_handoff_snapshot_bytes);
+    const client: Download = .{
+        .group = cut.group,
+        .epoch = 1,
+        .donor = 1,
+        .receiver = 2,
+        .key = Donor.transport_key,
+        .endpoint = "http://donor.test",
+        .transport = .{ .ptr = &donor, .vtable = &.{ .execute = Donor.execute } },
+        .max_bytes = Donor.frame_limit,
+        .timeout_ms = 5000,
+    };
+    try std.testing.expect(try client.downloadApplicationSnapshot(std.testing.allocator, io, spool, cut.index));
+    try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
 }

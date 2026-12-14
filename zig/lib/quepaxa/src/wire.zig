@@ -52,7 +52,10 @@ pub fn Protocol(comptime voters: usize) type {
         pub const handoff_image_overhead = envelope_size;
         pub const handoff_piece_overhead = envelope_size + 48;
         pub const handoff_chunk_request_max_size = envelope_size + 52;
-        pub const max_handoff_snapshot_bytes = 256 * 1024 * 1024;
+        // Chunk transfers spool directly to disk. Match the maximum used
+        // for Raft replica snapshots without increasing the inline frame cap.
+        pub const max_handoff_snapshot_bytes = 1 << 30;
+        pub const max_inline_handoff_snapshot_bytes = 256 * 1024 * 1024;
         pub const SnapshotChunk = struct {
             offset: u64,
             max_total: u64,
@@ -776,5 +779,46 @@ test "snapshot pieces bind the transfer identity offset and advertised limits" {
     response.message.handoff_snapshot_piece.offset = 7;
     try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, response));
     response.message.handoff_snapshot_piece.offset = 11;
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 256, response));
+}
+
+test "snapshot chunks cross the inline image limit with bounded frames" {
+    const W = Protocol(3);
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(29);
+    const offset = W.max_inline_handoff_snapshot_bytes;
+    var request: W.Frame = .{
+        .from = 2,
+        .to = 1,
+        .slot = .{ .group = 1, .configuration = 1, .index = 10 },
+        .message = .{ .voter_snapshot_chunk = .{
+            .offset = offset,
+            .limit = 2,
+            .max_total = W.max_handoff_snapshot_bytes,
+            .image_id = @splat(8),
+        } },
+    };
+    const encoded = try W.encode(a, &key, 256, request);
+    defer a.free(encoded);
+    try std.testing.expectEqualDeep(request, try W.decode(&key, 256, encoded));
+    const mac = try W.tag(encoded);
+    var response: W.Frame = .{
+        .from = request.to,
+        .to = request.from,
+        .slot = request.slot,
+        .correlation = mac,
+        .message = .{ .handoff_snapshot_piece = .{
+            .image_id = @splat(8),
+            .total = W.max_handoff_snapshot_bytes,
+            .offset = offset,
+            .bytes = "ab",
+        } },
+    };
+    const piece = try W.encode(a, &key, 256, response);
+    defer a.free(piece);
+    try W.verifyResponse(request, mac, try W.decode(&key, 256, piece));
+    request.message.voter_snapshot_chunk.max_total += 1;
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 256, request));
+    response.message.handoff_snapshot_piece.total += 1;
     try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 256, response));
 }
