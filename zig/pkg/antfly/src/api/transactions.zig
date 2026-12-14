@@ -1708,7 +1708,10 @@ pub const DurableSessionStore = struct {
             {
                 if (try self.volatile_payloads.borrow(id, reference)) |retained| {
                     defer retained.deinit();
-                    var hydrated = try decodeSessionRecordForOwner(alloc, id, retained.bytes(), recovery_owner);
+                    // The capsule's generation digest includes staged and
+                    // savepoint bindings. The sealed recovery shortcut omits
+                    // those bindings, so validate against the complete record.
+                    var hydrated = try decodeSessionRecord(alloc, id, retained.bytes());
                     errdefer hydrated.deinit(alloc);
                     if (!std.mem.eql(u8, &try nativePayloadGenerations(hydrated, alloc), &reference.generations)) return error.SqlRelationOwnerChanged;
                     hydrated.volatile_payload = reference;
@@ -16185,9 +16188,15 @@ test "SQL relation lifetime native session capsules keep rows and savepoints out
     try std.testing.expect(std.mem.indexOf(u8, hydrated.read_snapshots.values()[0].document_json.?, "private-native-row-sentinel") != null);
 
     try std.testing.expect(hydrated.staged.?.catalog_bindings.items[0].sql_persistence.?.eql(persistence));
+    var resumed = try durable.decodeDurableSessionForOwner(a, session.txn_id, envelope, session.owner_node_id);
+    defer resumed.deinit(a);
+    try std.testing.expect(resumed.volatile_payload_available);
+    try std.testing.expectEqualStrings(session.execution_plan.?, resumed.execution_plan.?);
+    try std.testing.expect(resumed.staged.?.catalog_bindings.items[0].sql_persistence.?.eql(persistence));
+
     var cold = DurableSessionStore.init(a, undefined);
     defer cold.deinitVolatilePayloads();
-    var absent = try cold.decodeDurableSession(a, session.txn_id, envelope);
+    var absent = try cold.decodeDurableSessionForOwner(a, session.txn_id, envelope, session.owner_node_id);
     defer absent.deinit(a);
     try std.testing.expect(!absent.volatile_payload_available);
     try std.testing.expect(absent.staged == null and absent.execution_plan == null and absent.savepoints.count() == 0);
