@@ -122358,7 +122358,9 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("passage-prior-row");
     defer tmp.cleanup();
-    var db = try DB.open(a, tmp.path(), .{ .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
     defer db.close();
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
@@ -122366,6 +122368,44 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
     try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
     const scoped = struct {
+        db: *DB,
+        captured: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captured.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn read(self: *@This()) void {
+            DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
+            defer DB.test_snapshot_before_scoring = null;
+            self.outcome = broad(self.db, "ready", true);
+        }
+        fn broad(database: *DB, expected: []const u8, require_snapshot: bool) !void {
+            var result = try database.searchDenseProfiledWithCapturedRequest(a, .{
+                .index_name = "vec",
+                .primary_text_index_name = "text",
+                .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
+                .include_stored = true,
+                .include_all_fields = false,
+                .fields = &.{ "page", "tenant" },
+                .limit = 1,
+            }, .{ .vector = &.{ 0, 1 }, .k = 1 });
+            defer result.profiled.result.deinit();
+            if (require_snapshot) try std.testing.expectEqualStrings("hbc_snapshot", result.profiled.profile.search_route);
+            const hits = result.profiled.result.hits;
+            try std.testing.expectEqual(@as(usize, 1), hits.len);
+            if (!std.mem.eql(u8, expected, hits[0].id)) return error.WrongReplacementWinner;
+            const projection = try std.json.parseFromSlice(std.json.Value, a, hits[0].stored_data orelse return error.MissingPageProjection, .{});
+            defer projection.deinit();
+            try std.testing.expectEqualStrings("archive", projection.value.object.get("tenant").?.string);
+            try std.testing.expectEqualStrings(expected, projection.value.object.get("page").?.string);
+        }
         fn expectHit(database: *DB, id: []const u8, present: bool) !void {
             var result = try database.search(a, .{
                 .index_name = "vec",
@@ -122387,27 +122427,54 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
             }
         }
     };
-    try db.batch(.{ .writes = &.{
-        .{ .key = "ready", .value = "{\"page\":\"ready\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
-        .{ .key = "foreign", .value = "{\"page\":\"foreign\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[1,0]}}" },
-    }, .sync_level = .full_index });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "ready", .value = "{\"page\":\"ready\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
+            // The unscoped winner must be excluded even before the new row exists.
+            .{ .key = "foreign", .value = "{\"page\":\"foreign\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[0,1]}}" },
+        },
+        .sync_level = .full_index,
+    });
     try scoped.expectHit(&db, "ready", true);
-    var paused = try db.executor.pauseWorker("vec");
-    defer if (paused) db.executor.resumeWorker("vec");
-    try std.testing.expect(paused);
-    try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"page\":\"pending\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .write });
-    const primary = try db.get(a, "pending") orelse return error.MissingAcknowledgedWrite;
-    defer a.free(primary);
-    try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
-    try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) < db.core.nextDerivedSequence());
-    try scoped.expectHit(&db, "pending", false);
-    try scoped.expectHit(&db, "ready", true);
-    try scoped.expectHit(&db, "foreign", false);
-    db.executor.resumeWorker("vec");
-    paused = false;
-    try waitForDerivedReplayTarget(&db);
-    try scoped.expectHit(&db, "pending", true);
-    try scoped.expectHit(&db, "foreign", false);
+    try scoped.broad(&db, "ready", true);
+    var reader = scoped{ .db = &db };
+    const thread = try std.Thread.spawn(.{}, scoped.read, .{&reader});
+    {
+        defer thread.join();
+        defer reader.release.set(std.testing.io);
+        try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        var paused = try db.executor.pauseWorker("vec");
+        defer if (paused) db.executor.resumeWorker("vec");
+        try std.testing.expect(paused);
+        try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"page\":\"first\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,1]}}" }}, .sync_level = .write });
+        const earlier = db.core.nextDerivedSequence();
+        try db.executor.waitForIndexes(earlier, &.{"text"});
+        try scoped.expectHit(&db, "first", false);
+        try scoped.broad(&db, "ready", false);
+        try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"page\":\"pending\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+        const target = db.core.nextDerivedSequence();
+        try std.testing.expect(target > earlier);
+        const primary = try db.get(a, "pending") orelse return error.MissingAcknowledgedWrite;
+        defer a.free(primary);
+        try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
+        try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) < db.core.nextDerivedSequence());
+        try scoped.expectHit(&db, "pending", false);
+        try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "pending", false));
+        try scoped.broad(&db, "ready", false);
+        try scoped.expectHit(&db, "ready", true);
+        try scoped.expectHit(&db, "foreign", false);
+        db.executor.resumeWorker("vec");
+        paused = false;
+        try waitForDerivedReplayTarget(&db);
+        try scoped.expectHit(&db, "first", true);
+        try scoped.expectHit(&db, "pending", true);
+        try scoped.expectHit(&db, "foreign", false);
+        try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) >= target);
+        try scoped.broad(&db, "pending", true);
+        try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "ready", false));
+    }
+    try std.testing.expect(!reader.timed_out);
+    try reader.outcome;
 }
 
 // Quality-only companion to the timed backlog. Use the same four-bit
