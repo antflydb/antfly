@@ -3082,6 +3082,11 @@ pub const Runtime = struct {
 
     fn tryExtractBatchReported(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
         if (requests.len == 0 or !requestsShareRoute(requests)) return error.BatchIncompatible;
+        if (mayHaveUnits(requests[0].config_json)) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, requests[0].config_json, .{});
+            defer parsed.deinit();
+            if (parsed.value == .object and parsed.value.object.contains("units")) return error.BatchIncompatible;
+        }
         if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) return self.extractGenerated(alloc, requests);
         for (requests) |request| {
             if (request.producer_type != .extractor) return error.BatchIncompatible;
@@ -5263,7 +5268,53 @@ pub const Runtime = struct {
         return .{ .items = items, .execution = if (planned.windows.len == requests.len) constrainedExecution(generated.execution, requests.len) else inference_work.ExecutionReport.serial(requests.len) };
     }
 
-    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
+    fn mayHaveUnits(raw: []const u8) bool {
+        return std.mem.indexOf(u8, raw, "\"units\"") != null or std.mem.indexOfScalar(u8, raw, '\\') != null;
+    }
+
+    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) anyerror![]u8 {
+        const units = @import("unit_extraction.zig");
+        if (!mayHaveUnits(request.config_json)) return self.extractSingle(alloc, request);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var config = try std.json.parseFromSliceLeaky(std.json.Value, a, request.config_json, .{});
+        if (config != .object) return error.InvalidExtractionConfig;
+        const value = config.object.get("units") orelse return self.extractSingle(alloc, request);
+        const plan = try std.json.parseFromValueLeaky(units.Plan, a, value, .{});
+        _ = config.object.swapRemove("units");
+        try validateDecisionInput(a, request);
+        const raw = try std.json.Stringify.valueAlloc(a, config, .{});
+        const gate_config = if (plan.gate) |gate| blk: {
+            if (!(gate.min_probability >= 0 and gate.min_probability <= 1) or gate.model.len == 0) return error.InvalidExtractionConfig;
+            break :blk try std.json.Stringify.valueAlloc(a, .{ .version = "1", .decider = .{ .provider = "antfly", .model = gate.model }, .questions = .{gate.question} }, .{});
+        } else "";
+        var output: units.Output = .{};
+        var cursor: usize = 0;
+        while (plan.next(request.source_text, &cursor)) |start| {
+            try self.execution.check(platform.time.monotonicNs());
+            const text = std.mem.trimEnd(u8, request.source_text[start..cursor], " \r\n\t");
+            var item = request;
+            item.source_text = text;
+            item.source_parts_json = null;
+            item.source_fingerprint = null;
+            if (plan.gate) |gate| {
+                var tmp = std.heap.ArenaAllocator.init(alloc);
+                defer tmp.deinit();
+                item.producer_type = .decision;
+                item.config_json = gate_config;
+                if (!try gate.accepts(tmp.allocator(), try self.decide(tmp.allocator(), item))) continue;
+            }
+            item.producer_type = .extractor;
+            item.config_json = raw;
+            const extracted = try self.extractSingle(alloc, item);
+            defer alloc.free(extracted);
+            try output.append(a, extracted, start, text.len);
+        }
+        return std.json.Stringify.valueAlloc(alloc, .{ .offset_unit = "utf8_bytes", .entities = output.entities.items, .relations = output.relations.items }, .{});
+    }
+
+    fn extractSingle(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
         if (self.document_checkpoints != null) if (try self.extractDocumentDurably(alloc, request)) |output| return output;
         if (try generated_extractor.isGenerated(alloc, request.config_json)) {
             var batch = try self.extractGenerated(alloc, &.{request});
@@ -10198,6 +10249,18 @@ test "asset producer runtime routes antfly extractor without url to local provid
     try std.testing.expect(std.mem.indexOf(u8, result, "\"entities\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"Ada\"") != null);
     try std.testing.expectEqual(@as(usize, 1), local.extract_calls);
+
+    const split = try producer.produce(alloc, .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"sentence","strip_prefix":"Chair:"}}
+        ,
+        .source_text = "Ada. Chair: Ada!",
+        .content_type = "application/json",
+    });
+    defer alloc.free(split);
+    try std.testing.expectEqual(3, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, split, "\"unit_start\":12") != null);
 
     const invalid = [_][]const u8{
         "{\"object\":\"extraction\",\"model\":\"wrong-model\",\"data\":[{}]}",

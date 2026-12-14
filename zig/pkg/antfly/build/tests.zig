@@ -1854,6 +1854,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = index_document_producer_mod,
         .filters = &.{
+            "asset producer runtime routes antfly extractor without url",
+            "unit extraction preserves byte offsets",
+            "unit decision gates",
             "asset producer runtime resolves native extraction",
             "asset producer runtime retains shared extractor attribution",
             "asset producer runtime single extractor response",

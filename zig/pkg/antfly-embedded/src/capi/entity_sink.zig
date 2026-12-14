@@ -664,7 +664,7 @@ fn candidateScan(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, prefix
 fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, query: callbacks.CandidateSource.NearestQuery, ctx: *anyopaque, consume: callbacks.CandidateSource.Consume) anyerror!void {
     const handle: *h.Handle = @ptrCast(@alignCast(ptr));
     const db = try tables.get(handle, name);
-    var result = try db.search(a, .{ .index_name = query.index_name, .query = .{ .dense_knn = .{ .vector = query.embedding, .k = @intCast(query.k) } }, .limit = @intCast(query.k), .include_stored = true, .fields = query.fields, .include_all_fields = query.fields.len == 0 });
+    var result = try db.search(a, .{ .index_name = query.index_name, .filter_prefix = query.key_prefix, .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .dense_knn = .{ .vector = query.embedding, .k = @intCast(query.k) } }, .limit = @intCast(query.k), .include_stored = true, .fields = query.fields, .include_all_fields = query.fields.len == 0 });
     defer result.deinit();
     if (query.vector_fields.len == 0) {
         for (result.hits) |hit| if (hit.stored_data) |json| try consume(ctx, hit.id, json);

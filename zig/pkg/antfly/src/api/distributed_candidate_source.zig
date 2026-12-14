@@ -456,8 +456,10 @@ pub const DistributedCandidateSource = struct {
         }};
         const req = db_mod.types.SearchRequest{
             .execution_deadline_ns = self.readDeadline(),
-            .dense = if (query.index_name.len == 0) dense_query else null,
-            .dense_queries = if (query.index_name.len == 0) &.{} else named_queries[0..],
+            .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .match_all = {} },
+            .index_name = if (query.lexical != null) query.index_name else null,
+            .dense = if (query.lexical == null and query.index_name.len == 0) dense_query else null,
+            .dense_queries = if (query.lexical != null or query.index_name.len == 0) &.{} else named_queries[0..],
             .limit = limit,
             .include_stored = true,
             .fields = query.fields,

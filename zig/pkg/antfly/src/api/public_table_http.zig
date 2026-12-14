@@ -157,6 +157,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteQueryError = error{
+        CapacityUnavailable,
         RowPolicyAuthenticationRequired,
         RowPolicyCatalogChanged,
         RowPolicyUnsupported,
@@ -338,6 +339,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteCreateIndexError = error{
+        ResolverMergeNamespaceChange,
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
@@ -2231,6 +2233,9 @@ pub fn handleTableQueryRequest(
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
             error.ReadReceiptGenerationMismatch => return .{ .status = 409, .body = try alloc.dupe(u8, read_receipt_generation_mismatch_body), .json = true },
+            error.CapacityUnavailable => return .{ .status = 503, .json = true, .retry_after_seconds = 1, .body = try alloc.dupe(u8,
+                \\{"error":"CapacityUnavailable","message":"Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor.","retryable":true}
+            ) },
             error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});
@@ -2708,6 +2713,16 @@ pub fn handleTableCreateIndex(
         error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
+        error.ResolverMergeNamespaceChange => {
+            const parsed = try std.json.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            return .{ .status = 409, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, .{
+                .@"error" = "resolver_namespace_conflict",
+                .resolvers = parsed.value.resolvers,
+                .message = "An existing or retired resolver has a different table or key_template. Reuse the namespace, choose a new resolver name, or explicitly migrate via POST /db/v1/tables/{table}/resolvers/{resolver}:namespace. reset_merges discards existing merges.",
+                .retryable = false,
+            }, .{}) };
+        },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "{\"error\":\"method_not_allowed\",\"message\":\"method not allowed\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"embedder.api_url denied inference access; check endpoint credentials and permissions. For local Antfly inference omit embedder.api_url. An HTTP /ai/v1 endpoint requires public_inference.enabled and inference permissions.\",\"retryable\":false}"), .json = true },

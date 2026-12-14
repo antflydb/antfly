@@ -158,6 +158,7 @@ pub const ResolvedEntity = struct {
     suppression_reason: ?curation.Reason = null,
     identity_restored: bool = false,
     /// Transient proposal from the pure scorer; never serialized as evidence.
+    alternatives: []const DocRef = &.{},
     review_candidate: ?usize = null,
 };
 
@@ -215,6 +216,12 @@ pub const Resolution = struct {
             try appendFloat(allocator, &out, e.confidence);
             try out.appendSlice(allocator, ",\"decision\":");
             try writeJsonString(allocator, &out, @tagName(e.decision));
+            if (e.alternatives.len > 0) {
+                try out.appendSlice(allocator, ",\"alternatives\":");
+                const json = try std.json.Stringify.valueAlloc(allocator, e.alternatives, .{ .emit_null_optional_fields = false });
+                defer allocator.free(json);
+                try out.appendSlice(allocator, json);
+            }
             if (e.label.len > 0) {
                 try out.appendSlice(allocator, ",\"label\":");
                 try writeJsonString(allocator, &out, e.label);
@@ -639,6 +646,9 @@ pub const Resolver = struct {
             if (candidates.len > 0) {
                 var mention_fields: [6]matcher.Field = undefined;
                 const mention = mentionRecord(entity, &mention_fields);
+                const scores = try scratch.alloc(f64, candidates.len);
+                defer scratch.free(scores);
+                @memset(scores, -1);
                 var best_prob: f64 = -1;
                 var best: ?usize = null;
                 var best_outcome: matcher.Outcome = .no_match;
@@ -649,6 +659,7 @@ pub const Resolver = struct {
                     if (self.curation_index.keySuppressed(cand.doc_ref.key) or self.curation_index.keySuppressed(target.key) or
                         try self.curation_index.pinnedDistinct(a, minted_key, target.key)) continue;
                     const r = if (cand.features) |features| scorer.scoreFeatures(features) else scorer.score(scratch, mention, cand.record);
+                    scores[ci] = r.probability;
                     if (r.probability > best_prob or (r.probability == best_prob and best != null and candidateBefore(cand, candidates[best.?]))) {
                         best_prob = r.probability;
                         best = ci;
@@ -657,6 +668,36 @@ pub const Resolver = struct {
                 }
 
                 if (best) |bi| {
+                    // Compare canonical destinations so aliases of a single survivor
+                    // cannot force review. Never adjudicate an arbitrary tied pair.
+                    var alternatives: []const DocRef = &.{};
+                    if (best_outcome == .match and candidates.len > 1) {
+                        var refs = std.ArrayList(DocRef).empty;
+                        defer refs.deinit(scratch);
+                        for (scores, candidates) |score, cand| {
+                            if (score < 0 or best_prob - score > scorer.ambiguity_margin) continue;
+                            try refs.append(scratch, cand.resolved_doc_ref orelse cand.doc_ref);
+                        }
+                        if (refs.items.len > 1) {
+                            std.mem.sort(DocRef, refs.items, {}, struct {
+                                fn less(_: void, l: DocRef, r: DocRef) bool {
+                                    const order = std.mem.order(u8, l.table, r.table);
+                                    return if (order == .eq) std.mem.lessThan(u8, l.key, r.key) else order == .lt;
+                                }
+                            }.less);
+                            var unique = std.ArrayList(DocRef).empty;
+                            for (refs.items) |ref| {
+                                if (unique.getLastOrNull()) |prev| {
+                                    if (std.mem.eql(u8, prev.table, ref.table) and std.mem.eql(u8, prev.key, ref.key)) continue;
+                                }
+                                try unique.append(a, .{ .table = try a.dupe(u8, ref.table), .key = try a.dupe(u8, ref.key) });
+                            }
+                            if (unique.items.len > 1) {
+                                alternatives = unique.items;
+                                best_outcome = .review;
+                            }
+                        }
+                    }
                     if (best_outcome == .match) {
                         const matched = candidates[bi];
                         if (recordTextField(matched.record, "merged_into") != null and matched.resolved_record == null) {
@@ -695,7 +736,8 @@ pub const Resolver = struct {
                         .doc_ref = try self.mintRef(a, entity),
                         .confidence = best_prob,
                         .decision = if (best_outcome == .review) .review else .new,
-                        .review_candidate = if (best_outcome == .review) bi else null,
+                        .alternatives = alternatives,
+                        .review_candidate = if (alternatives.len == 0 and best_outcome == .review) bi else null,
                         .label = try a.dupe(u8, entity.label),
                         .canonical_name = try a.dupe(u8, entity.text),
                         .surface_form = try a.dupe(u8, entity.text),
@@ -1176,6 +1218,7 @@ pub fn parseResolution(gpa: std.mem.Allocator, json_bytes: []const u8) !ParsedRe
                 .integer => |n| @floatFromInt(n),
                 else => 0,
             },
+            .alternatives = if (o.get("alternatives")) |v| try std.json.parseFromValueLeaky([]const DocRef, a, v, .{ .allocate = .alloc_always }) else &.{},
             .decision = decisionFromTag(decision_tag) orelse return error.InvalidResolution,
             .label = if (o.get("label")) |v| try a.dupe(u8, jsonString(v) orelse "") else "",
             .canonical_name = canonical_name,
@@ -2570,6 +2613,7 @@ pub const ResolutionStage = struct {
                     continue;
                 }
                 if (try self.resolver.curation_index.pinnedDistinct(result_arena, e.rendered_key, target)) continue;
+                e.alternatives = &.{};
                 e.decision = o.decision;
                 if (o.decision == .suppressed) {
                     e.suppression_reason = .curator;
@@ -6171,4 +6215,25 @@ test "candidate namespace fences fuzzy matches and curated redirects" {
     resolver.aliases = &.{.{ .key = "source/ours/alice", .target = "source/foreign/alice" }};
     resolver.alias_index = null;
     try testing.expectError(error.InvalidResolverConfig, resolver.resolve(a, 1, &.{.{ .local_id = "one", .label = "person", .text = "Alice" }}, &.{}));
+}
+test "equal match probabilities require review for distinct destinations" {
+    const a = testing.allocator;
+    var resolver = try Resolver.parse(a,
+        \\{"table":"entities","key_template":"concept/{{uslug _entity.text}}","scorer":{"comparisons":[],"combine":{"bias":1},"decision":{"match":0.7,"review":0.6}}}
+    );
+    defer resolver.deinit();
+    const left: Candidate = .{ .doc_ref = .{ .table = "entities", .key = "concept/a" }, .label = "concept", .record = .{ .fields = &.{} } };
+    var right = left;
+    right.doc_ref.key = "concept/z";
+    const mention: ExtractedEntity = .{ .local_id = "e", .label = "concept", .text = "Antfly" };
+    const forward = [_]Candidate{ left, right };
+    const reverse = [_]Candidate{ right, left };
+    for ([_][]const Candidate{ &forward, &reverse }) |candidates| {
+        var result = try resolver.resolve(a, 1, &.{mention}, &.{candidates});
+        defer result.deinit();
+        try std.testing.expectEqual(Decision.review, result.entities[0].decision);
+        try std.testing.expect(result.entities[0].review_candidate == null);
+        try std.testing.expectEqual(2, result.entities[0].alternatives.len);
+        try testing.expectEqualStrings("concept/a", result.entities[0].alternatives[0].key);
+    }
 }

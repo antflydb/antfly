@@ -1288,6 +1288,8 @@ const SourceCandidateProvider = struct {
         const a = scratch.allocator();
         const keys = try a.alloc([]const u8, entities.len);
         var unique = std.StringArrayHashMapUnmanaged(void).empty;
+        const blocking = if (self.resolver.scorer) |scorer| scorer.blocking else null;
+        var lexical: std.ArrayList(CandidateSource.NearestQuery) = .empty;
         var queries: std.ArrayList(CandidateSource.NearestQuery) = .empty;
         const fields = try self.resolver.candidateFields(a);
         const vector_fields = try self.resolver.candidateVectorFields(a);
@@ -1297,8 +1299,11 @@ const SourceCandidateProvider = struct {
                     key.* = "";
                     continue;
                 };
-                key.* = try std.fmt.allocPrint(a, "{x}", .{&(try resolver_lib.fingerprint(a, vector))});
+                key.* = try std.fmt.allocPrint(a, "{x}:{s}", .{ &(try resolver_lib.fingerprint(a, vector)), if (blocking != null) entity.text else "" });
                 const slot = try unique.getOrPut(a, key.*);
+                if (!slot.found_existing) if (blocking) |b| {
+                    try lexical.append(a, .{ .index_name = b.index, .lexical = .{ .field = b.field, .text = entity.text }, .embedding = &.{}, .k = self.candidate_limit, .key_prefix = self.key_prefix, .fields = fields });
+                };
                 if (!slot.found_existing) try queries.append(a, .{ .index_name = self.ann_index_name, .embedding = vector, .k = self.candidate_limit, .key_prefix = self.key_prefix, .vector_fields = vector_fields, .fields = fields, .cache_vectors = self.cache_vectors });
             } else {
                 const rendered = try self.resolver.renderKeyAlloc(a, entity);
@@ -1315,12 +1320,21 @@ const SourceCandidateProvider = struct {
                 // An unavailable index cannot establish absence of a match.
                 const found = try self.source.nearestMany(a, self.table, queries.items[offset..end]);
                 if (found.len != end - offset) return error.InvalidArgument;
-                for (found, unique.keys()[offset..end]) |documents, query_key| {
+                const matches = if (blocking != null) try self.source.nearestMany(a, self.table, lexical.items[offset..end]) else null;
+                if (matches) |rows| if (rows.len != found.len) return error.InvalidArgument;
+                for (found, unique.keys()[offset..end], 0..) |documents, query_key, row| {
                     if (documents.len > self.candidate_limit) return error.InvalidArgument;
                     var selected: std.StringArrayHashMapUnmanaged(void) = .empty;
                     for (documents) |doc| {
                         if (!collected.docs.contains(doc.key)) try BatchDocuments.consume(&collected, doc.key, doc.json);
                         try selected.put(a, doc.key, {});
+                    }
+                    if (matches) |rows| {
+                        if (rows[row].len > self.candidate_limit) return error.InvalidArgument;
+                        for (rows[row]) |doc| {
+                            if (!collected.docs.contains(doc.key)) try BatchDocuments.consume(&collected, doc.key, doc.json);
+                            try selected.put(a, doc.key, {});
+                        }
                     }
                     try prefixes.put(a, query_key, try a.dupe([]const u8, selected.keys()));
                 }
@@ -1478,6 +1492,12 @@ const SourceCandidateProvider = struct {
                 };
             },
             .ann => {
+                if (self.resolver.scorer != null and self.resolver.scorer.?.blocking != null) {
+                    var lists: [1][]const resolver_lib.Candidate = undefined;
+                    try candidatesForBatch(ptr, allocator, &.{entity}, &lists);
+                    try out.appendSlice(allocator, lists[0]);
+                    return;
+                }
                 const emb = entity.embedding orelse return;
                 var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .source_provider = self, .out = out, .limit = self.candidate_limit };
                 try self.source.nearest(allocator, self.table, .{
@@ -5928,4 +5948,34 @@ test "SourceCandidateProvider scopes multi-component prefixes before limits and 
     var lists: [1][]const resolver_lib.Candidate = undefined;
     try provider.provider().candidatesForBatch(scratch.allocator(), &.{.{ .local_id = "one", .label = "person", .text = "Alice" }}, &lists);
     try testing.expectEqual(@as(usize, 0), lists[0].len);
+}
+
+test "SourceCandidateProvider ann blocking unions lexical candidates before scoring" {
+    const Fake = struct {
+        fn nearest(_: *anyopaque, _: std.mem.Allocator, _: []const u8, query: CandidateSource.NearestQuery, ctx: *anyopaque, consume: CandidateSource.Consume) anyerror!void {
+            try testing.expectEqual(2, query.k);
+            try consume(ctx, "person/brooke", "{\"label\":\"person\",\"canonical_name\":\"Brooke\"}");
+            if (query.lexical) |l| {
+                try testing.expectEqualStrings("surname", l.field);
+                try testing.expectEqualStrings("Brook", l.text);
+                try testing.expectEqualStrings("names", query.index_name);
+                try consume(ctx, "person/brook", "{\"label\":\"person\",\"canonical_name\":\"Ada Brook\"}");
+            }
+        }
+    };
+    const a = testing.allocator;
+    var fake = FakeCandidateSource{ .alloc = a };
+    defer fake.deinit();
+    var resolver = try resolver_lib.Resolver.initFromParts(a, "entities", "person/{{ slug _entity.text }}", .{}, false,
+        \\{"comparisons":[],"blocking":{"index":"names","field":"surname"}}
+    );
+    defer resolver.deinit();
+    var provider = SourceCandidateProvider{ .source = .{ .ptr = &fake, .vtable = &.{ .get = FakeCandidateSource.getFn, .nearest = Fake.nearest } }, .resolver = &resolver, .table = "entities", .mode = .ann, .ann_index_name = "vec", .candidate_limit = 2 };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const entity: resolver_lib.ExtractedEntity = .{ .local_id = "one", .label = "person", .text = "Brook", .embedding = &.{ 1, 0 } };
+    var lists: [1][]const resolver_lib.Candidate = undefined;
+    try SourceCandidateProvider.candidatesForBatch(&provider, arena.allocator(), &.{entity}, &lists);
+    try testing.expectEqual(2, lists[0].len);
+    try testing.expectEqualStrings("person/brook", lists[0][1].doc_ref.key);
 }

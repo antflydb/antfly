@@ -243,6 +243,30 @@ pub fn reconcileDbIndexTargetWithOptions(
     const enrichment_summary = try ensureEnrichments(db, target_enrichments.items);
 
     if (target_value) |value| {
+        // A drop and immediate recreate can coalesce into a single targeted
+        // reconcile. Retire the old artifact projection before installing the
+        // new incarnation. An old replay snapshot or a same-generation DAG
+        // promotion must never retire a live graph.
+        if (!target_array_form and try parseIndexKind(value) == .graph and value.object.contains("artifact")) {
+            if (coverage_policy.incarnation(value)) |generation| {
+                if (findIndexConfig(current, index_name)) |installed| {
+                    if (installed.kind == .graph and installed.coverage_generation != generation) {
+                        const previous = try std.json.parseFromSlice(std.json.Value, alloc, installed.config_json, .{});
+                        defer previous.deinit();
+                        if (previous.value == .object and previous.value.object.contains("artifact")) {
+                            const removed = try db.deleteIndex(index_name);
+                            return .{
+                                .indexes_removed = @intFromBool(removed),
+                                .indexes_pending = 1,
+                                .missing_graph_index = true,
+                                .enrichments_added = enrichment_summary.added,
+                                .enrichments_updated = enrichment_summary.updated,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         try ensureIndexDefinition(
             alloc,
             db,

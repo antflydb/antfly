@@ -49363,6 +49363,12 @@ pub const DB = struct {
         item.index_repair_applied_sequence = intent.candidate_applied_sequence;
         item.index_repair_target_sequence = intent.target_sequence;
         item.index_repair_next_retry_at_ms = intent.next_retry_at_ms;
+        if (intent.last_error) |reason| {
+            if (std.mem.eql(u8, reason, "disk_admission_unavailable") or std.mem.eql(u8, reason, "CapacityUnavailable")) {
+                item.capacity_blocked = true;
+                if (self.async_context.resource_manager) |manager| item.floor_shortfall_bytes = manager.singleDomainFloorShortfall();
+            }
+        }
         item.index_repair_last_error = if (intent.last_error) |value| try alloc.dupe(u8, value) else null;
         item.index_repair_wait_reason = if (intent.automation == .paused)
             "paused"
@@ -49888,6 +49894,10 @@ pub const DB = struct {
             if (!dense_catch_up) if (self.executor.appliedSequence(item.name)) |live_applied| {
                 item.replay_applied_sequence = @max(item.replay_applied_sequence, live_applied);
                 item.replay_target_sequence = @max(item.replay_target_sequence, live_applied);
+            };
+            item.capacity_blocked = self.executor.capacityBlocked(item.name) or std.mem.eql(u8, item.index_repair_last_error orelse "", "disk_admission_unavailable");
+            if (item.capacity_blocked) if (self.async_context.resource_manager) |manager| {
+                item.floor_shortfall_bytes = manager.singleDomainFloorShortfall();
             };
             item.catch_up_active = dense_catch_up;
             if (item.kind == .dense_vector) {
@@ -55032,6 +55042,14 @@ pub const DB = struct {
         for (req.index_alias_fences) |fence| {
             const incarnation = self.core.index_manager.coverageGenerationForIndex(fence.name) orelse return error.CatalogGenerationChanged;
             if (incarnation != fence.incarnation) return error.CatalogGenerationChanged;
+        }
+        // A failed disk reservation is recoverable, but an incomplete text
+        // index must not answer a search as though replay were current.
+        for (req.full_text_queries) |q| if (self.executor.capacityBlocked(q.index_name)) return error.CapacityUnavailable;
+        if (req.full_text != null or req.filter_text != null or req.exclusion_text != null or req.query == .match or req.query == .term or req.query == .match_phrase) {
+            if (self.core.index_manager.textIndexEntry(req.primary_text_index_name orelse req.index_name)) |entry| {
+                if (self.executor.capacityBlocked(entry.config.name)) return error.CapacityUnavailable;
+            }
         }
         var snapshot_req = req;
         snapshot_req.identity_read_generation = try self.currentIdentityReadGenerationForRequest(snapshot_req.identity_read_generation);

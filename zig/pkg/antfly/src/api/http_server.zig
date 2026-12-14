@@ -17684,6 +17684,7 @@ pub const ApiHttpServer = struct {
             error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => return error.RowPolicyCatalogChanged,
             error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => return error.RowPolicyUnsupported,
             error.RowPolicyAuthorityUnavailable => return error.RowPolicyAuthorityUnavailable,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.InvalidQueryRequest => return error.InvalidQueryRequest,
             error.ReadReceiptGenerationMismatch => return error.ReadReceiptGenerationMismatch,
             error.RetainedQuerySnapshotUnavailable => return error.RetainedQuerySnapshotUnavailable,
@@ -21036,6 +21037,12 @@ pub const ApiHttpServer = struct {
             else => return error.InternalFailure,
         };
         defer alloc.free(assembled_indexes_json);
+        @import("resolvers.zig").validateNamespaces(self, alloc, table_name, assembled_indexes_json, request) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
+        };
         // Opportunistically stamp stable producer identities onto legacy
         // executable owners while the API still has the deployment context
         // needed to resolve implicit endpoints.
@@ -21122,6 +21129,7 @@ pub const ApiHttpServer = struct {
         // even when this index is not itself an artifact consumer, so every
         // create-index mutation uses whole-definition compare-and-swap.
         const mutation_stamp = self.source.replaceTableDefinitionStamped(table_before, replacement) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
             error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,

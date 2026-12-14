@@ -336,6 +336,74 @@ string arrays. Query-string predicates use the same full-text index and analyzer
 as ordinary retrieval, so the permission fields must be indexed for that form.
 Authenticated row permissions continue to intersect with the node filter.
 
+## Extract relations per sentence
+
+Add `units` to the extractor producer’s `config` alongside its model and
+schema. The following example removes a literal speaker prefix, then keeps
+sentences whose probability for `yes` is at least 0.4, even if the top choice
+is `no`.
+
+```json
+{
+  "units": {
+    "split": "sentence",
+    "strip_prefix": "Chair:",
+    "gate": {
+      "model": "fastino/GLiNER2.5-Decide",
+      "question": {
+        "type": "choice", "name": "vote",
+        "instructions": "Does this sentence record a vote?",
+        "choices": [{"value": "yes"}, {"value": "no"}]
+      },
+      "value": "yes",
+      "min_probability": 0.4
+    }
+  }
+}
+```
+
+Omit the gate to extract every unit. Use `line` for newline-delimited input.
+Sentence splitting also breaks after a period, question mark or exclamation
+point followed by whitespace. Use lines for text with frequent abbreviations.
+This mode produces entities and relations. Each carries `unit_start` and
+`unit_end` in UTF-8 bytes of the original field or rendered template, after
+trimming and prefix removal. Entity spans use that same coordinate system.
+The end offset is exclusive.
+
+## Review ambiguous names
+
+With `candidate_search` set to `ann`, add
+`"blocking": {"index": "names", "field": "surname"}` to the resolver’s
+`scorer` to supplement vector search with a full-text match on an indexed
+field. Each search can return up to `candidate_limit` documents. The resolver
+combines the results by key before scoring. This requires a candidate source
+that supports text search.
+
+When distinct canonical destinations share the top match probability,
+the resolver returns `review` with the document references in `alternatives`.
+Set `scorer.decision.ambiguity_margin` to include nearby probabilities.
+For example, `0.02` includes candidates within two percentage points of the
+winner. The default is zero. Aliases of the same survivor count once.
+
+## Recreate an index with a different resolver namespace
+
+Dropping a graph index retires its resolver and retains its table, key
+template and merges. Reusing the name with a different destination table
+or key template can return HTTP 409. Inspect the retained resolver with
+`GET /db/v1/tables/fr-docs/resolvers`. Reuse its settings or choose a new
+resolver name to preserve the old namespace.
+
+To migrate the retired resolver, first save any merge decisions you need.
+**The following request discards existing merges.** Send it before creating
+the replacement index, then use the same table and template in that index.
+
+```http
+POST /db/v1/tables/fr-docs/resolvers/entities:namespace
+Content-Type: application/json
+
+{"table":"fr-ents","key_template":"{{ lower _entity.label }}/{{ slug _entity.text }}","reset_merges":true}
+```
+
 ## Tradeoffs
 
 The extraction schema decides what the graph can answer. GLiNER only finds the entity labels and relation types you list, so name the things your readers ask about ("component", "protocol") rather than generic labels, and keep relation types few and specific. `min_confidence` trades recall for precision: below about 0.5, weak mentions mint entities that connect unrelated sections. This example keys entities by name alone, so "the storage engine" in two documents becomes one node, but two different things with the same name also merge. With `edge_id` set to the document key, a relation stated in two sections is two edges, each with its own `owner_document`; without `edge_id` they merge into one edge that names no section. "Graph Sources and Edge Ownership" in [Artifact-Backed Indexes](/docs/guides/artifact-indexes) covers the choice. The embedder and the extractor share Antfly Inference's memory, so extraction can wait while chunks are embedded; the graph lags the vector index during a large ingest.
