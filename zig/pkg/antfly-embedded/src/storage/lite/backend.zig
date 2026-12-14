@@ -391,10 +391,31 @@ pub const Handle = struct {
         opts.lite_query_snapshot = .{ .handle = self.native_docstore.?, .namespace = namespace, .copy_fn = copyQuerySnapshot, .open_fn = openQuerySnapshot, .close = closeQuerySnapshot };
     }
 
-    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64, token: @import("antfly_cancellation").CancellationToken) !u64 {
+    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64, candidate: ?db_mod.LiteQuerySnapshot.Candidate, token: @import("antfly_cancellation").CancellationToken) !db_mod.LiteQuerySnapshot.Result {
         const store: *docstore.Store = @ptrCast(@alignCast(raw));
-        const report = try store.copyStableSnapshotBounded(path, false, limit, token);
-        return report.checkpoint_sequence;
+        var reader = try store.pinSnapshotReader(token);
+        defer reader.close();
+        try token.check();
+        const io = reader.runtime();
+        // Compare the exact reader we would export, including file replacement
+        // and any committed changes beyond the physical checkpoint.
+        const generation: db_mod.LiteQuerySnapshot.Generation = .{
+            .inode = (try reader.file.stat(io)).inode,
+            .sequence = reader.activeCheckpoint().commit_sequence,
+            .checkpoint = reader.activeCheckpoint().commit_sequence,
+        };
+        if (candidate) |prior| {
+            if (std.meta.eql(prior.result.generation, generation)) {
+                // Only link a private immutable export. Filesystems without
+                // hard links retain the bounded copy path.
+                if (std.Io.Dir.hardLink(.cwd(), prior.path, .cwd(), path, io, .{})) |_| {
+                    return prior.result;
+                } else |_| {}
+            }
+        }
+        const cancel: maintenance.CancelToken = .{ .parent = token };
+        const report = try reader.copyStableSnapshotControlled(path, false, limit, &cancel);
+        return .{ .generation = generation, .sequence = report.checkpoint_sequence };
     }
 
     fn openQuerySnapshot(a: Allocator, io: std.Io, path: []const u8, namespace: []const u8, raw_options: *anyopaque) !*anyopaque {

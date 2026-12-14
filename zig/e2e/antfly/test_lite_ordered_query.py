@@ -15,6 +15,7 @@
 
 """Ordered first pages work on every engine; only Lite serves them live."""
 
+import json
 import os
 
 import conftest as harness
@@ -97,15 +98,27 @@ def test_ordered_first_page_on_every_engine(storage_engine, tmp_path):
 
             # Grep opts into a stable view and can page across a replacement.
             ordered = {"order_by": ORDER, "limit": 1, "fields": ["title"]}
-            pinned = session.post(
-                server.api_url + "/tables/docs/query",
-                json=ordered,
-                headers={"Prefer": "retained-snapshot"},
-                timeout=30,
-            )
-            assert pinned.ok, pinned.text
-            first = pinned.json()["responses"][0]
-            assert first["remote_snapshot"] and not first.get("live_read")
+
+            def retained_page():
+                pinned = session.post(
+                    server.api_url + "/tables/docs/query",
+                    json=ordered,
+                    headers={"Prefer": "retained-snapshot"},
+                    timeout=30,
+                )
+                assert pinned.ok, pinned.text
+                page = pinned.json()["responses"][0]
+                assert page["remote_snapshot"] and not page.get("live_read")
+                return page
+
+            first = retained_page()
+            if storage_engine == "lite":
+                images = "**/*.query-pins/*/snapshot.aflite"
+                (image,) = server.root.glob(images)
+                retained_page()
+                (sibling,) = set(server.root.glob(images)) - {image}
+                assert image.samefile(sibling)
+
             assert post(
                 "/tables/docs/batch",
                 {
@@ -130,7 +143,6 @@ def test_ordered_first_page_on_every_engine(storage_engine, tmp_path):
             if storage_engine == "lite":
                 # Loss of the retained image must never switch the cursor to
                 # the replacement row or signal a retryable live storage read.
-                (image,) = server.root.glob("**/*.query-pins/*/snapshot.aflite")
                 hidden = image.with_suffix(".unavailable")
                 image.rename(hidden)
                 try:
@@ -146,6 +158,22 @@ def test_ordered_first_page_on_every_engine(storage_engine, tmp_path):
                     assert lost.json()["error"] == "retained_query_snapshot_unavailable"
                 finally:
                     hidden.rename(image)
+
+                retained_page()
+                (changed,) = set(server.root.glob(images)) - {image, sibling}
+                assert not changed.samefile(image)
+
+                # Age one binding while stopped, avoiding a five-minute sleep.
+                # Opening the writer must retire only that link.
+                server.pause()
+                manifest = sibling.with_name("query-cut.json")
+                metadata = json.loads(manifest.read_bytes())
+                metadata["request"]["expires_ms"] = 1
+                manifest.write_text(json.dumps(metadata))
+                server.resume()
+                query(ordered)
+                assert not sibling.parent.exists()
+                assert image.exists() and changed.exists()
 
                 from types import SimpleNamespace
                 from test_grep_indexed import document, forwarded_scan

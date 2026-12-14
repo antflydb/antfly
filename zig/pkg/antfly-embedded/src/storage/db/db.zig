@@ -568,8 +568,13 @@ pub const ArtifactPublicationDispatcher = @import("artifact_publication.zig").Di
 /// Standalone Lite checkpoints are single-file storage images. The storage
 /// owner supplies namespace-aware open and release operations across the DB ABI.
 pub const LiteQuerySnapshot = struct {
+    pub const Generation = struct { inode: u64, sequence: u64, checkpoint: u64 };
+    pub const Result = struct { generation: Generation, sequence: u64 };
+    pub const Candidate = struct { path: []const u8, result: Result };
+    const Hint = struct { id: [64]u8, result: Result, file: @import("native_backup_seal.zig").File };
+
     const Callbacks = struct {
-        copy_fn: *const fn (*anyopaque, []const u8, u64, types.CancellationToken) anyerror!u64,
+        copy_fn: *const fn (*anyopaque, []const u8, u64, ?Candidate, types.CancellationToken) anyerror!Result,
         open_fn: *const fn (Allocator, std.Io, []const u8, []const u8, *anyopaque) anyerror!*anyopaque,
     };
     const Boundary = @import("../named_callback.zig").Boundary(Callbacks);
@@ -581,8 +586,8 @@ pub const LiteQuerySnapshot = struct {
     open_fn: @FieldType(Callbacks, "open_fn"),
     close: *const fn (Allocator, *anyopaque) void,
 
-    fn copy(self: LiteQuerySnapshot, path: []const u8, limit: u64, token: types.CancellationToken) !u64 {
-        return Boundary.call("copy_fn", self.dispatch, self.copy_fn, .{ self.handle, path, limit, token });
+    fn copy(self: LiteQuerySnapshot, path: []const u8, limit: u64, candidate: ?Candidate, token: types.CancellationToken) !Result {
+        return Boundary.call("copy_fn", self.dispatch, self.copy_fn, .{ self.handle, path, limit, candidate, token });
     }
 
     fn open(self: LiteQuerySnapshot, a: Allocator, io: std.Io, path: []const u8, options: *OpenOptions) !*anyopaque {
@@ -3230,6 +3235,8 @@ pub const DB = struct {
     retained_query_lease: ?@import("native_query_cut_contract.zig").ReadLease = null,
     retained_remote_query_lease: ?@import("native_query_cut_repository.zig").StorageLease = null,
     native_query_warming: @import("native_query_warming.zig").Owner = .{},
+    // Protected by the query-pin directory lock. Never reuse across DB opens.
+    lite_query_hint: ?LiteQuerySnapshot.Hint = null,
     native_query_cleanup: @import("native_query_warming.zig").Owner = .{},
     // Allocate directory iterator buffers only while this owner is sweeping.
     native_query_collector: ?*NativeQueryCollector = null,
@@ -4612,6 +4619,14 @@ pub const DB = struct {
             profile.total_ns = monotonicTimeNs() - open_started_ns;
             if (openProfileEnabled()) {
                 logOpenProfile(path, opts.open_mode, db.start_index_workers, profile);
+            }
+            // Bound startup work. The resident worker resumes larger backlogs.
+            if (comptime builtin.os.tag != .freestanding) {
+                if (db.open_mode == .writer and db.lite_query_snapshot != null)
+                    _ = collectNativeQueryCaches(&db, .none) catch |err| blk_cleanup: {
+                        std.log.warn("Lite query cache cleanup deferred: {}", .{err});
+                        break :blk_cleanup false;
+                    };
             }
             break :blk db;
         };
@@ -22521,7 +22536,18 @@ pub const DB = struct {
             try fs_paths.createDirPathPortable(io, stage);
             errdefer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
             const image = try std.fs.path.join(a, &.{ stage, "snapshot.aflite" });
-            const sequence = try lite.copy(image, available, token);
+            // The parent lock excludes GC until the new link is published.
+            const candidate: ?LiteQuerySnapshot.Candidate = blk: {
+                const hint = self.lite_query_hint orelse break :blk null;
+                const prior = try cut.pathAlloc(a, self.core.path, &hint.id);
+                const source = try std.fs.path.join(a, &.{ prior, "snapshot.aflite" });
+                const previous = @import("native_backup.zig").statRegularFile(io, source) catch break :blk null;
+                if (previous.inode != hint.file.inode or previous.size != hint.file.size or
+                    previous.mtime.toNanoseconds() != hint.file.mtime_ns) break :blk null;
+                break :blk .{ .path = source, .result = hint.result };
+            };
+            const result = try lite.copy(image, available, candidate, token);
+            const sequence = result.sequence;
             try token.check();
             // Keep the initialized sidecars with the image: readonly opens
             // register readers there. Only the database file is immutable.
@@ -22531,7 +22557,9 @@ pub const DB = struct {
             try std.Io.Dir.rename(.cwd(), stage, .cwd(), root, io);
             errdefer std.Io.Dir.cwd().deleteTree(io, root) catch {};
             try fs_paths.syncDirPortable(io, std.fs.path.dirname(root).?);
-            return cut.admit(self.alloc, io, self.core.path, request.id, limits, token);
+            try cut.admit(self.alloc, io, self.core.path, request.id, limits, token);
+            self.lite_query_hint = .{ .id = request.id[0..64].*, .result = result, .file = files[0] };
+            return;
         }
         var reference_checked = false;
         if (publish) if (self.backend_runtime.query_cut_repository) |repository| {
@@ -36643,7 +36671,8 @@ pub const DB = struct {
     pub fn startQuarantineRetryWorkerIfNeeded(self: *DB) void {
         if (comptime !builtin.is_test and (builtin.single_threaded or builtin.os.tag == .freestanding)) return;
         if (!builtin.is_test and (!self.local_execution.optional_runtime_workers_enabled or self.open_mode != .writer)) return;
-        if (self.open_mode == .writer and self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm)
+        if (self.open_mode == .writer and (self.lite_query_snapshot != null or
+            (self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm)))
             self.native_query_cleanup.start(.{ .name = "native query cache cleanup", .ptr = self, .runtime = self.backend_runtime, .turn = collectNativeQueryCaches });
         if (self.open_mode == .writer and self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm and
             self.core.identity_namespace.table_id != 0 and self.backend_runtime.query_cut_repository != null and

@@ -2494,9 +2494,16 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
+        var reader = try self.pinSnapshotReader(token);
+        defer reader.close();
+        const cancel: maintenance.CancelToken = .{ .parent = token };
+        return reader.copyStableSnapshotControlled(dest_path, replace, limit, &cancel);
+    }
+
+    pub fn pinSnapshotReader(self: *Store, token: @import("antfly_cancellation").CancellationToken) !native.NativeFile {
         // Pin the committed checkpoint under writer admission.
         // The potentially large export runs on its own reader after admission releases.
-        var reader = blk: {
+        return blk: {
             while (!self.mutex.tryLock()) {
                 try token.check();
                 @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
@@ -2507,9 +2514,6 @@ pub const Store = struct {
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
             break :blk try self.file.captureFullReadSnapshot();
         };
-        defer reader.close();
-        const cancel: maintenance.CancelToken = .{ .parent = token };
-        return reader.copyStableSnapshotControlled(dest_path, replace, limit, &cancel);
     }
 
     pub fn reclamationStatusAssumeLocked(self: *Store) !reclamation.Status {
