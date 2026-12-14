@@ -1893,7 +1893,17 @@ Recovery checks the recorded membership. Enrolling a verifier later
 does not rewrite a classical cohort or its historical log.
 The stripped Debug recovery tests verified a cold reopen and rejection
 of mismatched stores, missing voter approvals and altered signatures.
-Ordinary Raft open and batch authentication remain separate rollout work.
+
+On the managed HTTP transport, each pinned sender also countersigns
+channel open, acceptance and ordinary batches. Each handshake message
+from a pinned sender adds 7,220 bytes including its public key. The
+receiver checks the fingerprint and retains the key for batch verification.
+Each pinned batch adds 4,628 bytes and requires an additional signature
+and verification. Upgrade all receivers before creating a pinned cohort.
+Unpinned senders retain the classical format. These signatures authenticate
+the messages. Confidentiality still depends on the negotiated transport.
+The stripped tests cover mixed cohorts, altered messages, replay and
+channel reopening after lost state.
 [Managed membership](pkg/antfly/src/metadata/managed_replica_cohort.zig) ·
 [Term activation](pkg/antfly/src/raft/transport/managed_cohort.zig)
 

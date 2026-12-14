@@ -53,6 +53,9 @@ const rotation_response_domain = "antfly/raft/cohort/rotation-readiness/response
 const Token = [32]u8;
 const Signature = [64]u8;
 const open_prefix_size = 24 + @sizeOf(Token);
+const open_classical_size = open_prefix_size + @sizeOf(Signature);
+const handshake_extension_size = @sizeOf(checkpoint_proof.PublicKey) + checkpoint_proof.hybrid_size;
+const max_accept_size = 96 + handshake_extension_size;
 const batch_prefix_size = open_prefix_size + 8;
 const envelope_size = batch_prefix_size + @sizeOf(Signature);
 const activation_request_size = open_prefix_size + 8 + @sizeOf(Signature);
@@ -329,6 +332,8 @@ pub const Link = struct {
         identity: Identity,
         activation_key_id: ?[32]u8 = null,
         endpoint: ?[]const u8,
+        // Published once under recv_mutex. Retained until the router drains this link.
+        inbound_public: ?*const checkpoint_proof.PublicKey = null,
         inbound: struct {
             pending: ?struct { attempt: Token, channel: Token } = null,
             active: ?struct { channel: Token, sequence: u64 } = null,
@@ -415,7 +420,10 @@ pub const Link = struct {
         defer std.crypto.secureZero(u8, &signer.seed);
         const voter_ids = try a.alloc(u64, peers.len);
         errdefer a.free(voter_ids);
-        for (peers, voter_ids) |peer, *voter| voter.* = peer.identity.node_id;
+        for (peers, voter_ids) |peer, *voter| {
+            if (peer.activation_key_id != null and max_bytes < open_classical_size + handshake_extension_size) return error.InvalidArgument;
+            voter.* = peer.identity.node_id;
+        }
         const local_peer = peers[findPeer(voter_ids, node) orelse return error.Forbidden];
         const own = local_peer.identity;
         if (own.root_incarnation != signer.root_incarnation or !std.mem.eql(u8, &own.public_key, &signer.public_key)) return error.Forbidden;
@@ -453,7 +461,7 @@ pub const Link = struct {
         if (config.async_send_worker_count > 1 and !config.isolated_worker_executors and
             !self.executor.supportsConcurrentRequests()) return error.ConcurrentExecutorRequired;
         var cfg = config;
-        cfg.max_batch_bytes = @min(cfg.max_batch_bytes, self.max_bytes - envelope_size);
+        cfg.max_batch_bytes = @min(cfg.max_batch_bytes, self.max_bytes -| self.batchOverhead());
         cfg.batch_delivery = .{ .ptr = self, .send = deliver, .discard_failed_frames = true };
         const driver = try self.alloc.create(sender_driver.HttpFrameDriver);
         errdefer self.alloc.destroy(driver);
@@ -478,7 +486,10 @@ pub const Link = struct {
     }
 
     fn freePeers(a: std.mem.Allocator, peers: []Peer) void {
-        for (peers) |peer| if (peer.endpoint) |endpoint| a.free(endpoint);
+        for (peers) |peer| {
+            if (peer.endpoint) |endpoint| a.free(endpoint);
+            if (peer.inbound_public) |public| a.destroy(public);
+        }
         a.free(peers);
     }
 
@@ -517,12 +528,73 @@ pub const Link = struct {
         return &self.peers[findPeer(self.voter_ids, from) orelse return error.Forbidden];
     }
 
-    fn acceptOpen(self: *Link, bytes: []const u8) ![96]u8 {
-        if (bytes.len != open_prefix_size + @sizeOf(Signature)) return error.Forbidden;
+    fn batchOverhead(self: *const Link) usize {
+        return if (self.activation_signer != null) envelope_size + checkpoint_proof.hybrid_size else envelope_size;
+    }
+
+    fn ownPeer(self: *const Link) !*const Peer {
+        return &self.peers[findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden];
+    }
+
+    // Each direction follows the sender's committed enrollment. A historical
+    // voter without a PQ pin is still bound by its enrolled classical key.
+    fn peerTranscript(self: *const Link, source: *const Peer, recipient: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature) !checkpoint_proof.Transcript {
+        return .{
+            .purpose = purpose,
+            .sender_key_id = source.activation_key_id orelse return error.Forbidden,
+            .recipient_key_id = recipient.activation_key_id orelse recipient.identity.public_key,
+            .route_digest = checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload }),
+            .classical_signature = classical,
+        };
+    }
+
+    fn signPeerProof(self: *const Link, peer: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, output: []u8) !usize {
+        const own = try self.ownPeer();
+        const pin = own.activation_key_id orelse return 0;
+        const signer = if (self.activation_signer) |*s| s else return error.Forbidden;
+        if (!std.mem.eql(u8, &pin, &signer.root.key_id) or signer.root.root_incarnation != self.signer.root_incarnation) return error.Forbidden;
+        const proof = try self.peerTranscript(own, peer, purpose, header, payload, classical);
+        const signature = try signer.root.sign(&proof.digest(), purpose.context());
+        const offset = if (purpose == .cohort_batch) @as(usize, 0) else signer.public.len;
+        @memcpy(output[0..offset], signer.public[0..offset]);
+        checkpoint_proof.encodeHybrid(&signature, output[offset..][0..checkpoint_proof.hybrid_size]);
+        return offset + checkpoint_proof.hybrid_size;
+    }
+
+    fn verifyPeerProof(self: *Link, peer: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !?*const checkpoint_proof.PublicKey {
+        if (peer.activation_key_id == null) {
+            if (extension.len != 0) return error.Forbidden;
+            return null;
+        }
+        const batch = purpose == .cohort_batch;
+        if (extension.len != (if (batch) @as(usize, checkpoint_proof.hybrid_size) else handshake_extension_size)) return error.Forbidden;
+        const public: *const checkpoint_proof.PublicKey = if (batch) cached: {
+            try self.recv_mutex.lock(self.io);
+            defer self.recv_mutex.unlock(self.io);
+            break :cached peer.inbound_public orelse return error.StaleCohortChannel;
+        } else extension[0..@sizeOf(checkpoint_proof.PublicKey)];
+        const proof = try self.peerTranscript(peer, try self.ownPeer(), purpose, header, payload, classical);
+        checkpoint_proof.verifyExtension(extension[extension.len - checkpoint_proof.hybrid_size ..], .mldsa87_required, .{
+            .transcript = proof,
+            .public = public,
+        }) catch return error.Forbidden;
+        return public;
+    }
+
+    fn acceptOpen(self: *Link, bytes: []const u8, result: *[max_accept_size]u8) !usize {
+        if (bytes.len < open_classical_size) return error.Forbidden;
         const header = bytes[0..open_prefix_size];
         const peer = try self.sender(header);
-        signing.verify(peer.identity.public_key, &self.transcript("antfly/raft/cohort/open/v1", header, ""), bytes[open_prefix_size..][0..64].*) catch return error.Forbidden;
-        const attempt = header[24..].*;
+        const classical = bytes[open_prefix_size..open_classical_size].*;
+        signing.verify(peer.identity.public_key, &self.transcript("antfly/raft/cohort/open/v1", header, ""), classical) catch return error.Forbidden;
+        const public = try self.verifyPeerProof(peer, .cohort_open, header, "", classical, bytes[open_classical_size..]);
+        const channel = try self.pendingChannel(peer, header[24..].*, public);
+        const signature = try self.signer.sign(&self.transcript("antfly/raft/cohort/accept/v1", header, &channel));
+        result[0..96].* = channel ++ signature;
+        return 96 + try self.signPeerProof(peer, .cohort_accept, header, &channel, signature, result[96..]);
+    }
+
+    fn pendingChannel(self: *Link, peer: *Peer, attempt: Token, public: ?*const checkpoint_proof.PublicKey) !Token {
         try self.recv_mutex.lock(self.io);
         defer self.recv_mutex.unlock(self.io);
         if (peer.inbound.pending == null or !std.mem.eql(u8, &peer.inbound.pending.?.attempt, &attempt)) {
@@ -530,9 +602,14 @@ pub const Link = struct {
             try self.io.randomSecure(&channel);
             peer.inbound.pending = .{ .attempt = attempt, .channel = channel };
         }
-        const channel = peer.inbound.pending.?.channel;
-        const signature = try self.signer.sign(&self.transcript("antfly/raft/cohort/accept/v1", header, &channel));
-        return channel ++ signature;
+        if (public) |key| {
+            if (peer.inbound_public == null) {
+                const retained = try self.alloc.create(checkpoint_proof.PublicKey);
+                retained.* = key.*;
+                peer.inbound_public = retained;
+            }
+        }
+        return peer.inbound.pending.?.channel;
     }
 
     fn offerTranscript(self: *const Link, header: []const u8, payload: []const u8, classical: Signature, keys: *const CheckpointAuthority.Keys) checkpoint_proof.Transcript {
@@ -736,15 +813,20 @@ pub const Link = struct {
 
     fn acceptEnvelope(self: *Link, body: []const u8, checkpoint: bool) !void {
         if (body.len <= envelope_size) return error.Forbidden;
-        const end = if (checkpoint) envelope_size + CheckpointOffer.encoded_size else body.len;
-        if (checkpoint and body.len != end and body.len != end + checkpoint_proof.hybrid_size) return error.Forbidden;
         const prefix_bytes = body[0..batch_prefix_size];
         const peer = try self.sender(prefix_bytes[0..open_prefix_size]);
+        const end = if (checkpoint) envelope_size + CheckpointOffer.encoded_size else if (peer.activation_key_id != null) body.len -| checkpoint_proof.hybrid_size else body.len;
+        if (end <= envelope_size) return error.Forbidden;
+        if (checkpoint and body.len != end and body.len != end + checkpoint_proof.hybrid_size) return error.Forbidden;
         const payload = body[envelope_size..end];
         const classical = body[batch_prefix_size..envelope_size].*;
         const domain = if (checkpoint) checkpoint_domain else batch_domain;
         signing.verify(peer.identity.public_key, &self.transcript(domain, prefix_bytes, payload), classical) catch return error.Forbidden;
-        if (checkpoint) try self.verifyCheckpointOffer(peer.identity, prefix_bytes, payload, classical, body[end..]);
+        if (checkpoint) {
+            try self.verifyCheckpointOffer(peer.identity, prefix_bytes, payload, classical, body[end..]);
+        } else {
+            _ = try self.verifyPeerProof(peer, .cohort_batch, prefix_bytes, payload, classical, body[end..]);
+        }
         const sequence = std.mem.readInt(u64, prefix_bytes[open_prefix_size..][0..8], .big);
         const channel = prefix_bytes[24..open_prefix_size].*;
 
@@ -809,11 +891,12 @@ pub const Link = struct {
         if (req.method != .POST) return response(a, 405, "");
         if (req.body.len > self.max_bytes) return response(a, 413, "");
         if (std.mem.eql(u8, req.uri, open_path)) {
-            const result = self.acceptOpen(req.body) catch |err| switch (err) {
+            var result: [max_accept_size]u8 = undefined;
+            const size = self.acceptOpen(req.body, &result) catch |err| switch (err) {
                 error.Forbidden => return response(a, 403, ""),
                 else => return err,
             };
-            return response(a, 200, &result);
+            return response(a, 200, result[0..size]);
         }
         if (rowActivationProtocol(req.uri)) |protocol| {
             var result: [@sizeOf(Signature) + contribution_size]u8 = undefined;
@@ -869,12 +952,16 @@ pub const Link = struct {
         try self.io.randomSecure(&attempt);
         const header = self.prefix(peer.identity.node_id, attempt);
         const signature = try self.signer.sign(&self.transcript("antfly/raft/cohort/open/v1", &header, ""));
-        const proof = header ++ signature;
-        var received = try self.sendRequest(executor, timeout_ms, peer.endpoint.?, open_path, &proof, 96);
+        var proof: [open_classical_size + handshake_extension_size]u8 = undefined;
+        proof[0..open_classical_size].* = header ++ signature;
+        const size = open_classical_size + try self.signPeerProof(peer, .cohort_open, &header, "", signature, proof[open_classical_size..]);
+        const expected: usize = if (peer.activation_key_id != null) max_accept_size else 96;
+        var received = try self.sendRequest(executor, timeout_ms, peer.endpoint.?, open_path, proof[0..size], expected);
         defer received.deinit(self.alloc);
-        if (received.status != 200 or received.body.len != 96) return error.CohortChannelUnavailable;
+        if (received.status != 200 or received.body.len != expected) return error.CohortChannelUnavailable;
         const channel = received.body[0..32];
         signing.verify(peer.identity.public_key, &self.transcript("antfly/raft/cohort/accept/v1", &header, channel), received.body[32..96].*) catch return error.Forbidden;
+        _ = try self.verifyPeerProof(peer, .cohort_accept, &header, channel, received.body[32..96].*, received.body[96..]);
         peer.outbound = .{ .channel = channel.*, .sequence = 0 };
     }
 
@@ -955,7 +1042,7 @@ pub const Link = struct {
         const codec = raft.runtime.BinaryCodec.codec();
         const frame = try codec.encodePeerBatch(self.alloc, batch);
         defer codec.freeFrame(self.alloc, frame);
-        if (frame.bytes.len > self.max_bytes - envelope_size) return error.RequestTooLarge;
+        if (frame.bytes.len > self.max_bytes -| self.batchOverhead()) return error.RequestTooLarge;
         if (self.driver) |driver| {
             const heartbeat = for (batch.groups[0].messages) |msg| {
                 if (msg.msg_type != .heartbeat or msg.context.len != 0) break false;
@@ -1143,7 +1230,8 @@ pub const Link = struct {
         defer if (checkpoint) self.completeCheckpointDelivery(peer, attempt, delivered);
         const domain = if (checkpoint) checkpoint_domain else batch_domain;
         const base_size = envelope_size + payload.len;
-        const extension_capacity: usize = if (checkpoint and self.checkpoint_authority != null) checkpoint_proof.hybrid_size else 0;
+        const extension_capacity: usize = if (!checkpoint) self.batchOverhead() - envelope_size else if (self.checkpoint_authority != null) checkpoint_proof.hybrid_size else 0;
+        if (base_size > self.max_bytes or (!checkpoint and extension_capacity > self.max_bytes - base_size)) return error.RequestTooLarge;
         const body = try self.alloc.alloc(u8, base_size + extension_capacity);
         defer self.alloc.free(body);
         @memcpy(body[envelope_size..base_size], payload);
@@ -1156,7 +1244,9 @@ pub const Link = struct {
             const header = body[0..batch_prefix_size];
             const classical = try self.signer.sign(&self.transcript(domain, header, payload));
             body[batch_prefix_size..envelope_size].* = classical;
-            const extension_size = if (extension_capacity != 0)
+            const extension_size = if (!checkpoint)
+                try self.signPeerProof(peer, .cohort_batch, header, payload, classical, body[base_size..])
+            else if (extension_capacity != 0)
                 try self.signCheckpointOffer(peer.identity, header, payload, classical, body[base_size..][0..checkpoint_proof.hybrid_size])
             else
                 0;
@@ -1280,7 +1370,8 @@ test "native Raft link authenticates the committed range plan and exact store ro
     cut.admitted_plan = replacement.digest;
     var other_range = try Link.initNative(a, io, right_path, authority, &cut, 5, 11, undefined, receiver, 8192);
     defer other_range.deinit();
-    try std.testing.expectError(error.Forbidden, other_range.acceptOpen(&request));
+    var result: [max_accept_size]u8 = undefined;
+    try std.testing.expectError(error.Forbidden, other_range.acceptOpen(&request, &result));
 }
 
 test "managed cohort router drains one registration while another stays available" {
@@ -1441,7 +1532,8 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
 
     const open_header = leader.prefix(follower.local_node, @splat(5));
     const open_signature = try leader.signer.sign(&leader.transcript("antfly/raft/cohort/open/v1", &open_header, ""));
-    const opened = try follower.acceptOpen(&(open_header ++ open_signature));
+    var opened: [max_accept_size]u8 = undefined;
+    _ = try follower.acceptOpen(&(open_header ++ open_signature), &opened);
     const offer: CheckpointOffer = .{
         .leader_term = 8,
         .term = 7,
@@ -1596,6 +1688,123 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     try std.testing.expectEqual(@as(usize, 1), snapshot_transport.drainCompletions(&completions));
     try std.testing.expectEqual(replacement, completions[0].key());
     try std.testing.expectEqual(.failed, completions[0].status);
+}
+
+test "managed cohort peer envelopes enforce sender pins across open, accept, batch and restart" {
+    const t = std.testing;
+    const Fixture = struct {
+        follower: *Link,
+        accepted: usize = 0,
+        opens: usize = 0,
+        fault: enum { none, strip_open, wrong_key, corrupt_accept, strip_batch, corrupt_batch, replay } = .none,
+
+        fn accept(ptr: *anyopaque, _: Identity, batch: raft.runtime.transport_iface.PeerBatch) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try t.expectEqual(.heartbeat, batch.groups[0].messages[0].msg_type);
+            self.accepted += 1;
+        }
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const open = std.mem.eql(u8, request.uri, "https://voter.invalid" ++ open_path);
+            if (open) self.opens += 1 else try t.expectEqualStrings("https://voter.invalid" ++ batch_path, request.uri);
+            var incoming = request;
+            incoming.uri = if (open) open_path else batch_path;
+            const bytes = try a.dupe(u8, request.body);
+            defer a.free(bytes);
+            incoming.body = bytes;
+            if (open and self.fault == .strip_open) incoming.body = bytes[0..open_classical_size];
+            if (open and self.fault == .wrong_key) bytes[open_classical_size] ^= 1;
+            if (!open and self.fault == .strip_batch) incoming.body = bytes[0 .. bytes.len - checkpoint_proof.hybrid_size];
+            if (!open and self.fault == .corrupt_batch) bytes[bytes.len - 1] ^= 1;
+            var reply = try self.follower.handle(a, incoming);
+            errdefer reply.deinit(a);
+            if (open and self.fault == .corrupt_accept) reply.body[reply.body.len - 1] ^= 1;
+            if (!open and self.fault == .replay) try t.expectError(error.ReplayedCohortBatch, self.follower.acceptEnvelope(bytes, false));
+            return reply;
+        }
+    };
+    var voter_ids = [_]u64{ 3, 5 };
+    var peers: [2]Link.Peer = undefined;
+    var signers: [2]signing.State = undefined;
+    var pq: [2]RowActivation.Signer = undefined;
+    for (&peers, &signers, &pq, voter_ids) |*peer, *signer, *post_quantum, node| {
+        const seed: [32]u8 = @splat(@intCast(node));
+        const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
+        peer.* = .{ .identity = std.mem.zeroes(Identity), .endpoint = "https://voter.invalid" };
+        peer.identity.node_id = node;
+        peer.identity.public_key = key;
+        peer.identity.root_incarnation = node;
+        const pq_seed: [32]u8 = @splat(@intCast(44 + node));
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+        const id = signing.pqKeyId(&public);
+        post_quantum.* = try RowActivation.Signer.init(&.{ .root_incarnation = node, .seed = pq_seed, .key_id = id }, id);
+    }
+    defer if (peers[0].inbound_public) |key| t.allocator.destroy(key);
+    var leader: Link = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .signer = signers[0],
+        .group = 42,
+        .local_node = 3,
+        .commitment = @splat(22),
+        .peers = &peers,
+        .voter_ids = &voter_ids,
+        .executor = undefined,
+        .receiver = undefined,
+        .max_bytes = 16384,
+    };
+    var follower = leader;
+    follower.local_node = 5;
+    follower.signer = signers[1];
+    var fixture: Fixture = .{ .follower = &follower };
+    follower.receiver = .{ .ptr = &fixture, .accept = Fixture.accept };
+    leader.executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
+    const batch: raft.runtime.transport_iface.PeerBatch = .{ .peer_id = 5, .groups = &.{.{ .group_id = 42, .messages = &.{.{
+        .msg_type = .heartbeat,
+        .from = 3,
+        .to = 5,
+        .term = 1,
+    }} }} };
+    try leader.sendBatch(batch);
+    peers[1].outbound = .{};
+    peers[1].activation_key_id = pq[1].root.key_id;
+    follower.activation_signer = pq[1];
+    fixture.fault = .corrupt_accept;
+    try t.expectError(error.Forbidden, leader.sendBatch(batch));
+    try t.expect(peers[1].outbound.channel == null);
+    fixture.fault = .none;
+    try leader.sendBatch(batch);
+    try t.expectEqual(2, fixture.accepted);
+
+    peers[1].outbound = .{};
+    peers[0].activation_key_id = pq[0].root.key_id;
+    leader.activation_signer = pq[0];
+    fixture.fault = .strip_open;
+    try t.expectError(error.CohortChannelUnavailable, leader.sendBatch(batch));
+    fixture.fault = .wrong_key;
+    try t.expectError(error.CohortChannelUnavailable, leader.sendBatch(batch));
+    try t.expect(peers[0].inbound_public == null);
+    fixture.fault = .replay;
+    try leader.sendBatch(batch);
+    fixture.fault = .strip_batch;
+    try t.expectError(error.CohortChannelRejected, leader.sendBatch(batch));
+    fixture.fault = .corrupt_batch;
+    try t.expectError(error.CohortChannelRejected, leader.sendBatch(batch));
+    try t.expectEqual(3, fixture.accepted);
+
+    // Lost volatile channel state forces a fresh authenticated handshake.
+    const opens = fixture.opens;
+    peers[0].inbound = .{};
+    t.allocator.destroy(peers[0].inbound_public.?);
+    peers[0].inbound_public = null;
+    fixture.fault = .none;
+    try leader.sendBatch(batch);
+    try t.expectEqual(opens + 1, fixture.opens);
+    try t.expectEqual(4, fixture.accepted);
+    leader.max_bytes = leader.batchOverhead();
+    try t.expectError(error.RequestTooLarge, leader.sendBatch(batch));
 }
 
 test "managed cohort activation requires a valid response from every voter" {

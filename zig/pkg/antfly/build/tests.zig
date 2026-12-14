@@ -4044,6 +4044,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed point read requires a service credential",
             "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",
+            "managed cohort peer envelopes",
             "managed cohort activation requires a valid response from every voter",
             "managed rotation readiness requires a fresh authenticated quorum",
             "retained cohort snapshot authenticates all four wrapping dependencies",

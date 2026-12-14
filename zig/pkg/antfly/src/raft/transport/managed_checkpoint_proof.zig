@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Post-quantum countersignatures for managed Raft checkpoint control.
+//! Post-quantum countersignatures for managed Raft peer traffic and checkpoint control.
 //! The existing Ed25519 proof still authenticates the full route transcript.
 //! These proofs also bind the exact classical signature and both enrolled roots.
 
@@ -38,9 +38,15 @@ pub const Purpose = enum {
     snapshot_receipt,
     capability_request,
     capability_response,
+    cohort_open,
+    cohort_accept,
+    cohort_batch,
 
     pub fn context(self: Purpose) []const u8 {
         return switch (self) {
+            .cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
+            .cohort_accept => "antfly/raft/cohort/accept/v2/ml-dsa-87",
+            .cohort_batch => "antfly/raft/cohort/batch/v2/ml-dsa-87",
             .checkpoint_offer => "antfly/raft/checkpoint-offer/v2/ml-dsa-87",
             .checkpoint_activation_request => "antfly/raft/checkpoint-activation-request/v1/ml-dsa-87",
             .rotation_readiness_request => "antfly/raft/rotation-readiness-request/v1/ml-dsa-87",
