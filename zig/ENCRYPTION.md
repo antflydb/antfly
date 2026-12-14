@@ -4112,6 +4112,21 @@ now opens a fresh administrative connection after timing while retaining
 the reader's prepared statement. Local disk space was low and sample
 latencies varied across runs. Treat these measurements as local baselines.
 
+A separate run on commit `ab724723a7` used stripped ReleaseFast CLI
+`7710677aa929` with the baseline CPU target on encrypted APFS. It predates
+the additional managed `ON` conditions. The 256 added 60 KiB values per
+table produced two matches in the sparse join and 256 groups in
+`SELECT count(*), sum(visits) FROM range_labels WHERE visits < 0 GROUP BY notes`.
+The range scan delivered its first row in 0.296 s and fetched 15 MiB in
+0.670 s. The five-sample timings below exclude an earlier run that
+overlapped a Debug cluster. Both runs passed spill cleanup, grant changes
+and the checks after leader replacement.
+
+| Prepared query | Logical input | Median | Sample range | Logical input rate |
+|---|---:|---:|---:|---:|
+| Sparse equijoin | 30 MiB | 2.451 s | 1.741–6.335 s | 12.24 MiB/s |
+| Group by protected value | 15 MiB | 2.940 s | 2.756–3.148 s | 5.10 MiB/s |
+
 The focused Pgwire test joined two scans of one managed table with two
 shards. It checked that all four captures preceded the confirmations and
 all four confirmations preceded the first page. Changing the last shard's
