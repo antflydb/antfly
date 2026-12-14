@@ -4424,14 +4424,28 @@ const QuePaxaWorkHandoff = struct {
         var receipt: app.db.types.OrderedApplyReceipt = .{ .term = 0, .index = 0 };
         try successor.batchOwnedObserved(a, fence, binding.table, req, .none, current, &receipt);
         try std.testing.expect(receipt.index > current.generation);
+        try std.testing.expectError(error.ShardWorkChanged, original.captureWorkPrefix(binding.table_id, old, .{}));
+        try std.testing.expectError(error.ShardWorkChanged, successor.captureWorkPrefix(binding.table_id + 1, current, .{}));
+        const prefix = try successor.captureWorkPrefix(binding.table_id, current, .{});
+        try std.testing.expectEqual(@as(u64, 2), prefix.replica_id);
+        try std.testing.expectEqual(receipt.index, prefix.completed.applied_index);
+        try std.testing.expectEqual(try voters[1].replica.log.prefixHash(receipt.index), prefix.completed.quepaxa.?.prefix);
 
         phase = "committing a rejection and retrying the accepted intent";
         var conflicting = req;
         conflicting.relational_index_owner_control.?.cancel_intent.id[0] ^= 1;
         try std.testing.expectError(error.PrivateIndexOwnerJobChanged, successor.batchOwned(a, fence, binding.table, conflicting, .none, current));
-        try successor.batchOwned(a, fence, binding.table, req, .none, current);
-        phase = "reading the stored cancellation intent";
+        const mount_generation = prefix.completed.quepaxa.?.mount_generation;
         const request: control.CancellationRequest = .{ .cancel = intent };
+        const root_generation = rooted: {
+            var session = try voters[1].bound.owner.acquireRaftIndexOwnerSession(group, binding.table, request.identity(), .{});
+            defer session.deinit();
+            break :rooted session.rootGeneration();
+        };
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation + 1, root_generation));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation, root_generation + 1));
+        try successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation, root_generation);
+        phase = "reading the stored cancellation intent";
         var session = try voters[1].bound.owner.acquireRaftIndexOwnerSession(group, binding.table, request.identity(), .{});
         defer session.deinit();
         var observed = try session.cancelStep(a, request, false);

@@ -438,6 +438,26 @@ const RaftLocalWork = struct {
     }
 };
 
+const IndexOwnerWork = struct {
+    token: @import("quepaxa_table.zig").WorkToken,
+    mount_generation: u64,
+};
+
+const IndexOwnerScope = struct {
+    facts: @import("../metadata/relational_index/publication.zig").RaftLocalScope,
+    work: ?IndexOwnerWork = null,
+};
+
+const IndexOwnerPermission = struct {
+    decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision,
+    request: @import("../metadata/relational_index/publication.zig").OwnerRequest,
+    root_generation: u64,
+    context: antfly.public_api.operation.RequestContext,
+    accepted_source: ?@import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.Accepted = null,
+    audited_validation: ?@import("antfly_local_sources").storage_db_relational_index_validation.SealCommand = null,
+    audited_installation: ?@import("antfly_local_sources").storage_db_relational_index_validation.InstallCommand = null,
+};
+
 const DataRaftBatchRoute = struct {
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
@@ -473,15 +493,8 @@ const DataRaftBatchRoute = struct {
     /// Process-local permission fetched by the authenticated owner receiver.
     /// Never serialized or inherited by an ordinary/forwarded batch request.
     publication_capture_context: ?antfly.public_api.operation.RequestContext = null,
-    index_owner_permission: ?struct {
-        decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision,
-        request: @import("../metadata/relational_index/publication.zig").OwnerRequest,
-        root_generation: u64,
-        context: antfly.public_api.operation.RequestContext,
-        accepted_source: ?@import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.Accepted = null,
-        audited_validation: ?@import("antfly_local_sources").storage_db_relational_index_validation.SealCommand = null,
-        audited_installation: ?@import("antfly_local_sources").storage_db_relational_index_validation.InstallCommand = null,
-    } = null,
+    index_owner_work: ?IndexOwnerWork = null,
+    index_owner_permission: ?IndexOwnerPermission = null,
 };
 
 const DataRaftBatchForwardState = struct {
@@ -16482,13 +16495,73 @@ pub const DataServer = struct {
         return .{ .ptr = self, .execute_fn = nativeIndexClaimsControl };
     }
 
-    /// Preparation owns its transport bytes. Drain the resident lease before
-    /// waiting on Raft: the committed descriptor may need an owner transition.
-    /// Recovery must reacquire and verify the original physical root epoch.
-    fn proposeRaftIndexOwnerBatch(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, session: *antfly.public_api.ProvisionedKernelOwnerSource.RaftIndexOwnerSession, request: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
+    fn indexOwnerBatchRoute(self: *DataServer, scope: IndexOwnerScope, permission: IndexOwnerPermission) !DataRaftBatchRoute {
+        const context = permission.context;
+        const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
+            const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
+            if (now >= deadline) return error.DeadlineExceeded;
+            break :remaining deadline - now;
+        } else 30 * std.time.ns_per_s;
+        return .{
+            .discovery = .cached,
+            .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns,
+            .required_local_term = if (scope.work == null) scope.facts.leader_term else null,
+            .index_owner_work = scope.work,
+            .allow_remote_forward = false,
+            .visibility_cancellation = context.cancellation,
+            .index_owner_permission = permission,
+        };
+    }
+
+    /// Both engines require the receiver's independently fetched catalog
+    /// decision before committing a private index command.
+    fn validateIndexOwnerProposal(alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
+        if (req.relational_index_owner_control) |command| {
+            const permission = route.index_owner_permission orelse return error.UnsupportedNativeIndexOwner;
+            try permission.context.ensureActive();
+            if ((route.required_local_term == null and route.index_owner_work == null) or route.allow_remote_forward or permission.root_generation == 0 or
+                permission.request.group_id != group_id) return error.InvalidGenerationPublication;
+            switch (command) {
+                .control => |control| try permission.decision.requireRaftProposal(alloc, table_name, permission.request, control),
+                .build => |build| try permission.decision.requireRaftBuildProposal(table_name, permission.request, build),
+                .claims => |claims| try permission.decision.requireRaftClaimsProposal(table_name, permission.request, claims),
+                .consume => |consume| try permission.decision.requireRaftConsumptionProposal(table_name, permission.request, consume, permission.accepted_source orelse return error.InvalidPrivateIndexClaimReceipt),
+                .inventory_validation, .generation_validation, .validation_seal => try permission.decision.requireRaftValidationProposal(table_name, permission.request, command, permission.audited_validation),
+                .install => |install| try permission.decision.requireRaftInstallationProposal(table_name, permission.request, install, permission.audited_installation),
+                .release, .release_gc => try permission.decision.requireRaftReleaseProposal(table_name, permission.request, command),
+                .cancel_intent, .cancel_control, .cancel_cleanup, .cancel_artifacts, .cancel_claims, .cancel_complete, .cancel_release => try permission.decision.requireRaftCancellationProposal(alloc, table_name, permission.request, command),
+            }
+        } else if (route.index_owner_permission != null) return error.InvalidGenerationPublication;
+    }
+
+    /// Drain the resident lease before ordered apply, which may need to
+    /// transition the owner. Rejoin the exact physical root after apply.
+    fn proposeIndexOwnerBatch(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, session: *antfly.public_api.ProvisionedKernelOwnerSource.RaftIndexOwnerSession, request: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
         std.debug.assert(request.relational_index_owner_control != null);
-        session.releaseForApply();
-        try self.proposeRaftBatchGroup(alloc, group_id, table_name, request, route);
+        if (route.index_owner_work) |work| {
+            try validateIndexOwnerProposal(alloc, group_id, table_name, request, route);
+            const permission = route.index_owner_permission.?;
+            const context = permission.context;
+            const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+            const mounted = switch (host.route(group_id)) {
+                .mounted => |value| value,
+                .raft, .unavailable => return error.ShardWorkChanged,
+            };
+            if (work.token.group != group_id) return error.ShardWorkChanged;
+            const catalog_source = self.write_source.catalog;
+            var budget = catalog_source.budget(null);
+            budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+            budget.cancellation = context.cancellation;
+            var fence = try captureQuePaxaWriteFence(alloc, catalog_source, group_id, table_name, budget);
+            fence.admission_deadline_ns = budget.deadline_ns;
+            fence.admission_deadline_io = budget.io;
+            fence.admission_cancellation = budget.cancellation;
+            session.releaseForApply();
+            try mounted.batchIndexOwner(alloc, fence, table_name, request, context.cancellation, work.token, work.mount_generation, permission.root_generation);
+        } else {
+            session.releaseForApply();
+            try self.proposeRaftBatchGroup(alloc, group_id, table_name, request, route);
+        }
         try session.reacquireAfterApply();
     }
 
@@ -16595,7 +16668,7 @@ pub const DataServer = struct {
             };
         }
         const registration = self.store_registration orelse return error.IndexOwnerReceiptChanged;
-        try self.waitDataReadSafeWithCancellation(group_id, "index-owner-claims", 30_000, context.cancellation);
+        try waitDataReadSafeControlled(self, group_id, "index-owner-claims", .{ .timeout_ms = 30_000, .cancellation = context.cancellation });
         const lookup: publication.OwnerRequest = .{ .table_id = request.table_id, .group_id = group_id, .id = request.id, .operation = .build, .claim_groups = if (request.closure != null) .{ .items = groups[0..group_count] } else null, .raft_reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id } };
         var permission = try execution.raftDecision(alloc, &self.status_source, lookup, context);
         defer permission.deinit();
@@ -16608,7 +16681,7 @@ pub const DataServer = struct {
         defer session.deinit();
         const rooted = try session.observe(alloc);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        try (try permission.value.raftSigningView(lookup)).requireLocal(scope);
+        try (try permission.value.raftSigningView(lookup)).requireLocal(scope.facts);
         if (request.consume) |consume| {
             const journal = @import("../metadata/relational_index/delivery_journal.zig");
             const query: journal.Query = .{ .table_id = request.table_id, .group_id = group_id, .id = request.id };
@@ -16637,12 +16710,7 @@ pub const DataServer = struct {
                 // and checks the first-pending header/cut before retiring debt.
                 const command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ConsumeCommand = .{ .binding = wire.value.binding, .accepted = accepted };
                 try permission.value.requireRaftConsumptionProposal(table_name, lookup, command, accepted);
-                const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
-                    const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
-                    if (now >= deadline) return error.DeadlineExceeded;
-                    break :remaining deadline - now;
-                } else 30 * std.time.ns_per_s;
-                try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .consume = command } }, .{ .discovery = .cached, .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns, .required_local_term = scope.leader_term, .allow_remote_forward = false, .visibility_cancellation = context.cancellation, .index_owner_permission = .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context, .accepted_source = accepted } });
+                try self.proposeIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .consume = command } }, try self.indexOwnerBatchRoute(scope, .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context, .accepted_source = accepted }));
                 var recovered = try session.sourceProjected(alloc, true, true);
                 defer recovered.deinit();
                 const committed = recovered.value.consumed orelse return error.InvalidPrivateIndexClaimReceipt;
@@ -16674,7 +16742,7 @@ pub const DataServer = struct {
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
             const current_scope = try self.raftIndexLocalScope(group_id, rooted, context);
-            result.raft_closed.proof = try permission.value.signRaftClosure(lookup, result.raft_closed.owned.data, current_scope, root);
+            result.raft_closed.proof = try permission.value.signRaftClosure(lookup, result.raft_closed.owned.data, current_scope.facts, root);
             try result.response().validate(request);
             return result;
         }
@@ -16682,12 +16750,7 @@ pub const DataServer = struct {
         var observed = try session.claims(alloc, command, false);
         defer observed.deinit();
         const outcome = observed.value orelse committed: {
-            const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
-                const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
-                if (now >= deadline) return error.DeadlineExceeded;
-                break :remaining deadline - now;
-            } else 30 * std.time.ns_per_s;
-            try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .claims = command } }, .{ .discovery = .cached, .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns, .required_local_term = scope.leader_term, .allow_remote_forward = false, .visibility_cancellation = context.cancellation, .index_owner_permission = .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context } });
+            try self.proposeIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .claims = command } }, try self.indexOwnerBatchRoute(scope, .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context }));
             var recovered = try session.claims(alloc, command, true);
             defer recovered.deinit();
             break :committed recovered.value orelse return error.InvalidPrivateIndexClaimReceipt;
@@ -16705,7 +16768,7 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        return decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        return decision.signRaftConsumption(request, binding, record, (try self.raftIndexLocalScope(group_id, rooted, context)).facts, root);
     }
 
     fn signRaftIndexClaims(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
@@ -16713,7 +16776,7 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftClaims(request, command, outcome, scope, root);
+        return decision.signRaftClaims(request, command, outcome, scope.facts, root);
     }
 
     fn nativeIndexOwnerControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_index_owner_execution.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_index_owner_execution.Result {
@@ -16736,7 +16799,7 @@ pub const DataServer = struct {
         const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
         try request.validate(group_id);
         const registration = self.store_registration orelse return error.IndexOwnerReceiptChanged;
-        try self.waitDataReadSafeWithCancellation(group_id, "index-owner-control", 30_000, context.cancellation);
+        try waitDataReadSafeControlled(self, group_id, "index-owner-control", .{ .timeout_ms = 30_000, .cancellation = context.cancellation });
         var lookup = request.lookup(.permission);
         lookup.raft_reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id };
         var permission = try execution.raftDecision(alloc, &self.status_source, lookup, context);
@@ -16752,15 +16815,10 @@ pub const DataServer = struct {
         if (request.operation == .cancel or request.operation == .cancel_complete or request.operation == .cancel_release) return self.raftIndexCancellationControl(alloc, group_id, table_name, request, lookup, &permission.value, &session, context);
         var rooted = try session.observe(alloc);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
-            const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
-            if (now >= deadline) return error.DeadlineExceeded;
-            break :remaining deadline - now;
-        } else 30 * std.time.ns_per_s;
-        var route: DataRaftBatchRoute = .{ .discovery = .cached, .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns, .required_local_term = scope.leader_term, .allow_remote_forward = false, .visibility_cancellation = context.cancellation, .index_owner_permission = .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context } };
+        var route: DataRaftBatchRoute = try self.indexOwnerBatchRoute(scope, .{ .decision = &permission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context });
         // Require current enrollment and reporter/root identity before any
         // effect, not merely when attempting post-commit decoration.
-        try (try permission.value.raftSigningView(lookup)).requireLocal(scope);
+        try (try permission.value.raftSigningView(lookup)).requireLocal(scope.facts);
         if (request.operation == .validate) return self.raftIndexValidationControl(alloc, group_id, table_name, request, lookup, &permission.value, &session, rooted, route);
         if (request.operation == .install or request.operation == .release) return self.raftIndexLifecycleControl(alloc, group_id, table_name, request, lookup, &permission.value, &session, rooted, route);
         if (request.operation == .source) {
@@ -16787,7 +16845,7 @@ pub const DataServer = struct {
             var prepared = try session.build(alloc, build, true);
             defer prepared.deinit();
             const progress = if (prepared.value == .page) committed: {
-                try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .build = prepared.value.page } }, route);
+                try self.proposeIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .build = prepared.value.page } }, route);
                 var recovered = try session.build(alloc, build, false);
                 defer recovered.deinit();
                 break :committed recovered.value.progress;
@@ -16800,7 +16858,7 @@ pub const DataServer = struct {
         if (already == null) {
             if (rooted.observation.binding) |binding| {
                 const command = try permission.value.raftControl(lookup, binding);
-                try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .control = command } }, route);
+                try self.proposeIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .control = command } }, route);
             } else {
                 if (request.operation != .fence) return error.GenerationAdmissionPending;
                 // Fetch immutable schema-sized inputs only for a genuinely
@@ -16810,7 +16868,7 @@ pub const DataServer = struct {
                 defer admission.deinit();
                 if (admission.value.disposition == .acknowledged) return .acknowledged;
                 if (!std.meta.eql(identity, try admission.value.raftExecutionIdentity(lookup))) return error.GenerationPublicationChanged;
-                try (try admission.value.raftSigningView(lookup)).requireLocal(scope);
+                try (try admission.value.raftSigningView(lookup)).requireLocal(scope.facts);
                 const header = try admission.value.raftAdmission();
                 const input = admission.value.inputs orelse return error.InvalidGenerationPublication;
                 var manifest = try input.prepareManifest(alloc, admission.value.head);
@@ -16822,7 +16880,7 @@ pub const DataServer = struct {
                 _ = std.base64.standard.Encoder.encode(b64, manifest.bytes);
                 const command: contract.Control = .{ .effect = .admitted, .binding = prepared.binding, .inputs_b64 = b64 };
                 route.index_owner_permission = .{ .decision = &admission.value, .request = lookup, .root_generation = rooted.root_generation, .context = context };
-                try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .control = command } }, route);
+                try self.proposeIndexOwnerBatch(alloc, group_id, table_name, &session, .{ .relational_index_owner_control = .{ .control = command } }, route);
             }
             rooted = try session.recoverCommitted(alloc);
         }
@@ -16853,7 +16911,7 @@ pub const DataServer = struct {
         defer session.deinit();
         var response: execution.RaftRecoveryControlResponse = .{ .root_generation = session.rootGeneration(), .accepted = grant.accepted };
         const scope = try self.raftIndexLocalScopeAtRoot(group_id, grant.identity(), session.rootGeneration(), context);
-        try grant.signing.requireLocal(scope);
+        try grant.signing.requireLocal(scope.facts);
         if (grant.terminal != null) {
             if (try self.raftIndexRecoverTerminal(alloc, table_name, group_id, request, permission, &session, scope, context)) |terminal| return terminal;
             // No terminal effect exists. Installation can be re-audited while
@@ -16904,7 +16962,7 @@ pub const DataServer = struct {
         }
         const ready = if (response.audit) |audit| audit.seal != null else if (response.installation) |installed| installed.command != null and installed.installed != null else true;
         if (ready) response.signed_ack = signed: {
-            const ack = if (response.state) |state| (if (grant.retained == .cancellation) grant.signCanceled(permission.head.revision, state, scope, root) else grant.sign(permission.head.revision, state, scope, root)) else if (response.audit) |audit| grant.signPhysical(permission.head.revision, audit.outcome, audit.seal, null, audit.outcome.audit.physical_root_incarnation, scope, root) else grant.signPhysical(permission.head.revision, response.installation.?.physical.?, null, response.installation.?.installed, response.installation.?.physical.?.audit.physical_root_incarnation, scope, root);
+            const ack = if (response.state) |state| (if (grant.retained == .cancellation) grant.signCanceled(permission.head.revision, state, scope.facts, root) else grant.sign(permission.head.revision, state, scope.facts, root)) else if (response.audit) |audit| grant.signPhysical(permission.head.revision, audit.outcome, audit.seal, null, audit.outcome.audit.physical_root_incarnation, scope.facts, root) else grant.signPhysical(permission.head.revision, response.installation.?.physical.?, null, response.installation.?.installed, response.installation.?.physical.?.audit.physical_root_incarnation, scope.facts, root);
             break :signed ack catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
@@ -16914,7 +16972,7 @@ pub const DataServer = struct {
         return .{ .raft_recovery = response };
     }
 
-    fn raftIndexRecoverTerminal(self: *DataServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_index_owner_execution.Request, permission: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, session: *antfly.public_api.ProvisionedKernelOwnerSource.RaftIndexOwnerSession, scope: @import("../metadata/relational_index/publication.zig").RaftLocalScope, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.relational_index_owner_execution.Result {
+    fn raftIndexRecoverTerminal(self: *DataServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_index_owner_execution.Request, permission: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, session: *antfly.public_api.ProvisionedKernelOwnerSource.RaftIndexOwnerSession, scope: IndexOwnerScope, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.relational_index_owner_execution.Result {
         const execution = antfly.public_api.relational_index_owner_execution;
         const local = @import("antfly_local_sources");
         const grant = permission.raft_recovery orelse return error.PrivateIndexRootRecoveryRequired;
@@ -16929,13 +16987,8 @@ pub const DataServer = struct {
                 try terminal.requireRecord(.{ .release = record }, grant.retained);
                 if (observed.value.gc) |gc| {
                     var lookup = request.lookup(.permission);
-                    lookup.raft_reporter = scope.reporter;
-                    const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
-                        const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
-                        if (now >= deadline) return error.DeadlineExceeded;
-                        break :remaining deadline - now;
-                    } else 30 * std.time.ns_per_s;
-                    try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = .{ .release_gc = gc } }, .{ .discovery = .cached, .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns, .required_local_term = scope.leader_term, .allow_remote_forward = false, .visibility_cancellation = context.cancellation, .index_owner_permission = .{ .decision = permission, .request = lookup, .root_generation = session.rootGeneration(), .context = context } });
+                    lookup.raft_reporter = scope.facts.reporter;
+                    try self.proposeIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = .{ .release_gc = gc } }, try self.indexOwnerBatchRoute(scope, .{ .decision = permission, .request = lookup, .root_generation = session.rootGeneration(), .context = context }));
                     var recovered = try session.lifecycle(alloc, .{ .release = intent }, false, null);
                     defer recovered.deinit();
                     progress_ = recovered.value.progress.release;
@@ -16969,7 +17022,7 @@ pub const DataServer = struct {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
-            break :signed grant.signTerminal(permission.head.revision, response.terminal.?, response.terminal_retired, actual, root) catch |err| {
+            break :signed grant.signTerminal(permission.head.revision, response.terminal.?, response.terminal_retired, actual.facts, root) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
@@ -16993,7 +17046,7 @@ pub const DataServer = struct {
             else => return error.InvalidRelationalIndexValidation,
         };
         if (command) |value| {
-            try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, original_route);
+            try self.proposeIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, original_route);
             var recovered = try session.build(alloc, validation, false);
             defer recovered.deinit();
             const response: execution.RaftValidationControlResponse = .{ .root_generation = rooted.root_generation, .state = .{ .progress = recovered.value.validation } };
@@ -17017,7 +17070,7 @@ pub const DataServer = struct {
             const seal = try audited.outcome.logicalCommand();
             var route = original_route;
             route.index_owner_permission.?.audited_validation = seal;
-            try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = .{ .validation_seal = seal } }, route);
+            try self.proposeIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = .{ .validation_seal = seal } }, route);
             // Retain the exact audited body, and recover only its committed
             // seal. No uncancellable filesystem lock/scan follows commit.
             var recovered = try session.build(alloc, validation, false);
@@ -17044,13 +17097,8 @@ pub const DataServer = struct {
         const root_generation = session.rootGeneration();
         const identity = input.identity();
         const scope = try self.raftIndexLocalScopeAtRoot(group_id, identity, root_generation, context);
-        try (try permission.raftSigningView(lookup)).requireLocal(scope);
-        const remaining_ns = if (context.deadline_ns) |deadline| remaining: {
-            const now = (antfly.public_api.table_catalog.RoutingBudget{ .io = context.deadline_io }).nowNs();
-            if (now >= deadline) return error.DeadlineExceeded;
-            break :remaining deadline - now;
-        } else 30 * std.time.ns_per_s;
-        var route: DataRaftBatchRoute = .{ .discovery = .cached, .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining_ns, .required_local_term = scope.leader_term, .allow_remote_forward = false, .visibility_cancellation = context.cancellation, .index_owner_permission = .{ .decision = permission, .request = lookup, .root_generation = root_generation, .context = context } };
+        try (try permission.raftSigningView(lookup)).requireLocal(scope.facts);
+        var route: DataRaftBatchRoute = try self.indexOwnerBatchRoute(scope, .{ .decision = permission, .request = lookup, .root_generation = root_generation, .context = context });
         var admission: ?std.json.Parsed(publication.OwnerDecision) = null;
         defer if (admission) |*value| value.deinit();
         var encoded_manifest: ?[]u8 = null;
@@ -17062,7 +17110,7 @@ pub const DataServer = struct {
             admission = try execution.raftDecision(alloc, &self.status_source, admission_lookup, context);
             if (admission.?.value.disposition == .acknowledged) return .acknowledged;
             if (!std.meta.eql(identity, try admission.?.value.raftExecutionIdentity(admission_lookup))) return error.GenerationPublicationChanged;
-            try (try admission.?.value.raftSigningView(admission_lookup)).requireLocal(scope);
+            try (try admission.?.value.raftSigningView(admission_lookup)).requireLocal(scope.facts);
             const header = try admission.?.value.raftCancellationAdmission();
             if (!header.eql(input.cancel)) return error.GenerationPublicationChanged;
             var manifest = try (admission.?.value.inputs orelse return error.InvalidGenerationPublication).prepareManifest(alloc, admission.?.value.head);
@@ -17075,7 +17123,7 @@ pub const DataServer = struct {
         }
         var progress = prepared.value.progress;
         if (command) |value| {
-            try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, route);
+            try self.proposeIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, route);
             var recovered = try session.cancelStep(alloc, input, false);
             defer recovered.deinit();
             progress = recovered.value.progress;
@@ -17103,8 +17151,8 @@ pub const DataServer = struct {
                 break :signed null;
             };
             const ack = switch (progress) {
-                .cancel => |state| permission.signRaftCancellation(lookup, state.completed.?, actual, root),
-                .release => |record| permission.signRaftCancellationRelease(lookup, record.?, actual, root),
+                .cancel => |state| permission.signRaftCancellation(lookup, state.completed.?, actual.facts, root),
+                .release => |record| permission.signRaftCancellationRelease(lookup, record.?, actual.facts, root),
             };
             break :signed ack catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
@@ -17135,7 +17183,7 @@ pub const DataServer = struct {
         if (command) |value| {
             var route = original_route;
             if (value == .install) route.index_owner_permission.?.audited_installation = value.install;
-            try self.proposeRaftIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, route);
+            try self.proposeIndexOwnerBatch(alloc, group_id, table_name, session, .{ .relational_index_owner_control = value }, route);
             // Only recover bounded retained records after commit. Keep the
             // pre-proposal physical audit; never start an uncancellable scan.
             var recovered = try session.lifecycle(alloc, input, false, null);
@@ -17153,8 +17201,8 @@ pub const DataServer = struct {
                 break :signed null;
             };
             const ack = switch (progress) {
-                .install => |value| permission.signRaftInstallation(lookup, value.installed.?, value.physical.?, value.physical.?.audit.physical_root_incarnation, scope, root),
-                .release => |value| permission.signRaftRelease(lookup, value, scope, root),
+                .install => |value| permission.signRaftInstallation(lookup, value.installed.?, value.physical.?, value.physical.?.audit.physical_root_incarnation, scope.facts, root),
+                .release => |value| permission.signRaftRelease(lookup, value, scope.facts, root),
             };
             break :signed ack catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
@@ -17169,7 +17217,7 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        return permission.signRaftValidation(lookup, audited, audited.outcome.audit.physical_root_incarnation, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        return permission.signRaftValidation(lookup, audited, audited.outcome.audit.physical_root_incarnation, (try self.raftIndexLocalScope(group_id, rooted, context)).facts, root);
     }
 
     fn signRaftIndexOwnerControl(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request_: @import("../metadata/relational_index/publication.zig").OwnerRequest, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").Ack {
@@ -17180,7 +17228,7 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftControl(request, rooted.observation, scope, root);
+        return decision.signRaftControl(request, rooted.observation, scope.facts, root);
     }
 
     fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, wire: @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
@@ -17188,24 +17236,54 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftSource(request, wire, scope, root);
+        return decision.signRaftSource(request, wire, scope.facts, root);
     }
 
     /// Bind a leased owner observation to actual local Raft leadership and the
     /// shared completed prefix. This reads no caller-supplied term/replica and
     /// never creates a new reporter identity during receipt recovery. Proposal
     /// must still CAS this exact term; this snapshot is not a leadership lease.
-    fn raftIndexLocalScope(self: *DataServer, group_id: u64, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RaftLocalScope {
+    fn raftIndexLocalScope(self: *DataServer, group_id: u64, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !IndexOwnerScope {
         try rooted.observation.validate(rooted.identity);
         return self.raftIndexLocalScopeAtRoot(group_id, rooted.identity, rooted.root_generation, context);
     }
 
-    fn raftIndexLocalScopeAtRoot(self: *DataServer, group_id: u64, identity: @import("antfly_local_sources").storage_db_relational_index_raft_contract.Identity, root_generation: u64, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RaftLocalScope {
+    fn raftIndexLocalScopeAtRoot(self: *DataServer, group_id: u64, identity: @import("antfly_local_sources").storage_db_relational_index_raft_contract.Identity, root_generation: u64, context: antfly.public_api.operation.RequestContext) !IndexOwnerScope {
         try context.ensureActive();
         try identity.validate();
         if (group_id == 0 or identity.owner_group_id != group_id) return error.PrivateIndexOwnerJobChanged;
         if (root_generation == 0) return error.PrivateIndexRootRecoveryRequired;
-        return self.raftLocalOwnerScopeAtRoot(group_id, identity.namespace, root_generation, context);
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                const registration = self.store_registration orelse return error.IndexOwnerReceiptChanged;
+                lockAtomic(&self.reporter_incarnation_mutex);
+                const reporter = self.reporter_incarnation;
+                self.reporter_incarnation_mutex.unlock();
+                if (reporter == 0) return error.IndexOwnerReceiptChanged;
+                const token = try mounted.acquireAvailableWork(group_id, context.cancellation);
+                if (token.node != registration.node_id) return error.IndexOwnerReceiptChanged;
+                const view = try mounted.captureWorkPrefix(identity.namespace.table_id, token, context);
+                const cut = view.completed.quepaxa.?;
+                return .{
+                    .facts = .{
+                        .group_id = group_id,
+                        .namespace = identity.namespace,
+                        .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id },
+                        .reporter_incarnation = reporter,
+                        .replica_id = view.replica_id,
+                        .replica_catalog_revision = cut.mount_generation,
+                        .root_generation = root_generation,
+                        .leader_term = token.configuration,
+                        .completed_index = view.completed.applied_index,
+                        .quepaxa_prefix = view.completed,
+                    },
+                    .work = .{ .token = token, .mount_generation = cut.mount_generation },
+                };
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        return .{ .facts = try self.raftLocalOwnerScopeAtRoot(group_id, identity.namespace, root_generation, context) };
     }
 
     fn raftLocalOwnerScopeAtRoot(self: *DataServer, group_id: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace, root_generation: u64, context: antfly.public_api.operation.RequestContext) !@import("../metadata/store_root_attestation.zig").RaftLocalScope {
@@ -22243,24 +22321,8 @@ pub const DataServer = struct {
             try @import("antfly_local_sources").system_catalog_logical_replication_publisher.validateCollectionBatch(req);
             try self.requirePublicationCollectionPermission(alloc, permission, context);
         } else if (route.publication_capture_context != null) return error.InvalidLogicalCaptureControl;
-        // A decoded Raft command is not metadata permission. A dedicated
-        // receiver must independently obtain the live owner decision first.
-        if (req.relational_index_owner_control) |command| {
-            const permission = route.index_owner_permission orelse return error.UnsupportedNativeIndexOwner;
-            try permission.context.ensureActive();
-            if (route.required_local_term == null or route.allow_remote_forward or permission.root_generation == 0 or
-                permission.request.group_id != group_id) return error.InvalidGenerationPublication;
-            switch (command) {
-                .control => |control| try permission.decision.requireRaftProposal(alloc, table_name, permission.request, control),
-                .build => |build| try permission.decision.requireRaftBuildProposal(table_name, permission.request, build),
-                .claims => |claims| try permission.decision.requireRaftClaimsProposal(table_name, permission.request, claims),
-                .consume => |consume| try permission.decision.requireRaftConsumptionProposal(table_name, permission.request, consume, permission.accepted_source orelse return error.InvalidPrivateIndexClaimReceipt),
-                .inventory_validation, .generation_validation, .validation_seal => try permission.decision.requireRaftValidationProposal(table_name, permission.request, command, permission.audited_validation),
-                .install => |install| try permission.decision.requireRaftInstallationProposal(table_name, permission.request, install, permission.audited_installation),
-                .release, .release_gc => try permission.decision.requireRaftReleaseProposal(table_name, permission.request, command),
-                .cancel_intent, .cancel_control, .cancel_cleanup, .cancel_artifacts, .cancel_claims, .cancel_complete, .cancel_release => try permission.decision.requireRaftCancellationProposal(alloc, table_name, permission.request, command),
-            }
-        } else if (route.index_owner_permission != null) return error.InvalidGenerationPublication;
+        if (route.index_owner_work != null) return error.InvalidGenerationPublication;
+        try validateIndexOwnerProposal(alloc, group_id, table_name, req, route);
         // Do not allow a private/direct batch route to bypass the metadata
         // admission policy. This happens before a protocol barrier or a data
         // entry can be appended, so rejection is never an ambiguous outcome.
@@ -60304,11 +60366,12 @@ fn consumerTests() type {
             server.reporter_incarnation = 4;
             server.data_raft_mutex = .unlocked;
             server.data_raft = &service;
+            server.quepaxa_shards = null;
             server.data_raft_apply = &apply_sm;
             try std.testing.expectError(error.NotLeader, server.raftIndexLocalScope(group, rooted, .{}));
             try host.runtime_host.campaignGroup(group);
             for (0..8) |_| _ = try host.runtime_host.processReady(group);
-            const actual = try server.raftIndexLocalScope(group, rooted, .{});
+            const actual = (try server.raftIndexLocalScope(group, rooted, .{})).facts;
             try std.testing.expectEqual(group, actual.group_id);
             try std.testing.expectEqualDeep(rooted.identity.namespace, actual.namespace);
             try std.testing.expectEqual(@as(u64, 2), actual.reporter.node_id);
@@ -60330,7 +60393,7 @@ fn consumerTests() type {
             try std.testing.expect(try replica_catalog.catalog().removeReplica(group));
             try std.testing.expectError(error.ReplicaCatalogUnavailable, server.raftIndexLocalScope(group, rooted, .{}));
             try replica_catalog.catalog().upsertReplica(admitted);
-            const restored_scope = try server.raftIndexLocalScope(group, rooted, .{});
+            const restored_scope = (try server.raftIndexLocalScope(group, rooted, .{})).facts;
             try std.testing.expect(restored_scope.replica_catalog_revision > actual.replica_catalog_revision);
             var foreign_record = admitted;
             foreign_record.local_node_id += 1;

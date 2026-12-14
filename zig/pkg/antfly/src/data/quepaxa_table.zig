@@ -369,7 +369,8 @@ pub const TableHost = struct {
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
-        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission) anyerror!void,
+        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission, ?u64) anyerror!void,
+        capture_work_prefix: *const fn (*anyopaque, u64, WorkToken, operation.RequestContext) anyerror!WorkPrefix,
         schema_replica_id: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
         schema_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, []const u8, WorkToken, operation.RequestContext) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
@@ -540,6 +541,20 @@ pub const TableHost = struct {
         return entry.work.acquire(entry.work.ptr, cancellation, .recover);
     }
 
+    pub const WorkPrefix = struct {
+        replica_id: u64,
+        completed: ReadSafetyBarrier.FrozenProof,
+    };
+
+    /// Return the applied prefix that still authorizes the exact worker.
+    pub fn captureWorkPrefix(self: *TableHost, table_id: u64, token: WorkToken, context: operation.RequestContext) !WorkPrefix {
+        const entry = (try self.acquire(token.group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        var result = try entry.work.capture_work_prefix(entry.work.ptr, table_id, token, context);
+        result.completed.quepaxa.?.mount_generation = entry.generation;
+        return result;
+    }
+
     pub fn schemaReplicaId(self: *TableHost, group: u64, table: []const u8, table_id: u64) !u64 {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
@@ -622,13 +637,21 @@ pub const TableHost = struct {
         if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null);
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null);
+    }
+
+    pub fn batchIndexOwner(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, mount_generation: u64, root_generation: u64) !void {
+        if (root_generation == 0 or req.relational_index_owner_control == null) return error.InvalidBatchRequest;
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        if (entry.generation != mount_generation) return error.PrivateIndexRootRecoveryRequired;
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, null, root_generation);
     }
 
     pub fn batchOwnedTopology(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, control: merge_write.OrderedAdmission) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, &control);
+        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, &control, null);
     }
 
     /// Submit an identified document batch through the mounted shard's normal
@@ -884,7 +907,49 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+        }
+
+        fn captureMountedWorkPrefix(ptr: *anyopaque, table_id: u64, token: WorkToken, context: operation.RequestContext) !TableHost.WorkPrefix {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            if (!self.publicServing() or self.binding.table_id != table_id or self.binding.native_first)
+                return error.ShardWorkChanged;
+            const config = self.peer.log.config;
+            const ordinal = std.mem.indexOfScalar(u64, &config.members, config.node) orelse return error.WrongReplicaPlacement;
+            var quorum = self.workWait(context.cancellation);
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{
+                .deadline_ns = context.deadline_ns,
+                .io = context.deadline_io,
+            }) orelse quorum.clock.deadline_ns.?);
+
+            const Capture = struct {
+                work: WorkObservation,
+                token: WorkToken,
+                hash: [32]u8 = undefined,
+
+                pub fn open(capture: *@This(), index: u64) !void {
+                    try capture.work.open(index);
+                    const mount = capture.work.mount;
+                    if (!capture.token.equals(try mount.requireLocalWork(capture.work))) return error.ShardWorkChanged;
+                    capture.hash = try mount.peer.log.prefixHash(index);
+                }
+            };
+            var capture: Capture = .{ .work = .{ .mount = self }, .token = token };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture }) catch |err| return switch (err) {
+                error.CatalogRoutingSnapshotTimeout => error.DeadlineExceeded,
+                else => err,
+            };
+            try context.ensureActive();
+            return .{
+                .replica_id = @intCast(ordinal + 1),
+                .completed = .{ .applied_index = index, .quepaxa = .{
+                    .incarnation = token.incarnation,
+                    .configuration = token.configuration,
+                    .prefix = capture.hash,
+                } },
+            };
         }
 
         fn schemaMountedReplicaId(ptr: *anyopaque, table: []const u8, table_id: u64) !u64 {
@@ -1170,10 +1235,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.claimWork(expected_generation, cancellation);
         }
 
-        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt, control: ?*const merge_write.OrderedAdmission) !void {
+        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt, control: ?*const merge_write.OrderedAdmission, root_generation: ?u64) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (req.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null, control);
+            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null, control, root_generation);
         }
 
         fn releaseMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -1795,7 +1860,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false, null, null);
+            return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false, null, null, null);
         }
 
         pub fn controlReturnSource(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, command: return_source.Command, context: operation.RequestContext) anyerror![]u8 {
@@ -1831,7 +1896,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             req.seed_report = null;
             const fingerprint = try identifiedFingerprint(a, table, req, id);
             const identity: RequestIdentity = .{ .id = id, .digest = fingerprint };
-            return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity, null);
+            return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity, null, null);
         }
 
         fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {
@@ -1928,16 +1993,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
             if (incoming.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false, null, null);
+            return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false, null, null, null);
         }
 
         fn generationControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try validateGenerationControl(command);
-            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null);
+            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null, null);
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission, index_root_generation: ?u64) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
             // The proposal carries durable effects. This callback is local to
             // the frontend and cannot be replayed by the applying voters.
@@ -2126,7 +2191,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
 
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control, .index_root_generation = index_root_generation } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -2331,6 +2396,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         ((req.relational_topology == null and req.relational_index_owner_control == null) or runtime.needsDenseRepairWritePreflight(req));
                     var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write);
                     defer if (owner) |*value| value.deinit(a);
+                    if (work.index_root_generation) |expected| {
+                        const descriptor = owner orelse return error.PrivateIndexRootRecoveryRequired;
+                        const actual = try local.storage_db_root_signing_identity.attestedRootGeneration(descriptor.generation);
+                        if (actual != expected) return error.PrivateIndexRootRecoveryRequired;
+                    }
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
                         // Every voter in this application understands this exact row
@@ -3268,6 +3338,7 @@ const QueuedRows = struct {
     proposal_receipt: ?*types.OrderedApplyReceipt = null,
     identity: ?RequestIdentity = null,
     control: ?*const merge_write.OrderedAdmission = null,
+    index_root_generation: ?u64 = null,
     history_control: ?struct { command: HistoryCommand, receipt: *?types.OrderedApplyReceipt } = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {

@@ -27916,12 +27916,13 @@ pub const ApplyStore = struct {
         } else if (retained != null) return error.InvalidCatalogRecord;
         const cleanup_refresh = head.phase == .canceling and logical_present and (action == .fenced or action == .reserved) and (try previous_owner.latestReceiptAction()) == action;
         try self.requireIndexOwnerSignedCutTxn(txn, group_id, ack.signed, head.reader_requirements, action == .canceled or action == .cancel_released or cleanup_refresh);
+        const completed = ack.signed.completedPrefix();
         if (ack.validation) |witness| {
             if (logical_present and (try previous_owner.latestReceiptAction()) == .validated) {
-                _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .validation_recovery);
-            } else _ = try self.verifyRelationalIndexAuditTxn(txn, group_id, witness.signed, witness.outcome);
+                _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, completed, .validation_recovery);
+            } else _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, completed, .validation);
         }
-        if (ack.installation) |witness| try self.verifyRelationalIndexInstallationTxn(txn, group_id, witness);
+        if (ack.installation) |witness| try self.verifyRelationalIndexInstallationTxn(txn, group_id, witness, completed);
         if (ack.cancellation) |witness| try self.verifyRelationalIndexCancellationTxn(txn, group_id, head, previous_owner, witness, ack.signed);
         if (action == .released)
             try self.verifyRelationalIndexReleaseTxn(txn, group_id, head, previous_owner, ack.signed, ack.terminal);
@@ -27998,6 +27999,7 @@ pub const ApplyStore = struct {
     }
 
     const OwnerRootProofOptions = struct {
+        const Prefix = ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof;
         cleanup: bool = false,
         require_source_authority: bool = false,
         allow_quepaxa_prefix: bool = false,
@@ -28005,34 +28007,51 @@ pub const ApplyStore = struct {
         /// Only an independently signed native view with a certified shared
         /// prefix may have a genuinely empty data cut below that prefix.
         allow_empty_data_cut: bool = false,
-        completed: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
+        completed: Prefix = null,
     };
 
-    fn requireQuePaxaSchemaOwnerPlacementTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, placement: raft_reconciler.PlacementIntent, store: metadata.StoreRecord, incarnation: [32]u8, completed: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof) !void {
-        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
-        const shard = placement.record.group_id;
-        if (placement.record.bootstrap_mode != .quepaxa_genesis or
-            !std.mem.eql(u8, &cut.incarnation, &incarnation))
-            return error.IndexOwnerReceiptChanged;
+    const QuePaxaOwnerPlacement = struct {
+        configuration: u64,
+        inherited_cut: ?struct { index: u64, hash: [32]u8 } = null,
+    };
 
+    fn quepaxaOwnerPlacementTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, placement: raft_reconciler.PlacementIntent, store: metadata.StoreRecord) !QuePaxaOwnerPlacement {
+        const shard = placement.record.group_id;
+        if (placement.record.bootstrap_mode != .quepaxa_genesis) return error.IndexOwnerReceiptChanged;
         var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, shard)) orelse
             return error.IndexOwnerReceiptChanged;
         defer genesis.deinit();
         const active = try self.loadQuePaxaServingSuccessorTxn(self.alloc, txn, metadata_group, genesis.value);
         defer if (active) |value| value.deinit();
+        var configuration: QuePaxaOwnerPlacement = .{ .configuration = 1 };
         const members = if (active) |successor| members: {
             const current = successor.serving().genesis();
-            const sealed = successor.ready;
-            if (cut.configuration != sealed.predecessor_epoch + 1 or !current.matchesSuccessorPlacement(placement) or
-                completed.applied_index < sealed.cut.index or
-                (completed.applied_index == sealed.cut.index and !std.mem.eql(u8, &cut.prefix, &sealed.cut.hash)))
-                return error.IndexOwnerReceiptChanged;
+            if (!current.matchesSuccessorPlacement(placement)) return error.IndexOwnerReceiptChanged;
+            configuration = .{
+                .configuration = successor.ready.predecessor_epoch + 1,
+                .inherited_cut = .{ .index = successor.ready.cut.index, .hash = successor.ready.cut.hash },
+            };
             break :members current.members;
         } else members: {
-            if (cut.configuration != 1 or !genesis.value.matchesPlacement(placement)) return error.IndexOwnerReceiptChanged;
+            if (!genesis.value.matchesPlacement(placement)) return error.IndexOwnerReceiptChanged;
             break :members genesis.value.members;
         };
-        if (!members[@intCast(placement.record.replica_id - 1)].matchesStore(store)) return error.IndexOwnerReceiptChanged;
+        const replica = placement.record.replica_id;
+        if (replica == 0 or replica > members.len or !members[@intCast(replica - 1)].matchesStore(store))
+            return error.IndexOwnerReceiptChanged;
+        return configuration;
+    }
+
+    fn requireQuePaxaSchemaOwnerPlacementTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, placement: raft_reconciler.PlacementIntent, store: metadata.StoreRecord, incarnation: [32]u8, completed: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof) !void {
+        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (!std.mem.eql(u8, &cut.incarnation, &incarnation)) return error.IndexOwnerReceiptChanged;
+        const active = try self.quepaxaOwnerPlacementTxn(txn, metadata_group, placement, store);
+        if (cut.configuration != active.configuration) return error.IndexOwnerReceiptChanged;
+        if (active.inherited_cut) |anchor| {
+            if (completed.applied_index < anchor.index or
+                (completed.applied_index == anchor.index and !std.mem.eql(u8, &cut.prefix, &anchor.hash)))
+                return error.IndexOwnerReceiptChanged;
+        }
     }
 
     /// Enrollment, placement, reporter and actual source-cut verification is
@@ -28185,7 +28204,7 @@ pub const ApplyStore = struct {
     /// and current root authority in one read set. This stages no writes; any
     /// accepting publication transaction must repeat this exact verification.
     pub fn verifyRelationalIndexAuditTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedAudit, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome) ![32]u8 {
-        return self.verifyRelationalIndexAuditModeTxn(txn, group_id, signed, outcome, .validation);
+        return self.verifyRelationalIndexAuditModeTxn(txn, group_id, signed, outcome, null, .validation);
     }
 
     /// The binding must come from the retained metadata plan, not the ACK.
@@ -28271,9 +28290,9 @@ pub const ApplyStore = struct {
         try index_publication.requireCancellationReleaseReceipt(group_id, incarnation, head, owner, accepted, signed, terminal);
     }
 
-    fn verifyRelationalIndexInstallationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, witness: index_publication.InstallationWitness) !void {
+    fn verifyRelationalIndexInstallationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, witness: index_publication.InstallationWitness, completed: OwnerRootProofOptions.Prefix) !void {
         _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.index_publication_installation_version);
-        _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .installation);
+        _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, completed, .installation);
         const table_id = witness.outcome.binding.fence.namespace.table_id;
         const ordinal = witness.outcome.binding.ordinal;
         var buf: [192]u8 = undefined;
@@ -28287,7 +28306,7 @@ pub const ApplyStore = struct {
             !std.mem.eql(u8, &witness.command.metadata_decision, &try index_publication.InstallGrant.decisionDigest(group_id, incarnation, head))) return error.IndexOwnerReceiptChanged;
     }
 
-    fn verifyRelationalIndexAuditModeTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedAudit, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, comptime mode: enum { validation, validation_recovery, installation }) ![32]u8 {
+    fn verifyRelationalIndexAuditModeTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedAudit, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, completed: OwnerRootProofOptions.Prefix, comptime mode: enum { validation, validation_recovery, installation }) ![32]u8 {
         const audit_digest = try signed.verifiedDigest(outcome);
         const current = try self.currentIndexBuildOwnerTxnImpl(txn, group_id, outcome.binding, null, switch (mode) {
             .validation => .validation,
@@ -28300,7 +28319,18 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &try frozen.expected.digest(), &try outcome.expected.digest()) or
             outcome.audit.source_members.? != frozen.source_members or
             !outcome.audit.canonical_position.?.strictlyAfter(frozen.source_position)) return error.IndexOwnerReceiptChanged;
-        try self.requireIndexOwnerRootProofTxn(txn, group_id, current.owner, outcome.audit.canonical_position.?, signed.proof, current.head.reader_requirements, false);
+        const position = outcome.audit.canonical_position.?;
+        if (completed) |prefix| {
+            const cut = prefix.quepaxa orelse return error.InvalidControlReceiptPosition;
+            if (position != .raft or position.raft.term > cut.configuration or position.raft.index > prefix.applied_index)
+                return error.InvalidControlReceiptPosition;
+        }
+        try current.owner.validate();
+        try self.requireOwnerRootProofTxn(txn, group_id, .{
+            .group_id = current.owner.group_id,
+            .namespace = current.owner.namespace,
+            .authority = if (current.owner.authority == .raft) .raft else .native,
+        }, position, signed.proof, current.head.reader_requirements, .{ .allow_quepaxa_prefix = true, .completed = completed });
         return signed.proof.commitment(audit_digest);
     }
 
@@ -28718,11 +28748,21 @@ pub const ApplyStore = struct {
         const status = report.group_statuses[0];
         if (runtime.group_id != owner.group_id or runtime.table_id != owner.namespace.table_id or
             runtime.store_id != current.store_id or runtime.node_id != current.node_id or
-            status.group_id != owner.group_id or status.raft_term == 0) return null;
+            status.group_id != owner.group_id) return null;
         const source = runtime.source_authority orelse return null;
         if (source.kind != .raft or source.sequence != 0 or !std.mem.eql(u8, &source.namespace, &@import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(owner.namespace))) return null;
         const root_epoch = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return null;
-        const view: index_publication.RaftSigningView = .{ .identity = identity, .reporter_incarnation = current.reporter_incarnation, .group_id = owner.group_id, .namespace = owner.namespace, .replica_id = placement.record.replica_id, .root_generation = root_epoch, .reported_term = status.raft_term, .reported_applied_index = status.raft_applied_index };
+        const configuration: ?u64 = if (placement.record.bootstrap_mode == .quepaxa_genesis) configuration: {
+            const voters = metadata_table_manager.voterSetFingerprint(placement.peer_node_ids, null);
+            if (!status.local_voter or !status.voter_set_known or !std.mem.eql(u8, &status.voter_set_fingerprint, &voters)) return null;
+            const actual = self.quepaxaOwnerPlacementTxn(txn, group_id, placement, current) catch |err| switch (err) {
+                error.IndexOwnerReceiptChanged => return null,
+                else => return err,
+            };
+            break :configuration actual.configuration;
+        } else null;
+        if (configuration == null and status.raft_term == 0) return null;
+        const view: index_publication.RaftSigningView = .{ .identity = identity, .reporter_incarnation = current.reporter_incarnation, .group_id = owner.group_id, .namespace = owner.namespace, .replica_id = placement.record.replica_id, .root_generation = root_epoch, .reported_term = status.raft_term, .reported_applied_index = status.raft_applied_index, .quepaxa_configuration = configuration };
         try view.validate(incarnation, owner);
         return view;
     }

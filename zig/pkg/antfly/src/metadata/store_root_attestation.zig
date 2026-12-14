@@ -45,6 +45,7 @@ pub const RaftLocalScope = struct {
     root_generation: u64,
     leader_term: u64,
     completed_index: u64,
+    quepaxa_prefix: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
 };
 
 /// The shared physical ownership facts. Logical job identity and protocol-
