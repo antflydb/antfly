@@ -2904,7 +2904,9 @@ pub const RaftTableApplyStateMachine = struct {
         if (snapshot) |value| if (value.metadata.index > completed_index) {
             // The native-aware raw builder already prepared both stores from
             // one checkpoint and published through the generation-CAS path.
-            if (@import("../replication/native_snapshot_delegate.zig").isNative(value.data)) {
+            if (@import("../replication/native_snapshot_delegate.zig").isNative(value.data) or
+                std.mem.startsWith(u8, value.data, @import("antfly_local_sources").storage_encrypted_backup.magic))
+            {
                 lockAtomic(&self.applied_mutex);
                 const installed = self.retry_apply_checkpoints.get(group_id).?.native_snapshot_installed;
                 self.applied_mutex.unlock();
@@ -9511,6 +9513,7 @@ pub const DataServer = struct {
     metadata_service: ?*antfly.metadata_service.MetadataService = null,
     metadata_http_service: ?*antfly.metadata_service.MetadataHttpService = null,
     data_raft: ?*antfly.raft.ManagedHttpHostService = null,
+    raft_directory_keys: bool = false,
     quepaxa_shards: ?*@import("quepaxa_shards.zig").Host = null,
     data_raft_mutex: std.atomic.Mutex = .unlocked,
     data_raft_protocol_capability_mutex: std.atomic.Mutex = .unlocked,
@@ -10401,6 +10404,7 @@ pub const DataServer = struct {
             owner_source.deinit();
             self.alloc.destroy(owner_source);
         }
+        owner_source.raft_directory_keys = self.raft_directory_keys;
         owner_source.online_source_authority = if (self.api_server_cfg.deployment_mode == .standalone and self.data_raft == null) .native else .raft;
         owner_source.native_lock_authority = .{ .ptr = self, .authorize_fn = authorizeNativeSqlLock };
         owner_source.native_terminal_authority = .{ .ptr = self, .observe_fn = observeNativeTerminalDecision, .complete_ack_fn = completeNativeTerminalRetention };
@@ -27665,6 +27669,10 @@ pub const DataServer = struct {
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
+                // Reuse the membership-bound decoder preflight. Never publish
+                // portable native snapshots until the barrier has committed.
+                if (raft.host.http_host.server.cfg.raft_directory_transfer)
+                    required_protocol_version = @max(required_protocol_version, protocol.raft_portable_native_snapshot_protocol_version);
                 protocol_activation_entry = activation_entry;
                 if (activation_entry.protocol_version.load(.acquire) >= required_protocol_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
@@ -27993,6 +28001,8 @@ pub const DataServer = struct {
                                 protocol_activation_entry.?.pending_term.store(status.hard.current_term, .release);
                             }
                         }
+                        if (raft.host.http_host.server.cfg.raft_directory_transfer and active_protocol_version < protocol.raft_portable_native_snapshot_protocol_version)
+                            return error.UnsupportedRaftBatchProtocolVersion;
                         if (active_protocol_version < minimum_protocol_version) {
                             if (protocol.contextArtifactProtocolVersion(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
@@ -41647,12 +41657,23 @@ pub const DataServer = struct {
             break :blk host;
         } else null;
         errdefer if (quepaxa_shards) |host| host.deinit();
-        const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (quepaxa_shards != null) blk: {
+        // Bind before starting the Raft host. Recovery can open a table
+        // before the first API request constructs the kernel owner source.
+        const raft_keyring = try @import("../quepaxa/replica_wal.zig").keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
+        if (raft_keyring) |keyring| {
+            if (!linked_storage or quepaxa_shards != null or !cfg.enable_data_raft or cfg.store_registration == null)
+                return error.InvalidConfiguration;
+            const handle = cfg.storage_kernel_context_handle orelse if (storage_kernel_context) |context| context.handle else null;
+            try kernel_owner_client.Context.configureRaftTableDirectoryKeys(handle orelse return error.StorageKernelOwnerUnavailable, cfg.replica_root_dir, keyring);
+        }
+        const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = blk: {
             const keys = @import("../quepaxa/replica_wal.zig");
-            const keyring = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_KEYRING");
-            const transfer_keyring = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING");
-            const transfer_scope = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE");
+            const raft = quepaxa_shards == null;
+            const keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_KEYRING" else "ANTFLY_QUEPAXA_DATA_KEYRING");
+            const transfer_keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING");
+            const transfer_scope = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE");
             if (keyring == null and transfer_keyring == null and transfer_scope == null) break :blk null;
+            if (raft and (raft_keyring == null or keyring == null)) return error.InvalidConfiguration;
             var scope: [16]u8 = undefined;
             const encoded = transfer_scope orelse return error.InvalidConfiguration;
             if (encoded.len != scope.len * 2) return error.InvalidConfiguration;
@@ -41661,7 +41682,7 @@ pub const DataServer = struct {
                 .keyring_path = keyring,
                 .transfer = .{ .scope = scope, .keyring_path = transfer_keyring orelse return error.InvalidConfiguration },
             };
-        } else null;
+        };
         var data_raft: ?*antfly.raft.ManagedHttpHostService = null;
         errdefer if (data_raft) |raft| {
             raft.deinit();
@@ -41745,7 +41766,16 @@ pub const DataServer = struct {
                     });
                     break :blk raft;
                 };
+                initialized_data_raft.host.http_host.server.cfg.raft_directory_transfer = raft_keyring != null and data_apply_protection != null;
                 data_raft = initialized_data_raft;
+                // The first placement transition must admit both the restored
+                // host roster and its successor. In particular, a merged donor
+                // may still have outstanding replay before retirement.
+                if (quepaxa_shards == null) {
+                    const restored = try initialized_data_raft.host.http_host.host.listGroupIds(alloc);
+                    defer alloc.free(restored);
+                    if (restored.len != 0) try initialized_data_raft.retainDataApplyGroups(restored);
+                }
                 data_raft_apply.?.topology_apply_store = initialized_data_raft.host.owned_data_store;
             }
         }
@@ -41762,6 +41792,7 @@ pub const DataServer = struct {
             .alloc = alloc,
             .remote_metadata = remote_metadata,
             .data_raft = data_raft,
+            .raft_directory_keys = raft_keyring != null,
             .quepaxa_shards = quepaxa_shards,
             .data_raft_factory = data_raft_factory,
             .data_raft_store = data_raft_store,

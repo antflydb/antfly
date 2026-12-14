@@ -66,18 +66,18 @@ from process_lifecycle import quepaxa_metadata_worker
 BACKUP_CONNECTION = "e2e-backups"
 
 
-def _quepaxa_table_stores(root, group, identity):
+def _table_directory_stores(root, group, identity, backend="quepaxa"):
     group_root = root / f"group-{group}"
     primary = group_root / "table-db"
     assert (group_root / "table-directory-key.enrolled").is_file()
     primary_owner = hashlib.sha256(
         b"antfly/embedded/directory-table-owner/v1\x00"
-        + b"antfly/quepaxa/table-root/v1/"
+        + f"antfly/{backend}/table-root/v1/".encode()
         + identity[12:28].hex().encode()
         + group.to_bytes(8, "little")
     ).hexdigest()
     journal_owner = hashlib.sha256(
-        b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
+        f"antfly/{backend}/change-journal/v1\x00".encode() + primary_owner.encode()
     ).hexdigest()
     return (
         (primary, primary_owner),
@@ -1325,6 +1325,7 @@ class ThreeByThreeBackupCluster:
         data_binary: str | None = None,
         cli_binary: str | None = None,
         protect_primary: bool = False,
+        protect_raft_transfer: bool = False,
         protect_quepaxa_replica: bool = False,
         auth_enabled: bool | None = None,
         data_voters: int = 3,
@@ -1358,17 +1359,23 @@ class ThreeByThreeBackupCluster:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
-            if backend == "quepaxa":
+            if backend == "quepaxa" or protect_primary:
                 roles = []
-                if protect_primary or protect_quepaxa_replica:
+                if protect_primary or protect_quepaxa_replica or protect_raft_transfer:
                     roles.append("PRIMARY")
+                if protect_raft_transfer:
+                    assert backend == "raft" and protect_primary
+                    roles.extend(("DATA", "DATA_SNAPSHOT"))
+                    self.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"] = (
+                        secrets.token_hex(16)
+                    )
                 if protect_quepaxa_replica:
                     roles.extend(("WAL", "METADATA", "DATA", "DATA_SNAPSHOT"))
                     self.process_env.setdefault(
                         "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16)
                     )
                 for role in roles:
-                    setting = f"ANTFLY_QUEPAXA_{role}_KEYRING"
+                    setting = f"ANTFLY_{backend.upper()}_{role}_KEYRING"
                     if self.process_env.get(setting):
                         continue
                     keyring = self.root / f"{role.lower()}-keyring.json"
@@ -3453,6 +3460,19 @@ def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster)
     assert set().union(*rosters.values()) == set(cluster.data_node_ids), rosters
 
 
+def _assert_markers_absent(root, markers):
+    overlap = max(map(len, markers)) - 1
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as file:
+            tail = b""
+            while block := file.read(256 * 1024):
+                window = tail + block
+                assert all(marker not in window for marker in markers), path
+                tail = window[-overlap:]
+
+
 def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=False):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
@@ -3472,7 +3492,6 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
         assert owner not in stores, path
         stores[owner] = verified["store_id"]
 
-    overlap = max(map(len, markers)) - 1
     for node, volume in enumerate(cluster.data_volumes, start=4):
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
@@ -3485,7 +3504,7 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
             expected_id=projection_key_id,
         )
         for group in groups:
-            table_stores = _quepaxa_table_stores(root, group, identity)
+            table_stores = _table_directory_stores(root, group, identity)
             for path, owner in table_stores:
                 verify_store(path, owner, keyring, key_id)
             if full_text:
@@ -3522,15 +3541,7 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
                 projection_keyring,
                 expected_id=projection_key_id,
             )
-        for path in root.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            with path.open("rb") as file:
-                tail = b""
-                while block := file.read(256 * 1024):
-                    window = tail + block
-                    assert all(marker not in window for marker in markers), path
-                    tail = window[-overlap:]
+        _assert_markers_absent(root, markers)
     assert len(stores) == len(set(stores.values())), "duplicate directory store ID"
     return stores
 
@@ -4199,18 +4210,59 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
     def audit():
         nonlocal stores
         if cluster.backend == "raft":
-            # Raft uses host volume protection. Check both active ranges on
+            # Raft always requires host volume protection. Check both ranges on
             # every disk, including the voter that missed the replacement.
             volume = cluster.root.parent
             assert volume.is_mount()
             assert cluster.process_env["TMPDIR"] == str(volume)
+            ring = cluster.process_env.get("ANTFLY_RAFT_PRIMARY_KEYRING")
+            projection_ring = cluster.process_env.get("ANTFLY_RAFT_DATA_KEYRING")
+            observed = {}
             for node in cluster.data_node_ids:
                 replica = cluster.root / f"data-{node}-replicas"
+                if ring:
+                    identity = (replica / "root_identity.checkpoint").read_bytes()
+                    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                if projection_ring:
+                    scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+                    roots = [(replica / "data-apply-store", f"{scope}/root")]
+                    roots.extend(
+                        (
+                            replica / "data-apply-groups" / f"group-{group}",
+                            f"{scope}/group-{group}",
+                        )
+                        for group in topology[1]
+                    )
+                    for path, owner in roots:
+                        report = _verify_directory_key(
+                            cluster.cli_binary, path, owner, projection_ring, "test"
+                        )
+                        assert owner not in observed
+                        observed[owner] = report["store_id"]
+                        _assert_markers_absent(path, markers)
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
                     assert primary.stat().st_dev == volume.stat().st_dev
-            return
-        observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
+                    if not ring:
+                        continue
+                    for path, owner in _table_directory_stores(
+                        replica, group, identity, "raft"
+                    ):
+                        report = _verify_directory_key(
+                            cluster.cli_binary, path, owner, ring, "test"
+                        )
+                        assert owner not in observed
+                        observed[owner] = report["store_id"]
+                    _assert_markers_absent(primary, markers)
+            if not ring:
+                return
+            assert (
+                len(observed)
+                == len(set(observed.values()))
+                == (21 if projection_ring else 12)
+            )
+        else:
+            observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
         if stores is None:
             stores = observed
         else:
@@ -4256,8 +4308,9 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("transition", ["split", "merge"])
+@pytest.mark.parametrize("protection", ["volume", "directory", "transfer"])
 def test_encrypted_volume_raft_relational_index_cold_majorities(
-    monkeypatch, transition
+    monkeypatch, transition, protection
 ):
     from encrypted_volumes import encrypted_image
 
@@ -4268,6 +4321,8 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
             binary,
             backend="raft",
             root_parent=work,
+            protect_primary=protection != "volume",
+            protect_raft_transfer=protection == "transfer",
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
         try:
@@ -4635,7 +4690,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
                 verify_key(root / "data-apply-store", owner + "/root", data_ring)
                 verify_key(projection, f"{owner}/group-{group}", data_ring)
-                stores = _quepaxa_table_stores(root, group, identity)
+                stores = _table_directory_stores(root, group, identity)
                 primary = stores[0][0]
                 primary_stores.append(stores)
                 for path, directory_owner in stores:
@@ -5086,7 +5141,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
-                stores = _quepaxa_table_stores(root, restored_group, identity)
+                stores = _table_directory_stores(root, restored_group, identity)
                 retirement_roots.append(stores[0][0].resolve())
                 for path, directory_owner in stores:
                     receipt = verify_key(
@@ -6611,6 +6666,29 @@ def test_released_plaintext_raft_to_encrypted_quepaxa(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_quepaxa_to_keyed_raft_restore(monkeypatch, storage_mode):
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("raft-recipient") as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            "quepaxa",
+            "raft",
+            "encrypted-portable",
+            True,
+            storage_mode,
+            volume_offline,
+            raft_recipient=True,
+        )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
 def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypatch):
     _cross_backend_table_recovery(
         tmp_path,
@@ -6635,6 +6713,7 @@ def _cross_backend_table_recovery(
     storage_mode,
     volume_offline,
     *,
+    raft_recipient=False,
     evolve_index=False,
     released_raft_binary=None,
 ):
@@ -6789,6 +6868,13 @@ def _cross_backend_table_recovery(
                 Path(os.environ[setting]).unlink()
                 monkeypatch.delenv(setting)
             monkeypatch.delenv(snapshot_scope)
+            if raft_recipient:
+                target_primary_keyring = keyring(
+                    work / "raft-primary.json", "migration"
+                )
+                monkeypatch.setenv(
+                    "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
+                )
         target = ThreeByThreeBackupCluster(
             binary, backend=target_backend, root_parent=work
         )
@@ -6957,11 +7043,14 @@ def _cross_backend_table_recovery(
                 replica = target.root / f"data-{node}-replicas"
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
-                    if target_backend == "quepaxa":
+                    if target_backend == "raft":
+                        assert work.is_mount()
+                        assert primary.stat().st_dev == work.stat().st_dev
+                    if target_backend == "quepaxa" or raft_recipient:
                         identity = (replica / "root_identity.checkpoint").read_bytes()
                         assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-                        for store, owner in _quepaxa_table_stores(
-                            replica, group, identity
+                        for store, owner in _table_directory_stores(
+                            replica, group, identity, target_backend
                         ):
                             receipt = _verify_directory_key(
                                 binary,
@@ -6978,10 +7067,7 @@ def _cross_backend_table_recovery(
                                 assert all(value not in contents for value in values), (
                                     path
                                 )
-                    else:
-                        assert work.is_mount()
-                        assert primary.stat().st_dev == work.stat().st_dev
-            if target_backend == "quepaxa":
+            if target_backend == "quepaxa" or raft_recipient:
                 assert len(store_ids) == 2 * 3 * shard_count
 
             if volume_offline is not None:

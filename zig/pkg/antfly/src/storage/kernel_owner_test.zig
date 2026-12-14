@@ -4195,6 +4195,144 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
+test "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try tmp.dir.createDirPath(io, "donor/group-8181");
+    try tmp.dir.createDirPath(io, "recipient/group-8181");
+    const source_root = try tmp.dir.realPathFileAlloc(io, "donor", scratch);
+    const destination = try tmp.dir.realPathFileAlloc(io, "recipient", scratch);
+    const source_path = try std.fs.path.join(scratch, &.{ source_root, "group-8181", "table-db" });
+    const target_path = try std.fs.path.join(scratch, &.{ destination, "group-8181", "table-db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wire.json", .data =
+        \\{"active":"wire","keys":[{"id":"wire","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "donor.json", .data =
+        \\{"active":"donor","keys":[{"id":"donor","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipient.json", .data =
+        \\{"active":"recipient","keys":[{"id":"recipient","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(23), .keyring_path = try tmp.dir.realPathFileAlloc(io, "wire.json", scratch) };
+    const donor_key = try tmp.dir.realPathFileAlloc(io, "donor.json", scratch);
+    const recipient_key = try tmp.dir.realPathFileAlloc(io, "recipient.json", scratch);
+    const table: abi.OpenRequest = .{
+        .table_name = .fromSlice("docs"),
+        .group_id = 8181,
+        .has_identity_namespace = 1,
+        .identity_table_id = 81,
+        .identity_shard_id = 8181,
+        .identity_range_id = 8181,
+    };
+    const marker = "protected-raft-snapshot-row";
+    var released = false;
+    const bytes = cut: {
+        var donor_context: client.Context = .{};
+        try donor_context.ensure();
+        defer donor_context.deinit();
+        try client.Context.configureRaftTableDirectoryKeys(donor_context.handle, source_root, donor_key);
+        var options = table;
+        options.context = donor_context.handle;
+        options.path = .fromSlice(source_path);
+        var donor = try client.Owner.open(options);
+        defer donor.deinit();
+        var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"" ++ marker ++ "\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
+        write.deinit();
+        var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_root, .context = donor_context.handle }, donor_key, transfer);
+        defer source.deinit();
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const barrier = try @import("../data/raft_batch.zig").encodeProtocolBarrier(a, "docs", protocol.raft_portable_native_snapshot_protocol_version);
+        defer a.free(barrier);
+        const log = try @import("../replication/application.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = barrier }});
+        defer a.free(log);
+        try source.applyBatch(8181, 7, log);
+        var pinned = (try source.prepareSnapshot(8181, 7)) orelse return error.TestExpectedEqual;
+        defer pinned.deinit();
+        try std.testing.expect(pinned.requiresNative());
+        var capture = try donor.captureNativeRaftSnapshot(8181, 7);
+        defer capture.deinit();
+        const Release = struct {
+            fn call(raw: ?*anyopaque) callconv(.c) void {
+                const flag: *bool = @ptrCast(@alignCast(raw.?));
+                flag.* = true;
+            }
+        };
+        try capture.bindLease(&released, Release.call);
+        try pinned.attachNative(capture.handle.?);
+        capture.handle = null;
+        try std.testing.expect(!released);
+        var artifact = try pinned.materializeFile(a);
+        defer artifact.deinit(a);
+        break :cut try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
+    };
+    defer a.free(bytes);
+    try std.testing.expect(released);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+    try tmp.dir.deleteFile(io, "donor.json");
+
+    {
+        var target_context: client.Context = .{};
+        try target_context.ensure();
+        defer target_context.deinit();
+        try client.Context.configureRaftTableDirectoryKeys(target_context.handle, destination, recipient_key);
+        var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle }, recipient_key, transfer);
+        defer target.deinit();
+        var request: abi.SnapshotPrepareRequest = .{
+            .path = .fromSlice(target_path),
+            .table_name = table.table_name,
+            .group_id = table.group_id,
+            .identity_table_id = table.identity_table_id,
+            .identity_shard_id = table.identity_shard_id,
+            .identity_range_id = table.identity_range_id,
+            .encoded_snapshot = .fromSlice(bytes),
+            .projection_store = target.handle,
+            .expected_applied_index = 7,
+            .raft_context = target_context.handle,
+            .range_start = .{},
+            .range_end = .fromSlice("stale-bound"),
+        };
+        var rejected: ?*anyopaque = null;
+        try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        request.range_end = .{};
+        bytes[bytes.len / 2] ^= 1;
+        try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        bytes[bytes.len / 2] ^= 1;
+        var snapshot = try client.Snapshot.prepare(request);
+        defer snapshot.deinit();
+        try snapshot.promote();
+        try std.testing.expect(!(try snapshot.publishPrepared()));
+        try snapshot.commit();
+        try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
+    }
+
+    // A fresh owner must recover with only the recipient's local wrapping key.
+    try tmp.dir.deleteFile(io, "wire.json");
+    try tmp.dir.access(io, "recipient/group-8181/table-directory-key.enrolled", .{});
+    try tmp.dir.access(io, "recipient/group-8181/table-db/change_journal/directory.key", .{});
+    var cold: client.Context = .{};
+    try cold.ensure();
+    defer cold.deinit();
+    try client.Context.configureRaftTableDirectoryKeys(cold.handle, destination, recipient_key);
+    var recipient = table;
+    recipient.context = cold.handle;
+    recipient.path = .fromSlice(target_path);
+    var owner = try client.Owner.open(recipient);
+    defer owner.deinit();
+    var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
+    defer found.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, found.bytes(), marker) != null);
+}
+
 test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
     const a = std.testing.allocator;
     const io = std.testing.io;

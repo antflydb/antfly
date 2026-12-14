@@ -56,6 +56,17 @@ pub fn applyBackupRestoreFromRecordWithOptions(
     restore: @import("catalog.zig").BackupRestoreBootstrapRecord,
     open_options: backups_api.OpenOptions,
 ) !void {
+    return applyBackupRestoreFromRecordForRecipient(alloc, replica_root_dir, group_id, restore, open_options, null);
+}
+
+pub fn applyBackupRestoreFromRecordForRecipient(
+    alloc: std.mem.Allocator,
+    replica_root_dir: []const u8,
+    group_id: u64,
+    restore: @import("catalog.zig").BackupRestoreBootstrapRecord,
+    open_options: backups_api.OpenOptions,
+    portable_keys: ?*const engine.PortableRestoreKeys,
+) !void {
     try restore.validate();
     const path = try groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
     defer alloc.free(path);
@@ -73,6 +84,7 @@ pub fn applyBackupRestoreFromRecordWithOptions(
     };
     if (try publishedRestoreAlreadyApplied(alloc, path, group_id, source)) return;
     try applyRestoreSnapshotToPathWithOptions(alloc, path, group_id, source, .{
+        .portable_keys = portable_keys,
         .expected_table_name = if (restore.destination_table_name.len > 0) restore.destination_table_name else null,
         .expected_identity_namespace = if (restore.destination_table_id != 0) .{
             .table_id = restore.destination_table_id,

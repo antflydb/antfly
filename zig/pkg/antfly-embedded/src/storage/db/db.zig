@@ -31010,6 +31010,10 @@ pub const DB = struct {
         var primary: PrimaryBackend = .{ .lsm = .{} };
         var indexes: db_config.IndexBackendOptions = .{};
         if (expected) |descriptor| try db_config.applyRelationPersistence(&primary, &indexes, descriptor);
+        // Persistence selects the backend. Preserve only the recipient
+        // key for this owner, never writer options or an open runtime store.
+        if (primary == .lsm and resources.primary_backend == .lsm)
+            primary.lsm.directory_key = resources.primary_backend.lsm.directory_key;
         applyReadOnlyToPrimaryBackend(&primary);
         switch (primary) {
             .lsm => |*options| installLsmReadRuntime(options, runtime),

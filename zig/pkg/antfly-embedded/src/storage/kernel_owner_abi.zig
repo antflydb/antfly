@@ -91,7 +91,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 150 combines the QuePaxa layouts with encrypted restore and per-generation wrapping keys.
 // Version 151 carries stored write versions in managed range row callbacks.
 // Version 152 binds standalone context-asset publication to the host standby journal.
-pub const abi_version: u32 = 152;
+// Version 153 carries the recipient storage context for Raft restore and snapshot installation.
+pub const abi_version: u32 = 153;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2403,6 +2404,10 @@ pub const SnapshotPrepareRequest = extern struct {
     encoded_snapshot: BorrowedBytes = .{},
     projection_store: ?*anyopaque = null,
     expected_applied_index: u64 = 0,
+    // Trusted local context and catalog bounds, independent of transfer bytes.
+    raft_context: ?*anyopaque = null,
+    range_start: BorrowedBytes = .{},
+    range_end: BorrowedBytes = .{},
 };
 
 pub const QuePaxaEnrollmentPrepareRequest = extern struct {
@@ -2440,6 +2445,8 @@ pub const RestorePrepareRequest = extern struct {
     expected_native_manifest_size_bytes: u64 = 0,
     expected_native_manifest_sha256: BorrowedBytes = .{},
     manifest_json: BorrowedBytes = .{},
+    /// Process-local capability. Never serialized with the backup manifest.
+    context: ?*anyopaque = null,
 };
 
 /// Complete Raft replica restore bootstrap. Configuration and secret-store
@@ -2466,6 +2473,7 @@ pub const RestoreBootstrapRequest = extern struct {
     destination_table_id: u64 = 0,
     destination_shard_id: u64 = 0,
     destination_range_id: u64 = 0,
+    context: ?*anyopaque = null,
 };
 
 pub const RestorePrepareState = enum(u32) {
@@ -2558,6 +2566,7 @@ pub extern fn antfly_storage_context_attach_inference_provider(
 /// opening any table owner; the caller retains ownership and controls its lifetime.
 pub extern fn antfly_storage_context_configure_secrets(context: ?*anyopaque, store: ?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_context_configure_table_directory_keys(context: ?*anyopaque, root: BorrowedBytes, keyring: BorrowedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_context_configure_raft_table_directory_keys(context: ?*anyopaque, root: BorrowedBytes, keyring: BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_context_configure_native_queries(context: ?*anyopaque, setup: BorrowedBytes) callconv(.c) Status;
 
 /// Copies the node-level default inference endpoint and credential that

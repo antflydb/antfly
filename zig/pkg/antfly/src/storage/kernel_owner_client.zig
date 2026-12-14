@@ -90,6 +90,9 @@ pub const Context = struct {
     pub fn configureTableDirectoryKeys(handle: ?*anyopaque, root: []const u8, keyring: []const u8) !void {
         try statusToError(abi.antfly_storage_context_configure_table_directory_keys(handle, .fromSlice(root), .fromSlice(keyring)));
     }
+    pub fn configureRaftTableDirectoryKeys(handle: ?*anyopaque, root: []const u8, keyring: []const u8) !void {
+        try statusToError(abi.antfly_storage_context_configure_raft_table_directory_keys(handle, .fromSlice(root), .fromSlice(keyring)));
+    }
     /// Node-level default inference endpoint and unresolved credential
     /// reference for storage-owned enrichment.
     pub fn configureInferenceDefaults(self: *Context, api_url: ?[]const u8, api_key: ?[]const u8) !void {

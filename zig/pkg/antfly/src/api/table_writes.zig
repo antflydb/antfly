@@ -24212,7 +24212,10 @@ pub const ProvisionedTableWriteSource = struct {
         quepaxa_witness: ?QuePaxaSnapshotWitness,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
-        const plaintext = if (quepaxa_witness == null) try shard_state_store.GroupStateSnapshotStream.init(encoded) else null;
+        // Only the recipient kernel can authenticate and inspect protected
+        // snapshots. Pass the independently captured catalog range with it.
+        const raft_transfer = quepaxa_witness == null and std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic);
+        const plaintext = if (quepaxa_witness == null and !raft_transfer) try shard_state_store.GroupStateSnapshotStream.init(encoded) else null;
         if (plaintext) |state| {
             if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
             try shard_state_store.validateGroupStateSnapshotStream(alloc, group_id, state);
@@ -24270,6 +24273,7 @@ pub const ProvisionedTableWriteSource = struct {
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
             .import_origin = import_origin,
+            .raft_bounds = if (raft_transfer) .{ .start = expected_range.start, .end = expected_range.end } else null,
             .quepaxa_enrollment = if (quepaxa_witness) |witness| .{
                 .range_start = expected_range.start,
                 .range_end = expected_range.end,

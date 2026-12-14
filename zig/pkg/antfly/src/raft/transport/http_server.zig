@@ -27,6 +27,7 @@ const cohort_snapshot = @import("../../data/storage/managed_apply_snapshot.zig")
 const local = @import("antfly_local_sources");
 
 pub const HttpServerConfig = struct {
+    raft_directory_transfer: bool = false,
     managed_cohort_router: ?*managed_cohort.Router = null,
     managed_peer_authority: ?managed_peer.Authority = null,
     max_managed_checkpoint_bytes: usize = http_snapshot.default_max_snapshot_bytes,
@@ -394,7 +395,7 @@ pub const HttpServer = struct {
                     self.alloc,
                     "{{\"data_raft_batch_protocol_version\":{d},\"snapshot_transfer_protocol_version\":{d},\"snapshot_transfer_route_version\":{d},\"snapshot_max_chunk_bytes\":{d}}}",
                     .{
-                        data_raft_protocol.batch_protocol_version,
+                        if (self.cfg.raft_directory_transfer) data_raft_protocol.raft_portable_native_snapshot_protocol_version else data_raft_protocol.batch_protocol_version,
                         if (self.snapshot_store) |store|
                             if (store.supportsChunkedTransfer()) snapshot_transfer.protocol_version else 0
                         else

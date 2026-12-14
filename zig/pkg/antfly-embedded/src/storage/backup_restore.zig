@@ -137,7 +137,25 @@ fn validateExpectedArtifactBinding(
     }
 }
 
+/// Borrowed from the recipient for the lifetime of preparation and repair.
+/// Derive these owners from the live group, never from a staging path.
+pub const PortableRestoreKeys = struct {
+    const Managed = @import("../common/directory_key.zig").Managed;
+
+    primary: Managed,
+    change_journal: Managed,
+    frozen: Managed,
+
+    pub fn configure(self: *const PortableRestoreKeys, options: *db_mod.OpenOptions, create: bool) void {
+        options.primary_backend.lsm.directory_key = self.primary;
+        options.primary_backend.lsm.backend.create_if_missing = create;
+        options.change_journal_directory_key = self.change_journal;
+        options.frozen_directory_key = self.frozen;
+    }
+};
+
 pub const RestoreOptions = struct {
+    portable_keys: ?*const PortableRestoreKeys = null,
     expected_table_name: ?[]const u8 = null,
     expected_identity_namespace: ?doc_identity.Namespace = null,
 };
@@ -150,6 +168,7 @@ pub const RestoreOptions = struct {
 pub const PreparedRestore = struct {
     _generation: db_mod.generation_lifecycle.StagedGeneration,
     _native_open_plan: ?db_mod.NativeRestoreOpenPlan = null,
+    portable_keys: ?*const PortableRestoreKeys = null,
 
     pub fn deinit(self: *@This()) void {
         self._generation.deinit();
@@ -325,6 +344,7 @@ fn preparedRestoreOpenOptionsForRepair(
         try plan.optionsForStagedGeneration(prepared.stagedGeneration())
     else
         db_mod.OpenOptions{ .backend_runtime = restore.backend_runtime };
+    if (prepared.portable_keys) |keys| keys.configure(&open_options, false);
     // These are repair execution policies, not backend topology. Apply them
     // after native admission while retaining the plan's storage capabilities.
     open_options.open_mode = .writer_no_replay;
@@ -613,7 +633,8 @@ fn prepareRestoreSnapshot(
     try validateExpectedArtifactBinding(restore, shard);
     const snapshot_path = shard.snapshot_path;
 
-    var prepared = PreparedRestore{ ._generation = try transition.beginStaging() };
+    if (options.portable_keys != null and manifest.format != .portable) return error.LsmDirectoryKeyRequired;
+    var prepared = PreparedRestore{ ._generation = try transition.beginStaging(), .portable_keys = options.portable_keys };
     errdefer prepared.deinit();
     const staged_generation = prepared.stagedGeneration();
     const staged_path = prepared.path();
@@ -917,33 +938,49 @@ fn applyPortableRestore(
         for (context_producers) |name| alloc.free(name);
         alloc.free(context_producers);
     }
-    const afb_path = try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
+    // Read admitted local artifacts in place. Do not create a second
+    // plaintext copy alongside a protected generation.
+    const direct = options.portable_keys != null;
+    const afb_path = if (direct) source: {
+        if (location.* != .file) return error.InvalidStagedRestoreSource;
+        try backups_api.validateArtifactRelativePath(shard.snapshot_path);
+        break :source try std.fs.path.join(alloc, &.{ location.file, shard.snapshot_path });
+    } else try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
     defer {
-        if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
+        if (!direct) {
+            if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
+        }
         alloc.free(afb_path);
     }
-    try backups_api.verifyShardArtifactIntegrity(alloc, io, .portable, afb_path, shard);
+    var afb_file = if (std.fs.path.isAbsolute(afb_path))
+        try std.Io.Dir.openFileAbsolute(io, afb_path, .{ .follow_symlinks = false })
+    else
+        try std.Io.Dir.cwd().openFile(io, afb_path, .{ .follow_symlinks = false });
+    defer afb_file.close(io);
+    const afb_stat = try afb_file.stat(io);
+    if (!backups_api.isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    if (afb_stat.size != shard.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    try backups_api.hashFileContentsCancellable(io, afb_file, afb_stat, &hash, restore.cancellation);
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), shard.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
 
-    var db = try db_mod.DB.open(alloc, path, .{
+    var open_options: db_mod.OpenOptions = .{
         .identity_namespace = options.expected_identity_namespace,
         .start_index_workers = false,
         .staged_generation = staged_generation,
         .backend_runtime = restore.backend_runtime,
-    });
+    };
+    if (options.portable_keys) |keys| keys.configure(&open_options, true);
+    var db = try db_mod.DB.open(alloc, path, open_options);
     var db_closed = false;
     defer if (!db_closed) db.close();
-    var afb_file = if (std.fs.path.isAbsolute(afb_path))
-        try std.Io.Dir.openFileAbsolute(io, afb_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, afb_path, .{});
-    defer afb_file.close(io);
-    const afb_stat = try afb_file.stat(io);
     try db.importPortableRestoreFileIntoUnpublishedEmpty(alloc, io, afb_file, afb_stat.size, .{
         .identity_namespace = options.expected_identity_namespace,
         .embedding_source_fields = embedding_source_fields,
         .context_producers = context_producers,
         .cancellation = restore.cancellation,
     });
+    if (!backups_api.localArtifactStatsEqual(afb_stat, try afb_file.stat(io))) return error.SourceFileChanged;
     // Go portable AFBs may contain portable logical artifacts (for example
     // embedding batches) as well as old on-disk index directories. Keep the
     // logical artifacts in the DocStore, but drop runtime index directories so
@@ -1135,6 +1172,54 @@ test "restore binding pins the authenticated native generation manifest" {
         error.RestoreArtifactIdentityMismatch,
         validateExpectedArtifactBinding(changed_inner_manifest, &shard),
     );
+}
+
+test "prepared portable restore repair binds the recipient even on an unpublished sibling path" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring_path = try tmp.dir.realPathFileAlloc(io, "keys.json", alloc);
+    defer alloc.free(keyring_path);
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = keyring_path };
+    const keys = PortableRestoreKeys{
+        .primary = .{ .io = io, .provider = ring.provider(), .owner = "recipient-primary" },
+        .change_journal = .{ .io = io, .provider = ring.provider(), .owner = "recipient-journal" },
+        .frozen = .{ .io = io, .provider = ring.provider(), .owner = "recipient-frozen" },
+    };
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/table-db", .{tmp.sub_path});
+    defer alloc.free(path);
+    var transition = try db_mod.generation_lifecycle.beginProcessExclusiveWithRuntime(path, null);
+    defer transition.deinit();
+    var prepared = PreparedRestore{ ._generation = try transition.beginStaging(), .portable_keys = &keys };
+    defer prepared.deinit();
+    const restore = RestoreSource{
+        .backup_id = "backup",
+        .artifact_backup_id = "artifact",
+        .location = "file:///unused",
+        .snapshot_path = "unused",
+        .authority = .staged_local,
+        .expected_artifact_size_bytes = 0,
+        .expected_artifact_sha256 = "",
+    };
+    {
+        var options: db_mod.OpenOptions = .{ .staged_generation = prepared.stagedGeneration(), .start_index_workers = false, .start_optional_runtimes = false };
+        keys.configure(&options, true);
+        var candidate = try db_mod.DB.open(alloc, prepared.path(), options);
+        defer candidate.close();
+    }
+    const repair = try preparedRestoreOpenOptionsForRepair(&prepared, restore, .{});
+    try std.testing.expect(!repair.primary_backend.lsm.backend.create_if_missing);
+    try std.testing.expectEqualStrings(keys.change_journal.owner, repair.change_journal_directory_key.?.owner);
+    try std.testing.expectEqualStrings(keys.frozen.owner, repair.frozen_directory_key.?.owner);
+    var wrong = repair;
+    wrong.primary_backend.lsm.directory_key.?.owner = "donor-primary";
+    try std.testing.expectError(error.CorruptInput, db_mod.DB.open(alloc, prepared.path(), wrong));
+    var reopened = try db_mod.DB.open(alloc, prepared.path(), repair);
+    defer reopened.close();
 }
 
 test "prepared native restore repair reuses target backend admission" {

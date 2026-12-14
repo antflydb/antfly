@@ -944,7 +944,9 @@ fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.S
             snapshot: []const u8,
         ) !void {
             const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
+            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot) or
+                std.mem.startsWith(u8, snapshot, @import("antfly_local_sources").storage_encrypted_backup.magic))
+            {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
                 const install = if (history != .prune) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
@@ -1051,6 +1053,7 @@ const PreparedHostDeps = struct {
 };
 
 const ReplicaBackupRestoreBootstrapper = struct {
+    storage_context: ?*anyopaque = null,
     replica_root_dir: []u8,
     open_options: backups_api.OpenOptions,
 
@@ -1084,6 +1087,7 @@ const ReplicaBackupRestoreBootstrapper = struct {
         const restore = record.backup_restore_bootstrap orelse return;
         if (comptime control_only_storage_sources) {
             try kernel_owner_client.Snapshot.applyRestoreBootstrap(.{
+                .context = self.storage_context,
                 .replica_root_dir = kernel_owner_abi.BorrowedBytes.fromSlice(self.replica_root_dir),
                 .group_id = record.group_id,
                 .destination_table_name = .fromSlice(restore.destination_table_name),
@@ -1190,6 +1194,7 @@ fn prepareHostDeps(
                 replica_root_dir,
                 restore_open_options,
             );
+            bootstrapper.storage_context = data_apply_storage_context;
             prepared.owned_backup_restore_bootstrapper = bootstrapper;
             prepared.host.backup_restore_bootstrapper = bootstrapper.iface();
         }

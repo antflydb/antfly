@@ -433,7 +433,7 @@ pub const DataApplyGroupTransitionHandle = struct {
 pub const DataApplyPreparedSnapshotHandle = struct {
     prepared: *data_raft_apply.RaftApplyStore.PreparedSnapshot,
     materialized: bool = false,
-    quepaxa_portable_native: bool = false,
+    portable_backend: ?TableDirectoryKeys.Backend = null,
 };
 
 pub const StorageOwnerTransactionRecovery = struct {
@@ -1160,6 +1160,8 @@ pub fn storageOwnerContextConfigureSecrets(context: ?*anyopaque, store: ?*anyopa
 }
 
 const TableDirectoryKeys = struct {
+    const Backend = enum { raft, quepaxa };
+    backend: Backend,
     root: []u8,
     mount: *@import("antfly_local_sources").common_directory_key_mount.Mount,
     const enrollment_name = "table-directory-key.enrolled";
@@ -1207,14 +1209,20 @@ const TableDirectoryKeys = struct {
         if (group == 0 or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
         options.primary_backend.lsm.directory_key = self.mount.table(group, &scope.primary);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/quepaxa/change-journal/v1\x00");
+        hash.update(switch (self.backend) {
+            .raft => "antfly/raft/change-journal/v1\x00",
+            .quepaxa => "antfly/quepaxa/change-journal/v1\x00",
+        });
         hash.update(&scope.primary);
         scope.journal = std.fmt.bytesToHex(hash.finalResult(), .lower);
         var journal = self.mount.root();
         journal.owner = &scope.journal;
         options.change_journal_directory_key = journal;
         hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/quepaxa/frozen-primary/v1\x00");
+        hash.update(switch (self.backend) {
+            .raft => "antfly/raft/frozen-primary/v1\x00",
+            .quepaxa => "antfly/quepaxa/frozen-primary/v1\x00",
+        });
         hash.update(&scope.primary);
         scope.frozen = std.fmt.bytesToHex(hash.finalResult(), .lower);
         var history = self.mount.root();
@@ -1224,18 +1232,26 @@ const TableDirectoryKeys = struct {
 };
 
 pub fn storageOwnerContextConfigureTableDirectoryKeys(context: ?*anyopaque, root: kernel_owner_abi.BorrowedBytes, keyring: kernel_owner_abi.BorrowedBytes) callconv(.c) kernel_owner_abi.Status {
+    return configureDirectoryContext(context, root, keyring, .quepaxa);
+}
+
+pub fn storageOwnerContextConfigureRaftTableDirectoryKeys(context: ?*anyopaque, root: kernel_owner_abi.BorrowedBytes, keyring: kernel_owner_abi.BorrowedBytes) callconv(.c) kernel_owner_abi.Status {
+    return configureDirectoryContext(context, root, keyring, .raft);
+}
+
+fn configureDirectoryContext(context: ?*anyopaque, root: kernel_owner_abi.BorrowedBytes, keyring: kernel_owner_abi.BorrowedBytes, backend: TableDirectoryKeys.Backend) kernel_owner_abi.Status {
     const owner_context = asStorageOwnerContext(context) orelse return .invalid_argument;
     if (!borrowedBytesValid(root) or !borrowedBytesValid(keyring) or root.len == 0 or keyring.len == 0) return .invalid_argument;
-    configureTableDirectoryKeys(owner_context, root.slice(), keyring.slice()) catch |err| return storageOwnerStatusFromError(err);
+    configureTableDirectoryKeys(owner_context, root.slice(), keyring.slice(), backend) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
-fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, keyring: []const u8) !void {
+fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, keyring: []const u8, backend: TableDirectoryKeys.Backend) !void {
     context.lock();
     defer context.mutex.unlock();
     if (context.lite_backend != null) return error.InvalidArgument;
     if (context.table_directory_keys) |current| {
-        if (!std.mem.eql(u8, current.root, root) or !std.mem.eql(u8, current.mount.keyring.path, keyring)) return error.InvalidArgument;
+        if (current.backend != backend or !std.mem.eql(u8, current.root, root) or !std.mem.eql(u8, current.mount.keyring.path, keyring)) return error.InvalidArgument;
         return;
     }
     const local = @import("antfly_local_sources");
@@ -1244,7 +1260,7 @@ fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, 
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, identity.incarnation, .little);
     var owner_buffer: [80]u8 = undefined;
-    const owner = try std.fmt.bufPrint(&owner_buffer, "antfly/quepaxa/table-root/v1/{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
+    const owner = try std.fmt.bufPrint(&owner_buffer, "antfly/{s}/table-root/v1/{s}", .{ @tagName(backend), &std.fmt.bytesToHex(bytes, .lower) });
     const owned_root = try context.alloc.dupe(u8, root);
     errdefer context.alloc.free(owned_root);
     const mount = try local.common_directory_key_mount.Mount.init(context.alloc, .{
@@ -1254,7 +1270,7 @@ fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, 
     });
     errdefer mount.deinit();
     try mount.keyring.validate();
-    context.table_directory_keys = .{ .root = owned_root, .mount = mount };
+    context.table_directory_keys = .{ .backend = backend, .root = owned_root, .mount = mount };
 }
 
 /// Copies the node-level default inference endpoint and credential reference.
@@ -5142,7 +5158,8 @@ fn dataApplyStorePrepareSnapshotImpl(
         value.destroy();
         return .out_of_memory;
     };
-    owned.* = .{ .prepared = value, .quepaxa_portable_native = request.flags & portable != 0 };
+    const raft_keys = if (handle.context) |context| if (context.table_directory_keys) |keys| keys.backend == .raft else false else false;
+    owned.* = .{ .prepared = value, .portable_backend = if (raft_keys) .raft else if (request.flags & portable != 0) .quepaxa else null };
     out_prepared.* = owned;
     return .ok;
 }
@@ -9532,6 +9549,65 @@ pub const RestoreRequestScope = struct {
     }
 };
 
+const RestoreRecipient = struct {
+    const Keys = @import("antfly_local_sources").storage_backup_restore.PortableRestoreKeys;
+    const envelope = @import("antfly_local_sources").common_directory_key;
+
+    io: std.Io,
+    keys: ?Keys,
+
+    fn init(request: *const kernel_owner_abi.RestorePrepareRequest, manifest: *const backups_api.TableBackupManifest, labels: *TableDirectoryKeys.Scope) !RestoreRecipient {
+        const context = asStorageOwnerContext(request.context) orelse return .{ .io = std.Options.debug_io, .keys = null };
+        const mount = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;
+        if (manifest.format != .portable) return error.LsmDirectoryKeyRequired;
+        return forGroup(mount, request.path.slice(), request.group_id, labels);
+    }
+
+    fn forGroup(mount: TableDirectoryKeys, path: []const u8, group: u64, labels: *TableDirectoryKeys.Scope) !RestoreRecipient {
+        if (mount.backend != .raft) return error.LsmDirectoryKeyRequired;
+        var options: db_mod.OpenOptions = .{};
+        try mount.configure(path, group, labels, &options);
+        return .{
+            .io = mount.mount.keyring.io,
+            .keys = .{
+                .primary = options.primary_backend.lsm.directory_key.?,
+                .change_journal = options.change_journal_directory_key.?,
+                .frozen = options.frozen_directory_key.?,
+            },
+        };
+    }
+
+    // Check the live owner under the generation lease. A matching restore
+    // receipt alone must not authorize a missing or foreign directory key.
+    fn verify(self: *const RestoreRecipient, alloc: Allocator, path: []const u8, required: bool) !void {
+        const enrolled = try TableDirectoryKeys.enrolled(self.io, path);
+        if (enrolled and self.keys == null) return error.LsmDirectoryKeyRequired;
+        const primary = try std.fs.path.join(alloc, &.{ path, envelope.basename });
+        defer alloc.free(primary);
+        if (std.Io.Dir.cwd().statFile(self.io, primary, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind != .file) return error.LsmDirectoryKeyMissing;
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                if (enrolled or (required and self.keys != null)) return error.LsmDirectoryKeyMissing;
+                return;
+            },
+            else => return err,
+        }
+        const keys = self.keys orelse return error.LsmDirectoryKeyRequired;
+        try self.verifyKey(alloc, primary, keys.primary);
+        const journal = try std.fs.path.join(alloc, &.{ path, "change_journal", envelope.basename });
+        defer alloc.free(journal);
+        try self.verifyKey(alloc, journal, keys.change_journal);
+    }
+
+    fn verifyKey(self: *const RestoreRecipient, alloc: Allocator, path: []const u8, key: envelope.Managed) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, alloc, .limited(envelope.max_envelope_bytes));
+        defer alloc.free(bytes);
+        var material = try envelope.open(alloc, key, bytes);
+        defer material.deinit();
+    }
+};
+
 pub fn prepareStorageRestore(
     request: *const kernel_owner_abi.RestorePrepareRequest,
 ) !?*StorageSnapshot {
@@ -9549,9 +9625,12 @@ pub fn prepareStorageRestore(
     else
         null;
 
+    var labels: TableDirectoryKeys.Scope = undefined;
+    const recipient = try RestoreRecipient.init(request, &scope.manifest.value, &labels);
     var preparation = try db_mod.generation_lifecycle.beginProcessPreparationWithRuntime(path, null);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
+    try recipient.verify(alloc, path, false);
     var staged = (try backup_restore.prepareRestoreSnapshotToPathWithPreparation(
         &preparation,
         alloc,
@@ -9559,10 +9638,12 @@ pub fn prepareStorageRestore(
         request.group_id,
         restore_source,
         .{
+            .portable_keys = if (recipient.keys) |*keys| keys else null,
             .expected_table_name = request.table_name.slice(),
             .expected_identity_namespace = identity_namespace,
         },
     )) orelse {
+        try recipient.verify(alloc, path, true);
         preparation.deinit();
         preparation_owned = false;
         return null;
@@ -9633,6 +9714,7 @@ pub fn prepareStorageRestore(
         );
     }
     if (!durability_verified) return error.RestoreDenseArtifactRebuildIncomplete;
+    if (recipient.keys != null) try recipient.verify(alloc, staged.path(), true);
     try staged.seal();
 
     const restore_live_path = try alloc.dupe(u8, path);
@@ -9642,6 +9724,7 @@ pub fn prepareStorageRestore(
         .alloc = alloc,
         .preparation = preparation,
         .staged = staged.takeStagedGeneration(),
+        .publish_directory_enrollment = recipient.keys != null,
         .restore_live_path = restore_live_path,
     };
     preparation_owned = false;
@@ -9677,9 +9760,12 @@ pub fn storageRestoreReconcile(
     const alloc = std.heap.c_allocator;
     var scope = RestoreRequestScope.init(alloc, request) catch |err| return storageOwnerStatusFromError(err);
     defer scope.deinit();
+    var labels: TableDirectoryKeys.Scope = undefined;
+    const recipient = RestoreRecipient.init(request, &scope.manifest.value, &labels) catch |err| return storageOwnerStatusFromError(err);
     var transition = db_mod.generation_lifecycle.beginProcessExclusive(request.path.slice()) catch |err|
         return storageOwnerStatusFromError(err);
     defer transition.deinit();
+    recipient.verify(alloc, request.path.slice(), true) catch |err| return storageOwnerStatusFromError(err);
     backup_restore.reconcileCommittedRestoreWithExclusiveTransition(
         &transition,
         alloc,
@@ -9687,6 +9773,10 @@ pub fn storageRestoreReconcile(
         request.group_id,
         scope.source(request),
     ) catch |err| return storageOwnerStatusFromError(err);
+    if (recipient.keys != null) {
+        recipient.verify(alloc, request.path.slice(), true) catch |err| return storageOwnerStatusFromError(err);
+        TableDirectoryKeys.publishEnrollment(recipient.io, request.path.slice()) catch |err| return storageOwnerStatusFromError(err);
+    }
     return .ok;
 }
 
@@ -9726,8 +9816,19 @@ pub fn storageRestoreApplyBootstrap(
         .native_manifest_size_bytes = request.native_manifest_size_bytes,
         .native_manifest_sha256 = request.native_manifest_sha256.slice(),
     };
-    backup_restore.applyBackupRestoreFromRecordWithOptions(
-        std.heap.c_allocator,
+    const alloc = std.heap.c_allocator;
+    const path = backup_restore.groupDbPathFromReplicaRoot(alloc, request.replica_root_dir.slice(), request.group_id) catch |err| return storageOwnerStatusFromError(err);
+    defer alloc.free(path);
+    var labels: TableDirectoryKeys.Scope = undefined;
+    const context = asStorageOwnerContext(request.context);
+    const mount = if (context) |owner| owner.table_directory_keys else null;
+    const recipient: RestoreRecipient = if (mount) |keys|
+        RestoreRecipient.forGroup(keys, path, request.group_id, &labels) catch |err| return storageOwnerStatusFromError(err)
+    else
+        .{ .io = std.Options.debug_io, .keys = null };
+    recipient.verify(alloc, path, false) catch |err| return storageOwnerStatusFromError(err);
+    backup_restore.applyBackupRestoreFromRecordForRecipient(
+        alloc,
         request.replica_root_dir.slice(),
         request.group_id,
         restore,
@@ -9736,7 +9837,12 @@ pub fn storageRestoreApplyBootstrap(
             .node_config = node_config,
             .required_capability = request.required_capability.slice(),
         },
+        if (recipient.keys) |*keys| keys else null,
     ) catch |err| return storageOwnerStatusFromError(err);
+    if (recipient.keys != null) {
+        recipient.verify(alloc, path, true) catch |err| return storageOwnerStatusFromError(err);
+        TableDirectoryKeys.publishEnrollment(recipient.io, path) catch |err| return storageOwnerStatusFromError(err);
+    }
     return .ok;
 }
 
@@ -9755,6 +9861,10 @@ pub fn storageOwnerRestoreRepair(
     }
     var scope = RestoreRequestScope.init(handle.alloc, request) catch |err| return storageOwnerStatusFromError(err);
     defer scope.deinit();
+    if (request.context != null and request.context != handle.storage_owner_context) return .invalid_argument;
+    var labels: TableDirectoryKeys.Scope = undefined;
+    const recipient = RestoreRecipient.init(request, &scope.manifest.value, &labels) catch |err| return storageOwnerStatusFromError(err);
+    recipient.verify(handle.alloc, path, true) catch |err| return storageOwnerStatusFromError(err);
     backup_restore.validateImportedRestoreIdentity(
         handle.alloc,
         path,
@@ -9843,10 +9953,43 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     defer if (input) |*verified| verified.deinit(alloc);
     // An enrolled projection must also stage its primary under a local key.
     // Transfer-only authority on a legacy voter does not enroll local files.
-    if (input) |verified| if (verified.protected != null and verified.owner.managed_keys != null and managed == null)
+    if (input) |verified| if (verified.protected != null and verified.owner.managed_keys != null and managed == null and request.raft_context == null)
         return error.LsmDirectoryKeyRequired;
     const state = try shard_state_store.GroupStateSnapshotStream.init(if (input) |verified| verified.bytes else request.encoded_snapshot.slice());
     try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
+    if (request.raft_context) |raw| {
+        if (origin != null or evidence != null or managed != null or !borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
+        const context = asStorageOwnerContext(raw) orelse return error.InvalidArgument;
+        if ((projection orelse return error.InvalidSnapshot).context != context) return error.InvalidArgument;
+        const keys = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;
+        if (keys.backend != .raft) return error.InvalidArgument;
+        const verified = if (input) |*value| value else return error.InvalidSnapshot;
+        const transfer = verified.protected orelse return error.ManagedApplySnapshotProtectionRequired;
+        try transfer.requireNativeIdentity(state);
+        if (!std.mem.eql(u8, state.byte_range.start, request.range_start.slice()) or
+            !std.mem.eql(u8, state.byte_range.end, request.range_end.slice())) return error.SnapshotRangeMismatch;
+        const protocol = try state.batchProtocolVersion(request.group_id);
+        if (protocol < @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version)
+            return error.UnsupportedSnapshotFormat;
+        const native = @import("../raft/storage/native_snapshot.zig");
+        const identity = try native.identity(state.native_primary orelse return error.NativeSnapshotRequired);
+        const frozen = identity.frozen_base != null;
+        var destination_scope: TableDirectoryKeys.Scope = undefined;
+        var options: db_mod.OpenOptions = .{};
+        try keys.configure(path, request.group_id, &destination_scope, &options);
+        var source_scope: @import("../data/storage/managed_apply_snapshot.zig").Authority.PortableNativeScope = undefined;
+        const prepared = try prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = verified }, .{
+            .source = try transfer.authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, frozen, &source_scope, true),
+            .destination = .{
+                .primary = options.primary_backend.lsm.directory_key.?,
+                .frozen = if (frozen) options.frozen_directory_key else null,
+                .change_journal = options.change_journal_directory_key,
+            },
+            .activated_protocol = protocol,
+        }, null);
+        prepared.publish_directory_enrollment = true;
+        return prepared;
+    }
     if (managed) |trusted| {
         const required = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
         if (trusted.activated_protocol < required or try state.batchProtocolVersion(request.group_id) < required or state.native_primary == null)
@@ -10026,6 +10169,7 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
 pub const NativeSnapshotCapture = struct {
     capture: antfly.capi_dependencies.storage_db_native_raft_snapshot.Capture,
     managed_source: ?antfly.capi_dependencies.storage_db_native_raft_snapshot.ManagedCutKeys = null,
+    raft_transfer: bool = false,
     portable_authority: ?@import("../data/storage/managed_apply_snapshot.zig").Authority = null,
     lease_ctx: ?*anyopaque = null,
     release_lease: ?*const fn (?*anyopaque) callconv(.c) void = null,
@@ -10064,9 +10208,13 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
     const prepared = asDataApplyPreparedSnapshot(prepared_ptr) orelse return .invalid_argument;
     if (prepared.materialized) return .invalid_argument;
     const capture: *NativeSnapshotCapture = @ptrCast(@alignCast(capture_ptr orelse return .invalid_argument));
-    if (prepared.quepaxa_portable_native and capture.managed_source != null and
+    if (prepared.portable_backend == .raft and capture.managed_source == null)
+        return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);
+    const protocol = @import("../common/data_raft_protocol.zig");
+    const required = if (prepared.portable_backend == .raft) protocol.raft_portable_native_snapshot_protocol_version else protocol.quepaxa_portable_native_snapshot_protocol_version;
+    if (prepared.portable_backend != null and capture.managed_source != null and
         (capture.release_lease == null or prepared.prepared.owner.snapshot_authority == null or
-            prepared.prepared.group_protocol_version < @import("../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version))
+            prepared.prepared.group_protocol_version < required))
         return storageOwnerStatusFromError(error.UnsupportedSnapshotFormat);
     const Adapter = struct {
         pub fn measurePortable(ptr: *anyopaque) anyerror!u64 {
@@ -10075,7 +10223,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
                 const authority = value.portable_authority orelse return error.ManagedApplySnapshotProtectionRequired;
                 var scope: @TypeOf(authority).PortableNativeScope = undefined;
                 const identity = value.capture.identity;
-                const target = try authority.portableNativeKeys(value.capture.io, identity.group_id, identity.through_index, value.capture.archive != null, &scope);
+                const target = try authority.transferNativeKeys(value.capture.io, identity.group_id, identity.through_index, value.capture.archive != null, &scope, value.raft_transfer);
                 try value.capture.makePortable(value.managed_source orelse return error.LsmDirectoryKeyRequired, target);
             }
             return value.capture.encodedSize();
@@ -10117,7 +10265,8 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         capture.capture.identity.origin = null;
         capture.capture.identity.schema_header = null;
     }
-    capture.portable_authority = if (prepared.quepaxa_portable_native) prepared.prepared.owner.snapshot_authority else null;
+    capture.raft_transfer = prepared.portable_backend == .raft;
+    capture.portable_authority = if (prepared.portable_backend != null) prepared.prepared.owner.snapshot_authority else null;
     const byte_size = capture.capture.encodedSize() catch |err| {
         capture.capture.activated_protocol = original_protocol;
         capture.capture.identity.origin = original_origin;
@@ -10194,6 +10343,7 @@ pub fn storageSnapshotPrepareQuePaxaEnrollment(
     const projection = asDataApplyStore(snapshot.projection_store) orelse return .invalid_argument;
     if (projection.context != context) return .invalid_argument;
     const keys = context.table_directory_keys orelse return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);
+    if (keys.backend != .quepaxa) return .invalid_argument;
     var scope: TableDirectoryKeys.Scope = undefined;
     var options: db_mod.OpenOptions = .{};
     keys.configure(snapshot.path.slice(), snapshot.group_id, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
@@ -12173,7 +12323,18 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
         var descriptor = std.json.parseFromSlice(?persistence.Descriptor, context.alloc, request.native_inspection_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         defer descriptor.deinit();
-        const observed = db_mod.DB.inspectUnpublishedNativeImage(context.alloc, request.path.slice(), context.backend_runtime.ptr(), descriptor.value, .{ .resource_manager = &context.resources.resource_manager, .lsm_cache = &context.resources.lsm_cache, .hbc_cache = &context.resources.hbc_cache }) catch |err| return storageOwnerStatusFromError(err);
+        var resources: db_mod.OpenOptions = .{};
+        var scope: TableDirectoryKeys.Scope = undefined;
+        if (context.table_directory_keys) |keys| {
+            const enrolled = TableDirectoryKeys.enrolled(keys.mount.keyring.io, request.path.slice()) catch |err| return storageOwnerStatusFromError(err);
+            if (enrolled) keys.configure(request.path.slice(), null, &scope, &resources) catch |err| return storageOwnerStatusFromError(err);
+        }
+        const observed = db_mod.DB.inspectUnpublishedNativeImage(context.alloc, request.path.slice(), context.backend_runtime.ptr(), descriptor.value, .{
+            .primary_backend = resources.primary_backend,
+            .resource_manager = &context.resources.resource_manager,
+            .lsm_cache = &context.resources.lsm_cache,
+            .hbc_cache = &context.resources.hbc_cache,
+        }) catch |err| return storageOwnerStatusFromError(err);
         const encoded = std.json.Stringify.valueAlloc(context.alloc, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         return .ok;

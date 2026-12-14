@@ -5494,6 +5494,52 @@ Direct transfer of consensus history between Raft and QuePaxa still requires
 encryption qualification.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
+#### Enrolling fresh Raft table directories
+
+Keep Raft nodes on encrypted volumes, including consensus logs, metadata,
+artifacts, backup repositories and temporary storage. The linked data
+server accepts the following settings for ordinary Raft group directories.
+Provision them before the first open. Existing plaintext directories
+require an offline migration or replacement from a verified backup.
+
+| Setting | Purpose |
+|---|---|
+| `ANTFLY_RAFT_PRIMARY_KEYRING` | Wrap local table, frozen history and change-journal keys. Owners bind the replica root incarnation, group and store purpose. |
+| `ANTFLY_RAFT_DATA_KEYRING` | Protect the data apply projection, including the root and per-group stores. |
+| `ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING` | Wrap native checkpoints during transfer between voters. |
+| `ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE` | Identify the transfer cohort with a shared nonzero 128-bit value in 32 hexadecimal characters. |
+
+Use all four settings for checkpoint transfer. Local wrapping keys may
+differ between voters. All voters must share the transfer scope and have
+access to the corresponding transfer keys. Protocol 120 requires all
+applying peers to advertise support before activation. Retain historical
+transfer keys while checkpoints depend on them. The primary keyring
+alone protects local directories and does not enable checkpoint transfer.
+Keep the root identity, enrollment markers and key envelopes together
+with the store. Never configure a QuePaxa primary as a Raft primary.
+
+Portable restore uses the recipient's keys when building the new
+generation. Use local or previously staged artifacts on protected
+storage. Direct remote bootstrap and native backup restore into these
+keyed directories remain unsupported.
+
+Stripped Debug CLI `0653c9b8bdf0` passed six encrypted APFS cases.
+Indexed relational split and merge each recovered on two cold majorities
+with the primary keyring alone and again with all four settings. The
+drills verified 12 unique primary and change-journal store IDs across
+six ranges on disk, plus nine apply stores with the full configuration.
+They checked the same IDs after restart and scanned those directories
+for sampled raw and Base64-encoded values. The other two cases restored
+encrypted QuePaxa portable backups to fresh keyed Raft document and
+relational tables, then verified cold indexed reads.
+
+The linked storage test separately exercised protocol 120 checkpoint
+transfer with independent donor, transfer and recipient keys. It rejected
+a mismatched range and corrupted transfer before installation and
+reopened the published row without the donor or transfer keys. The cold
+majority drills do not prove that a lagging voter required a checkpoint
+instead of log replay.
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table

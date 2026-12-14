@@ -1679,6 +1679,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
+    raft_directory_keys: bool = false,
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     /// Actual local data-process admission. The SQL connection issuer may be
     /// another node and is independently bound in Descriptor.owner.
@@ -3513,7 +3514,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         request: storage_snapshot_source.PrepareRequest,
     ) !*anyopaque {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        if (self.raft_directory_keys != (request.raft_bounds != null)) return error.LsmDirectoryKeyRequired;
         const encoded: abi.SnapshotPrepareRequest = .{
+            .raft_context = if (self.raft_directory_keys) (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable else null,
+            .range_start = if (request.raft_bounds) |bounds| .fromSlice(bounds.start) else .{},
+            .range_end = if (request.raft_bounds) |bounds| .fromSlice(bounds.end) else .{},
             .path = .fromSlice(request.path),
             .table_name = .fromSlice(request.table_name),
             .group_id = request.group_id,
@@ -3570,6 +3575,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         self: *ProvisionedKernelOwnerSource,
         request: storage_snapshot_source.RestoreRequest,
     ) !EncodedRestoreRequest {
+        const recipient = if (self.raft_directory_keys) context: {
+            if (request.manifest.format != .portable) return error.LsmDirectoryKeyRequired;
+            break :context (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable;
+        } else null;
         const manifest_json = try std.json.Stringify.valueAlloc(self.alloc, request.manifest.*, .{
             .emit_null_optional_fields = false,
         });
@@ -3578,6 +3587,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .manifest_json = manifest_json,
             .cancellation = request.cancellation,
             .request = .{
+                .context = recipient,
                 .path = .fromSlice(request.path),
                 .table_name = .fromSlice(request.table_name),
                 .group_id = request.group_id,

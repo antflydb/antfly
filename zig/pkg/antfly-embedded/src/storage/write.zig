@@ -415,6 +415,7 @@ pub const ManagedDbOpenOptions = struct {
     replication_async_batch_mirror: ?db_mod.ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?db_mod.ReplicationAsyncMetadataMirror = null,
     staged_generation: ?*const (if (control_only_storage_sources) anyopaque else db_mod.generation_lifecycle.StagedGeneration) = null,
+    portable_restore_keys: ?*const backup_restore.PortableRestoreKeys = null,
     /// Immutable native backend decision retained by PreparedRestore. Only
     /// repair execution policy and owned enrichment providers may be layered
     /// over this plan; storage topology remains the one admitted at the live
@@ -764,7 +765,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
             // Resolve policy first, then open once. Separate DB-valued switch
             // branches reserve a large return slot per branch in Debug, which
             // can overflow the bounded transition task stack.
-            const resolved_options: db_mod.OpenOptions = resolve_options: {
+            var resolved_options: db_mod.OpenOptions = resolve_options: {
                 if (open_options.native_restore_open_plan) |native_plan| {
                     if (open_mode != .restore_repair) return error.InvalidNativeRestoreOpenMode;
                     const staged_generation = open_options.staged_generation orelse
@@ -1068,6 +1069,11 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                         },
                 };
             };
+            if (open_options.portable_restore_keys) |keys| {
+                if (open_mode != .restore_repair or open_options.staged_generation == null or open_options.native_restore_open_plan != null)
+                    return error.InvalidGenerationTransition;
+                keys.configure(&resolved_options, false);
+            }
             unclaimed_enrichment = null;
             return try db_mod.DB.open(allocator, db_path, resolved_options);
         }
@@ -1995,6 +2001,7 @@ pub fn openStorageKernelRestoreDb(
             .schema_json_before_index_load = schema_json,
             .staged_generation = prepared_restore.stagedGeneration(),
             .native_restore_open_plan = prepared_restore.nativeOpenPlan(),
+            .portable_restore_keys = prepared_restore.portable_keys,
         },
     );
 }

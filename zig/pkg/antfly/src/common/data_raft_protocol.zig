@@ -150,7 +150,10 @@ pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
 pub const quepaxa_five_voter_merge_decoder_version: u16 = 116;
 /// QuePaxa protected checkpoints can re-encrypt native runs under transfer keys.
 pub const quepaxa_portable_native_snapshot_protocol_version: u16 = 119;
-pub const maximum_decodable_batch_protocol_version: u16 = quepaxa_portable_native_snapshot_protocol_version;
+/// Raft native checkpoints rewrap the primary and frozen base under
+/// recipient-independent transfer keys. Only configured peers advertise it.
+pub const raft_portable_native_snapshot_protocol_version: u16 = 120;
+pub const maximum_decodable_batch_protocol_version: u16 = raft_portable_native_snapshot_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;
 

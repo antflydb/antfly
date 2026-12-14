@@ -440,11 +440,16 @@ pub const Authority = struct {
     };
 
     pub fn portableNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope) !native_snapshot.ManagedCutKeys {
+        return self.transferNativeKeys(io, group, index, has_frozen, scope, false);
+    }
+
+    pub fn transferNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope, raft: bool) !native_snapshot.ManagedCutKeys {
+        const backend: []const u8 = if (raft) "raft" else "quepaxa";
         var cut_buffer: [96]u8 = undefined;
         const cut = try self.name(&cut_buffer, group, index);
         return .{
-            .primary = .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.primary, "quepaxa/native/{s}/primary", .{cut}) },
-            .frozen = if (has_frozen) .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.frozen, "quepaxa/native/{s}/frozen", .{cut}) } else null,
+            .primary = .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.primary, "{s}/native/{s}/primary", .{ backend, cut }) },
+            .frozen = if (has_frozen) .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.frozen, "{s}/native/{s}/frozen", .{ backend, cut }) } else null,
         };
     }
 
