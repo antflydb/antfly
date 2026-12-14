@@ -31,6 +31,10 @@ pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoc
     return std.fmt.allocPrint(a, "{s}-quepaxa-epoch-{d}", .{ genesis_path, epoch });
 }
 
+pub fn learnerCheckpointPath(a: std.mem.Allocator, genesis_path: []const u8, plan_digest: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}-learner-{s}.snapshot", .{ genesis_path, &std.fmt.bytesToHex(plan_digest, .lower) });
+}
+
 pub const Host = struct {
     pub const Replica = replica.Replica(3);
     pub const FiveVoterReplica = replica.Replica(5);

@@ -28,6 +28,7 @@ test {
     _ = reconciler;
     _ = state;
     _ = runtime;
+    _ = @import("metadata/quepaxa_successor_reconciliation.zig");
     _ = authority;
     _ = incarnation;
     _ = reconcile_lease;

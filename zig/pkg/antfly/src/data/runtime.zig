@@ -30965,8 +30965,8 @@ pub const DataServer = struct {
             else
                 null;
             const mount = if (successor) |active| switch (active.plan.successor.len) {
-                3 => openActiveQuePaxaReplica(local_host.Host.Replica, a, host, table_host, options, active, predecessor_path.?, remote, snapshot),
-                5 => openActiveQuePaxaReplica(local_host.Host.FiveVoterReplica, a, host, table_host, host.replicaOptions(local_host.Host.FiveVoterReplica, options), active, predecessor_path.?, remote, snapshot),
+                3 => openActiveQuePaxaReplica(local_host.Host.Replica, a, host, table_host, options, active, layout.root_dir, predecessor_path.?, remote, snapshot),
+                5 => openActiveQuePaxaReplica(local_host.Host.FiveVoterReplica, a, host, table_host, host.replicaOptions(local_host.Host.FiveVoterReplica, options), active, layout.root_dir, predecessor_path.?, remote, snapshot),
                 else => error.WrongReplicaPlacement,
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
@@ -31086,6 +31086,7 @@ pub const DataServer = struct {
         table_host: *@import("quepaxa_table.zig").TableHost,
         options: Replica.Options,
         active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
+        genesis_path: []const u8,
         predecessor_path: []const u8,
         remote: *RemoteMetadataSource,
         snapshot: *const antfly.metadata_api.AdminSnapshot,
@@ -31114,6 +31115,8 @@ pub const DataServer = struct {
                 break;
             }
         }
+        if (successor.retained_root == null)
+            successor.learner_checkpoint = try @import("quepaxa_shards.zig").learnerCheckpointPath(a, genesis_path, active.ready.plan_digest);
         successor.max_replay_entries = 128;
         successor.context = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
         for (members) |donor| {
@@ -31375,11 +31378,7 @@ pub const DataServer = struct {
         };
         const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(tmp, root, group, local_root.node_id);
         const group_dir = std.fs.path.dirname(layout.root_dir).?;
-        const learner_path = try std.fmt.allocPrint(tmp, "{s}/{s}-learner-{s}.snapshot", .{
-            group_dir,
-            std.fs.path.basename(layout.root_dir),
-            &std.fmt.bytesToHex(command.plan_digest, .lower),
-        });
+        const learner_path = try local_host.learnerCheckpointPath(tmp, layout.root_dir, command.plan_digest);
         if (command.action == .copy_learner) {
             if (retained != null) return error.WrongReplicaPlacement;
             try fs_paths.createDirPathPortable(host.io, group_dir);

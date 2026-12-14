@@ -54,7 +54,7 @@ pub const Client = struct {
 
     fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {
         return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
+            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
             else => return null,
         };
     }
@@ -337,26 +337,32 @@ pub const Reconciler = struct {
 };
 
 fn precopyLearners(a: std.mem.Allocator, store: anytype, plan: successor.Plan, client: Client, path: []const u8, command: control.Command) !void {
-    var request = command;
-    var source: ?struct { node: u64, index: u64 } = null;
-    for (plan.successor) |learner| {
+    var targets: [@import("initial_placement.zig").max_hosted_voters]?[]const u8 = @splat(null);
+    var remaining: usize = 0;
+    for (plan.successor, targets[0..plan.successor.len]) |learner, *target| {
         for (plan.predecessor) |old| {
             if (std.meta.eql(old, learner)) break;
         } else {
-            const target = (try endpointFor(a, store, plan.metadata_group, learner, .receiver)) orelse continue;
-            if (source == null) {
-                request.action = .{ .prepare_learner = {} };
-                for (plan.predecessor) |donor| {
-                    const endpoint = (try endpointFor(a, store, plan.metadata_group, donor, .donor)) orelse continue;
-                    const image = (try client.attempt(control.LearnerCheckpoint, a, endpoint, path, request)) orelse continue;
-                    if (image.index == 0) continue;
-                    source = .{ .node = donor.node_id, .index = image.index };
-                    break;
-                }
-            }
-            const image = source orelse return;
-            request.action = .{ .copy_learner = .{ .donor_node = image.node, .index = image.index } };
-            _ = try client.attempt(control.LearnerCheckpoint, a, target, path, request);
+            target.* = try endpointFor(a, store, plan.metadata_group, learner, .receiver);
+            if (target.* != null) remaining += 1;
+        }
+    }
+    var request = command;
+    for (plan.predecessor) |donor| {
+        if (remaining == 0) break;
+        const endpoint = (try endpointFor(a, store, plan.metadata_group, donor, .donor)) orelse continue;
+        request.action = .{ .prepare_learner = {} };
+        const image = (try client.attempt(control.LearnerCheckpoint, a, endpoint, path, request)) orelse continue;
+        if (image.index == 0) continue;
+        request.action = .{ .copy_learner = .{ .donor_node = donor.node_id, .index = image.index } };
+        for (targets[0..plan.successor.len]) |*target| {
+            const receiver = target.* orelse continue;
+            const copied = (try client.attempt(control.LearnerCheckpoint, a, receiver, path, request)) orelse continue;
+            // A successful prepare does not prove this learner can fetch
+            // from that donor. Retry failed copies with the next predecessor.
+            if (copied.index != image.index) continue;
+            target.* = null;
+            remaining -= 1;
         }
     }
 }
@@ -366,4 +372,61 @@ fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @im
     if (!member.matchesStore(header) or !header.live or
         (role == .receiver and header.drain_requested) or header.api_url.len == 0) return null;
     return header.api_url;
+}
+
+test "metadata QuePaxa learner pre-copy tries another donor after a failed transfer" {
+    const Member = @import("initial_placement.zig").Genesis.Member;
+    const Store = @import("table_manager.zig").StoreRecord;
+    const members: [4]Member = .{
+        .{ .node_id = 1, .store_id = 1, .root_incarnation = 1, .root_public_key = @splat(1) },
+        .{ .node_id = 2, .store_id = 2, .root_incarnation = 2, .root_public_key = @splat(2) },
+        .{ .node_id = 3, .store_id = 3, .root_incarnation = 3, .root_public_key = @splat(3) },
+        .{ .node_id = 4, .store_id = 4, .root_incarnation = 4, .root_public_key = @splat(4) },
+    };
+    const Fixture = struct {
+        const urls = [_][]const u8{ "http://first", "http://second", "http://third", "http://learner" };
+        const calls = [_]struct { uri: []const u8, action: @FieldType(control.Command, "action"), status: u16, body: []const u8 }{
+            .{ .uri = "http://first/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":12}" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "" },
+            .{ .uri = "http://second/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":14}" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 2, .index = 14 } }, .status = 200, .body = "{\"index\":14}" },
+        };
+        next: usize = 0,
+        mismatched: bool = false,
+
+        pub fn readStore(_: *@This(), _: std.mem.Allocator, _: u64, store_id: u64, _: bool) !?Store {
+            const index = store_id - 1;
+            const member = members[index];
+            return .{ .node_id = member.node_id, .store_id = member.store_id, .replica_root_incarnation = member.root_incarnation, .replica_root_public_key = member.root_public_key, .live = true, .api_url = urls[index] };
+        }
+
+        fn execute(raw: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.next >= calls.len) {
+                self.mismatched = true;
+                return error.UnexpectedRequest;
+            }
+            const expected = calls[self.next];
+            self.next += 1;
+            const parsed = try std.json.parseFromSlice(control.Command, a, req.body, .{});
+            defer parsed.deinit();
+            self.mismatched = self.mismatched or !std.mem.eql(u8, expected.uri, req.uri) or
+                !std.meta.eql(expected.action, parsed.value.action);
+            return .{ .status = expected.status, .body = try a.dupe(u8, expected.body) };
+        }
+    };
+    const plan: successor.Plan = .{ .metadata_group = 1, .metadata_incarnation = @splat(1), .table_id = 1, .group = 1025, .application = 1, .predecessor_epoch = 1, .predecessor = members[0..3], .successor = members[1..4] };
+    const command: control.Command = .{ .group = plan.group, .table = "placed", .predecessor_epoch = plan.predecessor_epoch, .plan_digest = @splat(1), .action = .{ .seal = {} } };
+    const secret = "abcdefghijklmnopqrstuvwxyz012345";
+    var fixture: Fixture = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try precopyLearners(arena.allocator(), &fixture, plan, .{
+        .executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+        .service = .{ .secret = secret, .issuer = "test" },
+        .setting_secret = secret,
+        .setting_issuer = "test",
+    }, "/internal/v1/test", command);
+    try std.testing.expectEqual(Fixture.calls.len, fixture.next);
+    try std.testing.expect(!fixture.mismatched);
 }

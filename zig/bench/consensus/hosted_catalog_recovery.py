@@ -4881,7 +4881,8 @@ def assert_initial_placement(
         outage_replacement = voter_replacement in ("outage", "split")
         cross_shard = voter_replacement == "cross-shard"
         compacted_drain = voter_replacement == "automatic-compacted"
-        manual_learner = voter_replacement == "learner-precopy"
+        late_learner = voter_replacement == "late-learner-precopy"
+        manual_learner = voter_replacement == "learner-precopy" or late_learner
         live_drain = voter_replacement in (
             "automatic",
             "automatic-compacted",
@@ -4938,7 +4939,7 @@ def assert_initial_placement(
             assert status == 200, (status, body)
             return json.loads(body)
 
-        def assert_compacted_checkpoint(voter):
+        def assert_compacted_checkpoint(voter, *, require_fingerprint=True):
             (replica,) = (
                 path
                 for path in (cluster.root / f"data-{voter}").rglob("*-quepaxa-epoch-2")
@@ -4961,7 +4962,12 @@ def assert_initial_placement(
                 [(name, len(segment), b"QPL5" in segment) for name, segment in frames],
                 sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
             )
-            assert any(b"QPC2" in segment for _, segment in frames), checkpoint
+            content_tags = (
+                (b"QPC2",) if require_fingerprint else (b"QPC2", b"QPC3", b"QPC4")
+            )
+            assert any(
+                tag in segment for _, segment in frames for tag in content_tags
+            ), checkpoint
             return resident
 
         def register_data_root(voter):
@@ -5504,6 +5510,11 @@ def assert_initial_placement(
                     "Staged a replacement with a native snapshot and compacted consensus history",
                     flush=True,
                 )
+            elif late_learner:
+                receipts = [control(voter, stage) for voter in (donor, witness)]
+                processes[replacement].kill()
+                processes[replacement].wait(timeout=15)
+                assert not list(learner_home.rglob("*-quepaxa-epoch-2"))
             elif manual_learner:
                 receipts = [
                     control(donor, stage),
@@ -5514,7 +5525,8 @@ def assert_initial_placement(
                 ]
             else:
                 receipts = [control(voter, stage) for voter in quorum]
-            assert [receipt["node_id"] for receipt in receipts] == list(quorum)
+            staged_voters = (donor, witness) if late_learner else quorum
+            assert [receipt["node_id"] for receipt in receipts] == list(staged_voters)
             retry_stage = (
                 {"stage": {**stage["stage"], "compacted_history": True}}
                 if disjoint
@@ -5538,7 +5550,7 @@ def assert_initial_placement(
                     status,
                     body,
                 )
-            if not cold_retained_join:
+            if not cold_retained_join and not late_learner:
                 processes[witness].kill()
                 processes[witness].wait(timeout=15)
             if bootstrap_compacted or disjoint:
@@ -5668,6 +5680,8 @@ def assert_initial_placement(
         print(
             "Activated the disjoint replacement with a fresh quorum staged"
             if disjoint
+            else "Activated the replacement while the pre-copied learner was offline"
+            if late_learner
             else "Activated the replacement with a retained and a fresh voter staged",
             flush=True,
         )
@@ -5735,8 +5749,24 @@ def assert_initial_placement(
                     indexed=False,
                     cold=True,
                 )
+        if late_learner:
+            # A forwarded strong read can succeed while the learner installs
+            # the prefix. Wait for its own mount before inspecting its cursor.
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                if any(
+                    marker.parent.name.endswith("-quepaxa-epoch-2")
+                    and f"group-{group}" in marker.parts
+                    for marker in learner_home.rglob("quepaxa-serving.v1")
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("The late learner never published its local mount")
         if compacted_drain or manual_learner:
-            assert_compacted_checkpoint(replacement)
+            assert_compacted_checkpoint(
+                replacement, require_fingerprint=not late_learner
+            )
             adopted = (
                 f"QuePaxa successor adopted learner checkpoint group_id={group} index="
             )
@@ -5920,6 +5950,20 @@ def assert_initial_placement(
             "GET",
         )
         assert status == 200 and json.loads(body)["count"] == 2, (status, body)
+
+        if late_learner:
+            reopened = cold_open_data_majority(restarted, quorum, read_path)
+            learner = reopened[replacement]["api_url"]
+            assert_original_receipt(learner)
+            assert_mixed_document(
+                learner, "after-learner-copy", 17, indexed=False, cold=True
+            )
+            assert_mixed_document(learner, "after", 2, indexed=False, cold=True)
+            print(
+                "The late learner recovered its checkpoint and both acknowledged writes on a cold quorum",
+                flush=True,
+            )
+            return
 
         if split_after_replacement or disjoint:
             # Discover work on the recovered placement through the normal data
@@ -9074,6 +9118,13 @@ if __name__ == "__main__":
         action="store_const",
         const="learner-precopy",
         help="Restart a learner after checkpoint pre-copy and recover a write made before sealing",
+    )
+    qualification.add_argument(
+        "--late-learner-precopy-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="late-learner-precopy",
+        help="Recover a pre-copied learner that joins after successor activation",
     )
     qualification.add_argument(
         "--five-voter-replacement",

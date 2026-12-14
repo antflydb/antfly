@@ -10233,6 +10233,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         &.{
             "metadata.state.",
             "metadata.runtime.",
+            "metadata.quepaxa_successor_reconciliation.",
             "metadata.authority.",
             "metadata.incarnation.",
             "metadata.reconcile_lease.",
