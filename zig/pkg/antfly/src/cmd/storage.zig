@@ -275,8 +275,9 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .index_name = options.index_name,
             }, options.limit);
         } else envelope: {
-            if (iterator.next() != null) return error.InvalidArguments;
-            break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, owner, keyring);
+            var derived: [64]u8 = undefined;
+            const identity = try readDirectoryOwner(iterator, owner, &derived);
+            break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, identity, keyring);
         };
         defer init.gpa.free(json);
         return printVerification(init.io, json);
@@ -321,8 +322,10 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         const owner = iterator.next() orelse return error.InvalidArguments;
         const current_path = iterator.next() orelse return error.InvalidArguments;
         const replacement_path = iterator.next() orelse return error.InvalidArguments;
-        if (iterator.next() != null or path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
+        if (path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
             return error.InvalidArguments;
+        var derived: [64]u8 = undefined;
+        const identity = try readDirectoryOwner(iterator, owner, &derived);
         const local = @import("antfly_local_sources");
         const Keyring = local.common_secret_keyring.Keyring;
         var current: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = current_path };
@@ -334,7 +337,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(init.gpa, absolute, .{
             .io = init.io,
             .provider = current.provider(),
-            .owner = owner,
+            .owner = identity,
         }, replacement.provider(), recipient_id);
         std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
@@ -551,6 +554,17 @@ fn readPositiveId(iterator: *std.process.Args.Iterator) !u64 {
     return id;
 }
 
+fn readDirectoryOwner(iterator: *std.process.Args.Iterator, owner: []const u8, derived: *[64]u8) ![]const u8 {
+    const flag = iterator.next() orelse return owner;
+    if (!std.mem.eql(u8, flag, "--table-id")) return error.InvalidArguments;
+    const id = try readPositiveId(iterator);
+    if (iterator.next() != null) return error.InvalidArguments;
+    const local = @import("antfly_local_sources");
+    local.common_secret_contract.validateName(owner) catch return error.InvalidArguments;
+    derived.* = local.common_directory_key_mount.tableOwner(owner, id);
+    return derived;
+}
+
 fn exportEncryptedDirectory(init: std.process.Init, iterator: *std.process.Args.Iterator) !void {
     const local = @import("antfly_local_sources");
     const db = local.capi_db;
@@ -656,7 +670,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-ordinary-state <node> <directory-keyring> <transfer-keyring|-> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--audit-run-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--audit-run-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes> [--index-name N] [--max-input-bytes N]\n", .{});
@@ -667,7 +681,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
-    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

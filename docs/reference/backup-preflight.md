@@ -245,6 +245,27 @@ A single directory envelope can be checked directly with
 The JSON report includes the authenticated store ID, wrapping key ID, index
 format and digest of the exact envelope bytes.
 
+For a named table in an embedded directory, use the root owner ID and
+append `--table-id N` to derive the table owner from its stable numeric
+catalog ID. Take the ID from the independent catalog. Check the physical
+primary path separately. A rename preserves the ID. For example, to rotate
+table 2 with its writer stopped, verify its envelope before and after the
+change and compare `store_id` and `wrapping_key_id`.
+
+```sh
+primary=/secure/patients/embedded/tables/2
+antfly storage verify-directory-key "$primary/directory.key" cluster-83 /keys/current.json --table-id 2
+antfly storage rewrap-directory-primary "$primary" cluster-83 /keys/current.json /keys/next.json --table-id 2
+antfly storage verify-directory-key "$primary/directory.key" cluster-83 /keys/next.json --table-id 2
+```
+
+Repeat for every named table. For the root primary omit `--table-id`.
+A root rewrap leaves named table envelopes and retained copies unchanged.
+During a partial rotation, use a keyring containing both recipients to
+reopen the store. Retry interrupted commands with the same replacement
+recipient. Cold-open the root and all named tables with only the new key
+before retiring the old key, and reconcile retained copies separately.
+
 For an AFE export of managed native primaries, use `native_primary_afe`.
 Pin the exact ciphertext digest in `sha256` and supply
 `native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`

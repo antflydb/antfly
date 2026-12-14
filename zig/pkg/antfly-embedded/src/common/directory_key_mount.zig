@@ -71,15 +71,28 @@ pub const Mount = struct {
 
     /// The catalog supplies a stable numeric ID. Renames keep that identity.
     pub fn table(self: *Mount, table_id: u64, output: *[64]u8) envelope.Managed {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/embedded/directory-table-owner/v1\x00");
-        hash.update(self.owner);
-        var id: [8]u8 = undefined;
-        std.mem.writeInt(u64, &id, table_id, .little);
-        hash.update(&id);
-        output.* = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        output.* = tableOwner(self.owner, table_id);
         var managed = self.root();
         managed.owner = output;
         return managed;
     }
 };
+
+/// The CLI must bind a stopped named primary to the same independent
+/// catalog identity as a live mount, including after a table rename.
+pub fn tableOwner(root_owner: []const u8, table_id: u64) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/embedded/directory-table-owner/v1\x00");
+    hash.update(root_owner);
+    var id: [8]u8 = undefined;
+    std.mem.writeInt(u64, &id, table_id, .little);
+    hash.update(&id);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+test "embedded table owner remains stable for offline rewrap and envelope verification" {
+    const expected = "feb880b52f0d6feb9d2ebe1415746dbb83a23e0a6e338e3edd57fff2c137bea6";
+    try std.testing.expectEqualStrings(expected, &tableOwner("cutover", 2));
+    try std.testing.expect(!std.mem.eql(u8, expected, &tableOwner("cutover", 3)));
+    try std.testing.expect(!std.mem.eql(u8, expected, &tableOwner("different", 2)));
+}

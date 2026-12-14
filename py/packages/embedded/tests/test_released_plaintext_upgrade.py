@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -247,3 +248,126 @@ def test_released_revisions_survive_current_backup_roundtrip(require_native, tmp
     with af.create(tmp_path / "next.aflite", file_keyring=write_ring(tmp_path / "next.json")) as db:
         db.import_backup(current)
         assert_rows(db)
+
+
+@pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
+def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, monkeypatch, source):
+    binary = os.environ.get("ANTFLY_BIN")
+    if not binary:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+    legacy = tmp_path / "legacy"
+    with zipfile.ZipFile(FIXTURE) as fixture:
+        fixture.extractall(legacy)
+    original = legacy / source
+    sealed = tmp_path / "transfer.afe"
+    transfer = write_ring(tmp_path / "transfer.json")
+    initial = write_ring(tmp_path / "initial.json")
+    replacement = write_ring(tmp_path / "replacement.json")
+    config = json.loads(replacement.read_text())
+    config["active"] = "replacement"
+    config["keys"][0].update(id="replacement", cipher="aes256-gcm")
+    replacement.write_text(json.dumps(config))
+    both = write_ring(tmp_path / "both.json")
+    config["keys"].extend(json.loads(initial.read_text())["keys"])
+    both.write_text(json.dumps(config))
+
+    def cli(*args, reject=False):
+        result = subprocess.run([binary, *args], capture_output=True, timeout=60)
+        if reject:
+            assert result.returncode > 0, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def snapshot(root):
+        return {
+            p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
+            for p in root.rglob("*")
+            if p.is_file() and p.suffix != ".lock"
+        }
+
+    rollback = snapshot(legacy)
+    if source == "directory":
+        cli("storage", "export-encrypted-directory", original, sealed, transfer)
+    else:
+        cli("backup", "encrypt", "--input", original, "--out", sealed, "--keyring", transfer)
+    assert_protected(sealed)
+    destination = tmp_path / "migrated"
+    owner = "cutover"
+    restore = ["storage", "restore-encrypted-directory", sealed, destination, transfer, owner, initial]
+    data = sealed.read_bytes()
+    sealed.write_bytes(data[:-1])
+    cli(*restore, reject=True)
+    assert not destination.exists()
+    sealed.write_bytes(data)
+    assert json.loads(cli(*restore)) == {"format": "directory", "path": str(destination)}
+    published = snapshot(destination)
+    cli(*restore, reject=True)
+    assert snapshot(destination) == published
+    assert snapshot(legacy) == rollback
+    shutil.rmtree(legacy)
+    sealed.unlink()
+    transfer.unlink()
+
+    # The released catalog assigned IDs 2 and 3. Authenticate those exact
+    # primaries, independent of the list of envelopes the restore happened to emit.
+    primaries = {destination: []}
+    for table_id in (2, 3):
+        primaries[destination / "embedded" / "tables" / str(table_id)] = ["--table-id", str(table_id)]
+    assert set(destination.rglob("directory.key")) == {root / "directory.key" for root in primaries}
+
+    def identities(ring, rotated):
+        result = {}
+        for root, args in primaries.items():
+            report = json.loads(cli("storage", "verify-directory-key", root / "directory.key", owner, ring, *args))
+            assert report["wrapping_key_id"] == ("replacement" if root in rotated else "key")
+            assert report["index_format"] == "paged_vector_metadata"
+            result[root] = report["store_id"]
+        assert len(set(result.values())) == len(primaries)
+        return result
+
+    def rewrap(root):
+        cli("storage", "rewrap-directory-primary", root, owner, initial, replacement, *primaries[root])
+
+    def cold_read(ring):
+        with af.open(
+            destination,
+            storage=af.Storage.DIRECTORY,
+            mode=af.OpenMode.READONLY,
+            directory_owner=owner,
+            directory_keyring=ring,
+        ) as reader:
+            assert_rows(reader)
+
+    child = destination / "embedded" / "tables" / "2"
+    for args in ([], ["--table-id", "3"], ["--table-id", "0"], ["--table-id", "2", "--table-id", "3"]):
+        cli("storage", "verify-directory-key", child / "directory.key", owner, initial, *args, reject=True)
+        cli("storage", "rewrap-directory-primary", child, owner, initial, replacement, *args, reject=True)
+    assert snapshot(destination) == published
+    before = identities(initial, set())
+    rewrap(destination)
+    # A restart between the root and child publications needs both
+    # recipients. A successful root check alone cannot authorize retirement.
+    assert identities(both, {destination}) == before
+    with pytest.raises(af.errors.AntflyError):
+        cold_read(replacement)
+    cold_read(both)
+    for root in primaries:
+        rewrap(root)
+    initial.unlink()
+    both.unlink()
+    assert identities(replacement, primaries) == before
+    final = snapshot(destination)
+    # A rewrap replaces only the envelopes. The migrated primary files,
+    # secondary indexes, retained generations and journal bytes are unchanged.
+    assert published.keys() == final.keys()
+    assert {p for p in final if final[p] != published[p]} == {
+        (root / "directory.key").relative_to(destination) for root in primaries
+    }
+    for root in primaries:
+        rewrap(root)
+    assert snapshot(destination) == final
+    cold_read(replacement)
+    assert_protected(destination)
