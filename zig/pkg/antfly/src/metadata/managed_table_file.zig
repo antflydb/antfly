@@ -1272,6 +1272,19 @@ pub const Entry = struct {
                 (old_head.cancel_recovery_requested and !new_head.cancel_recovery_requested) or
                 (old_head.completion == .cancel_recovered and !std.meta.eql(old_head.completion, new_head.completion))))
             return error.InvalidMetadataSnapshot;
+        // Recovery can be the first countersigned proof after enrollment.
+        // The next reservation drops that receipt, even when there has never
+        // been a committed cutover. Only earlier selections can be classical.
+        if (old_head.completion == .cancel_recovered and old_head.completion.cancel_recovered.hybrid != null and
+            new_head.request.sequence > old_head.request.sequence)
+        {
+            new_head.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
+            if (self.previous_selection) |previous| {
+                if (previous.request.sequence == old_head.request.sequence) return error.InvalidMetadataSnapshot;
+                if (previous.request.sequence > old_head.request.sequence)
+                    previous.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
+            }
+        }
         const old = old_committed orelse return;
         const next = self.committedState() orelse return error.InvalidMetadataSnapshot;
         if (next.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
@@ -1611,6 +1624,34 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             const cancelled = try std.json.Stringify.valueAlloc(scratch, entry, .{});
             if (installation.mldsa87 == null) {
                 _ = try validateStored(a, group, address, cancelled);
+                entry.rotation.?.completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
+                const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+                try recovered.verifyHybridRotationProofs(a, &public);
+
+                // A classical installation followed by a hybrid cancellation
+                // has no committed cutover to establish the verification floor.
+                var successor = intent;
+                successor.rotation.sequence += 1;
+                entry.rotation = .{ .request = successor.rotation };
+                try entry.requireSnapshotRetainsRotation(recovered);
+                entry.rotation.?.cutover = try RotationCutover.sign(a, successor, reporter, owner_root);
+                const classical_next = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+                try std.testing.expectError(error.InvalidMetadataSnapshot, classical_next.requireSnapshotRetainsRotation(recovered));
+
+                entry.rotation.?.completion = .{ .selected = try RotationSelection.signHybrid(a, successor, reporter, generation, owner_root, &pq) };
+                entry.previous_selection = entry.rotation;
+                successor.rotation.previous_selected_sequence = successor.rotation.sequence;
+                successor.rotation.sequence += 1;
+                successor.rotation.predecessor_sha256 = try entry.previous_selection.?.selectionDigest(a);
+                entry.rotation = .{ .request = successor.rotation };
+                const skipped = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+                try skipped.verifyHybridRotationProofs(a, &public);
+                try std.testing.expectError(error.InvalidMetadataSnapshot, skipped.requireSnapshotRetainsRotation(recovered));
+                entry.previous_selection.?.cutover = try RotationCutover.signHybrid(a, .{ .plan = cohort_plan, .rotation = entry.previous_selection.?.request }, reporter, generation, owner_root, &pq);
+                entry.rotation.?.request.predecessor_sha256 = try entry.previous_selection.?.selectionDigest(a);
+                const forward = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+                try forward.verifyHybridRotationProofs(a, &public);
+                try forward.requireSnapshotRetainsRotation(recovered);
             } else {
                 try std.testing.expectError(error.Forbidden, validateStored(a, group, address, cancelled));
                 entry.rotation.?.completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) };

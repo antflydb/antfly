@@ -2725,6 +2725,7 @@ def assert_initial_placement(
     voter_replacement=None,
     verify_encrypted_replacement=None,
     plaintext_predecessors=False,
+    plaintext_predecessor_data_binary=None,
     precompact_plaintext_donor=False,
     relational_replacement=False,
     data_voters=3,
@@ -3076,7 +3077,9 @@ def assert_initial_placement(
             else home / "process.log"
         )
         executable = binary
-        if node_id in previous_data_voters:
+        if plaintext_predecessor_data_binary and not snapshot_transfer_enabled:
+            executable = plaintext_predecessor_data_binary
+        elif node_id in previous_data_voters:
             executable = previous_replacement_data_binary
         elif follower_data_binary and node_id in (101, 102):
             executable = follower_data_binary
@@ -4284,6 +4287,24 @@ def assert_initial_placement(
                 excluded_keyrings=excluded_keyrings,
             )
 
+        batch_path = "/db/v1/tables/placed/batch"
+
+        def assert_original_receipt(writer):
+            status, body = json_request(
+                writer + batch_path, "POST", batch, headers=write_headers
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(
+                writer + batch_path,
+                "POST",
+                {"deletes": ["first"], "sync_level": "write"},
+                headers=write_headers,
+            )
+            assert status == 409 and b"already used" in body, (status, body)
+
         if plaintext_predecessors:
             original = {store["node_id"]: store for store in snapshot["stores"]}
             for voter in predecessor:
@@ -4332,12 +4353,17 @@ def assert_initial_placement(
                 start_data(voter)
                 original = await_data_restarts(original, (voter,), read_path)
                 verify_voter(voter, 1)
+                if plaintext_predecessor_data_binary:
+                    assert_original_receipt(original[voter]["api_url"])
+                    print(
+                        f"Upgraded plaintext voter {voter} and verified its original write receipt",
+                        flush=True,
+                    )
             print(
                 "Enabled authenticated transfers one voter at a time on the existing plaintext stores",
                 flush=True,
             )
 
-        batch_path = "/db/v1/tables/placed/batch"
         streamed_counter = "streamed-receipts"
         streamed_count = 264  # More than 64 KiB of 256-byte result records.
         streamed_receipts = []
@@ -5081,22 +5107,6 @@ def assert_initial_placement(
                 "a stale companion version without publishing either write",
                 flush=True,
             )
-
-        def assert_original_receipt(writer):
-            status, body = json_request(
-                writer + batch_path, "POST", batch, headers=write_headers
-            )
-            assert status == 201 and json.loads(body)["status"] == "committed", (
-                status,
-                body,
-            )
-            status, body = json_request(
-                writer + batch_path,
-                "POST",
-                {"deletes": ["first"], "sync_level": "write"},
-                headers=write_headers,
-            )
-            assert status == 409 and b"already used" in body, (status, body)
 
         assert_original_receipt(fresh)
         after = {"count": 2}
@@ -7971,6 +7981,11 @@ if __name__ == "__main__":
         help="Start the original data voters without at-rest enrollment and enroll only the incoming voter",
     )
     parser.add_argument(
+        "--plaintext-predecessor-data-binary",
+        type=Path,
+        help="Create plaintext stores with this data executable, then roll to --data-binary one voter at a time during transfer enrollment",
+    )
+    parser.add_argument(
         "--precompact-plaintext-donor",
         action="store_true",
         help="Prune the plaintext donor's WAL before enrolling the snapshot transfer key",
@@ -8355,6 +8370,18 @@ if __name__ == "__main__":
         parser.error(
             "--plaintext-predecessors requires encrypted verification and a compatible replacement scenario"
         )
+    if args.plaintext_predecessor_data_binary:
+        previous = args.plaintext_predecessor_data_binary
+        if not args.plaintext_predecessors or args.follower_data_binary:
+            parser.error(
+                "--plaintext-predecessor-data-binary requires --plaintext-predecessors and excludes --follower-data-binary"
+            )
+        if not previous.is_file() or not os.access(previous, os.X_OK):
+            parser.error(f"expected an executable plaintext data binary: {previous}")
+        if args.data_binary is None:
+            parser.error("--plaintext-predecessor-data-binary requires --data-binary")
+        if args.data_binary.is_file() and previous.samefile(args.data_binary):
+            parser.error("plaintext predecessor and current data binaries must differ")
     if args.precompact_plaintext_donor and (
         not args.plaintext_predecessors or args.voter_replacement != "compacted"
     ):
@@ -8613,6 +8640,9 @@ if __name__ == "__main__":
                 if args.verify_encrypted_replacement
                 else None,
                 plaintext_predecessors=args.plaintext_predecessors,
+                plaintext_predecessor_data_binary=args.plaintext_predecessor_data_binary.resolve()
+                if args.plaintext_predecessor_data_binary
+                else None,
                 precompact_plaintext_donor=args.precompact_plaintext_donor,
                 relational_replacement=args.relational_replacement,
             )
