@@ -2024,17 +2024,17 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
             return error.UnsupportedQueryRequest;
         // Canonical MATCH enumerates snapshot-pinned source identities.
         // Its parser-generated placeholder never reads the public hit list.
-        if (query.match_pattern == null) try requireArtifactSelector(query.start_nodes, ranked) else if (query.query_type != .pattern) return error.UnsupportedQueryRequest;
+        if (query.match_pattern == null) try requireArtifactSelector(req, query.start_nodes, ranked) else if (query.query_type != .pattern) return error.UnsupportedQueryRequest;
         switch (query.query_type) {
             .neighbors, .traverse => {},
-            .shortest_path, .k_shortest_paths => try requireArtifactSelector(query.target_nodes orelse return error.UnsupportedQueryRequest, ranked),
+            .shortest_path, .k_shortest_paths => try requireArtifactSelector(req, query.target_nodes orelse return error.UnsupportedQueryRequest, ranked),
             .pattern => {
-                if (query.target_nodes) |target| try requireArtifactSelector(target, ranked);
+                if (query.target_nodes) |target| try requireArtifactSelector(req, target, ranked);
                 if (query.match_pattern) |pattern| {
                     switch (query.start_nodes) {
                         .result_ref => |ref| if (!std.mem.eql(u8, ref.ref, "$query_results") or ref.limit != 0)
                             return error.UnsupportedQueryRequest,
-                        else => try requireArtifactSelector(query.start_nodes, false),
+                        else => try requireArtifactSelector(req, query.start_nodes, false),
                     }
                     if (pattern.edges.len == 0) return error.UnsupportedQueryRequest;
                     // MATCH hydration uses the pinned document generation
@@ -2062,16 +2062,25 @@ fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode) !void
         return error.UnsupportedQueryRequest;
 }
 
-fn requireArtifactSelector(selector: graph_query_mod.NodeSelector, ranked: bool) !void {
+fn requireArtifactSelector(req: db_mod.types.SearchRequest, selector: graph_query_mod.NodeSelector, ranked: bool) !void {
     switch (selector) {
         .keys => {},
         .identities => |nodes| for (nodes) |node| {
             if (node.table != null) return error.UnsupportedQueryRequest;
         },
-        // Only the same-table page after ranking and pruning is eligible.
-        // rejectUnstampedResultRefs checks its source snapshot before use.
-        .result_ref => |ref| if (!ranked or ref.binding != null or !std.mem.eql(u8, ref.ref, "$query_results"))
-            return error.UnsupportedQueryRequest,
+        .result_ref => |ref| {
+            if (ranked and ref.binding == null and std.mem.eql(u8, ref.ref, "$query_results")) return;
+            // Every operation in this batch is checked against the same
+            // audience and its own physical index. The dependency sorter
+            // validates MATCH bindings and cycles before the first edge RPC.
+            const prefix = "$graph_results.";
+            if (!std.mem.startsWith(u8, ref.ref, prefix) or ref.ref.len == prefix.len)
+                return error.UnsupportedQueryRequest;
+            for (req.graph_queries) |named| {
+                if (std.mem.eql(u8, named.name, ref.ref[prefix.len..])) return;
+            }
+            return error.UnsupportedQueryRequest;
+        },
     }
 }
 
@@ -2173,7 +2182,6 @@ fn executeCrossRangeOnce(
         .group_count = base_result.shard_identity_read_generations.len,
     });
 
-    const results = try alloc.alloc(db_mod.types.GraphSearchResult, req.graph_queries.len);
     const sorted_query_indexes = try graph_exec.sortGraphQueriesByDependencies(alloc, req.graph_queries);
     defer alloc.free(sorted_query_indexes);
     // These are HTTP-query budgets, not per-operation budgets. A request may
@@ -2185,6 +2193,7 @@ fn executeCrossRangeOnce(
         req.graph_execution_limits.max_distinct_identities,
         req.graph_execution_limits.max_distinct_state_bytes,
     );
+    const results = try alloc.alloc(db_mod.types.GraphSearchResult, req.graph_queries.len);
     var initialized: usize = 0;
     errdefer {
         for (results[0..initialized]) |*result| result.deinit(alloc);
@@ -11522,7 +11531,7 @@ test "distributed shortest path identity and endpoint retain table provenance" {
     try std.testing.expectEqualStrings("entities", result_node.table.?);
 }
 
-test "distributed graph result selectors retain root table provenance" {
+test "artifact graph expansion and distributed graph result selectors retain root table provenance" {
     const alloc = std.testing.allocator;
     var prior_nodes = [_]graph_query_mod.GraphResultNode{.{
         .key = "shared",
@@ -11543,6 +11552,26 @@ test "distributed graph result selectors retain root table provenance" {
         .hits = @constCast((&[_]db_mod.types.SearchHit{})[0..]),
         .total_hits = 0,
     };
+    var scoped = db_mod.types.SearchRequest{
+        .recorded_context_audience = .{ .artifacts = &.{"facts"}, .allowed_source_ids = &.{"t:1"} },
+        .graph_queries = &.{
+            .{ .name = "next", .query = .{ .query_type = .traverse, .index_name = "manual", .start_nodes = .{ .result_ref = .{ .ref = "$graph_results.prior" } } } },
+            .{ .name = "prior", .query = .{ .query_type = .traverse, .index_name = "relations", .start_nodes = .{ .keys = &.{"a"} } } },
+        },
+        .index_alias_fences = &.{.{ .name = "manual", .incarnation = 47 }},
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(scoped));
+    scoped.index_alias_fences = &.{ .{ .name = "manual", .incarnation = 47 }, .{ .name = "relations", .incarnation = 91 } };
+    try requireArtifactTraversal(scoped);
+    const ref = scoped.graph_queries[0].query.start_nodes.result_ref;
+    try std.testing.expectError(error.UnsupportedQueryRequest, resolveResultRefNodes(alloc, "docs", scoped, base_result, &prior_results, ref));
+    scoped.identity_read_generation = 7;
+    try std.testing.expectError(error.UnsupportedQueryRequest, resolveResultRefKeys(alloc, "docs", scoped, base_result, &prior_results, ref));
+    const local_nodes = try resolveResultRefNodes(alloc, "entities", scoped, base_result, &prior_results, ref);
+    defer freeNodeIdentities(alloc, local_nodes);
+    try std.testing.expectEqualStrings("shared", local_nodes[0].key);
+    try std.testing.expect(local_nodes[0].table == null);
+
     var state = QueryState{ .name = try alloc.dupe(u8, "next") };
     defer state.deinit(alloc);
 
@@ -12412,7 +12441,24 @@ fn resolveResultRefNodes(
     result_ref: graph_query_mod.ResultRef,
 ) ![]GraphNodeIdentity {
     if (!resultHasIdentitySnapshot(req, base_result)) return error.UnsupportedQueryRequest;
+    const nodes = try resolveStampedResultRefNodes(alloc, source_table, req, base_result, prior_results, result_ref);
+    errdefer freeNodeIdentities(alloc, nodes);
+    // A scoped index can still contain an edge to another table. Check
+    // canonical identities before any path converts them to bare keys.
+    if (req.recorded_context_audience != null) {
+        for (nodes) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+    }
+    return nodes;
+}
 
+fn resolveStampedResultRefNodes(
+    alloc: std.mem.Allocator,
+    source_table: []const u8,
+    req: db_mod.types.SearchRequest,
+    base_result: db_mod.types.SearchResult,
+    prior_results: []const db_mod.types.GraphSearchResult,
+    result_ref: graph_query_mod.ResultRef,
+) ![]GraphNodeIdentity {
     if (std.mem.startsWith(u8, result_ref.ref, "$graph_results.")) {
         const name = result_ref.ref["$graph_results.".len..];
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -14898,6 +14944,16 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
     try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
     queries[1].query.index_name = "canonical";
+    // Even when both indexes have valid grants, a dependency cycle or
+    // a binding on a non-MATCH producer must fail before opening an edge.
+    queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.second" } };
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
+    try std.testing.expectError(error.InvalidQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    queries[0].query.start_nodes = .{ .keys = &.{"a"} };
+    queries[1].query.start_nodes.result_ref.binding = "invalid";
+    try std.testing.expectError(error.InvalidQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.start_nodes = .{ .keys = &.{"b"} };
     queries[0].query.params.direction = .both;
     queries[1].query.params.direction = .in;
     const results = try executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index);

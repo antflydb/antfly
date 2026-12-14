@@ -2076,6 +2076,27 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     manual_public = manual_projection(["body"])
     manual_generated = manual_projection(["body", "_artifacts.brief"])
     manual_all = manual_projection(["body", "_artifacts"])
+    # Resolve the dependent operation before its producer in declaration
+    # order. The producer's audience and the consumer's physical index
+    # must both survive dependency sorting, in either direction.
+    chains = [
+        {
+            "graph_queries": {
+                "back": {
+                    "index": index,
+                    "traverse": {
+                        "start": {"result_ref": "$graph_results.walk"},
+                        "edge_types": ["cites"],
+                        "direction": "in",
+                        "max_depth": 1,
+                    },
+                },
+                **first["graph_queries"],
+            },
+            "limit": 10,
+        }
+        for first, index in ((graph, "manual"), (manual_public, "relations"))
+    ]
     reverse = {
         "graph_queries": {
             direction: {
@@ -2210,6 +2231,10 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                 "walk"
             ]
             assert {node["key"] for node in manual["nodes"]} == {"fact"}, manual
+        for chain in chains:
+            results = api.post(query_path, chain)["responses"][0]["graph_results"]
+            assert {node["key"] for node in results["walk"]["nodes"]} == {"fact"}
+            assert "origin" in {node["key"] for node in results["back"]["nodes"]}
         results = api.post(query_path, reverse)["responses"][0]["graph_results"]
         for direction in ("in", "both"):
             assert "origin" in {node["key"] for node in results[direction]["nodes"]}, (
@@ -2261,6 +2286,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             manual_generated,
             manual_all,
             graph,
+            *chains,
             reverse,
             paths,
             patterns,
