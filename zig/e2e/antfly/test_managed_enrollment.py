@@ -4127,7 +4127,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     field_keys = cluster.root / "managed-fields.json"
     generation = shutil.copytree(
         generation,
-        cluster.root / "retained-physical-generation",
+        cluster.root / f"retained-physical-generation-{target}",
         ignore=shutil.ignore_patterns("*.lock", "*.aflite-lock"),
     )
     command = (
@@ -4290,7 +4290,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     ]
     assert_retained_runs(ordinary_audit, ordinary_runs)
 
-    inventory = cluster.root / "rotation-key-audit.json"
+    inventory = cluster.root / f"rotation-key-audit-{target}.json"
     inventory.write_text(
         json.dumps(
             {
@@ -4385,6 +4385,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         (wrapper["role"], wrapper["wrapping_key_id"])
         for wrapper in capture_result["wrappers"]
     ] == [("manifest", "test"), ("projection", "test"), ("primary", "test")]
+    return intent["cut_term"]
 
 
 def test_initial_child_pq_floor_survives_metadata_quorum_restart(
@@ -4661,26 +4662,37 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         ),
         timeout_s=30,
     ), cluster.debug_logs()
-    replica = (
-        cluster.data_volumes[target - 4]
-        / f"data-{target}-replicas"
-        / f"group-{group}"
-        / f"node-{target}"
-    )
-    selection = replica / "cohort-selection.afse"
-    before = selection.read_bytes() if selection.exists() else None
-    rotation_url = target_root + f"/admin/v1/raft/groups/{group}/replica-rotation"
-    request = {
-        "store_id": target,
-        "sequence": 1,
-        "file_key_id": "disk-next",
-        "field_key_id": "fields-next",
-    }
+
+    def replica_path(voter):
+        return (
+            cluster.data_volumes[voter - 4]
+            / f"data-{voter}-replicas"
+            / f"group-{group}"
+            / f"node-{voter}"
+        )
+
+    def selection_bytes(voter):
+        selection = replica_path(voter) / "cohort-selection.afse"
+        return selection.read_bytes() if selection.exists() else None
+
+    before = selection_bytes(target)
     last = None
 
-    def phase():
+    def phase(voter=target):
         nonlocal last
-        response = requests.post(rotation_url, json=request, auth=admin, timeout=20)
+        root = cluster.data_api_urls[voter - 4].removesuffix("/db/v1")
+        request = {
+            "store_id": voter,
+            "sequence": 1,
+            "file_key_id": "disk-next",
+            "field_key_id": "fields-next",
+        }
+        response = requests.post(
+            root + f"/admin/v1/raft/groups/{group}/replica-rotation",
+            json=request,
+            auth=admin,
+            timeout=20,
+        )
         last = (response.status_code, response.text)
         if response.status_code == 503:
             return None
@@ -4697,7 +4709,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         lambda: cluster.rotation_ready_voters() == {leader}, timeout_s=15
     ), cluster.debug_logs()
     assert phase() == "rotation_authorized", (last, cluster.debug_logs())
-    assert (selection.read_bytes() if selection.exists() else None) == before
+    assert selection_bytes(target) == before
     assert read() == private_row
 
     # Kill the authorized target before both readiness replies can
@@ -4712,37 +4724,49 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         cluster.debug_logs(),
     )
     assert cluster.rotation_gate_denied.wait(30), cluster.debug_logs()
-    assert (selection.read_bytes() if selection.exists() else None) == before
+    assert selection_bytes(target) == before
     assert wait_until(read, timeout_s=30) == private_row
     cluster.rotation_gate_blocked_voter = None
     assert wait_until(
         phase, ready_when=lambda value: value == "rotation_selected", timeout_s=90
     ), (last, cluster.debug_logs())
     assert cluster.rotation_ready_voters() == {leader, other}
-    assert selection.read_bytes() != before
-    (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
-    assert primary.stat().st_size > 0
-    assert_no_cleartext(replica, (private_row["notes"].encode(), marker.encode()))
 
-    target_process = cluster.data_procs[target - 4]
-    target_process.kill()
-    target_process.wait(timeout=10)
-    _audit_retained_rotation(cluster, replica, group, target, policy)
-    traffic = cluster.rotation_gate_traffic[target]
-    before_restart = len(traffic)
-    cluster.withdraw_predecessor_wrappers(target, policy, "disk-next", "fields-next")
-    cluster.restart_crashed_node(metadata=False, index=target - 4)
-    assert wait_until(
-        phase, ready_when=lambda value: value == "rotation_selected", timeout_s=45
-    ), (last, cluster.debug_logs())
-    assert wait_until(
-        lambda: any(
-            (method, path, status) == ("POST", "/raft/v2/managed-cohort/batch", 202)
-            for method, path, status, _ in traffic[before_restart:]
-        ),
-        timeout_s=30,
-    ), cluster.debug_logs()
-    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+    cut_terms = {}
+
+    def reopen_successor(voter, previous):
+        replica = replica_path(voter)
+        selected = selection_bytes(voter)
+        assert selected and selected != previous
+        (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
+        assert primary.stat().st_size > 0
+        assert_no_cleartext(replica, (private_row["notes"].encode(), marker.encode()))
+        process = cluster.data_procs[voter - 4]
+        process.kill()
+        process.wait(timeout=10)
+        cut_terms[voter] = _audit_retained_rotation(
+            cluster, replica, group, voter, policy
+        )
+        traffic = cluster.rotation_gate_traffic[voter]
+        before_restart = len(traffic)
+        cluster.withdraw_predecessor_wrappers(voter, policy, "disk-next", "fields-next")
+        cluster.restart_crashed_node(metadata=False, index=voter - 4)
+        assert wait_until(
+            lambda: phase(voter),
+            ready_when=lambda value: value == "rotation_selected",
+            timeout_s=45,
+        ), (last, cluster.debug_logs())
+        assert wait_until(
+            lambda: any(
+                (method, path, status) == ("POST", "/raft/v2/managed-cohort/batch", 202)
+                for method, path, status, _ in traffic[before_restart:]
+            ),
+            timeout_s=30,
+        ), cluster.debug_logs()
+        assert selection_bytes(voter) == selected
+        assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+
+    reopen_successor(target, before)
 
     # The remaining leader now needs the cold-opened successor to commit.
     other_process = cluster.data_procs[other - 4]
@@ -4761,12 +4785,79 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     assert cluster.checkpoint_data_leader(group, offline=leader) == target
     assert wait_until(read, timeout_s=30) == private_row
 
+    # Roll the remaining followers one at a time. A follower can only
+    # enter rotation after the prior selection is confirmed and both
+    # other voters can attest to the same applied prefix.
+    cluster.restart_crashed_node(metadata=False, index=leader - 4)
+    for voter in (other, leader):
+        assert cluster.checkpoint_data_leader(group) == target
+        prefix = cluster.checkpoint_voter_applied(group, target)
+        assert prefix and prefix > written_index
+        assert wait_until(
+            lambda: all(
+                (cluster.checkpoint_voter_applied(group, node) or 0) >= prefix
+                for node in (other, leader)
+            ),
+            timeout_s=45,
+        ), cluster.debug_logs()
+        previous = selection_bytes(voter)
+        assert wait_until(
+            lambda: phase(voter),
+            ready_when=lambda value: value == "rotation_selected",
+            timeout_s=90,
+        ), (voter, last, cluster.debug_logs())
+        reopen_successor(voter, previous)
+        private_row["visits"] += 1
+        assert wait_until(insert, timeout_s=30), cluster.debug_logs()
+
+    assert set(cluster.rotation_recovery_configs) == {0, 1, 2}
+    voters = (target, other, leader)
+    cluster.cold_restart_data_voters()
+    recovered_leader = cluster.checkpoint_data_leader(
+        group, after_term=max(cut_terms.values())
+    )
+    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+    for voter in voters:
+        assert wait_until(
+            lambda: phase(voter),
+            ready_when=lambda value: value == "rotation_selected",
+            timeout_s=45,
+        ), (voter, last, cluster.debug_logs())
+    # The first post-recovery write must reach the entire roster,
+    # including the voter whose old wrappers were withdrawn last.
+    prefix = cluster.checkpoint_voter_applied(group, recovered_leader)
+    assert prefix and prefix > written_index
+    private_row["visits"] += 1
+    assert wait_until(insert, timeout_s=30), cluster.debug_logs()
+    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+    # Reports expose the durable applied watermark. Cross the 64-entry
+    # flush interval with distinct proposals, not one 64-row batch.
+    suffix_rows = 64
+    for i in range(count, count + suffix_rows):
+        row = {f"row-{i}": history(i)}
+        assert wait_until(lambda row=row: insert(row), timeout_s=30), (
+            cluster.debug_logs()
+        )
+    applied = {}
+
+    def recovered_prefix():
+        for voter in voters:
+            applied[voter] = cluster.checkpoint_voter_applied(group, voter)
+        return all((index or 0) > prefix for index in applied.values())
+
+    assert wait_until(recovered_prefix, timeout_s=45), (
+        recovered_leader,
+        prefix,
+        applied,
+        cluster.debug_logs(),
+    )
+
     def check_history(lane):
         with requests.Session() as client:
             client.auth = (user, password)
-            for i in range(lane, count, 4):
+            for i in range(lane, count + suffix_rows, 4):
                 url = table_url + f"/documents/row-{i}"
-                if i % batch_size == 0 or i == count - 1:
+                if i % batch_size == 0 or i in (count - 1, count + suffix_rows - 1):
                     public = client.get(url, timeout=10)
                     assert public.status_code == 200, (i, public.status_code)
                     assert public.json() == {"visits": i}
@@ -4777,7 +4868,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     with ThreadPoolExecutor(max_workers=4) as readers:
         for _ in readers.map(check_history, range(4)):
             pass
-    assert cluster.checkpoint_data_leader(group, offline=leader) == target
+    assert cluster.checkpoint_data_leader(group) == recovered_leader
 
 
 @pytest.mark.parametrize(
