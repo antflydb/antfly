@@ -656,6 +656,7 @@ fn processChangedExtractionWithConfigOptions(
         .embedding_dependency = if (revisions.embedding) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.name_embedding_dims }) else null,
         .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, cfg.key_template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), cfg.candidate_key_prefix, vector_fields }) else null,
         .embedder = stage_embedder,
+        .require_embedding = provider == null and batch_source != null and cfg.name_embedding.len > 0 and std.mem.eql(u8, effective_strategy, "ann"),
         .embedding_cache = if (batch_source) |source| if (source.vtable.embedding_cache_get != null and source.vtable.embedding_cache_put != null) .{ .ptr = source.ptr, .get = source.vtable.embedding_cache_get.?, .put = source.vtable.embedding_cache_put.? } else null else null,
         .vector_loader = if (batch_source) |source| if (source.vtable.load_vector) |load| .{ .ptr = source.ptr, .load = load } else null else null,
         .overrides = stage_overrides,
@@ -1295,13 +1296,8 @@ const SourceCandidateProvider = struct {
             var offset: usize = 0;
             while (offset < queries.items.len) {
                 const end = @min(offset + 64, queries.items.len);
-                const found = self.source.nearestMany(a, self.table, queries.items[offset..end]) catch |err| switch (err) {
-                    error.NearestUnsupported => {
-                        for (lists) |*list| list.* = &.{};
-                        return;
-                    },
-                    else => return err,
-                };
+                // An unavailable index cannot establish absence of a match.
+                const found = try self.source.nearestMany(a, self.table, queries.items[offset..end]);
                 if (found.len != end - offset) return error.InvalidArgument;
                 for (found, unique.keys()[offset..end]) |documents, query_key| {
                     if (documents.len > self.candidate_limit) return error.InvalidArgument;
@@ -1468,17 +1464,14 @@ const SourceCandidateProvider = struct {
             .ann => {
                 const emb = entity.embedding orelse return;
                 var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .source_provider = self, .out = out, .limit = self.candidate_limit };
-                self.source.nearest(allocator, self.table, .{
+                try self.source.nearest(allocator, self.table, .{
                     .index_name = self.ann_index_name,
                     .cache_vectors = self.cache_vectors,
                     .embedding = emb,
                     .k = self.candidate_limit,
                     .key_prefix = self.key_prefix,
                     .vector_fields = try self.resolver.candidateVectorFields(allocator),
-                }, &ctx, ScanCtx.consume) catch |e| switch (e) {
-                    error.NearestUnsupported => return,
-                    else => return e,
-                };
+                }, &ctx, ScanCtx.consume);
             },
         }
     }
@@ -5419,6 +5412,9 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
 
     const Embed = struct {
         var batches: usize = 0;
+        fn unavailable(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8, _: u32) ![]const []const f32 {
+            return error.ResourceTemporarilyUnavailable;
+        }
         fn batch(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, name: []const u8, texts: []const []const u8, dims: u32) ![]const []const f32 {
             batches += 1;
             try testing.expectEqual(@as(usize, 1), texts.len);
@@ -5437,8 +5433,14 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
     var vtable = FakeCandidateSource.vtable;
     Embed.batches = 0;
     vtable.embed_mention = null;
-    vtable.embed_mentions = Embed.batch;
+    vtable.embed_mentions = Embed.unavailable;
     const source: CandidateSource = .{ .ptr = &remote, .vtable = &vtable };
+    try testing.expectError(error.ResourceTemporarilyUnavailable, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    vtable.embed_mentions = Embed.batch;
+    vtable.nearest = null;
+    try testing.expectError(error.NearestUnsupported, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    vtable.nearest = FakeCandidateSource.vtable.nearest;
+    Embed.batches = 0;
     const outcome = (try processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null)).?;
     defer alloc.free(outcome.resolution_key);
     try testing.expectEqual(@as(usize, 1), Embed.batches);

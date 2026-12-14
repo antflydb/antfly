@@ -9601,7 +9601,7 @@ pub const DataServer = struct {
         // shard owns the entity table, then hand it to the write source(s) that
         // open managed DBs. Captures `read_source.source()` (ptr+vtable), so
         // later read-source mutations remain visible.
-        self.distributed_candidate_source = .{ .io = self.dataRaftIo(), .producer_options = .{ .ptr = self, .get = resolverAdjudicationOptions }, .reads = self.read_source.source(), .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables } };
+        self.distributed_candidate_source = .{ .entity_embedder = .{ .ptr = self, .open = openResolverEmbedder }, .io = self.dataRaftIo(), .producer_options = .{ .ptr = self, .get = resolverAdjudicationOptions }, .reads = self.read_source.source(), .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables } };
         const candidate_source = self.distributed_candidate_source.?.candidateSource();
         _ = self.write_source.withResolutionCandidateSource(candidate_source);
         if (self.data_raft_apply) |apply_sm| {
@@ -12422,6 +12422,22 @@ pub const DataServer = struct {
                 api_server_cfg.hot_standby_internal_executor = self.hot_standby_internal_server.?.operationExecutor();
             }
         }
+    }
+
+    fn openResolverEmbedder(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8) !antfly.inference.managed_embedder.ManagedEmbedder {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const bytes = try self.status_source.systemCatalog(a, .{}, .{ .resolver_catalog_read = .{ .table_name = table, .projection_names = &.{} } });
+        const page = try std.json.parseFromSliceLeaky(@import("../metadata/resolver_catalog_read.zig").Page, a, bytes, .{});
+        if (page.version != 1) return error.InvalidCatalogRecord;
+        return antfly.inference.managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(a, page.executionIndexes(), .{
+            .io = self.dataRaftIo(),
+            .antfly_provider = self.read_source.antfly_provider,
+            .inference_api_url = self.read_source.inference_api_url,
+            .inference_api_key = self.read_source.inference_api_key,
+            .secret_store = self.read_source.secret_store,
+            .inference_connections = if (self.api_server_cfg.node_config) |config| &config.connections else null,
+            .source_table = table,
+        });
     }
 
     fn resolverAdjudicationOptions(ptr: *anyopaque) @import("antfly_local_sources").asset_producer_runtime.Runtime.Options {

@@ -2090,6 +2090,7 @@ pub const ResolutionStage = struct {
     /// `embedding` gets one from its text before blocking/scoring, so `ann`
     /// candidate search and cosine comparisons have a query vector.
     embedder: ?MentionEmbedder = null,
+    require_embedding: bool = false,
     embedding_cache: ?EmbeddingCache = null,
     vector_loader: ?VectorLoader = null,
     /// Optional human-curation overrides: when set, a mention with a recorded
@@ -2394,8 +2395,8 @@ pub const ResolutionStage = struct {
         }
 
         // Backfill name embeddings for mentions that arrived without one, using
-        // the parse arena so the vectors outlive scoring. Embedding failures are
-        // non-fatal: the mention simply scores without a vector.
+        // the parse arena so the vectors outlive scoring. Optional scoring
+        // can proceed after an embedding failure. ANN needs the vector.
         if (if (self.resolver.scorer != null) self.embedder else null) |embedder| {
             var unique: std.StringArrayHashMapUnmanaged(void) = .empty;
             const pending = try arena.alloc(?usize, parsed.entities.len);
@@ -2420,25 +2421,27 @@ pub const ResolutionStage = struct {
                 }
                 pending[i] = (try unique.getOrPut(arena, entity.text)).index;
             }
+            // Keep one borrowed vector per unique name. Scatter once, so
+            // large extractions do not rescan all mentions for every batch.
+            const embedded = try arena.alloc(?[]const f32, unique.count());
             var offset: usize = 0;
             while (offset < unique.count()) {
                 const end = @min(offset + 64, unique.count());
                 if (self.stats) |stats| stats.embeddings += end - offset;
-                const batch = embedder.embedBatch(arena, unique.keys()[offset..end]) catch null;
+                const batch = embedder.embedBatch(arena, unique.keys()[offset..end]) catch |err| if (self.require_embedding) return err else null;
                 if (batch) |vectors| {
                     if (vectors.len != end - offset) return error.InvalidArgument;
-                    for (parsed.entities, pending, 0..) |*entity, slot, i| {
-                        const selected = slot orelse continue;
-                        if (selected < offset or selected >= end) continue;
-                        entity.embedding = vectors[selected - offset];
-                        const cache_key: ?[32]u8 = if (self.embedding_dependency) |dependency| try fingerprint(arena, .{ dependency, work[i].embedding_input }) else null;
-                        if (self.retain_work and self.work_retention != .none) if (self.embedding_cache) |cache| if (cache_key) |key| if (entity.embedding) |vector| {
-                            cache.put(cache.ptr, key, vector) catch {};
-                            work[i].embedding_key = key;
-                        };
-                    }
-                }
+                    @memcpy(embedded[offset..end], vectors);
+                } else @memset(embedded[offset..end], null);
                 offset = end;
+            }
+            for (parsed.entities, pending, 0..) |*entity, slot, i| {
+                entity.embedding = embedded[slot orelse continue];
+                const cache_key: ?[32]u8 = if (self.embedding_dependency) |dependency| try fingerprint(arena, .{ dependency, work[i].embedding_input }) else null;
+                if (self.retain_work and self.work_retention != .none) if (self.embedding_cache) |cache| if (cache_key) |key| if (entity.embedding) |vector| {
+                    cache.put(cache.ptr, key, vector) catch {};
+                    work[i].embedding_key = key;
+                };
             }
         }
 
@@ -2456,6 +2459,7 @@ pub const ResolutionStage = struct {
                 if (reused[i] != null) continue;
                 work[i].embedding = entity.embedding;
                 if (alias_mask[i]) continue;
+                if (self.require_embedding and entity.embedding == null and entity.text.len != 0) return error.MissingMentionEmbedding;
                 if (self.candidate_dependency) |dep| work[i].candidate_dependency = try fingerprint(a, .{ dep, entity });
                 if (prior[i]) |entry| {
                     if (sameDependency(entry.candidate_dependency, work[i].candidate_dependency) and !hasCrossTableRedirect(entry.candidates)) {
