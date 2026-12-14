@@ -529,9 +529,19 @@ fn AdapterFor(comptime Group: type) type {
         const CatalogWorkerSource = struct {
             session: CatalogMutation,
 
+            const SchemaScope = struct { metadata_incarnation: [32]u8 };
+
+            pub fn currentAuthority(self: *const @This()) !?SchemaScope {
+                const owner = self.session.catalog_worker.?;
+                if (!self.session.group.locallyHoldsWork(owner.generation)) return null;
+                return .{ .metadata_incarnation = owner.incarnation };
+            }
+
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
                 const operations = @import("../system_catalog/operations.zig");
                 return switch (call) {
+                    .schema_validation_work => |query| operations.schemaValidationWork(&self.session, a, request, query),
+                    .schema_validation_submit => |command| retryUnapplied(&self.session, request, Adapter.submitSchemaValidation, .{ a, request, command }),
                     .sql_lock_read, .sql_lock_mutate => operations.callSqlLockAuthority(&self.session, a, request, call),
                     .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
                     .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
@@ -1740,6 +1750,12 @@ pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after
     if (activation.version < topology_protocol.sql_relation_persistence_version) return;
     var source = catalogWorkerSource(group, owner, request);
     try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
+}
+
+pub fn reconcileSchema(group: anytype, owner: WorkToken, coordinator: *@import("schema_validation/coordinator.zig").Coordinator, now_ns: u64) !void {
+    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .schema_validation_authority = true };
+    var source = catalogWorkerSource(group, owner, request);
+    _ = try coordinator.step(group.peer.alloc, owner.group, &source, now_ns);
 }
 
 pub fn advanceScopeRetirement(group: anytype, owner: WorkToken, after: u64, request: operation.RequestContext) !u64 {

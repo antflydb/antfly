@@ -2998,8 +2998,28 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const scope_work = (try std.json.parseFromSliceLeaky(?retirement_adapter.TestDriver.scopeRetirement.Work, tmp, work_bytes, .{})) orelse
         return error.MissingRetirementWork;
     try std.testing.expectEqualDeep(query.scope_retirement_observation.lookup, scope_work.head.lookup);
+    const validation_work: CatalogCall = .{ .schema_validation_work = .{
+        .group = previous_scope_owner.group,
+        .metadata_incarnation = previous_scope_owner.incarnation,
+        .cursor = .{ .scan = 0 },
+    } };
+    _ = try previous_scope_source.systemCatalog(tmp, retirement_request, validation_work);
+    const schema_install = try std.json.Stringify.valueAlloc(tmp, .{ .install = .{
+        .lookup = .{
+            .group = previous_scope_owner.group,
+            .table = @as(u64, 1),
+            .id = @as([16]u8, @splat(1)),
+            .metadata_incarnation = previous_scope_owner.incarnation,
+            .plan_digest = @as([32]u8, @splat(1)),
+        },
+        .revision = @as(u64, 1),
+    } }, .{});
     const scope_peer = &hosts[2].?.voter.catalog;
     const scope_owner = try scope_peer.claimWork(previous_scope_owner.generation);
+    try std.testing.expectError(error.NotLeader, previous_scope_source.systemCatalog(tmp, retirement_request, .{ .schema_validation_submit = schema_install }));
+    try std.testing.expectError(error.NotLeader, previous_scope_source.systemCatalog(tmp, retirement_request, validation_work));
+    var next_source = retirement_adapter.TestDriver.workerSource(scope_peer, scope_owner, retirement_request);
+    _ = try next_source.systemCatalog(tmp, retirement_request, validation_work);
     try std.testing.expectError(error.NotLeader, previous_scope_source.systemCatalog(tmp, retirement_request, .{
         .scope_retirement_submit = .{ .admission = .{ .nonce = @splat(59), .head = 0 }, .operation = .{
             .drain = .{ .lookup = scope_work.head.lookup, .expected_revision = scope_work.head.progress.revision },

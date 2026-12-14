@@ -121,7 +121,6 @@ pub fn Server(comptime voters: usize) type {
     return struct {
         pub const Host = hosted.Host(voters);
         const Self = @This();
-        const SchemaScope = struct { metadata_incarnation: [32]u8 };
         pub const Address = struct { host: []const u8, port: u16 };
 
         alloc: std.mem.Allocator,
@@ -134,7 +133,6 @@ pub fn Server(comptime voters: usize) type {
         service_auth: ServiceAuth,
         ready: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
-        schema_reconciliation: schema_coordinator.Coordinator = .{},
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
         pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
@@ -246,12 +244,6 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
-        pub fn reconcileSchema(self: *Self, now_ns: u64) !void {
-            // Every activated voter may compute a decision. Publication is
-            // admitted against the exact catalog cut and job revision.
-            _ = try self.schema_reconciliation.step(self.alloc, self.host.profile.group, self, now_ns);
-        }
-
         pub fn reconcileWorkOwnership(self: *Self, now_ns: u64) !?@import("job_state.zig").WorkToken {
             if (!self.ready.load(.acquire)) return null;
             return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
@@ -264,6 +256,8 @@ pub fn Server(comptime voters: usize) type {
             var last_error: ?anyerror = null;
             var last_restore_error: ?anyerror = null;
             var last_schema_error: ?anyerror = null;
+            var last_validation_error: ?anyerror = null;
+            var schema_validation: schema_coordinator.Coordinator = .{};
             var last_expiry_error: ?anyerror = null;
             var last_notification_error: ?anyerror = null;
             var last_temporary_error: ?anyerror = null;
@@ -295,6 +289,7 @@ pub fn Server(comptime voters: usize) type {
                 }
                 if (owner) |token| {
                     if (generation != token.generation) {
+                        schema_validation = .{};
                         expiry_after = null;
                         notification_cursor = .{};
                         temporary_after = 0;
@@ -302,6 +297,16 @@ pub fn Server(comptime voters: usize) type {
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
+                    if (catalog_http.reconcileSchema(&self.host.voter.catalog, token, &schema_validation, time.monotonicNs())) {
+                        last_validation_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader => {},
+                        else => if (!schema_coordinator.isDeferred(err) and (last_validation_error == null or last_validation_error.? != err)) {
+                            std.log.warn("QuePaxa schema validation reconciliation deferred err={s}", .{@errorName(err)});
+                            last_validation_error = err;
+                        },
+                    }
                     if (self.host.voter.catalog.finalizeOneSchemaMigration(token)) {
                         last_schema_error = null;
                     } else |err| switch (err) {
@@ -508,16 +513,6 @@ pub fn Server(comptime voters: usize) type {
         fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
             const catalog = &self.host.voter.catalog;
             return cursor.reconcile(catalog, client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
-        }
-
-        pub fn currentAuthority(self: *const Self) !?SchemaScope {
-            if (!self.ready.load(.acquire)) return null;
-            return .{ .metadata_incarnation = self.host.profile.incarnation };
-        }
-
-        pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            const source = self.admin.source;
-            return (source.vtable.system_catalog orelse return error.UnsupportedOperation)(source.ptr, a, context, call);
         }
 
         pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {

@@ -1695,7 +1695,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     var prefer_relation_gc = false;
     var placement_cursor: ?u64 = null;
     var placement_at_ms: u64 = 0;
-    var last_schema_error: ?anyerror = null;
     var last_catalog_storage_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
     defer workers.cancel(io);
@@ -1722,14 +1721,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             active = true;
         }
         const now_ns = platform_time.monotonicNs();
-        server.reconcileSchema(now_ns) catch |err| {
-            if (!@import("schema_validation/coordinator.zig").isDeferred(err) and
-                (last_schema_error == null or last_schema_error.? != err))
-            {
-                std.log.err("QuePaxa catalog schema reconciliation failed err={s}", .{@errorName(err)});
-                last_schema_error = err;
-            }
-        };
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
             const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns)) |result| ready: {

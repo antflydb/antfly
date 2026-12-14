@@ -2205,6 +2205,7 @@ def assert_public_sql_recovery(
             )
 
     if sql_validation_cli:
+        original_generation = await_catalog_work_generation(cluster, 1)
         statement = f"ALTER TABLE {name} ALTER COLUMN score SET NOT NULL"
         status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
         reply = json.loads(body)
@@ -2234,11 +2235,12 @@ def assert_public_sql_recovery(
                 assert time.monotonic() < deadline, (status, body)
                 time.sleep(0.4)
 
-        # Recover the admitted job before waiting for a terminal result.
+        # Recover the admitted job on the replacement catalog owner.
         cluster.stop(1)
-        restart_catalog_majority(cluster, placement_backend)
+        restart_metadata()
+        assert await_catalog_work_generation(cluster, 2) > original_generation
         published = wait_for_publication()
-        restart_catalog_majority(cluster, placement_backend)
+        restart_metadata()
         recovered = wait_for_publication()
         assert recovered["active_schema_version"] == published["active_schema_version"]
         read([["a", "10"]])
@@ -6805,7 +6807,13 @@ def assert_initial_placement(
                                 cluster, {i: stores[i]["api_url"] for i in ids}
                             )
                             return intents
-                        if sql_ddl or sql_drop or sql_fk or sql_session:
+                        if (
+                            sql_ddl
+                            or sql_drop
+                            or sql_fk
+                            or sql_session
+                            or sql_validation_cli
+                        ):
                             assert_public_sql_recovery(
                                 cluster,
                                 processes,
@@ -6818,6 +6826,7 @@ def assert_initial_placement(
                                 sql_fk_partition=sql_fk_partition,
                                 sql_session=sql_session,
                                 sql_temp_cli=sql_temp_cli,
+                                sql_validation_cli=sql_validation_cli,
                             )
                             return intents
                         if worker_probe is not None:
@@ -8648,7 +8657,7 @@ if __name__ == "__main__":
         "--sql-schema-validation",
         type=Path,
         metavar="ANTFLY_CLI",
-        help="Enroll signed Raft data roots and verify SQL SET NOT NULL through QuePaxa metadata",
+        help="Enroll signed data roots and verify SQL SET NOT NULL after QuePaxa metadata worker handoff",
     )
     qualification.add_argument(
         "--mixed-rows",
@@ -8888,8 +8897,12 @@ if __name__ == "__main__":
         )
     if args.follower_data_binary and args.data_binary is None:
         parser.error("--follower-data-binary requires --data-binary")
-    if args.sql_schema_validation and (args.data_binary is None or args.quepaxa_data):
-        parser.error("--sql-schema-validation requires --data-binary with Raft data")
+    if args.sql_schema_validation and (
+        args.data_binary is None or args.metadata_backend != "quepaxa"
+    ):
+        parser.error(
+            "--sql-schema-validation requires QuePaxa metadata and --data-binary"
+        )
     if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
         parser.error("--mixed-rows requires --data-binary and two positive counts")
     if not 0 <= args.mixed_catalog_creates <= 64 or (
@@ -9128,9 +9141,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.sql_schema_validation:
         print(
-            "SQL SET NOT NULL published through QuePaxa metadata with Raft data. "
+            "SQL SET NOT NULL published after QuePaxa catalog worker handoff. "
             "Cold metadata majorities recovered the admitted job and published schema, "
-            "and the data tier rejected NULL."
+            f"and {'QuePaxa' if args.quepaxa_data else 'Raft'} data rejected NULL."
         )
         raise SystemExit(0)
     if args.sql_sequence:
