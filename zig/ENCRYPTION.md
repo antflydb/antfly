@@ -5080,9 +5080,17 @@ or damaged checksum and invalid header arrays.
 [PostgreSQL armor functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
 `digest` and `hmac` return `bytea` for text and binary inputs. Their
-supported algorithms are MD5, RIPEMD-160, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512,
+supported algorithms are MD5, MD5-SHA1, SM3, RIPEMD-160, SHA-1, SHA-224,
+SHA-256, SHA-384, SHA-512,
 SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
-HMAC takes a key of the same SQL type as the input. RIPEMD-160 accepts
+HMAC takes a key of the same SQL type as the input. The six SHA-2
+variants also accept `SHA2-224`, `SHA2-256`, `SHA2-384`, `SHA2-512`,
+`SHA2-512/224` and `SHA2-512/256`. Stripped Debug CLI `34be4b8a727a`
+matched PostgreSQL 18.7 over Pgwire for those names, SM3 and composite
+MD5-SHA1. These are SQL compatibility functions. They do not change
+storage encryption, OpenPGP key derivation or proof algorithms.
+
+RIPEMD-160 accepts
 the names `ripemd160`, `ripemd-160`, `ripemd` and `rmd160`. OpenPGP
 decryption also accepts existing integrity-protected messages using
 RIPEMD-160 for passphrase derivation. New encrypted messages cannot

@@ -268,7 +268,15 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
     ):
         for algorithm in (
             "md5",
+            "md5-sha1",
+            "SM3",
             "sha1",
+            "SHA2-224",
+            "SHA2-256",
+            "SHA2-384",
+            "SHA2-512",
+            "SHA2-512/224",
+            "SHA2-512/256",
             "ripemd160",
             "RIPEMD-160",
             "rmd160",

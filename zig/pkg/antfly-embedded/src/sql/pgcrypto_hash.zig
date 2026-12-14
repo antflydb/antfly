@@ -19,6 +19,8 @@ const Context = @import("numeric/value.zig").Context;
 
 pub const Algorithm = enum {
     md5,
+    @"md5-sha1",
+    sm3,
     sha1,
     ripemd160,
     sha224,
@@ -48,6 +50,12 @@ pub const Algorithm = enum {
             };
             if (alias) |other| {
                 if (std.ascii.eqlIgnoreCase(name, other)) return algorithm;
+                switch (algorithm) {
+                    .sha224, .sha256, .sha384, .sha512, .@"sha512-224", .@"sha512-256" => {
+                        if (std.ascii.eqlIgnoreCase(name, "sha2" ++ other[3..])) return algorithm;
+                    },
+                    else => {},
+                }
             }
         }
         return error.InvalidPgcryptoHash;
@@ -56,6 +64,8 @@ pub const Algorithm = enum {
     fn hashType(comptime algorithm: Algorithm) type {
         return switch (algorithm) {
             .md5 => std.crypto.hash.Md5,
+            .@"md5-sha1" => Md5Sha1,
+            .sm3 => @import("pgcrypto_sm3.zig"),
             .sha1 => std.crypto.hash.Sha1,
             .ripemd160 => @import("pgcrypto_ripemd160.zig"),
             .sha224 => std.crypto.hash.sha2.Sha224,
@@ -86,10 +96,41 @@ pub const Algorithm = enum {
     }
 };
 
+// OpenSSL exposes MD5-SHA1 as one digest. Its HMAC applies a single
+// pair of pads to the composite digest, including for long key reduction.
+const Md5Sha1 = struct {
+    pub const block_length = 64;
+    pub const digest_length = 36;
+    md5: std.crypto.hash.Md5,
+    sha1: std.crypto.hash.Sha1,
+
+    pub fn init(_: struct {}) Md5Sha1 {
+        return .{ .md5 = .init(.{}), .sha1 = .init(.{}) };
+    }
+
+    pub fn hash(input: []const u8, out: *[digest_length]u8, _: struct {}) void {
+        var ctx = init(.{});
+        ctx.update(input);
+        ctx.final(out);
+    }
+
+    pub fn update(self: *Md5Sha1, bytes: []const u8) void {
+        self.md5.update(bytes);
+        self.sha1.update(bytes);
+    }
+
+    pub fn final(self: *Md5Sha1, out: *[digest_length]u8) void {
+        defer std.crypto.secureZero(u8, std.mem.asBytes(self));
+        self.md5.final(out[0..16]);
+        self.sha1.final(out[16..36]);
+    }
+};
+
 fn computeHash(comptime Hash: type, out: *[Hash.digest_length]u8, data: []const u8, key: ?[]const u8, work: *Context) !void {
-    try work.charge(2 + data.len / Hash.block_length);
+    const hashes: u64 = if (Hash == Md5Sha1) 2 else 1;
+    try work.charge(hashes * (2 + data.len / Hash.block_length));
     if (key) |input_key| {
-        try work.charge(4 + input_key.len / Hash.block_length);
+        try work.charge(hashes * (4 + input_key.len / Hash.block_length));
         var normalized: [Hash.digest_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &normalized);
         const mac_key = if (input_key.len > Hash.block_length) blk: {
@@ -139,4 +180,41 @@ test "pgcrypto SHA3, SHA512/t and BLAKE2 HMAC match PostgreSQL 18.7" {
         try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&expected, case[1]), result[0..algo.outputSize()]);
     }
     try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sha512/256"));
+}
+
+test "pgcrypto SM3 handles PostgreSQL 18.7 padding boundaries, long keys and split writes" {
+    const input: [8192]u8 = @splat('a');
+    var key: [255]u8 = undefined;
+    for (&key, 0..) |*byte, i| byte.* = @intCast(i);
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    var output: [32]u8 = undefined;
+    var expected: [32]u8 = undefined;
+    const Sm3 = @import("pgcrypto_sm3.zig");
+    for ([_]struct { usize, []const u8, []const u8 }{
+        .{ 0, "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b", "b2bf20464f0e05ee77189f10740023f53a53ff961adf9415496e01c44f1c01da" },
+        .{ 55, "288337eef51eec62e7544d7270424c8dbe656254c99852870a73b2453a6a7fb1", "d32904076fdd9448d5d0da7f760b83c25442f946605373b8dae41a681df6b60e" },
+        .{ 56, "ba00ebedaab54065a5fd4f9f56326016203166bcee3eed44ea868d59d67aa3c8", "665f28b63bd6176e7851fa7095e7bdbba7a2d7fe1320f59832a64be747a49f85" },
+        .{ 63, "587308543551881ebd70d27ad358ff5dcdf24ac54822e2f7b7c3edce0985d21b", "c41a02ad52d22f6f9b22bc6198fa69ccd6dc33955f6a3d25b4207e1c15430de4" },
+        .{ 64, "616ec433c359e7c2b19f360e2b8f2a1b6e9ed76b8dc1a7d207b31a5341c611e9", "dde8046db304ad3991973e00510e9bc615bc0f98be68707b66995c9ef72c9f58" },
+        .{ 65, "3d1d94afa238ec3e2bbc20ad504702b24c16f2889c94973f2f8da3526c44e4bc", "f874b6a4a32ad35eb4b6c1a8a47cd969732296bccc672d898291238ea7b1fb57" },
+        .{ 8192, "7006d9a2982604371c52655adef25c3e1e31df7f46e28ebe2f5a27acc1dd751c", "65be8ed019cad66776f3d2b731f7f764e80988250a97e2c46661461fbc0e50d7" },
+    }) |case| {
+        const data = input[0..case[0]];
+        var hash = Sm3.init(.{});
+        var chunks = std.mem.window(u8, data, 13, 13);
+        while (chunks.next()) |chunk| hash.update(chunk);
+        hash.final(&output);
+        try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&expected, case[1]), &output);
+        try Algorithm.sm3.compute(&output, data, &key, &work);
+        try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&expected, case[2]), &output);
+    }
+    work.remaining = 1;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, Algorithm.sm3.compute(&output, &input, null, &work));
+}
+
+test "pgcrypto SHA2 aliases follow PostgreSQL 18.7" {
+    for ([_]Algorithm{ .sha224, .sha256, .sha384, .sha512, .@"sha512-224", .@"sha512-256" }, [_][]const u8{ "SHA2-224", "sha2-256", "SHA2-384", "sha2-512", "SHA2-512/224", "SHA2-512/256" }) |expected, alias|
+        try std.testing.expectEqual(expected, try Algorithm.parse(alias));
+    try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sha2-512-224"));
+    try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sm-3"));
 }

@@ -12234,6 +12234,10 @@ test "pgcrypto hash and random byte calls honor typed results and execution limi
     defer arena.deinit();
     const allocator = arena.allocator();
     for ([_]struct { sql: []const u8, expected_hex: []const u8 }{
+        .{ .sql = "digest('abc', 'SM3')", .expected_hex = "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0" },
+        .{ .sql = "hmac('abc', 'key', 'sm3')", .expected_hex = "28e63256e7c5a087b1f073265dc53092163f7b82729735d06f28f10af9d52393" },
+        .{ .sql = "digest('abc', 'md5-sha1')", .expected_hex = "900150983cd24fb0d6963f7d28e17f72a9993e364706816aba3e25717850c26c9cd0d89d" },
+        .{ .sql = "hmac('abc', 'key', 'MD5-SHA1')", .expected_hex = "a76e5cc4bdaa99b87cc7de69e0606e7d74fd2771909f120bb3b9a4649bb99bea2b4cec32" },
         .{ .sql = "digest('abc', 'SHA-256')", .expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
         .{ .sql = "hmac('abc', 'key'::bytea, 'SHA-224')", .expected_hex = "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e" },
     }) |case| {
