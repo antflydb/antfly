@@ -742,6 +742,15 @@ with the source offline. Discovery works without opening the candidates. For eac
 `antfly_db_protected_key_dependencies` to check the pending copy and
 its providers. Treat a failed check as an unresolved key dependency.
 Release each response with `antfly_buffer_free`.
+
+To abandon a partial conversion, call `antfly_db_protected_cancel_plaintext_copy`
+on the writable directory root. Pass the reserved table name, operator
+secret and exact 32-character hexadecimal `file_id` from discovery. Only
+`copying` and `cancelling` jobs are eligible. The first call verifies the
+staged enrollment and persists `cancelling` before removing the partial
+file. After interruption, reopen the root and repeat with the same ID
+if the job remains. A successful call releases the name. The call never
+opens the source and cannot cancel a verified or published table.
 [Offline field conversion](ENCRYPTION.md#converting-a-plaintext-lite-table)
 
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement

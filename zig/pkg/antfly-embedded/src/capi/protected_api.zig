@@ -328,7 +328,7 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
         rows: u64,
         source_sha256: []const u8,
         file_sha256: ?[]const u8,
-        state: enum { copying, verified },
+        state: enum { copying, cancelling, verified },
         file_id: []const u8,
 
         fn less(_: void, x: @This(), y: @This()) bool {
@@ -351,12 +351,25 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .rows = job.rows,
             .source_sha256 = try std.fmt.allocPrint(a, "{x}", .{&job.source_sha256}),
             .file_sha256 = if (job.file_sha256) |digest| try std.fmt.allocPrint(a, "{x}", .{&digest}) else null,
-            .state = if (job.file_sha256 == null) .copying else .verified,
+            .state = if (job.cancelling) .cancelling else if (job.file_sha256 == null) .copying else .verified,
             .file_id = try std.fmt.allocPrint(a, "{x}", .{&entry.value.reservation.file_id}),
         });
     }
     std.mem.sort(Item, items.items, {}, Item.less);
     out.* = try api.stringifyJson(items.items);
+}
+
+pub fn antfly_db_protected_cancel_plaintext_copy(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, file_id: Slice) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_cancel_plaintext_copy), .{ .name = "antfly_db_protected_cancel_plaintext_copy" }), .{ ptr, name, operator_secret, file_id });
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), file_id.bytes() }, cancelPlaintextCopy);
+}
+
+fn cancelPlaintextCopy(root: *h.Handle, name: []const u8, secret: []const u8, id: []const u8) !void {
+    if (id.len != 32) return error.InvalidArgument;
+    var file_id: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&file_id, id) catch return error.InvalidArgument;
+    try catalog.cancelPlaintextCopy(root, name, secret, file_id);
 }
 
 pub fn antfly_db_protected_migrate_plaintext(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, schema: Slice, source: Slice, source_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
@@ -400,7 +413,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

@@ -179,6 +179,7 @@ pub const Migration = struct {
     file_sha256: ?[32]u8,
     rows: u64,
     resumed_rows: u64 = 0,
+    cancelling: bool = false,
 };
 
 pub const Reservation = struct {

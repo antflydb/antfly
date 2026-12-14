@@ -358,15 +358,12 @@ pub fn authenticateMigration(handle: *h.Handle, a: A, entry: catalog.Reservation
     return confirmed;
 }
 
-pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
-    const authority = handle.protected_authority orelse return error.Forbidden;
-    const confirmed = try authenticateMigration(handle, a, entry);
-    const job = entry.migration.?;
-    const receipt: values.EnrollmentReceipt = .{ .file_id = confirmed.enrolled_file_id.?, .tag = confirmed.enrollment_tag.? };
-    const cfg = try authority.config(confirmed);
-    const io = authority.io.io();
+const MigrationLocations = struct { final: []const u8, stage_dir: []const u8, installed: bool };
+
+pub fn migrationLocations(handle: *h.Handle, a: A, confirmed: catalog.Protection, stage: [16]u8) !MigrationLocations {
+    const io = handle.protected_authority.?.io.io();
     const final = try pathAlloc(a, handle.embedded_path orelse return error.InvalidArgument, .{ .id = confirmed.policy.table_id, .name = confirmed.policy.table, .protection = confirmed });
-    const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ std.fs.path.dirname(final).?, &job.stage });
+    const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ std.fs.path.dirname(final).?, &stage });
     const installed = if (std.Io.Dir.cwd().statFile(io, final, .{ .follow_symlinks = false })) |stat| blk: {
         if (stat.kind != .file) return error.SourceFileChanged;
         break :blk true;
@@ -374,6 +371,20 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
         error.FileNotFound => false,
         else => return err,
     };
+    return .{ .final = final, .stage_dir = dir, .installed = installed };
+}
+
+pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const confirmed = try authenticateMigration(handle, a, entry);
+    const job = entry.migration.?;
+    const receipt: values.EnrollmentReceipt = .{ .file_id = confirmed.enrolled_file_id.?, .tag = confirmed.enrollment_tag.? };
+    const cfg = try authority.config(confirmed);
+    const io = authority.io.io();
+    const locations = try migrationLocations(handle, a, confirmed, job.stage);
+    const final = locations.final;
+    const dir = locations.stage_dir;
+    const installed = locations.installed;
     if (!installed and (try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false })).kind != .directory) return error.SourceFileChanged;
     const path = if (installed) final else try std.fs.path.join(a, &.{ dir, "table.aflite" });
     if (job.file_sha256) |expected| {

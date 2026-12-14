@@ -388,6 +388,23 @@ class Database:
         (result,) = protected_call(self, "protected_pending_migrations", operator_secret, outputs=1)
         return decode_json_response(result, False)
 
+    def cancel_plaintext_copy(self, name: str, *, file_id: str, operator_secret: bytes) -> None:
+        """Discard an interrupted, unverified import and release the reserved name.
+
+        Supply the exact file_id from pending_plaintext_migrations. Retry with
+        that same ID if cleanup was interrupted. Verified jobs cannot be cancelled.
+        The plaintext source is never opened or removed by this method.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        protected_call(
+            self,
+            "protected_cancel_plaintext_copy",
+            encode_text(name),
+            operator_secret,
+            encode_text(file_id),
+        )
+
     def migrate_plaintext_table(
         self,
         name: str,

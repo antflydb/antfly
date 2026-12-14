@@ -227,13 +227,17 @@ def test_pending_migration_inventory_survives_independent_publication(require_na
         assert db.pending_plaintext_migrations(operator_secret=secret) == []
 
 
-def test_resume_interrupted_field_copy(require_native, tmp_path):
+@pytest.mark.parametrize("cancel", [False, True], ids=["resume", "cancel"])
+def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
     source = tmp_path / "input.aflite"
     path = tmp_path / "main"
     secret, options, schema = _migration_config(tmp_path)
     total = 4096
 
     def row(i):
+        if cancel and i == total - 1:
+            # A deterministic conversion error after multiple durable pages.
+            return {"count": i}
         return {"count": i, "notes": f"private-{i}-" + "x" * 1024}
 
     with af.create(source, storage=af.Storage.LITE) as writer:
@@ -304,6 +308,9 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         with pytest.raises(af.errors.AntflyError):
             db.migrate_plaintext_table("reports", schema, **request)
         offline.replace(source)
+        if cancel:
+            _cancel_interrupted_copy(db, path, job, secret, options, schema, request)
+            return
         receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
         assert receipt["file_id"] == job["file_id"]
         assert receipt["rows"] == total
@@ -311,6 +318,8 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         assert receipt["resumed_rows"] % 256 == 0
         (verified,) = db.pending_plaintext_migrations(operator_secret=secret)
         assert verified["state"] == "verified"
+        with pytest.raises(af.errors.AntflyError):
+            db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
         source.rename(offline)
         assert db.migrate_plaintext_table("reports", schema, **request) == receipt
         table = db.protected_table("reports")
@@ -321,6 +330,66 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
             key = f"visit-{i:05}"
             assert table.get(read, key) == ({"count": i}, None)
             assert table.get(decrypt, key, decrypt=True) == (row(i), None)
+
+
+def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
+    file_id = job["file_id"]
+    source = Path(request["source"])
+    with pytest.raises(af.errors.AntflyError):
+        db.migrate_plaintext_table("reports", schema, **request)
+    for key, candidate_id in ((secrets.token_bytes(32), file_id), (secret, "0" * 32), (secret, "bad")):
+        with pytest.raises(af.errors.AntflyError):
+            db.cancel_plaintext_copy("reports", file_id=candidate_id, operator_secret=key)
+    assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    (candidate,) = (path / "embedded" / "tables").glob(".antfly-protected-*/table.aflite")
+    # Absence alone cannot authorize forgetting an unverified reservation.
+    installed = candidate.rename(candidate.parent.parent / f"{job['table_id']}.aflite")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    saved = installed.rename(candidate.parent / "saved")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    candidate.symlink_to(source)
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    assert candidate.is_symlink()
+    saved.replace(candidate)
+    assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    # An unknown sibling blocks rmdir after unlink. Reopen to exercise
+    # the durable cancellation state without granting recursive deletion.
+    unknown = candidate.parent / "unexpected"
+    unknown.write_bytes(b"preserve")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    assert not candidate.exists()
+    assert unknown.read_bytes() == b"preserve"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == request["source_sha256"]
+    db.close()
+    with af.open(path, storage=af.Storage.DIRECTORY) as reopened:
+        reopened.configure_protected_tables(options, signing_secret=secret)
+        (pending,) = reopened.pending_plaintext_migrations(operator_secret=secret)
+        assert pending == dict(job, state="cancelling")
+        with pytest.raises(af.errors.AntflyError):
+            reopened.migrate_plaintext_table("reports", schema, **request)
+        unknown.rename(path / "preserved")
+        reopened.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+        assert reopened.pending_plaintext_migrations(operator_secret=secret) == []
+        assert not candidate.parent.exists()
+        replacement = path.parent / "corrected.aflite"
+        with af.create(replacement, storage=af.Storage.LITE) as writer:
+            writer.batch_json({"inserts": {"a": {"notes": "corrected"}}})
+        receipt = reopened.migrate_plaintext_table(
+            "reports",
+            schema,
+            source=str(replacement),
+            source_sha256=hashlib.sha256(replacement.read_bytes()).hexdigest(),
+            operator_secret=secret,
+        )
+        assert receipt["rows"] == 1
+        assert receipt["file_id"] != file_id
+        with pytest.raises(af.errors.AntflyError):
+            reopened.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+        assert "reports" in reopened.list_tables()
 
 
 def test_released_plaintext_field_migration(require_native, tmp_path):

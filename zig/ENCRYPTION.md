@@ -4965,6 +4965,10 @@ The operator can discover pending names after restarting the process.
 
 ```python
 for job in db.pending_plaintext_migrations(operator_secret=issuer_secret):
+    if job["state"] == "cancelling":
+        # Cleanup can already have removed the file. Keep retirement blocked.
+        print("Incomplete cancellation", job["table"], job["file_id"])
+        continue
     pending = db.protected_table(job["table"])
     inventory = pending.file_inventory(operator_secret=issuer_secret)
     dependencies = pending.key_dependencies(operator_secret=issuer_secret)
@@ -4995,13 +4999,31 @@ because publication may already have succeeded.
   opens both envelopes at the staged or installed location. The original
   media may be unmounted.
 
+If a resumed copy cannot finish, for example because a later row lacks
+a required field, preserve the source and select the exact `copying` job
+from the pending list. To abandon it, run the following call with the
+selected record.
+
+```python
+db.cancel_plaintext_copy(job["table"], file_id=job["file_id"], operator_secret=issuer_secret)
+```
+
+The operator must be able to open the partial candidate. The directory
+records `cancelling` before unlinking the authenticated file. The name
+stays reserved and both resume and publication are blocked until cleanup
+commits. If interrupted, reopen the database, inspect pending jobs and
+repeat cancellation with the same ID. Unexpected siblings in the staging
+directory are preserved and prevent completion. Resolve them before
+retrying. After cleanup the name can be used with a corrected source
+and a new file ID. Verified and published files cannot be cancelled.
+
 A crash can leave private staging directories outside the catalog if it
 occurs before registration or during portable export import.
 Preserve the plaintext source and its backups under the original access
 and retention controls until cutover is verified. A clustered rolling
 conversion requires separate orchestration.
 
-Stripped Debug library `b6d32b7f8950` passed all 29 protected-table
+Stripped Debug library `a3689bbab3d5` passed all 30 protected-table
 and patch cases. The [recovery tests](../py/packages/embedded/tests/test_protected_tables.py)
 closed the database, took the source offline and exercised both sides of
 the installation rename by moving the verified file before reopen in one
@@ -5010,7 +5032,13 @@ a different digest, changed field paths and changed decrypt or index grants.
 Two independent reservations published in reverse order. A separate process was
 killed during a 4,096-document copy. Recovery reused the same file ID
 and a nonzero cursor, then verified redaction and decryption on both
-sides of the cursor. Power loss during sync remains unqualified.
+sides of the cursor. A second interrupted copy encountered an invalid
+final row. The test rejected a wrong operator secret, wrong file ID,
+symlink substitution and cancellation of verified or published files.
+It reopened a partially completed cancellation after an unexpected sibling
+blocked directory removal, preserved that sibling and imported a corrected
+source under the same name with a fresh file ID. Power loss during sync
+remains unqualified.
 
 #### Rotating a named table’s wrapping keys
 
@@ -6144,6 +6172,25 @@ passed with one of three and two of five voters offline during compaction.
 Each returning voter installed a checkpoint, served the rows locally and
 reopened after an unclean stop without another installation.
 [Raft recovery tests](e2e/antfly/test_backup_restore.py)
+
+All six three-voter split and merge configurations also passed with
+a third cold majority and full restart. The second majority deleted the
+updated rows and inserted replacements. Each subsequent roster checked
+local deletions, replacement values and indexed reads.
+
+#### Replacing an encrypted Raft data voter
+
+Stripped Debug CLI `700c6af07cb0` passed two live drain runs on encrypted
+APFS with three metadata voters, three active data voters and a spare.
+All metadata voters agreed on the new roster. After stopping the outgoing
+node, the test verified pre-drain and post-drain rows on each successor.
+It then killed all three and restarted only the incoming voter and one
+survivor. Both served a new write and the previous rows. The drill verified
+12 distinct primary, journal and apply store IDs across the successor
+roster and checked for sampled plaintext and Base64 values. This covers
+a planned drain of a single document group. Replacement of an already
+unavailable voter and multi-group movement require separate checks.
+[Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
 #### Replacing an encrypted QuePaxa data voter
 
@@ -8140,6 +8187,15 @@ The stripped Debug metadata suite reopened classical and hybrid images
 with a successor root enrolled. It rejected a different root's valid
 signature, a changed predecessor and a proof downgrade. The tests use
 durable enrollment records. Live voter rotation still needs a drill.
+
+SQL target retry and directory reads apply the same continuity checks.
+The 82 stripped Debug metadata tests included two hybrid adoptions of a
+cold-reopened classical image. Five independently signed ML-DSA-87
+receipts failed the retry read for an incorrect predecessor, a changed
+descriptor fingerprint, a reused process identity, a conflicting receipt
+for the same boot or a missing adoption. Across nonconsecutive boots
+the check compares retained identities, physical pins and versions.
+Overwritten intermediate receipts cannot be reconstructed.
 
 The focused Debug suite checks hybrid admission, lost-reply retry,
 snapshot retention and cold recovery with missing or corrupted evidence.

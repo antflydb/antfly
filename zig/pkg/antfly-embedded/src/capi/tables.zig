@@ -390,7 +390,7 @@ const MigrationCopy = struct {
         pending.value.deinit();
     }
 
-    fn complete(self: *@This(), job: catalog.Migration) !void {
+    fn update(self: *@This(), job: catalog.Migration) !void {
         const handle = self.handle;
         const entry = &handle.pending_enrollments.getPtr(self.reservation.protection.policy.table).?.value;
         const before = entry.*;
@@ -400,6 +400,71 @@ const MigrationCopy = struct {
         try persist(handle);
     }
 };
+
+/// Only an unpublished, unverified copy may be discarded. Commit the intent
+/// before unlinking so a crash can never turn a missing file into permission
+/// to restart or publish a different candidate.
+pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const u8, file_id: [16]u8) !void {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    try api.requireEmbeddedCatalogOwnership(handle);
+    try requireDatabase(handle);
+    if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
+    try loadCatalog(handle);
+    if (handle.embedded_table_records.contains(name)) return error.TableAlreadyExists;
+    const pending = handle.pending_enrollments.get(name) orelse return error.UndefinedTable;
+    var job = pending.value.migration orelse return error.Forbidden;
+    if (job.file_sha256 != null or !std.mem.eql(u8, &file_id, &pending.value.reservation.file_id)) return error.Forbidden;
+
+    var arena = std.heap.ArenaAllocator.init(handle.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const confirmed = try protected.authenticateMigration(handle, a, pending.value);
+    const locations = try protected.migrationLocations(handle, a, confirmed, job.stage);
+    if (locations.installed) return error.SourceFileChanged;
+    const io = authority.io.io();
+    const cwd = std.Io.Dir.cwd();
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    var copy: MigrationCopy = .{ .handle = handle, .reservation = pending.value, .source_sha256 = job.source_sha256 };
+
+    const stage = cwd.openDir(io, locations.stage_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => if (job.cancelling) null else return error.SourceFileChanged,
+        else => return err,
+    };
+    if (stage) |dir| {
+        {
+            defer dir.close(io);
+            const candidate = dir.statFile(io, "table.aflite", .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => if (job.cancelling) null else return error.SourceFileChanged,
+                else => return err,
+            };
+            if (candidate) |stat| {
+                if (stat.kind != .file) return error.SourceFileChanged;
+                _ = try protected.verifyMigration(handle, a, pending.value);
+                if (!job.cancelling) {
+                    job.cancelling = true;
+                    try copy.update(job);
+                }
+                try dir.deleteFile(io, "table.aflite");
+            }
+            try removeMigrationLocks(io, dir);
+            try fs.syncDirPortable(io, locations.stage_dir);
+        }
+        // Unknown entries prevent completion and are never removed recursively.
+        try cwd.deleteDir(io, locations.stage_dir);
+    }
+    try fs.syncDirPortable(io, std.fs.path.dirname(locations.stage_dir).?);
+    try MigrationCopy.discard(&copy);
+}
+
+fn removeMigrationLocks(io: std.Io, dir: std.Io.Dir) !void {
+    for ([_][]const u8{ "table.aflite.lock", "table.aflite.aflite-lock", ".aflite-lease-publication.lock" }) |lock| {
+        dir.deleteFile(io, lock) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+}
 
 pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
     const values = @import("../storage/lite/protected_documents.zig");
@@ -424,6 +489,7 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     @import("sql_ddl.zig").invalidate(handle);
     if (pending) |entry| {
         const job = entry.value.migration orelse return error.TableAlreadyExists;
+        if (job.cancelling) return error.Forbidden;
         if (!entry.value.matches(desc) or !std.mem.eql(u8, &job.source_sha256, &digest)) return error.SourceFileChanged;
     }
     if (pending == null or pending.?.value.migration.?.file_sha256 == null) {
@@ -445,7 +511,7 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
         };
         const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema, &session);
         defer candidate.retain();
-        try copy.complete(try candidate.checkpoint());
+        try copy.update(try candidate.checkpoint());
         if (stage_only) return candidate.receipt;
     }
 
@@ -464,9 +530,7 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     // Only discard the private lock sidecars. A recovery after rename
     // must never recursively remove unexpected entries left at that path.
     if (std.Io.Dir.cwd().openDir(io, verified.stage_dir, .{ .follow_symlinks = false })) |dir| {
-        dir.deleteFile(io, "table.aflite.lock") catch {};
-        dir.deleteFile(io, "table.aflite.aflite-lock") catch {};
-        dir.deleteFile(io, ".aflite-lease-publication.lock") catch {};
+        removeMigrationLocks(io, dir) catch {};
         dir.close(io);
         std.Io.Dir.cwd().deleteDir(io, verified.stage_dir) catch {};
     } else |_| {}

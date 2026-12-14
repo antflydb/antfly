@@ -762,6 +762,8 @@ antfly_error_code antfly_db_protected_migrate_plaintext(antfly_db *db, antfly_sl
 antfly_error_code antfly_db_protected_stage_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
 /* Authenticated migration reservations, including entries awaiting keys. */
 antfly_error_code antfly_db_protected_pending_migrations(antfly_db *db, antfly_slice operator_secret, antfly_buffer *out_json);
+/* Cancel an incomplete copy by the 32-character hexadecimal candidate ID. Verified jobs cannot be cancelled. */
+antfly_error_code antfly_db_protected_cancel_plaintext_copy(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice file_id);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP
