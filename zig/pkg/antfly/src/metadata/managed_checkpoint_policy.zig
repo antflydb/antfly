@@ -253,6 +253,27 @@ test "managed checkpoint snapshot retention keeps every activated group" {
     try requireSnapshotRetains(t.allocator, 1, cluster, &live, &live, 13);
     try t.expectError(error.CheckpointProofDowngrade, requireSnapshotRetains(t.allocator, 1, cluster, &live, live[0..1], 13));
     try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, empty, &live, 11));
+    // A newer snapshot may advance one cohort while retaining an older
+    // group. Its overall commit index cannot authorize a per-group rewind.
+    var successor = first_policy;
+    successor.revision = 14;
+    successor.cohort = @splat(3);
+    const successor_bytes = try successor.encode();
+    const advanced = [_]Row{ live[1], .{ .key = first, .value = &successor_bytes } };
+    try requireSnapshotRetains(t.allocator, 1, cluster, &live, &advanced, 14);
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, &live, &advanced, 13));
+    var later = second_policy;
+    later.revision = 15;
+    later.cohort = @splat(4);
+    const later_bytes = try later.encode();
+    var mixed = [_]Row{ .{ .key = second, .value = &later_bytes }, live[0] };
+    try t.expectError(error.CheckpointProofDowngrade, requireSnapshotRetains(t.allocator, 1, cluster, &advanced, &mixed, 15));
+    mixed[1] = advanced[1];
+    try requireSnapshotRetains(t.allocator, 1, cluster, &advanced, &mixed, 15);
+    later.scope.metadata_incarnation[0] = 'f';
+    const foreign = try later.encode();
+    mixed[0].value = &foreign;
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, &advanced, &mixed, 15));
     const swapped = [_]Row{ .{ .key = first, .value = &second_bytes }, .{ .key = second, .value = &first_bytes } };
     try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, &live, &swapped, 13));
     const duplicate = [_]Row{ live[0], live[0] };

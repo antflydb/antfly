@@ -168,6 +168,9 @@ test "retirement ACK validates exact canceled work and current physical-root sig
     acked.acked = true;
     try std.testing.expectEqual(Disposition.already_acked, try validate(signed, ticket.metadata_incarnation, publication, reservation, acked, acked, current));
     try testHybridRetirement(signed, root, publication, reservation, work, acked, current);
+    var obsolete_acked = obsolete;
+    obsolete_acked.acked = true;
+    try testHybridRetirement(obsolete_signed, root, published, exclusion, obsolete, obsolete_acked, current);
     try std.testing.expectError(error.InitialFkRetirementWorkChanged, validate(signed, ticket.metadata_incarnation, publication, reservation, work, acked, current));
     var changed_publication = publication;
     changed_publication.revision += 1;
@@ -272,8 +275,23 @@ fn testHybridRetirement(
     altered = recovered;
     altered.signature[0] ^= 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(altered, cluster, publication, reservation, work, work, enrolled));
-    var later = signed.receipt;
-    later.reporter_incarnation += 1;
+    // A restarted reporter can finish historical work on the same physical
+    // root. Neither a prior reporter nor a different retirement authority
+    // can reuse the countersignature, even against terminal work.
+    var restarted = enrolled;
+    restarted.reporter.reporter_incarnation += 1;
+    try std.testing.expectError(error.InitialFkRetirementReporterChanged, validate(recovered, cluster, publication, reservation, acked, acked, restarted));
+    try std.testing.expectError(error.InitialFkRetirementReporterChanged, validate(retained.value.signed, cluster, publication, reservation, acked, acked, restarted));
+    const later = try contract.Receipt.fromUnlinkedIntent(.{ .ticket = recovered.receipt.ticket, .phase = .unlinked }, restarted.reporter.reporter_incarnation);
+    const resigned = try auth.SignedReceipt.signHybrid(root, &pq, later);
+    try std.testing.expectEqual(Disposition.newly_acked, try validate(resigned, cluster, publication, reservation, work, work, restarted));
+    try std.testing.expectEqual(Disposition.already_acked, try validate(resigned, cluster, publication, reservation, acked, acked, restarted));
+    var other_ticket = recovered.receipt.ticket;
+    other_ticket.replica.retirement_authority = if (work.retirement_authority == .canceled_plan) .published_obsolete else .canceled_plan;
+    const other = try auth.SignedReceipt.signHybrid(root, &pq, try contract.Receipt.fromUnlinkedIntent(.{ .ticket = other_ticket, .phase = .unlinked }, current.reporter.reporter_incarnation));
+    altered = recovered;
+    altered.mldsa87 = other.mldsa87;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(altered, cluster, publication, reservation, acked, acked, enrolled));
     var spliced = try auth.SignedReceipt.sign(root, later);
     spliced.mldsa87 = hybrid.mldsa87;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, spliced.verifyEnrolled(root.public_key, &public));
