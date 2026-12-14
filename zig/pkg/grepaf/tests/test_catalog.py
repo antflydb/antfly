@@ -147,6 +147,10 @@ class CatalogTests(unittest.TestCase):
                         value = json.loads(test.file_catalog.read_text())
                         value["sources"][0]["status"] = "syncing"
                         test.file_catalog.write_text(json.dumps(value))
+                    elif test.mode == "renewed_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] += 900
+                    elif test.mode == "shortened_before_snapshot":
+                        test.records[0]["_source"]["source"]["valid_until"] -= 60
                     elif test.mode == "republished_before_snapshot":
                         test.records[0]["_source"]["published_revision"] = "inventory-2"
                 identity = test.records[0]["_id"]
@@ -428,10 +432,17 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn(b"InvalidSourceCatalog", result.stderr)
 
+    def test_lease_extension_preserves_unchanged_publication(self):
+        self.mode = "renewed_before_snapshot"
+        result = self.search()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout)
+
     def test_publication_changes_before_snapshot_fail_without_output(self):
         for mode, error in (
             ("syncing_before_snapshot", b"SourceNotSearchable"),
             ("republished_before_snapshot", b"SourcePublicationChanged"),
+            ("shortened_before_snapshot", b"SourcePublicationChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
