@@ -36,6 +36,7 @@ from antfly_embedded._sql import SQLStateError
 FIXTURE = Path(__file__).with_name("data") / "plaintext-v0.3.10.zip"
 FIXTURE_SHA256 = "31b544e1dfbf93a81e5cd27950d0c77a0ffb6a99ea5d0ad1adae80119fe318f6"
 MARKERS = (b"legacyrootvestibule", b"legacydocumentmarigold", b"legacycodevermilion", b"legacysummaryultramarine")
+POST_CUTOVER_MARKERS = (b"currentrootindigo", b"currentdocumentcerise", b"currentcodeochre", b"currentsummaryjade")
 
 
 def assert_rows(db):
@@ -52,7 +53,7 @@ def assert_protected(path):
     assert files
     for file in files:
         data = file.read_bytes()
-        assert not any(marker in data for marker in MARKERS), file
+        assert not any(marker in data for marker in MARKERS + POST_CUTOVER_MARKERS), file
 
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
@@ -371,3 +372,60 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, m
     assert snapshot(destination) == final
     cold_read(replacement)
     assert_protected(destination)
+
+    # First writes after cutover must advance the released records, including
+    # the unique index. Reuse its former value on a different row.
+    with af.open(
+        destination, storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=replacement
+    ) as writer:
+        writer.batch_json({"inserts": {"root": {"note": "currentrootindigo"}}})
+        with writer.open_table("notes") as notes:
+            notes.batch_json({"inserts": {"entry": {"note": "currentdocumentcerise"}}})
+        writer.sql("UPDATE entries SET code='currentcodeochre' WHERE _id='first'")
+        writer.sql(
+            "INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'legacycodevermilion','currentsummaryjade')"
+        )
+
+    def assert_updated_rows(db):
+        assert db.lookup("root") == {"note": "currentrootindigo"}
+        with db.open_table("notes") as notes:
+            assert notes.lookup("entry") == {"note": "currentdocumentcerise"}
+        assert db.sql("SELECT summary FROM entries WHERE code='currentcodeochre'")["rows"] == [
+            ["legacysummaryultramarine"]
+        ]
+        assert db.sql("SELECT summary FROM entries WHERE code='legacycodevermilion'")["rows"] == [
+            ["currentsummaryjade"]
+        ]
+
+        with db.open_table("entries") as entries:
+            for code, expected_id in (("currentcodeochre", "first"), ("legacycodevermilion", "second")):
+                result = entries.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
+                assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [expected_id]
+
+    # Verify the first post-cutover backup without access to any original
+    # store or wrapping key. Use a new recovery key for the Lite destination.
+    backup = tmp_path / "post-cutover.afe"
+    backup_ring = write_ring(tmp_path / "backup.json")
+    with af.open(
+        destination,
+        storage=af.Storage.DIRECTORY,
+        mode=af.OpenMode.READONLY,
+        directory_owner=owner,
+        directory_keyring=replacement,
+    ) as reader:
+        assert_updated_rows(reader)
+        reader.backup_to_file(backup, keyring=backup_ring)
+    assert_protected(destination)
+    assert_protected(backup)
+    shutil.rmtree(destination)
+    replacement.unlink()
+    recovered = tmp_path / "recovered.aflite"
+    recovery = write_ring(tmp_path / "recovery.json")
+    with af.create(recovered, file_keyring=recovery) as db:
+        db.import_encrypted_file(backup, keyring=backup_ring)
+    backup.unlink()
+    backup_ring.unlink()
+    with af.open(recovered, mode=af.OpenMode.READONLY, file_keyring=recovery) as reader:
+        assert_updated_rows(reader)
+        assert reader.check()["valid"]
+    assert_protected(recovered)
