@@ -181,9 +181,10 @@ while the child row remains. The same workload and SQL assertions run with
 
 Use `--sql-fk-partition zig-out/bin/antfly-cli` to exercise a partitioned
 table with a foreign key. The workload recovers an admitted partition after
-a cold catalog restart, routes writes to the leaf, and checks the inherited
-foreign key after a cold data majority restart. Select `--data-backend raft`
-with either metadata engine, or `--quepaxa-data` with QuePaxa metadata.
+a cold catalog restart, adds a second partition while the catalog runs on a
+majority, and routes writes to both leaves. It checks the inherited foreign key
+after a cold data majority restart. Select `--data-backend raft` with either
+metadata engine, or `--quepaxa-data` with QuePaxa metadata.
 
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
 Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through

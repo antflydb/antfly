@@ -2204,7 +2204,29 @@ def assert_public_sql_recovery(
             )
             cluster.stop(1)
             restart_metadata()
-            wait_initial_fk(leaf_receipt, leaf)
+            _, leaf_query = wait_initial_fk(leaf_receipt, leaf)
+            next_leaf = f"{partitioned}_2027"
+            voter = catalog_readers()[0]
+            publication = catalog_call(cluster, voter, leaf_query)
+            parent_query = {
+                "schema_validation_receipt_read": {
+                    "lookup": publication["partition_journal"],
+                    "expected": {"admission": {}},
+                }
+            }
+            deadline = time.monotonic() + 30
+            while True:
+                parent = catalog_call(cluster, voter, parent_query, retryable=True)
+                if parent and parent["head"]["phase"] == "succeeded":
+                    break
+                assert time.monotonic() < deadline, parent
+                time.sleep(0.4)
+            next_receipt = submit_fk(
+                survivor,
+                f"CREATE TABLE {next_leaf} PARTITION OF {partitioned} "
+                "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')",
+            )
+            wait_initial_fk(next_receipt, next_leaf)
             select_leaf = f"SELECT id, parent_id FROM {leaf}"
             select_family = f"SELECT id, parent_id FROM {partitioned}"
             read_rows(peer, select_leaf, [], await_visibility=True)
@@ -2222,11 +2244,28 @@ def assert_public_sql_recovery(
                 f"INSERT INTO {partitioned} VALUES ('partition-row', '2026-06-01', 'partition-parent')",
                 await_visibility=True,
             )
+            write(
+                peer,
+                f"INSERT INTO {partitioned} VALUES ('second-row', '2027-06-01', 'partition-parent')",
+                await_visibility=True,
+            )
             expected = [["partition-row", "partition-parent"]]
+            second = [["second-row", "partition-parent"]]
             read_rows(peer, select_leaf, expected)
             survivor, peer = restart_data_majority((101, 102))
-            read_rows(survivor, select_family, expected, await_visibility=True)
+            read_rows(
+                survivor,
+                select_family + " ORDER BY id",
+                expected + second,
+                await_visibility=True,
+            )
             read_rows(peer, select_leaf, expected, await_visibility=True)
+            read_rows(
+                peer,
+                f"SELECT id, parent_id FROM {next_leaf}",
+                second,
+                await_visibility=True,
+            )
             reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'partition-parent'")
             print("Recovered partition birth and enforced the inherited foreign key.")
             return
