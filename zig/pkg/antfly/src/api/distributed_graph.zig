@@ -213,6 +213,18 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .hydrate, req.keys.len);
         try self.ensureActive();
         var controlled = req;
+        // Hydration opens its own owner snapshot. A producer may have
+        // published new dependencies since the preceding edge read.
+        if (self.artifact_source) |source| {
+            if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0)
+                return error.UnsupportedQueryRequest;
+            if (std.mem.eql(u8, source.table, table_name)) {
+                controlled.recorded_context_audience = source.scope.audience;
+                controlled.recorded_context_audience_owned = false;
+            } else if (@import("context_index_access.zig").projectsGenerated(req.fields)) {
+                return error.UnsupportedQueryRequest;
+            }
+        }
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_hydrate(self.ptr, alloc, group_id, table_name, controlled, consistency);
@@ -10388,6 +10400,7 @@ pub fn encodeGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequ
 }
 
 pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     if (req.metric_reads.len != 0 or req.metric_index_name.len != 0) return error.GraphMetricGlobalMaterializationRequired;
     if (req.incoming_index_name.len != 0 and (req.incoming_ttl_now_ns != 0 or req.incoming_max_scanned_rows != graph_pattern_mod.default_max_explored_edges)) return error.UnsupportedQueryRequest;
     return encodeGraphHydrateRequestWithWireMode(alloc, req, true);
@@ -10396,7 +10409,12 @@ pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydra
 fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHydrateRequest, legacy: bool) ![]u8 {
     const metric_reads = try graphMetricReadJsonAlloc(alloc, req.metric_reads);
     defer if (metric_reads.len > 0) alloc.free(metric_reads);
+    if (req.recorded_context_audience) |audience| {
+        if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0) return error.InvalidQueryRequest;
+        try audience.validate();
+    }
     const encoded = try jsonStringifyAlloc(alloc, GraphHydrateRequestJson{
+        ._recorded_context_audience = req.recorded_context_audience,
         .keys = req.keys,
         .metric_index_name = if (legacy) null else req.metric_index_name,
         .metric_index_incarnation = if (legacy) null else req.metric_index_identity.incarnation,
@@ -18991,6 +19009,80 @@ pub const encodeGraphHydrateResponseForWire = @import("antfly_local_sources").ap
 pub const encodeGraphEdgesResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphEdgesResponseForWire;
 
 pub const encodeGraphExpandResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphExpandResponseForWire;
+
+test "artifact graph expansion and graph hydration recheck the recorded audience independently" {
+    const alloc = std.testing.allocator;
+    const dependencies = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    const Probe = struct {
+        fn expand(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            return error.UnexpectedTestCall;
+        }
+
+        fn hydrate(ptr: *anyopaque, a: std.mem.Allocator, _: u64, table: []const u8, request: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            const store: *dependencies.MemoryStore = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(!request.recorded_context_audience_owned);
+            try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, request));
+            var decoded = blk: {
+                const wire = try encodeGraphHydrateRequest(a, request);
+                defer a.free(wire);
+                break :blk try parseGraphHydrateRequest(a, wire);
+            };
+            defer decoded.deinit(a);
+            const search = @import("antfly_local_sources").api_local_query_contract.graphHydrateSearchRequest(decoded);
+            const audience = search.recorded_context_audience orelse return error.MissingArtifactScope;
+            try std.testing.expectEqualDeep(request.recorded_context_audience.?, audience);
+            try std.testing.expectEqualStrings(request.filter_query_json, search.filter_query_json);
+            try dependencies.requirePublicationAudience(a, store.reader(), if (audience.all_artifacts) null else audience.artifacts, audience.allowed_source_ids);
+            return .{};
+        }
+    };
+
+    var store = dependencies.MemoryStore{ .alloc = alloc };
+    defer store.deinit();
+    var worker: Worker = .{
+        .ptr = &store,
+        .vtable = &.{ .execute_graph_expand = Probe.expand, .execute_graph_hydrate = Probe.hydrate },
+        .artifact_source = .{ .table = "docs", .index = "links", .scope = .{
+            .incarnation = 32,
+            .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:1"} },
+        } },
+    };
+    var req: GraphHydrateRequest = .{
+        .keys = try dupKeys(alloc, &.{"target"}),
+        .fields = &.{"_artifacts.summary"},
+        .filter_query_json = "{\"term\":{\"tenant\":\"readable\"}}",
+    };
+    defer req.deinit(alloc);
+    req.include_hits = false;
+    try std.testing.expectError(error.UnsupportedQueryRequest, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    req.include_hits = true;
+    var initial = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
+    defer initial.deinit(alloc);
+
+    // A new publication can introduce another table between edge and hit reads.
+    var plan = dependencies.Plan.init(alloc);
+    defer plan.deinit();
+    const prefix = try dependencies.publicationAudiencePrefixAlloc(alloc, "summary");
+    defer alloc.free(prefix);
+    const key = try std.mem.concat(alloc, u8, &.{ prefix, "t:2" });
+    defer alloc.free(key);
+    try plan.put(key, "");
+    try store.apply(&plan);
+    try std.testing.expectError(error.Forbidden, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    try std.testing.expectError(error.UnsupportedQueryRequest, worker.executeGraphHydrate(alloc, 1, "other", req, .read_index));
+    worker.artifact_source.?.scope.audience = .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{"t:1"} };
+    try std.testing.expectError(error.Forbidden, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    worker.artifact_source.?.scope.audience.allowed_source_ids = &.{ "t:1", "t:2" };
+    var permitted = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
+    defer permitted.deinit(alloc);
+    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+        \\{"keys":["target"],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":[]}}
+    ));
+    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+        \\{"keys":["target"],"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
+    ));
+}
 
 test "legacy graph hydrate wire omits metric fields in both directions" {
     const alloc = std.testing.allocator;

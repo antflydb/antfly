@@ -173,7 +173,25 @@ pub const GraphExpandResponse = struct {
     }
 };
 
+fn cloneRecordedAudience(alloc: std.mem.Allocator, audience: db_mod.types.RecordedContextAudience) !db_mod.types.RecordedContextAudience {
+    try audience.validate();
+    const artifacts = try dupConstStrings(alloc, audience.artifacts);
+    errdefer freeConstStrings(alloc, artifacts);
+    return .{
+        .all_artifacts = audience.all_artifacts,
+        .artifacts = artifacts,
+        .allowed_source_ids = try dupConstStrings(alloc, audience.allowed_source_ids),
+    };
+}
+
+fn freeRecordedAudience(alloc: std.mem.Allocator, audience: db_mod.types.RecordedContextAudience) void {
+    freeConstStrings(alloc, audience.artifacts);
+    freeConstStrings(alloc, audience.allowed_source_ids);
+}
+
 pub const GraphHydrateRequest = struct {
+    recorded_context_audience: ?db_mod.types.RecordedContextAudience = null,
+    recorded_context_audience_owned: bool = false,
     keys: [][]u8,
     metric_index_name: []const u8 = "",
     metric_index_name_owned: bool = false,
@@ -205,6 +223,7 @@ pub const GraphHydrateRequest = struct {
     cancellation: ?CancellationToken = null,
 
     pub fn deinit(self: *GraphHydrateRequest, alloc: std.mem.Allocator) void {
+        if (self.recorded_context_audience_owned) freeRecordedAudience(alloc, self.recorded_context_audience.?);
         for (self.keys) |key| alloc.free(key);
         if (self.keys.len > 0) alloc.free(self.keys);
         if (self.metric_index_name_owned and self.metric_index_name.len > 0)
@@ -263,19 +282,12 @@ pub const GraphEdgesRequest = struct {
         }
 
         fn clone(self: @This(), alloc: std.mem.Allocator) !@This() {
-            try self.validate();
-            const artifacts = try dupConstStrings(alloc, self.audience.artifacts);
-            errdefer freeConstStrings(alloc, artifacts);
-            return .{ .incarnation = self.incarnation, .audience = .{
-                .all_artifacts = self.audience.all_artifacts,
-                .artifacts = artifacts,
-                .allowed_source_ids = try dupConstStrings(alloc, self.audience.allowed_source_ids),
-            } };
+            if (self.incarnation == 0) return error.InvalidQueryRequest;
+            return .{ .incarnation = self.incarnation, .audience = try cloneRecordedAudience(alloc, self.audience) };
         }
 
         fn deinit(self: @This(), alloc: std.mem.Allocator) void {
-            freeConstStrings(alloc, self.audience.artifacts);
-            freeConstStrings(alloc, self.audience.allowed_source_ids);
+            freeRecordedAudience(alloc, self.audience);
         }
     };
 
@@ -440,6 +452,7 @@ pub const GraphExpansionJson = struct {
 };
 
 pub const GraphHydrateRequestJson = struct {
+    _recorded_context_audience: ?db_mod.types.RecordedContextAudience = null,
     keys: []const []const u8,
     metric_index_name: ?[]const u8 = null,
     metric_index_incarnation: ?u64 = null,
@@ -558,7 +571,14 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
     const metric_reads = try parseGraphMetricReads(alloc, parsed.value.metric_reads orelse &.{});
     errdefer freeGraphMetricReads(alloc, metric_reads);
 
+    const audience = if (parsed.value._recorded_context_audience) |scope| blk: {
+        if (parsed.value.metric_reads == null or !parsed.value.include_hits or metric_reads.len != 0 or incoming_index_name.len != 0)
+            return error.InvalidQueryRequest;
+        break :blk try cloneRecordedAudience(alloc, scope);
+    } else null;
     const out = GraphHydrateRequest{
+        .recorded_context_audience = audience,
+        .recorded_context_audience_owned = audience != null,
         .keys = keys,
         .metric_index_name = metric_index_name,
         .metric_index_name_owned = metric_index_name.len > 0,

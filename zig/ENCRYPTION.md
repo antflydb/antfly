@@ -2797,7 +2797,17 @@ restart with one and three shards in directories and on encrypted APFS.
 These cases exercised same-table traversal with a producer reading a
 second table.
 
-Distributed graph hydration currently authorizes target tables and rows.
+For same-table generated content, document hydration carries the recorded
+source audience into its own owner snapshot. This closes the interval
+between reading an edge and reading a document if another publication
+introduces new source dependencies. A scoped request cannot fall back to
+an older wire format that omits the audience. Stripped Debug CLI
+`f091afbe0b6f` passed the graph and ranked-index grant checks with one
+and three shards on ordinary directories and encrypted APFS. The first
+three-shard APFS run missed the initial artifact before traversal. An
+unchanged rerun passed all four cases.
+
+Distributed graph hydration authorizes target tables and rows.
 It cannot verify generated fields against each target's producers.
 If a result includes a cross-table node, traversal, pattern matching and
 shortest-path queries reject projections requesting artifacts, chunks or
@@ -3891,6 +3901,13 @@ can also use the supported aggregates. Every protected input requires
 its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
+
+An aggregate in `ORDER BY` requires grants on its input and filter
+columns even when the result contains only public IDs. Stripped Debug
+CLI `f091afbe0b6f` passed direct and joined prepared queries on encrypted
+APFS before and after grant changes and failover. The same run exercised
+256 additional 60 KiB protected values on each side of the join and
+observed spill and cleanup.
 
 On encrypted APFS, stripped Debug CLI `19a81594fd7e` passed the clustered
 range test with prepared filtered counts and sums, a hidden protected

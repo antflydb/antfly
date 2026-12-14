@@ -5506,6 +5506,23 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def hidden_aggregate_order():
+            return reads.execute(
+                "SELECT visits FROM range_labels WHERE visits > 0 "
+                "GROUP BY visits ORDER BY count(notes) FILTER (WHERE visits = 42) "
+                "DESC, visits",
+                prepare=True,
+            ).fetchall()
+
+        def joined_aggregate_order():
+            return reads.execute(
+                "SELECT r._id "
+                + joined
+                + " GROUP BY r._id ORDER BY count(*) FILTER (WHERE l.notes = %s), r._id",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def distinct_count():
             return reads.execute(
                 "SELECT count(DISTINCT notes) FROM range_labels WHERE visits > 0",
@@ -5534,6 +5551,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert aggregate_filter() == (2, 42)
             assert hidden_having() == [(9,), (13,), (15,), (42,)]
             assert joined_having() == [("0-lower",)]
+            assert hidden_aggregate_order() == [(42,), (9,), (13,), (15,)]
+            assert joined_aggregate_order() == [("z-upper",), ("0-lower",)]
             assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
 
@@ -5585,6 +5604,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             aggregate_filter,
             hidden_having,
             joined_having,
+            hidden_aggregate_order,
+            joined_aggregate_order,
             distinct_count,
             ambiguous_key,
         ):
@@ -5645,6 +5666,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             aggregate_filter,
             hidden_having,
             joined_having,
+            hidden_aggregate_order,
+            joined_aggregate_order,
             distinct_count,
             ambiguous_key,
         ):

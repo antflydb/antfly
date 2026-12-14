@@ -210,6 +210,7 @@ pub fn graphHydrateRequestHasResolvedDocFilter(req: distributed_graph.GraphHydra
 pub fn graphHydrateSearchRequest(req: distributed_graph.GraphHydrateRequest) db_mod.types.SearchRequest {
     return .{
         .query = .{ .match_all = {} },
+        .recorded_context_audience = req.recorded_context_audience,
         .filter_query_json = req.filter_query_json,
         .exclusion_query_json = req.exclusion_query_json,
         .include_stored = req.include_stored,

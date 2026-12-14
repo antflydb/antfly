@@ -45,7 +45,7 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
-    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
+    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns) or hasAggregateOrder(statement.select.order_by))) {
         configurePlaintextRead(root, statement);
     } else {
         _ = configureJoinedRead(root, statement);
@@ -132,8 +132,17 @@ pub fn requiresInMemoryRead(root: *const Adapter) bool {
         root.managed_having == null and root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
 }
 
+fn hasAggregateOrder(orders: []const local.sql_ast.Order) bool {
+    for (orders) |order| if (order.expression) |expr| {
+        if (directAggregate(expr)) return true;
+    };
+    return false;
+}
+
 fn directOrder(orders: []const local.sql_ast.Order) bool {
-    for (orders) |order| if (order.expression != null) return false;
+    for (orders) |order| if (order.expression) |expr| {
+        if (order.position != null or !directAggregate(expr)) return false;
+    };
     return true;
 }
 
@@ -660,7 +669,14 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             if (key.* == .column) try selectReadKey(root, target, protected_names, key.column, &selected);
         }
         for (root.managed_plaintext_order) |order| {
-            if (order.position == null) try selectReadKey(root, target, protected_names, order.field, &selected);
+            // An aggregate sort key can disclose private values through rank
+            // alone. Its argument and FILTER bind to input columns even if
+            // an output alias shadows one of their names.
+            if (order.expression) |expr| {
+                try AggregateInputs.visit(inputs, expr, true, 32);
+            } else if (order.position == null) {
+                try selectReadKey(root, target, protected_names, order.field, &selected);
+            }
         }
     }
     var required_decryptions = selected.iterator(.{});
