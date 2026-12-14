@@ -995,16 +995,19 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
     config.write_text(
         json.dumps({"name": "late_text", "kind": "full_text", "config_json": "{}"})
     )
-    query.write_text(
-        json.dumps(
-            {
-                "full_text_index": "late_text",
-                "full_text_search": {"match": {"field": "body", "text": marker}},
-                "limit": 4,
-            }
-        )
-    )
 
+    def query_term(term):
+        query.write_text(
+            json.dumps(
+                {
+                    "full_text_index": "late_text",
+                    "full_text_search": {"match": {"field": "body", "text": term}},
+                    "limit": 4,
+                }
+            )
+        )
+
+    query_term(marker)
     lite_cli(binary, tmp_path, "init", db, "--cipher", "aes256-gcm", key=key)
     lite_cli(
         binary, tmp_path, "index", "drop", db, "--index", "full_text_index_v0", key=key
@@ -1043,9 +1046,42 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
         lite_cli(binary, tmp_path, "query", db, "--file", query, check=False).returncode
         != 0
     )
+    # Retain a published generation, then reuse the same index name after
+    # changing its input. Each cold query must resolve its own postings.
+    retained = storage / "retained.aflite"
+    lite_cli(binary, tmp_path, "snapshot", db, "--out", retained, key=key)
+    lite_cli(binary, tmp_path, "index", "drop", db, "--index", "late_text", key=key)
+    replacement = "replacementproof" + secrets.token_hex(12)
+    batch.write_text(json.dumps({"inserts": {"wanted": {"body": replacement}}}))
+    lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
+    lite_cli(
+        binary, tmp_path, "index", "create", db, "--file", config, "--deferred", key=key
+    )
+    lite_cli(binary, tmp_path, "run-until-idle", db, key=key)
+    lite_cli(binary, tmp_path, "compact", db, key=key)
+
+    def matched_ids(path):
+        result = lite_cli(binary, tmp_path, "query", path, "--file", query, key=key)
+        hits = json.loads(result.stdout)["responses"][0]["hits"]["hits"]
+        return sorted(hit["_id"] for hit in hits)
+
+    wrong = keyring(tmp_path / "wrong.json", "writer")
+    for path in (db, retained):
+        rejected = lite_cli(
+            binary, tmp_path, "query", path, "--file", query, key=wrong, check=False
+        )
+        assert rejected.returncode != 0
+        lite_cli(binary, tmp_path, "check", path, key=key)
+    assert matched_ids(db) == ["late"]
+    assert matched_ids(retained) == ["late", "wanted"]
+    query_term(replacement)
+    assert matched_ids(db) == ["wanted"]
+    assert matched_ids(retained) == []
     for file in storage.rglob("*"):
         if file.is_file():
-            assert marker.encode() not in file.read_bytes(), file
+            contents = file.read_bytes()
+            for term in (marker, replacement):
+                assert term.encode() not in contents, file
 
 
 @pytest.mark.e2e_resource("antfly_process")

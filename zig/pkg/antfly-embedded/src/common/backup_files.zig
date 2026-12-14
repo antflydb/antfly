@@ -41,6 +41,14 @@ fn verifySourcePath(io: std.Io, path: []const u8, initial: std.Io.File.Stat) !vo
     if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, current)) return error.SourceFileChanged;
 }
 
+// Follow mounted secret projections, but check the selected keyring generation
+// again before reporting recovery evidence or publishing a rotated archive.
+fn keyringStat(io: std.Io, path: []const u8) !std.Io.File.Stat {
+    const initial = Dir.cwd().statFile(io, path, .{}) catch return error.Unavailable;
+    if (initial.kind != .file) return error.Unavailable;
+    return initial;
+}
+
 pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
     var source = try Dir.cwd().openFile(io, path, .{});
     defer source.close(io);
@@ -54,12 +62,14 @@ pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var hb: [8192]u8 = undefined;
     var hashed = limited.interface.hashed(&hash, &hb);
+    const ring_stat = try keyringStat(io, keyring);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
     const archive = try codec.verify(alloc, ring.provider(), &hashed.reader, max_expanded);
     errdefer archive.deinit(alloc);
     var extra: [1]u8 = undefined;
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try verifySourcePath(io, path, stat);
+    try verifySourcePath(io, keyring, ring_stat);
     return .{ .archive = archive, .size_bytes = stat.size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
 }
 
@@ -72,9 +82,11 @@ pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner:
     const bytes = try alloc.alloc(u8, @intCast(initial.size));
     defer alloc.free(bytes);
     if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+    const ring_stat = try keyringStat(io, keyring_path);
     var keys: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
     const json = try directory.verifyRetainedEnvelopeJson(alloc, .{ .io = io, .provider = keys.provider(), .owner = owner }, bytes);
     errdefer alloc.free(json);
+    try verifySourcePath(io, keyring_path, ring_stat);
     try verifySourcePath(io, path, initial);
     return json;
 }
@@ -99,6 +111,7 @@ fn retainedIndexLsm(parent: *const directory_wal.Protection, scope: IndexLsmScop
 const DirectoryArtifact = struct {
     file: std.Io.File,
     file_stat: std.Io.File.Stat,
+    ring_stat: std.Io.File.Stat,
     envelope_stat: std.Io.File.Stat,
     envelope_bytes: []u8,
     protection: directory_wal.Protection,
@@ -119,6 +132,7 @@ const DirectoryArtifact = struct {
         const bytes = try alloc.alloc(u8, @intCast(key_stat.size));
         errdefer alloc.free(bytes);
         if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        const ring_stat = try keyringStat(io, request.keyring);
         var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
         var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
         defer material.deinit();
@@ -128,6 +142,7 @@ const DirectoryArtifact = struct {
         return .{
             .file = file,
             .file_stat = initial,
+            .ring_stat = ring_stat,
             .envelope_stat = key_stat,
             .envelope_bytes = bytes,
             .protection = directory_wal.Protection.initForManaged(io, &material),
@@ -144,6 +159,7 @@ const DirectoryArtifact = struct {
 
     fn recheck(self: *const DirectoryArtifact, io: std.Io, request: anytype) !void {
         try verifySourcePath(io, request.path, self.file_stat);
+        try verifySourcePath(io, request.keyring, self.ring_stat);
         try verifySourcePath(io, request.envelope, self.envelope_stat);
     }
 
@@ -619,6 +635,13 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     defer staged.deinit(alloc, io);
     var write_buf: [8192]u8 = undefined;
     var writer = staged.file.writer(io, &write_buf);
+    const ring_stat = try keyringStat(io, keyring_path);
+    const destination_ring: ?[]const u8 = switch (operation) {
+        .encrypt => null,
+        .rewrap => |path| path,
+        .rekey => |opts| opts.new_keyring,
+    };
+    const destination_stat = if (destination_ring) |path| try keyringStat(io, path) else null;
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
     var limit_buf: [8192]u8 = undefined;
     var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
@@ -645,6 +668,8 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try writer.end();
     try verifySourcePath(io, input, stat);
+    try verifySourcePath(io, keyring_path, ring_stat);
+    if (destination_ring) |path| try verifySourcePath(io, path, destination_stat.?);
     try staged.publish(io);
 }
 
@@ -728,6 +753,7 @@ pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[
     var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
     var extra: [1]u8 = undefined;
     var writer = file.writer(io, &wb);
+    const ring_stat = try keyringStat(io, key_path);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key_path };
     var manifest = try codec.open(alloc, ring.provider(), &limited.interface, &writer.interface, max_expanded);
     defer manifest.deinit(alloc);
@@ -741,6 +767,7 @@ pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[
         try sidecar.writePositionalAll(io, manifest.bytes, 0);
     }
     try verifySourcePath(io, input, stat);
+    try verifySourcePath(io, key_path, ring_stat);
     return .{ .path = path, .directory = tmp };
 }
 
@@ -765,7 +792,7 @@ pub fn deleteFile(io: std.Io, path: []const u8) !void {
         try std.Io.Dir.cwd().deleteFile(io, path);
 }
 
-test "retained archive verification rejects replacement during key lookup" {
+test "backup preflight retained archive verification rejects replacement during key lookup" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -790,9 +817,10 @@ test "retained archive verification rejects replacement during key lookup" {
 
     const Swap = struct {
         threadlocal var directory: ?Dir = null;
+        threadlocal var target: []const u8 = "input.afe";
         fn open(raw: ?*anyopaque, dir: Dir, file: []const u8, opts: Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
             if (directory) |root| if (std.mem.eql(u8, std.fs.path.basename(file), "keyring")) {
-                root.rename("replacement", root, "input.afe", std.testing.io) catch unreachable;
+                root.rename("replacement", root, target, std.testing.io) catch unreachable;
                 directory = null;
             };
             return std.testing.io.vtable.dirOpenFile(raw, dir, file, opts);
@@ -815,6 +843,33 @@ test "retained archive verification rejects replacement during key lookup" {
         switch (operation) {
             .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, keyring)),
             .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, keyring)),
+            .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
+        }
+        try std.testing.expect(Swap.directory == null);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, output, .{}));
+    }
+    // Simulate a projected secret refresh mid-operation. Even when both
+    // files contain the same keys, the observed generation has changed.
+    const config = try tmp.dir.readFileAlloc(io, "keyring", alloc, .limited(4096));
+    defer {
+        std.crypto.secureZero(u8, config);
+        alloc.free(config);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "destination-ring", .data = config });
+    const destination = try tmp.dir.realPathFileAlloc(io, "destination-ring", alloc);
+    defer alloc.free(destination);
+    defer Swap.target = "input.afe";
+    for ([_]enum { inspect, rewrap_key, rekey_data, restore }{ .inspect, .rewrap_key, .rekey_data, .restore }) |operation| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = config });
+        Swap.target = switch (operation) {
+            .inspect, .restore => "keyring",
+            .rewrap_key, .rekey_data => "destination-ring",
+        };
+        Swap.directory = tmp.dir;
+        switch (operation) {
+            .inspect => try std.testing.expectError(error.SourceFileChanged, verify(alloc, hooked, path, keyring, 4096, 4096)),
+            .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, destination)),
+            .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, destination)),
             .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
         }
         try std.testing.expect(Swap.directory == null);
