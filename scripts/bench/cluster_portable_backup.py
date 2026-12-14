@@ -54,6 +54,10 @@ from test_backup_restore import (  # noqa: E402
 from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 
+BACKUP_ID = "paired"
+OWNER_REJECTION = b'API error 503: {"error":"metadata restore owner unavailable"}'
+
+
 @contextmanager
 def running_cluster(args, root, *, protect_replicas):
     cluster = ThreeByThreeBackupCluster(
@@ -71,28 +75,39 @@ def running_cluster(args, root, *, protect_replicas):
         cluster.stop()
 
 
-def coordinator_url(cluster, *, restore=False):
+def coordinator_url(cluster, *, restore=False, non_owner=False):
     if cluster.backend == "quepaxa":
         if not restore:
             return cluster.data_urls[0]
 
-        def restore_owner():
+        def restore_endpoint():
             for public, admin in zip(
                 cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
             ):
-                if requests.get(f"{public}/restore/jobs", timeout=2).status_code == 200:
+                try:
+                    response = requests.get(f"{public}/restore/jobs", timeout=2)
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if non_owner:
+                    if (
+                        response.status_code == 503
+                        and response.headers.get("X-Antfly-Metadata-Not-Leader")
+                        == "true"
+                    ):
+                        return admin
+                elif response.status_code == 200:
                     return admin
             return None
 
-        url = wait_until(restore_owner, timeout_s=60)
-        assert url, "No QuePaxa restore job owner is ready"
+        url = wait_until(restore_endpoint, timeout_s=60)
+        assert url, f"No QuePaxa restore endpoint available (non_owner={non_owner})"
         return url
     leader = cluster.metadata_stable_leader_id(timeout_s=60)
     assert leader is not None, "No stable metadata leader"
     return cluster.metadata_admin_urls[leader - 1]
 
 
-def measure_cli(binary, *args, stdout=subprocess.DEVNULL):
+def measure_cli(binary, *args, stdout=subprocess.DEVNULL, stderr=None, attempts=None):
     env = {
         **os.environ,
         "ANTFLY_USERNAME": "admin",
@@ -103,7 +118,78 @@ def measure_cli(binary, *args, stdout=subprocess.DEVNULL):
         [binary, "--no-agent", "--output", "json", *map(str, args)],
         env=env,
         stdout=stdout,
+        stderr=stderr,
+        attempts=attempts,
     )
+
+
+def measure_restore(
+    args, cluster, url, archive, scratch, key_args, repository, table, receipt
+):
+    # The input CLI publishes the bundle under its captured ID before posting
+    # the job. A confirmed owner rejection can resubmit that same manifest
+    # without uploading it again or reopening the archive key.
+    common = [
+        "--backup-id",
+        BACKUP_ID,
+        "--connection",
+        BACKUP_CONNECTION,
+        "--location",
+        repository.as_uri(),
+        "--table",
+        table,
+        "--idempotency-key",
+        "paired-restore",
+        "--wait",
+        "--wait-timeout",
+        args.restore_wait_seconds,
+    ]
+    stage = ["--input", archive, "--staging-dir", scratch, *key_args]
+    attempts = []
+    start = time.monotonic()
+    for attempt in range(3):
+        with tempfile.TemporaryFile(dir=repository.parent) as diagnostics:
+            try:
+                cost = measure_cli(
+                    args.binary,
+                    "restore",
+                    *stage,
+                    *common,
+                    "--url",
+                    url,
+                    stdout=receipt,
+                    stderr=diagnostics,
+                    attempts=attempts,
+                )
+            except subprocess.CalledProcessError as exc:
+                diagnostics.seek(0)
+                first_line = diagnostics.readline(1024).rstrip(b"\r\n")
+                # QuePaxa's service middleware returns this exact error before
+                # calling the admission handler. Never resubmit a polling error
+                # or a request whose outcome is unknown.
+                if (
+                    cluster.backend != "quepaxa"
+                    or exc.returncode != 1
+                    or receipt.seek(0, os.SEEK_END) != 0
+                    or first_line != OWNER_REJECTION
+                    or attempt == 2
+                ):
+                    raise
+            else:
+                if not attempt:
+                    return cost
+                return {
+                    "seconds": time.monotonic() - start,
+                    "cpu_seconds": sum(item["cpu_seconds"] for item in attempts),
+                    "peak_rss_bytes": max(item["peak_rss_bytes"] for item in attempts),
+                    "admission_retries": attempt,
+                }
+            finally:
+                diagnostics.seek(0)
+                while block := diagnostics.read(65536):
+                    sys.stderr.write(block.decode(errors="replace"))
+        stage = []
+        url = coordinator_url(cluster, restore=True)
 
 
 def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root):
@@ -285,6 +371,7 @@ def run(args, root, report):
         protected_quepaxa_restore_replicas=protect_restore,
         backup_deadline_seconds=args.backup_deadline_seconds,
         restore_wait_seconds=args.restore_wait_seconds,
+        exercise_restore_owner_handoff=args.exercise_restore_owner_handoff,
         shards=3,
         source_seed=seed_report,
     )
@@ -417,7 +504,7 @@ def run(args, root, report):
             "--table",
             source,
             "--backup-id",
-            "paired",
+            BACKUP_ID,
             "--format",
             "portable",
             "--connection",
@@ -464,7 +551,7 @@ def run(args, root, report):
                     "backup",
                     "--export-existing",
                     "--backup-id",
-                    "paired",
+                    BACKUP_ID,
                     "--location",
                     repository.as_uri(),
                     "--out",
@@ -480,32 +567,26 @@ def run(args, root, report):
                 with running_cluster(
                     args, sample_root, protect_replicas=protect_restore
                 ) as cluster:
-                    url = coordinator_url(cluster, restore=True)
+                    url = coordinator_url(
+                        cluster,
+                        restore=True,
+                        non_owner=args.exercise_restore_owner_handoff,
+                    )
                     with (
                         tempfile.TemporaryFile(dir=sample_root) as receipt,
                         sample_server_rss(cluster) as server_rss,
                     ):
                         try:
-                            restore = measure_cli(
-                                args.binary,
-                                "restore",
-                                "--input",
-                                archive,
-                                "--staging-dir",
-                                scratch,
-                                "--connection",
-                                BACKUP_CONNECTION,
-                                "--location",
-                                restore_repository.as_uri(),
-                                "--table",
-                                restored,
-                                "--url",
+                            restore = measure_restore(
+                                args,
+                                cluster,
                                 url,
-                                "--wait",
-                                "--wait-timeout",
-                                args.restore_wait_seconds,
-                                *key_args,
-                                stdout=receipt,
+                                archive,
+                                scratch,
+                                key_args,
+                                restore_repository,
+                                restored,
+                                receipt,
                             )
                         except subprocess.CalledProcessError as exc:
                             exc.add_note(f"{mode.upper()} archive size: {size} bytes")
@@ -523,6 +604,10 @@ def run(args, root, report):
                             failed_samples.append(incomplete)
                             del report["incomplete_sample"]
                             continue
+                        if args.exercise_restore_owner_handoff:
+                            assert restore.get("admission_retries"), (
+                                "Owner rejection was not exercised"
+                            )
                         receipt.seek(0)
                         job = json.load(receipt)
                     assert job["phase"] == "succeeded", job
@@ -605,6 +690,11 @@ def main():
     parser.add_argument("--restore-wait-seconds", type=int, default=300)
     parser.add_argument("--backup-deadline-seconds", type=int)
     parser.add_argument(
+        "--exercise-restore-owner-handoff",
+        action="store_true",
+        help="Send each initial QuePaxa restore to a non-owner and require a retry",
+    )
+    parser.add_argument(
         "--identified-seed",
         action="store_true",
         help="Use durable single-shard write identities for QuePaxa fixture batches",
@@ -634,6 +724,8 @@ def main():
         )
     if args.protect_quepaxa_replicas and args.backend != "quepaxa":
         parser.error("--protect-quepaxa-replicas requires --backend quepaxa")
+    if args.exercise_restore_owner_handoff and args.backend != "quepaxa":
+        parser.error("--exercise-restore-owner-handoff requires --backend quepaxa")
     if args.identified_seed and args.backend != "quepaxa":
         parser.error("--identified-seed requires --backend quepaxa")
     if args.protect_quepaxa_restore_replicas and args.backend != "quepaxa":

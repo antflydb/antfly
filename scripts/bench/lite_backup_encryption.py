@@ -34,19 +34,24 @@ from pathlib import Path
 DEFAULT_TEXT_INDEX = "full_text_index_v0"
 
 
-def measure(command, *, stdout=subprocess.DEVNULL, env=None):
+def measure(
+    command, *, stdout=subprocess.DEVNULL, stderr=None, env=None, attempts=None
+):
     # wait4 gives this child's peak RSS, independent of earlier, larger jobs.
     start = time.monotonic()
-    with subprocess.Popen(command, stdout=stdout, env=env) as process:
+    with subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env) as process:
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
-        if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, command)
-    return {
+    cost = {
         "seconds": time.monotonic() - start,
         "cpu_seconds": usage.ru_utime + usage.ru_stime,
         "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
     }
+    if attempts is not None:
+        attempts.append(cost)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return cost
 
 
 def archive_sha256(path):

@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import requests
 
+import cluster_portable_backup as bench
 from cluster_portable_backup import seed_identified_batch
 
 
@@ -85,3 +88,86 @@ def test_identified_seed_surfaces_permanent_failures(cluster, failure, message):
     with pytest.raises(RuntimeError, match=message):
         seed_identified_batch(cluster, session, "source", 17, 32, {"a": {"value": 1}})
     assert session.post.call_count == 1
+
+
+def restore(tmp_path, receipt, backend="quepaxa"):
+    return bench.measure_restore(
+        SimpleNamespace(binary="antfly", restore_wait_seconds=30),
+        SimpleNamespace(backend=backend),
+        "http://first",
+        tmp_path / "copy.afe",
+        tmp_path / "scratch",
+        ["--keyring", tmp_path / "archive.key"],
+        tmp_path / "repository",
+        "restored",
+        receipt,
+    )
+
+
+def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch):
+    calls = []
+
+    def run(binary, *args, stdout, stderr, attempts):
+        calls.append(args)
+        attempts.append(
+            {"cpu_seconds": 1, "peak_rss_bytes": 10 if len(calls) == 1 else 5}
+        )
+        if len(calls) == 1:
+            stderr.write(bench.OWNER_REJECTION + b"\n")
+            raise subprocess.CalledProcessError(1, binary)
+        stdout.write(b'{"job_id":"12"}')
+        return attempts[-1]
+
+    monkeypatch.setattr(bench, "measure_cli", run)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    receipt = BytesIO()
+    cost = restore(tmp_path, receipt)
+    first, second = calls
+    assert "--input" in first and "--keyring" in first
+    assert "--input" not in second and "--keyring" not in second
+    assert first[first.index("--backup-id") : -1] == second[1:-1]
+    assert second[second.index("--idempotency-key") + 1] == "paired-restore"
+    assert second[-1] == "http://second"
+    assert receipt.getvalue() == b'{"job_id":"12"}'
+    assert cost["admission_retries"] == 1
+    assert cost["cpu_seconds"] == 2
+    assert cost["peak_rss_bytes"] == 10
+
+
+@pytest.mark.parametrize(
+    "message,receipt,backend,count",
+    [
+        (bench.OWNER_REJECTION, b'{"job_id":"42"}', "quepaxa", 1),
+        (bench.OWNER_REJECTION, b"", "raft", 1),
+        (b"API error 503: unavailable", b"", "quepaxa", 1),
+        (b"connection reset", b"", "quepaxa", 1),
+        (bench.OWNER_REJECTION, b"", "quepaxa", 3),
+    ],
+)
+def test_restore_owner_handoff_is_bounded(
+    tmp_path, monkeypatch, message, receipt, backend, count
+):
+    def reject(binary, *args, stdout, stderr, attempts):
+        stderr.write(message)
+        stdout.write(receipt)
+        raise subprocess.CalledProcessError(1, binary)
+
+    run = Mock(side_effect=reject)
+    monkeypatch.setattr(bench, "measure_cli", run)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    with pytest.raises(subprocess.CalledProcessError):
+        restore(tmp_path, BytesIO(), backend)
+    assert run.call_count == count
+
+
+@pytest.mark.parametrize("failure", [requests.ConnectionError(), requests.Timeout()])
+def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        metadata_public_urls=["http://a", "http://b"],
+        metadata_admin_urls=["http://admin-a", "http://admin-b"],
+    )
+    get = Mock(side_effect=[failure, response(200, "[]")])
+    monkeypatch.setattr(requests, "get", get)
+    assert bench.coordinator_url(cluster, restore=True) == "http://admin-b"
+    assert get.call_count == 2

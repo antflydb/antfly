@@ -752,6 +752,15 @@ The AFE restore receives a regular file as its scratch path so the run verifies
 that the portable reader can restore without a scratch directory. Pass
 `--scratchless-plaintext` to enforce the same condition for plaintext.
 Use `--first-archive afe` to start the first pair with encrypted restore.
+
+For QuePaxa, the benchmark can reselect the metadata owner up to twice
+when the CLI reports the specific pre-admission owner rejection and
+emits no receipt. It reuses the published backup and restore idempotency
+key. Lost replies, generic HTTP 503 errors and failures after a receipt
+stop the sample. When a retry occurs, `restore.admission_retries` records
+the count. Elapsed time includes owner discovery between attempts, CPU
+time sums all CLI attempts and peak RSS is the largest CLI peak.
+
 `--identified-seed` uses QuePaxa's durable write identity for each
 single-shard fixture batch. The runner retries ambiguous responses with
 the same identity and payload within the original batch deadline,
@@ -1222,6 +1231,14 @@ during restore. The paired 269,159,929-byte plaintext AFB exported in
 10.99 seconds. Its restore returned HTTP 503 before job admission when
 the selected metadata owner lost authority. The CLI emitted no job
 receipt. This trial provides no paired restore timing.
+
+A separate 36-document drill with `--exercise-restore-owner-handoff`
+sent the first restore request for each
+archive to a metadata node that did not own restore jobs. AFE and AFB
+each recovered with one retry using the staged manifest. After removing
+the restore inputs and restarting the data voters, each cluster passed
+all 108 local reads and retained all 30 verified encrypted directory
+identities. The large paired timing remains outstanding.
 
 The next implementation checks for a late application receipt when
 a QuePaxa restore proposal or apply wait expires. Once the peer task
