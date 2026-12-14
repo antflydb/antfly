@@ -16357,6 +16357,70 @@ pub const DataServer = struct {
         return receipt;
     }
 
+    fn nativeFkInitialChildControl(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        group_id: u64,
+        request: antfly.public_api.relational_fk_generation_publication.InitialChildRequest,
+        decision: @import("../metadata/fk_generation_publication.zig").InitialChildDecision,
+        bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap,
+        context: antfly.public_api.operation.RequestContext,
+    ) !antfly.public_api.relational_fk_generation_publication.InitialChildReceipt {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        if (request.action == .cancel) return error.GenerationAdmissionPending;
+        const native = decision.child.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+        const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
+        if (registration.node_id != native.owner_node_id or registration.store_id != native.owner_store_id)
+            return error.SqlRelationOwnerChanged;
+        const source = try self.ensureKernelOwnerSource();
+        const runtime = try self.ensureBackendRuntime();
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(scratch, io, self.write_source.replica_root_dir);
+        const encoded = try std.json.Stringify.valueAlloc(scratch, bootstrap, .{});
+        const descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor = .{
+            .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(group_id),
+            .identity = .{ .table_id = bootstrap.namespace.table_id, .shard_id = bootstrap.namespace.shard_id, .range_id = bootstrap.namespace.range_id },
+            .initial_range = .{ .start = decision.range.start_key, .end = decision.range.end_key orelse "" },
+            .sql_persistence = native,
+            .initial_child_bootstrap_json = encoded,
+            .table_storage = decision.child.storage,
+        };
+        const binding = switch (request.action) {
+            .provision => provision: {
+                const scoped = try self.write_source.catalog.sqlRelationBinding(scratch, .{
+                    .node = native.owner_node_id,
+                    .binding_table = request.child_table_id,
+                    .creation_scope = .{ .plan_id = bootstrap.plan_id, .plan_digest = bootstrap.plan_digest },
+                }, context.deadline_ns);
+                const boot = try scoped.requireReady();
+                if (!std.mem.eql(u8, &boot.identity.metadata_incarnation, &decision.metadata_incarnation))
+                    return error.SqlRelationOwnerChanged;
+                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, context);
+            },
+            .release => try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context),
+            .cancel => unreachable,
+        };
+        const receipt: antfly.public_api.relational_fk_generation_publication.InitialChildReceipt = .{
+            .plan_id = bootstrap.plan_id,
+            .child_table_id = bootstrap.namespace.table_id,
+            .child_group_id = group_id,
+            .action = request.action,
+            .namespace = bootstrap.namespace,
+            .plan_digest = bootstrap.plan_digest,
+            .schema_version = bootstrap.schema_version,
+            .schema_digest = bootstrap.schema_digest,
+            .public_schema_json_digest = bootstrap.public_schema_json_digest,
+            .catalog_digest = bootstrap.catalog_digest,
+            .row_count = 0,
+            .applied_term = 0,
+            .applied_index = 0,
+        };
+        const signed = try receipt.signNative(binding, root);
+        try signed.validate(request);
+        return signed;
+    }
+
     fn fkInitialChildControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_fk_generation_publication.InitialChildRequest, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.InitialChildReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const publication = @import("../metadata/fk_generation_publication.zig");
@@ -16365,36 +16429,6 @@ pub const DataServer = struct {
         const schema = @import("antfly_local_sources").schema_mod;
         try context.ensureActive();
         try request.validate(group_id);
-        const quepaxa_host = self.quepaxa_shards;
-        const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
-            .raft => null,
-            .unavailable => return error.GenerationAdmissionPending,
-            .mounted => |mounted| mounted,
-        } else null;
-        const mount_generation = if (quepaxa != null)
-            quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
-        else
-            0;
-        const leader_term: ?u64 = if (quepaxa != null) null else blk: {
-            lockAtomic(&self.data_raft_mutex);
-            defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse break :blk null;
-            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            break :blk status.hard.current_term;
-        };
-        if (leader_term != null) {
-            try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
-        } else if (quepaxa == null) {
-            if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
-            if (self.api_server_cfg.deployment_mode != .standalone or
-                self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
-                self.hot_standby_cfg.standby_replication != null or self.hot_standby_promoted_primary != null)
-                return error.GroupLeaderUnavailable;
-            // The local metadata journal supplies the hidden owner descriptor.
-            // Prime it before preflight; public routing must still not see it.
-            if (!try self.status_source.runRound()) return error.GroupLeaderUnavailable;
-        }
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -16445,11 +16479,6 @@ pub const DataServer = struct {
             .namespace = namespace,
             .catalog_digest = catalog_digest,
         };
-        const read_source = self.read_source.source();
-        // A hidden standalone group has no public topology route or data
-        // Raft read index. Its one local compiled owner is authoritative for
-        // this private control read after metadata's exact decision check.
-        const owner_consistency: @import("../raft/read_gate.zig").ReadConsistency = if (leader_term == null) .stale else .read_index;
         const private_bootstrap: hidden.Bootstrap = .{
             .plan_id = request.plan_id,
             .plan_digest = decision.plan_digest,
@@ -16459,6 +16488,43 @@ pub const DataServer = struct {
             .public_schema_json_digest = public_digest,
             .catalog_digest = catalog_digest,
         };
+        if (decision.child.sql_persistence != null)
+            return self.nativeFkInitialChildControl(scratch, table_name, group_id, request, decision, private_bootstrap, context);
+        const quepaxa_host = self.quepaxa_shards;
+        const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
+            .raft => null,
+            .unavailable => return error.GenerationAdmissionPending,
+            .mounted => |mounted| mounted,
+        } else null;
+        const mount_generation = if (quepaxa != null)
+            quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
+        else
+            0;
+        const leader_term: ?u64 = if (quepaxa != null) null else blk: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const raft = self.data_raft orelse break :blk null;
+            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
+            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
+            break :blk status.hard.current_term;
+        };
+        if (leader_term != null) {
+            try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
+        } else if (quepaxa == null) {
+            if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
+            if (self.api_server_cfg.deployment_mode != .standalone or
+                self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
+                self.hot_standby_cfg.standby_replication != null or self.hot_standby_promoted_primary != null)
+                return error.GroupLeaderUnavailable;
+            // The local metadata journal supplies the hidden owner descriptor.
+            // Prime it before preflight; public routing must still not see it.
+            if (!try self.status_source.runRound()) return error.GroupLeaderUnavailable;
+        }
+        const read_source = self.read_source.source();
+        // A hidden standalone group has no public topology route or data
+        // Raft read index. Its one local compiled owner is authoritative for
+        // this private control read after metadata's exact decision check.
+        const owner_consistency: @import("../raft/read_gate.zig").ReadConsistency = if (leader_term == null) .stale else .read_index;
         const predecessor = if (quepaxa) |mounted|
             try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, null)
         else

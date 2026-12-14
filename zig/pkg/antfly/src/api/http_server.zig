@@ -25368,9 +25368,29 @@ pub const ApiHttpServer = struct {
         // exact hidden descriptor before applying a control entry.
         if (self.cfg.deployment_mode == .standalone)
             return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context);
-        var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        const publication = @import("../metadata/fk_generation_publication.zig");
+        const decision_bytes = try self.source.systemCatalog(alloc, context, .{ .fk_initial_child_decision = .{
+            .plan_id = request.plan_id,
+            .child_table_id = request.child_table_id,
+            .child_group_id = group_id,
+            .action = request.action,
+        } });
+        defer alloc.free(decision_bytes);
+        const parsed = try std.json.parseFromSlice(publication.InitialChildDecision, alloc, decision_bytes, .{});
+        defer parsed.deinit();
+        const decision = parsed.value;
+        try decision.validate();
+        if (decision.child.table_id != request.child_table_id or decision.range.group_id != group_id or
+            !std.mem.eql(u8, &decision.plan_id, &request.plan_id) or
+            !std.mem.eql(u8, decision.child.name, table_name) or
+            !std.mem.eql(u8, decision.child.name, request.child_table_name)) return error.GenerationPublicationChanged;
+        var route = if (decision.child.sql_persistence != null)
+            try self.capturedNativeFkDelivery(alloc, .{ .table = decision.child, .range = decision.range }, self.cfg.fk_initial_child != null, context)
+        else route: {
+            var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
+            const router = self.cfg.session_router orelse fallback.router();
+            break :route (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        };
         defer route.deinit(alloc);
         switch (route) {
             .local => return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context),
