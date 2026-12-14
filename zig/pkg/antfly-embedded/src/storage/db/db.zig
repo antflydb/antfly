@@ -136843,7 +136843,13 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 try env.put("ANTFLY_BENCH_REPLACEMENT_LARGE", if (large) "1" else "0");
                 var target_buf: [20]u8 = undefined;
                 try env.put("ANTFLY_BENCH_RESTART_TARGET", try std.fmt.bufPrint(&target_buf, "{d}", .{target}));
-                for ([_][:0]const u8{ "ANTFLY_BENCH_DENSE_IO_DEVICE", "ANTFLY_BENCH_METRICS", "ANTFLY_BENCH_WRITE_STALL_TRACE", "ANTFLY_EXPERIMENT_VECTOR_METADATA", "ANTFLY_EXPERIMENT_SOURCE_SHARING", "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE" }) |name| {
+                for ([_][:0]const u8{
+                    "ANTFLY_BENCH_DENSE_IO_DEVICE",             "ANTFLY_BENCH_METRICS",
+                    "ANTFLY_BENCH_WRITE_STALL_TRACE",           "ANTFLY_DB_OPEN_PROFILE",
+                    "ANTFLY_EXPERIMENT_VECTOR_METADATA",        "ANTFLY_EXPERIMENT_SOURCE_SHARING",
+                    "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE", "ANTFLY_BENCH_TEXT_CRC_HINTS",
+                    "ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC",        "ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES",
+                }) |name| {
                     if (platform.env.getenv(name)) |value| try env.put(name, value);
                 }
                 const io = std.testing.io;
