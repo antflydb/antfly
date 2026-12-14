@@ -4404,6 +4404,7 @@ pub const ApiHttpServer = struct {
     relational_activation_range_cursor: std.atomic.Value(usize) = .init(0),
     row_policy_publication_cursor: std.atomic.Value(u64) = .init(0),
     fk_generation_publication_cursor: std.atomic.Value(u64) = .init(0),
+    fk_generation_install_round: std.atomic.Value(usize) = .init(0),
     table_retirement_cursor: std.atomic.Value(u64) = .init(0),
     scope_retirement_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_cursor: std.atomic.Value(u64) = .init(0),
@@ -7312,6 +7313,7 @@ pub const ApiHttpServer = struct {
 
         pub fn forgetVolatileCursor(server: *ApiHttpServer) void {
             server.fk_generation_publication_cursor.store(0, .monotonic);
+            server.fk_generation_install_round.store(0, .monotonic);
         }
     } else struct {};
 
@@ -7324,7 +7326,8 @@ pub const ApiHttpServer = struct {
             .setting_admin = true,
             .fk_generation_publication_authority = true,
         };
-        const bytes = try self.source.systemCatalog(self.alloc, context, .{ .fk_generation_publication_work = self.fk_generation_publication_cursor.load(.monotonic) });
+        const cursor = self.fk_generation_publication_cursor.load(.monotonic);
+        const bytes = try self.source.systemCatalog(self.alloc, context, .{ .fk_generation_publication_work = cursor });
         defer self.alloc.free(bytes);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -7332,8 +7335,12 @@ pub const ApiHttpServer = struct {
         const work = try std.json.parseFromSliceLeaky(?publication.Publication, alloc, bytes, .{ .allocate = .alloc_always });
         const value = work orelse return;
         self.fk_generation_publication_cursor.store(value.plan.child_before.table_id, .monotonic);
+        // A child can have installed durably while its coverage scan still
+        // needs another child shard. Rotate on each full catalog sweep so
+        // the next shard can install before the first returns its receipt.
+        if (value.plan.child_before.table_id <= cursor) _ = self.fk_generation_install_round.fetchAdd(1, .monotonic);
         try value.validateState(alloc);
-        const target = (try coordinator.next(value)) orelse return;
+        const target = (try coordinator.nextWithInstallOffset(value, self.fk_generation_install_round.load(.monotonic))) orelse return;
         var command: publication.Command = .{
             .plan_id = value.plan.id,
             .child_table_id = value.plan.child_before.table_id,
