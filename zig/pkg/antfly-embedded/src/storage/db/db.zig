@@ -50307,9 +50307,17 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer scope.deinit();
         if (structured_scope) {
-            const algebraic = self.core.index_manager.algebraicIndex(null) orelse return declineDenseSnapshot("filter_index");
-            if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
-            scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+            if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
+                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
+                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+            } else {
+                // Ordinary tables lower structured predicates through the text
+                // index. Resolve both sides under apply, retaining only owned
+                // document sets. Named bindings require the algebraic planner.
+                if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
+                    return declineDenseSnapshot("filter_index");
+                scope = (try self.searchRequestWithDynamicStructuredDocFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
+            }
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return declineDenseSnapshot("filter_residual");

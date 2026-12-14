@@ -19950,17 +19950,17 @@ pub const IndexManager = struct {
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
-        if (active_dense_vector_load_session != null) return null;
-        const store = self.primary_store orelse return null;
-        const context = entry.vector_loader_context orelse return null;
-        var ann = entry.index.captureQuerySnapshot() orelse return null;
+        if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
+        const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
+        const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
+        var ann = entry.index.captureQuerySnapshot() orelse return declineSnapshotCapture("no_posting_generation", sequence);
         var ann_owned = true;
         defer if (ann_owned) ann.deinit();
         if (ann.sourceSequence() != sequence) {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=ann target={d} actual={d}", .{ sequence, ann.sourceSequence() });
             return null;
         }
-        const generation = self.acquireVectorBlockGeneration() orelse return null;
+        const generation = self.acquireVectorBlockGeneration() orelse return declineSnapshotCapture("no_vector_generation", sequence);
         var generation_owned = true;
         defer if (generation_owned) generation.release();
         if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
@@ -19983,7 +19983,7 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return null;
+        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
         if (!retain_primary) txn.abort();
         txn_owned = false;
         ann_owned = false;
@@ -20005,6 +20005,11 @@ pub const IndexManager = struct {
                 .cache_decoded_vectors = false,
             },
         };
+    }
+
+    fn declineSnapshotCapture(reason: []const u8, sequence: u64) ?DenseReadSnapshot {
+        if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason={s} target={d}", .{ reason, sequence });
+        return null;
     }
 
     pub fn searchDenseEntryWithRequest(
@@ -54326,14 +54331,15 @@ test "dense scoped snapshot keeps two tenant rankings across physical publicatio
 }
 
 fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: bool) !void {
-    try testDenseSnapshotProjection(native_only, with_authority, with_scope, .none);
+    try testDenseSnapshotProjection(native_only, with_authority, with_scope, .none, false);
     if (with_scope) {
-        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .immediate);
-        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .deferred);
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .immediate, false);
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .deferred, false);
+        if (!native_only and !with_authority) try testDenseSnapshotProjection(false, false, true, .deferred, true);
     }
 }
 
-fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, mode: enum { none, immediate, deferred }) !void {
+fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, mode: enum { none, immediate, deferred }, text_scope: bool) !void {
     const projected = mode != .none;
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
     if (IndexManager.denseVectorBlockPreferredEncoding() != .float32) return error.SkipZigTest;
@@ -54360,7 +54366,9 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
     });
     defer db.close();
     if (with_scope) {
-        try db.addIndex(.{
+        if (text_scope) {
+            try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        } else try db.addIndex(.{
             .name = "by_tenant",
             .kind = .algebraic,
             .config_json =
@@ -54515,9 +54523,19 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                 }
             };
             var tenant = scoped;
+            if (text_scope) tenant.primary_text_index_name = "text";
             tenant.filter_doc_ids = &.{};
             tenant.filter_doc_ids_positive = false;
             tenant.filter_query_json = "{\"term\":{\"tenant\":\"alpha\"}}";
+            if (text_scope) {
+                // Prove eligibility before waiting on a post-capture hook.
+                // A fallback should fail with the actual route, not a timeout.
+                var check = try db.searchDenseProfiledWithCapturedRequest(alloc, tenant, dense);
+                defer check.profiled.result.deinit();
+                try std.testing.expectEqualStrings(expected_route, check.profiled.profile.search_route);
+                try std.testing.expectEqual(@as(usize, 1), check.profiled.result.hits.len);
+                try std.testing.expectEqualStrings("doc:a", check.profiled.result.hits[0].id);
+            }
             var held: Held = .{ .db = &db, .req = tenant, .vector = dense };
             const thread = try std.Thread.spawn(.{}, Held.run, .{&held});
             {
