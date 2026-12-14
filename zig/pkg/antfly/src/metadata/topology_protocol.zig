@@ -538,8 +538,10 @@ pub const managed_file_installation_pq_version: u16 = 338;
 pub const initial_fk_retirement_pq_version: u16 = 339;
 pub const current_version: u16 = initial_fk_retirement_pq_version;
 
+pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
+
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});
+    return std.fmt.bufPrint(buf, activation_prefix ++ "{d}", .{group_id});
 }
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
@@ -749,6 +751,66 @@ pub const Activation = struct {
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }
 };
+
+fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
+    if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
+    const parsed = std.json.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidProofActivation,
+    };
+    defer parsed.deinit();
+    const value = parsed.value;
+    if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+        !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
+        return error.InvalidProofActivation;
+    return value;
+}
+
+/// For enrolled signers the activation itself gates fresh installation and
+/// retirement proofs. Replaying an older cut must not disable either check.
+/// A new voter set may re-activate the same protocol in this incarnation.
+pub fn requireRetainedProofActivation(alloc: std.mem.Allocator, before: ?[]const u8, after: ?[]const u8) !void {
+    const next = if (after) |bytes| try decodeActivation(alloc, bytes) else null;
+    const prior = try decodeActivation(alloc, before orelse return);
+    if (prior.version < managed_file_installation_pq_version) return;
+    const replacement = next orelse return error.InvalidProofActivation;
+    if (replacement.version < prior.version or !std.meta.eql(prior.incarnation, replacement.incarnation))
+        return error.InvalidProofActivation;
+}
+
+test "metadata table topology protocol preserves ML-DSA proof requirements across replay" {
+    const a = std.testing.allocator;
+    var value: Activation = .{
+        .version = managed_file_installation_pq_version - 1,
+        .incarnation = "11111111111111111111111111111111".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    };
+    const historic = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(historic);
+    value.version = managed_file_installation_pq_version;
+    const installation = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(installation);
+    value.version = initial_fk_retirement_pq_version;
+    const retirement = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(retirement);
+    try requireRetainedProofActivation(a, null, historic);
+    try requireRetainedProofActivation(a, historic, installation);
+    try requireRetainedProofActivation(a, installation, retirement);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, installation, historic));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, installation));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, null));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, "{}"));
+    value.member_count = 5;
+    value.membership_fingerprint = @splat(9);
+    const expanded = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(expanded);
+    try requireRetainedProofActivation(a, retirement, expanded);
+    value.incarnation[0] = '2';
+    const foreign = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(foreign);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, expanded, foreign));
+}
 
 /// Resumable report generations and bounded retired-page collection.
 pub const store_report_baseline_version: u16 = 10;

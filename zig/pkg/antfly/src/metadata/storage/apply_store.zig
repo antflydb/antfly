@@ -20761,7 +20761,16 @@ pub const ApplyStore = struct {
         const replication_attest = @import("../replication_initialization_attestation.zig");
         var replication_key_buf: [96]u8 = undefined;
         const replication_policy_key = try replication_attest.pqRequiredKey(&replication_key_buf, descriptor.group_id);
+        var proof_activation_buf: [160]u8 = undefined;
+        const proof_activation_key = try topologyActivationKeyForGroup(&proof_activation_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
+            if (std.mem.startsWith(u8, row.key, topology_protocol.activation_prefix)) {
+                if (!std.mem.eql(u8, row.key, proof_activation_key)) return error.InvalidMetadataHAEffect;
+                topology_protocol.requireRetainedProofActivation(self.alloc, try stagingGet(&txn, row.key), row.value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMetadataHAEffect,
+                };
+            }
             if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
             if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) {
                 if (!decoder.header.policies.managed_checkpoint or !checkpoint_rollout.isRecordKey(row.key))
@@ -69407,7 +69416,15 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     for (metadata_snapshot_group_policy_floors, &policy_key_buffers, &required_keys) |policy, *key_buf, *key| {
         key.* = try policy.key(key_buf, group);
     }
+    var activation_buf: [160]u8 = undefined;
+    const activation_key = try topology_protocol.activationKey(&activation_buf, group);
+    var before_activation: ?[]const u8 = null;
+    var after_activation: ?[]const u8 = null;
     for (existing) |row| {
+        if (std.mem.eql(u8, row.key, activation_key)) {
+            before_activation = row.value;
+            continue;
+        }
         if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
             const parsed = try std.json.parseFromSlice(managed_cohort.Cohort, alloc, row.value, .{});
             defer parsed.deinit();
@@ -69436,8 +69453,12 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         }
         try pins.put(alloc, row.key, row.value);
     }
-    if (pins.count() == 0) return;
+    if (pins.count() == 0 and before_activation == null) return;
     for (incoming) |row| {
+        if (std.mem.eql(u8, row.key, activation_key)) {
+            after_activation = row.value;
+            continue;
+        }
         if (pins.fetchRemove(row.key)) |prior| {
             if (std.mem.eql(u8, prior.value, row.value)) continue;
             if (!std.mem.startsWith(u8, row.key, file_prefix)) return error.InvalidMetadataSnapshot;
@@ -69448,6 +69469,10 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
             try next.requireSnapshotRetainsRotation(old);
         }
     }
+    topology_protocol.requireRetainedProofActivation(alloc, before_activation, after_activation) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidMetadataSnapshot,
+    };
     if (pins.count() != 0) return error.InvalidMetadataSnapshot;
 }
 
@@ -84379,6 +84404,32 @@ test "metadata raft apply store topology activation survives snapshots and fence
     try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group_id, 2, snapshot));
     const installed = (try target.topologyActivation(group_id)).?;
     try std.testing.expect(installed.satisfies(proof));
+    // An activated store must retain the floor even before its first PQ enrollment.
+    var key_buf: [160]u8 = undefined;
+    const key = try topology_protocol.activationKey(&key_buf, group_id);
+    const prior = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = proof_bytes }};
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group_id, &prior, &.{}));
+    var lowered = proof;
+    lowered.version = topology_protocol.managed_file_installation_pq_version;
+    const lower_bytes = try std.json.Stringify.valueAlloc(a, lowered, .{});
+    defer a.free(lower_bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group_id, &prior, &.{.{ .key = @constCast(key), .value = lower_bytes }}));
+    for ([_]?[]const u8{ null, lower_bytes }) |replacement| {
+        var txn = try reopened.store.beginWriteTxn();
+        defer txn.abort();
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
+        txn.mutation_capture = &capture;
+        if (replacement) |bytes| try txn.put(key, bytes) else try txn.delete(key);
+        txn.mutation_capture = null;
+        const payload = try ApplyStore.metadata_hot_standby.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group_id, .count = 0 });
+        defer a.free(payload);
+        const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(payload);
+        const frame = try ApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, payload);
+        defer a.free(frame);
+        try std.testing.expectError(error.InvalidMetadataHAEffect, target.applyHotStandbyRecord(.{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = frame }));
+        try std.testing.expect((try target.topologyActivation(group_id)).?.satisfies(proof));
+    }
     var changed = proof;
     changed.membership_fingerprint[0] ^= 1;
     try std.testing.expect(!installed.satisfies(changed));

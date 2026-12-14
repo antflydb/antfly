@@ -1991,6 +1991,14 @@ verifier for that root incarnation. Stripped Debug recovery tests rejected
 a missing verifier, a valid Ed25519 receipt countersigned by a different
 ML-DSA key, and an orphaned malformed cohort record.
 
+Once a metadata group has activated protocol 338 or later, Raft
+snapshot replacement and standby replay must retain at least that
+version in the same cluster incarnation. This preserves the managed
+file requirement at 338 and the foreign-key retirement requirement at
+339 through membership changes. When seeding a fresh store, verify
+the expected activation separately. An empty store has no earlier
+activation to compare against.
+
 At decoder 338, new managed cohorts record each enrolled voter's
 verifier fingerprint. Each pinned voter countersigns its initial
 attestation. Term activation binds the request and each approval to the
