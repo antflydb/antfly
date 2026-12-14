@@ -4690,7 +4690,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
         .publish_managed_table => return metadata_topology_protocol.managed_table_publish_version,
         .advance_managed_table_grants => return metadata_topology_protocol.managed_table_grant_revision_version,
-        .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
+        .apply_store_root_enrollment => return metadata_topology_protocol.store_root_enrollment_version,
+        .ack_initial_fk_retirement => |bytes| return @import("fk_initial_retirement_wire.zig").AckRequest.decoderVersion(a, bytes),
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
         // durable metadata. Its admission proof must survive through the

@@ -130,9 +130,21 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
 pub const PageResponse = struct {
     items: []const contract.Ticket,
     next_key: ?[]const u8 = null,
+    /// The worker must match this to its staged key before touching the replica.
+    ack_pq_key_id: ?[32]u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "ack_pq_key_id") and self.ack_pq_key_id == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("store_root_enrollment.zig").writeFields(self, writer);
+    }
 
     pub fn validate(self: @This(), metadata_group_id: u64, request: PageRequest) !void {
         try request.validate(metadata_group_id);
+        if (self.ack_pq_key_id) |id| if (request.root_incarnation == 0 or std.mem.allEqual(u8, &id, 0))
+            return error.InvalidInitialFkRetirementPage;
         if (self.items.len > request.limit) return error.InvalidInitialFkRetirementPage;
         var key_buf: [max_cursor_len]u8 = undefined;
         var previous_key_buf: [max_cursor_len]u8 = undefined;
@@ -161,6 +173,21 @@ pub const PageResponse = struct {
 
 pub const AckRequest = struct {
     signed: auth.SignedReceipt,
+
+    /// Earlier readers reject even a null unknown field. Classify the wire
+    /// shape before typed parsing can collapse absent and explicit null.
+    pub fn decoderVersion(alloc: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!u16 {
+        const protocol = @import("topology_protocol.zig");
+        const value = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return protocol.current_version,
+        };
+        defer value.deinit();
+        if (value.value != .object) return protocol.current_version;
+        const envelope = value.value.object.get("signed") orelse return protocol.current_version;
+        if (envelope != .object) return protocol.current_version;
+        return if (envelope.object.contains("mldsa87")) protocol.initial_fk_retirement_pq_version else protocol.store_root_enrollment_version;
+    }
 
     pub fn validate(self: @This(), metadata_group_id: u64) !void {
         if (metadata_group_id == 0) return error.InvalidInitialFkRetirementAck;
@@ -220,7 +247,20 @@ test "hosted initial FK retirement wire bounds exact store cursor and ACK" {
     };
     const request: PageRequest = .{ .store_id = 13, .limit = 1 };
     try request.validate(1);
-    try (PageResponse{ .items = &.{ticket} }).validate(1, request);
+    const alloc = std.testing.allocator;
+    const legacy: PageResponse = .{ .items = &.{ticket} };
+    try legacy.validate(1, request);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, legacy, .{});
+    defer alloc.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "ack_pq_key_id") == null);
+    const pinned: PageResponse = .{ .items = &.{ticket}, .ack_pq_key_id = @splat(42) };
+    const upgraded = try std.json.Stringify.valueAlloc(alloc, pinned, .{});
+    defer alloc.free(upgraded);
+    const parsed = try std.json.parseFromSlice(PageResponse, alloc, upgraded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(pinned, parsed.value);
+    try std.testing.expectError(error.InvalidInitialFkRetirementPage, parsed.value.validate(1, request));
+    try parsed.value.validate(1, .{ .store_id = 13, .root_incarnation = 19, .limit = 1 });
     var second = ticket;
     second.replica.replica_id += 1;
     try (PageResponse{ .items = &.{ ticket, second } }).validate(1, .{ .store_id = 13, .limit = 2 });

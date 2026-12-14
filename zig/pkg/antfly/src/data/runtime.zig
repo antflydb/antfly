@@ -14084,7 +14084,12 @@ pub const DataServer = struct {
         var page = try std.json.parseFromSlice(wire.PageResponse, self.alloc, bytes, .{});
         defer page.deinit();
         try page.value.validate(snapshot.status.metadata_group_id, page_request);
-        var worker: @import("fk_retirement_worker.zig").Worker = .{
+        // Resolve the pinned signer before recovering an intent or starting
+        // an unlink. A missing or replaced checkpoint defers the entire round.
+        const retirement = @import("fk_retirement_worker.zig");
+        var ack_signer = try retirement.loadAckSigner(self.alloc, io, self.write_source.replica_root_dir, root_incarnation, page.value.ack_pq_key_id);
+        defer if (ack_signer) |*signer| std.crypto.secureZero(u8, &signer.seed);
+        var worker: retirement.Worker = .{
             .alloc = self.alloc,
             .io = io,
             .replica_root_dir = self.write_source.replica_root_dir,
@@ -14093,6 +14098,7 @@ pub const DataServer = struct {
             .reporter_incarnation = self.reporter_incarnation,
             .metadata_incarnation = metadata_incarnation,
             .root = root,
+            .ack_signer = if (ack_signer) |*signer| signer else null,
             .continue_work = .{ .ptr = self, .check = continueInitialFkRetirement },
             .recovery_cursor = &self.initial_fk_retirement_recovery_cursor,
             .gc_cursor = &self.initial_fk_retirement_gc_cursor,

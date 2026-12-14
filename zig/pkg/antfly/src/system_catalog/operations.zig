@@ -984,8 +984,18 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
     const pq = enroll and input.store_root_enroll.mldsa87 != null;
-    if (pq) try @import("../metadata/service.zig").activateNativeRestorePqWithContext(svc, context);
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version);
+    const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
+    if (pq) {
+        // Re-enrollment is idempotent, including roots staged before rollout.
+        // Keep the older enrollment path available during a rolling upgrade.
+        const service = @import("../metadata/service.zig");
+        service.ensureDurableDecoderActivation(svc, context, protocol.initial_fk_retirement_pq_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => try service.activateNativeRestorePqWithContext(svc, context),
+            else => return err,
+        };
+    }
+    const required = if (hybrid_ack) protocol.initial_fk_retirement_pq_version else if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

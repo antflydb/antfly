@@ -1930,6 +1930,7 @@ can migrate with PR #2007.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
+| Initial foreign-key retirement acknowledgments | At metadata decoder 339, a worker with an enrolled ML-DSA-87 key checks the staged signer before unlinking and countersigns each new acknowledgment. Metadata rechecks the enrollment at apply. Exact observations of committed classical acknowledgments remain valid. Reissue a preexisting enrollment after decoder rollout to request activation. Discovery page requests still use Ed25519. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs support ML-DSA-87 with metadata decoder 289. Decoder 304 supports hybrid initial foreign-key child-root receipts for hosted provision and release. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
@@ -5518,10 +5519,33 @@ alone protects local directories and does not enable checkpoint transfer.
 Keep the root identity, enrollment markers and key envelopes together
 with the store. Never configure a QuePaxa primary as a Raft primary.
 
+Stripped Debug CLI `7cd8bc54a137` restored plaintext native backups
+into fresh keyed Raft document and relational tables on encrypted APFS.
+Both cases passed cold reads after remounting the volume.
+
+A leader can compact a multi-voter log after its local projection has
+applied protocol 120 and all members of the stable voter set advertise
+chunked transfer support. A term or configuration change invalidates
+that approval. A lagging voter may have missed the activation entry.
+The transfer binds the two enrolled roots, membership, table namespace
+and checkpoint to a signed grant. The recipient checks the authenticated
+checkpoint version before publishing it. Catalog-pinned bootstrap still
+requires the managed WAL path.
+
+With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
+sets both the retained entry count and minimum compaction interval to
+the same positive number. Compare the leader's
+`antfly_raft_snapshot_compaction_completions_total` with the recovering
+voter's `antfly_raft_directory_checkpoint_installs_total`. A publication
+on the leader alone gives no evidence that a voter installed the snapshot.
+
 Portable restore uses the recipient's keys when building the new
-generation. Use local or previously staged artifacts on protected
-storage. Direct remote bootstrap and native backup restore into these
-keyed directories remain unsupported.
+generation. For native restore, use a locally staged physical primary
+checkpoint on protected storage. The restore verifies the artifact
+inventory and rewrites the primary with a fresh store ID and data key.
+For an encrypted source, the recipient also needs the historical wrapping
+key during restore. Separate frozen archives and external source vectors
+are unsupported on this path. Direct remote bootstrap remains unsupported.
 
 Stripped Debug CLI `0653c9b8bdf0` passed six encrypted APFS cases.
 Indexed relational split and merge each recovered on two cold majorities

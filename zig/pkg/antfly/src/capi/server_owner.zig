@@ -9550,16 +9550,15 @@ pub const RestoreRequestScope = struct {
 };
 
 const RestoreRecipient = struct {
-    const Keys = @import("antfly_local_sources").storage_backup_restore.PortableRestoreKeys;
+    const Keys = @import("antfly_local_sources").storage_backup_restore.RestoreRecipientKeys;
     const envelope = @import("antfly_local_sources").common_directory_key;
 
     io: std.Io,
     keys: ?Keys,
 
-    fn init(request: *const kernel_owner_abi.RestorePrepareRequest, manifest: *const backups_api.TableBackupManifest, labels: *TableDirectoryKeys.Scope) !RestoreRecipient {
+    fn init(request: *const kernel_owner_abi.RestorePrepareRequest, labels: *TableDirectoryKeys.Scope) !RestoreRecipient {
         const context = asStorageOwnerContext(request.context) orelse return .{ .io = std.Options.debug_io, .keys = null };
         const mount = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;
-        if (manifest.format != .portable) return error.LsmDirectoryKeyRequired;
         return forGroup(mount, request.path.slice(), request.group_id, labels);
     }
 
@@ -9626,7 +9625,7 @@ pub fn prepareStorageRestore(
         null;
 
     var labels: TableDirectoryKeys.Scope = undefined;
-    const recipient = try RestoreRecipient.init(request, &scope.manifest.value, &labels);
+    const recipient = try RestoreRecipient.init(request, &labels);
     var preparation = try db_mod.generation_lifecycle.beginProcessPreparationWithRuntime(path, null);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
@@ -9638,7 +9637,7 @@ pub fn prepareStorageRestore(
         request.group_id,
         restore_source,
         .{
-            .portable_keys = if (recipient.keys) |*keys| keys else null,
+            .recipient_keys = if (recipient.keys) |*keys| keys else null,
             .expected_table_name = request.table_name.slice(),
             .expected_identity_namespace = identity_namespace,
         },
@@ -9761,7 +9760,7 @@ pub fn storageRestoreReconcile(
     var scope = RestoreRequestScope.init(alloc, request) catch |err| return storageOwnerStatusFromError(err);
     defer scope.deinit();
     var labels: TableDirectoryKeys.Scope = undefined;
-    const recipient = RestoreRecipient.init(request, &scope.manifest.value, &labels) catch |err| return storageOwnerStatusFromError(err);
+    const recipient = RestoreRecipient.init(request, &labels) catch |err| return storageOwnerStatusFromError(err);
     var transition = db_mod.generation_lifecycle.beginProcessExclusive(request.path.slice()) catch |err|
         return storageOwnerStatusFromError(err);
     defer transition.deinit();
@@ -9863,7 +9862,7 @@ pub fn storageOwnerRestoreRepair(
     defer scope.deinit();
     if (request.context != null and request.context != handle.storage_owner_context) return .invalid_argument;
     var labels: TableDirectoryKeys.Scope = undefined;
-    const recipient = RestoreRecipient.init(request, &scope.manifest.value, &labels) catch |err| return storageOwnerStatusFromError(err);
+    const recipient = RestoreRecipient.init(request, &labels) catch |err| return storageOwnerStatusFromError(err);
     recipient.verify(handle.alloc, path, true) catch |err| return storageOwnerStatusFromError(err);
     backup_restore.validateImportedRestoreIdentity(
         handle.alloc,

@@ -65,7 +65,7 @@ pub fn applyBackupRestoreFromRecordForRecipient(
     group_id: u64,
     restore: @import("catalog.zig").BackupRestoreBootstrapRecord,
     open_options: backups_api.OpenOptions,
-    portable_keys: ?*const engine.PortableRestoreKeys,
+    recipient_keys: ?*const engine.RestoreRecipientKeys,
 ) !void {
     try restore.validate();
     const path = try groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
@@ -84,7 +84,7 @@ pub fn applyBackupRestoreFromRecordForRecipient(
     };
     if (try publishedRestoreAlreadyApplied(alloc, path, group_id, source)) return;
     try applyRestoreSnapshotToPathWithOptions(alloc, path, group_id, source, .{
-        .portable_keys = portable_keys,
+        .recipient_keys = recipient_keys,
         .expected_table_name = if (restore.destination_table_name.len > 0) restore.destination_table_name else null,
         .expected_identity_namespace = if (restore.destination_table_id != 0) .{
             .table_id = restore.destination_table_id,

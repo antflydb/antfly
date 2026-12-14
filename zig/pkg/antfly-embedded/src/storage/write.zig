@@ -415,7 +415,7 @@ pub const ManagedDbOpenOptions = struct {
     replication_async_batch_mirror: ?db_mod.ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?db_mod.ReplicationAsyncMetadataMirror = null,
     staged_generation: ?*const (if (control_only_storage_sources) anyopaque else db_mod.generation_lifecycle.StagedGeneration) = null,
-    portable_restore_keys: ?*const backup_restore.PortableRestoreKeys = null,
+    portable_restore_keys: ?*const backup_restore.RestoreRecipientKeys = null,
     /// Immutable native backend decision retained by PreparedRestore. Only
     /// repair execution policy and owned enrichment providers may be layered
     /// over this plan; storage topology remains the one admitted at the live
@@ -2001,7 +2001,7 @@ pub fn openStorageKernelRestoreDb(
             .schema_json_before_index_load = schema_json,
             .staged_generation = prepared_restore.stagedGeneration(),
             .native_restore_open_plan = prepared_restore.nativeOpenPlan(),
-            .portable_restore_keys = prepared_restore.portable_keys,
+            .portable_restore_keys = if (prepared_restore.nativeOpenPlan() == null) prepared_restore.recipient_keys else null,
         },
     );
 }

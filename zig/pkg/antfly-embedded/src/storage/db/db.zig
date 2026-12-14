@@ -30514,6 +30514,10 @@ pub const DB = struct {
         validation_opts.start_optional_runtime_workers = false;
         var validation = try DB.open(alloc, path, validation_opts);
         defer validation.close();
+        // A table generation has no separate frozen archive. Never publish
+        // a recipient whose rows still refer to a donor-only physical base.
+        if (opts.frozen_directory_key != null and (try validation.transferableFrozenBase()) != null)
+            return error.UnsupportedBackupFormat;
         try validation.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
     }
 

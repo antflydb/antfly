@@ -541,6 +541,15 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
 pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: ?keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
     try cancellation.check();
     if (source_key) |key| if (std.mem.eql(u8, key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
+    return writeHistoricalRestore(a, io, source, source_key, output, destination_key, cancellation);
+}
+
+/// A historical backup can be restored into a new cluster that allocated
+/// the same table and group labels. Its donor is an immutable checkpoint,
+/// not another live replica. The new empty stage must still receive a fresh
+/// DEK and store ID, both checked against the authenticated donor below.
+pub fn writeHistoricalRestore(a: Allocator, io: std.Io, source: Dir, source_key: ?keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
+    try cancellation.check();
     const managed_directory = @import("../lsm_backend/managed_directory.zig");
     var entries = output.iterate();
     if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;

@@ -46,6 +46,8 @@ pub const CanceledReservation = struct {
 pub const RegisteredRoot = struct {
     reporter: contract.CurrentReporter,
     public_key: [32]u8,
+    /// Enrolled verifier for this root at the ACK protocol activation cut.
+    pq_public_key: ?*const auth.PqPublicKey = null,
 };
 
 pub const Disposition = enum { newly_acked, already_acked };
@@ -88,7 +90,10 @@ pub fn validate(
         return error.InitialFkRetirementReservationChanged;
     try contract.requireCurrentReporter(signed.receipt, current.reporter);
     if (std.mem.allEqual(u8, &current.public_key, 0)) return error.InitialFkRetirementSigningKeyUnavailable;
-    try signed.verify(current.public_key);
+    // Both indexes must already agree on the exact terminal work before a
+    // classical receipt may be observed under a later hybrid enrollment.
+    const legacy_observation = group_work.acked and signed.mldsa87 == null;
+    try signed.verifyEnrolled(current.public_key, if (legacy_observation) null else current.pq_public_key);
     return if (group_work.acked) .already_acked else .newly_acked;
 }
 
@@ -162,6 +167,7 @@ test "retirement ACK validates exact canceled work and current physical-root sig
     var acked = work;
     acked.acked = true;
     try std.testing.expectEqual(Disposition.already_acked, try validate(signed, ticket.metadata_incarnation, publication, reservation, acked, acked, current));
+    try testHybridRetirement(signed, root, publication, reservation, work, acked, current);
     try std.testing.expectError(error.InitialFkRetirementWorkChanged, validate(signed, ticket.metadata_incarnation, publication, reservation, work, acked, current));
     var changed_publication = publication;
     changed_publication.revision += 1;
@@ -190,4 +196,92 @@ test "retirement ACK validates exact canceled work and current physical-root sig
     try std.testing.expectError(error.InitialFkRetirementSigningKeyUnavailable, validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, changed_root));
     changed_root.public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9))).public_key.toBytes();
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, changed_root));
+}
+
+fn testHybridRetirement(
+    signed: auth.SignedReceipt,
+    root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
+    publication: CanceledPublication,
+    reservation: CanceledReservation,
+    work: retirement.Replica,
+    acked: retirement.Replica,
+    current: RegisteredRoot,
+) !void {
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const Ack = @import("fk_initial_retirement_wire.zig").AckRequest;
+    const a = std.testing.allocator;
+    const cluster = signed.receipt.ticket.metadata_incarnation;
+    const legacy_bytes = try std.json.Stringify.valueAlloc(a, .{ .signed = .{ .receipt = signed.receipt, .signature = signed.signature } }, .{});
+    defer a.free(legacy_bytes);
+    const protocol = @import("topology_protocol.zig");
+    try std.testing.expectEqual(protocol.store_root_enrollment_version, try Ack.decoderVersion(a, legacy_bytes));
+    try std.testing.expectEqual(protocol.initial_fk_retirement_pq_version, try Ack.decoderVersion(a, "{\"signed\":{\"mldsa87\":null}}"));
+    const retained = try std.json.parseFromSlice(Ack, a, legacy_bytes, .{});
+    defer retained.deinit();
+    const reencoded = try std.json.Stringify.valueAlloc(a, retained.value, .{});
+    defer a.free(reencoded);
+    try std.testing.expectEqualStrings(legacy_bytes, reencoded);
+
+    const seed: [32]u8 = @splat(42);
+    var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const public = pair.public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
+    var enrolled = current;
+    enrolled.pq_public_key = &public;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(retained.value.signed, cluster, publication, reservation, work, work, enrolled));
+    try std.testing.expectEqual(Disposition.already_acked, try validate(retained.value.signed, cluster, publication, reservation, acked, acked, enrolled));
+    try std.testing.expectError(error.InitialFkRetirementWorkChanged, validate(retained.value.signed, cluster, publication, reservation, acked, work, enrolled));
+
+    const hybrid = try auth.SignedReceipt.signHybrid(root, &pq, signed.receipt);
+    const bytes = try std.json.Stringify.valueAlloc(a, Ack{ .signed = hybrid }, .{});
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= 8192);
+    try std.testing.expectEqual(protocol.initial_fk_retirement_pq_version, try Ack.decoderVersion(a, bytes));
+    // The Raft command bounds the entire JSON request, including numeric
+    // arrays and decimal IDs. Exercise the longest encodings for each field.
+    var widest = hybrid;
+    widest.receipt.ticket.metadata_incarnation = @splat('f');
+    widest.receipt.ticket.cancel_revision = std.math.maxInt(u64);
+    const replica = &widest.receipt.ticket.replica;
+    inline for (@typeInfo(retirement.Replica).@"struct".field_names) |field| {
+        const value = &@field(replica, field);
+        if (comptime @typeInfo(@TypeOf(value.*)) == .int)
+            value.* = std.math.maxInt(@TypeOf(value.*));
+    }
+    replica.plan_digest = @splat(255);
+    replica.plan_id = @splat(255);
+    replica.retirement_authority = .published_obsolete;
+    widest.receipt.reporter_incarnation = std.math.maxInt(u64);
+    widest.receipt.unlinked_intent_digest = @splat(255);
+    widest.signature = @splat(255);
+    const envelope = try std.json.Stringify.valueAlloc(a, Ack{ .signed = widest }, .{});
+    defer a.free(envelope);
+    try std.testing.expect(envelope.len <= 8192);
+    const parsed = try std.json.parseFromSlice(Ack, a, bytes, .{});
+    defer parsed.deinit();
+    try parsed.value.validate(1);
+    const recovered = parsed.value.signed;
+    try std.testing.expectEqual(Disposition.newly_acked, try validate(recovered, cluster, publication, reservation, work, work, enrolled));
+    try std.testing.expectEqual(Disposition.already_acked, try validate(recovered, cluster, publication, reservation, acked, acked, enrolled));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(recovered, cluster, publication, reservation, acked, acked, current));
+
+    var altered = recovered;
+    altered.mldsa87.?[0] = if (altered.mldsa87.?[0] == 'A') 'B' else 'A';
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(altered, cluster, publication, reservation, acked, acked, enrolled));
+    altered = recovered;
+    altered.signature[0] ^= 1;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(altered, cluster, publication, reservation, work, work, enrolled));
+    var later = signed.receipt;
+    later.reporter_incarnation += 1;
+    var spliced = try auth.SignedReceipt.sign(root, later);
+    spliced.mldsa87 = hybrid.mldsa87;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, spliced.verifyEnrolled(root.public_key, &public));
+    var replacement = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(43));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&replacement.secret_key));
+    const rotated = replacement.public_key.toBytes();
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.verifyEnrolled(root.public_key, &rotated));
+    try recovered.verifyEnrolled(root.public_key, &public);
+    pq.root_incarnation += 1;
+    try std.testing.expectError(error.InitialFkRetirementRootChanged, auth.SignedReceipt.signHybrid(root, &pq, signed.receipt));
 }

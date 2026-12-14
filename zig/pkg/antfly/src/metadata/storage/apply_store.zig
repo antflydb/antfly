@@ -13068,9 +13068,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     var post_terminal = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, post_terminal_json, .{});
     defer post_terminal.deinit();
     try std.testing.expectEqual(candidate2.child.table_id, post_terminal.value.?.child_table_id);
-    // Exercise the inert Raft transaction body after a real cancellation.
-    // There is deliberately no proposer or HTTP route until the data owner
-    // can prove and fsync the exact physical unlink before signing.
+    // Exercise the Raft transaction body after a real cancellation.
     const ticket = ticket_page.value.items[0];
     const unlinked_intent: fk_initial_retirement_contract.Intent = .{ .ticket = ticket, .phase = .unlinked };
     const receipt = try fk_initial_retirement_contract.Receipt.fromUnlinkedIntent(unlinked_intent, 18);
@@ -13133,10 +13131,36 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = old_reporter }));
     }
     {
-        var txn = try recovered.store.beginWriteTxn();
-        errdefer txn.abort();
-        try std.testing.expectEqual(fk_initial_retirement_ack.Disposition.newly_acked, try recovered.ackInitialFkRetirementTxn(&txn, group_id, signed));
-        try txn.commit();
+        // Capture a classic proposal before the decoder upgrade. Recheck the
+        // same work under active policy even when the proposal raced rollout.
+        var proof_arena = std.heap.ArenaAllocator.init(alloc);
+        defer proof_arena.deinit();
+        const proof_alloc = proof_arena.allocator();
+        const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const http = @import("../../api/store_root_enrollment_http.zig");
+        const public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        const pq: keys.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = keys.pqKeyId(&public) };
+        const upgrade = try std.json.parseFromSliceLeaky(http.Request, proof_alloc, try http.encodePqEnrollmentAlloc(proof_alloc, enrollment.identity, signing_root, pq), .{});
+        var activation: topology_protocol.Activation = .{ .version = topology_protocol.managed_file_installation_pq_version, .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+        try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
+        try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(proof_alloc, try upgrade.toDomain(), .{}) });
+        const request = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{ .store_id = 30, .root_incarnation = 41, .limit = 1 }, signing_root.seed);
+        const legacy = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request });
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "ack_pq_key_id") == null);
+        const classic: fk_initial_retirement_wire.AckRequest = .{ .signed = signed };
+        _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = classic });
+        const hybrid: fk_initial_retirement_wire.AckRequest = .{ .signed = try fk_initial_retirement_auth.SignedReceipt.signHybrid(signing_root, &pq, receipt) };
+        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid }));
+        activation.version = topology_protocol.initial_fk_retirement_pq_version;
+        try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
+        const active = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request });
+        const page = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.PageResponse, proof_alloc, active, .{});
+        try std.testing.expectEqualDeep(pq.key_id, page.ack_pq_key_id.?);
+        try recovered.applyStandaloneCommand(group_id, .{ .ack_initial_fk_retirement = try std.json.Stringify.valueAlloc(proof_alloc, classic, .{}) });
+        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = classic }));
+        _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid });
+        try recovered.applyStandaloneCommand(group_id, .{ .ack_initial_fk_retirement = try std.json.Stringify.valueAlloc(proof_alloc, hybrid, .{}) });
+        _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .ack_status = hybrid });
     }
     {
         var read = try recovered.store.beginReadTxn();
@@ -25115,7 +25139,7 @@ pub const ApplyStore = struct {
                     _ = try self.storeRootPqKeyTxn(&txn, group_id, enrolled);
                     return std.json.Stringify.valueAlloc(alloc, identity, .{});
                 }
-                try self.requireStoreRootEnrollmentTxn(&txn, group_id, identity);
+                const ack_verifier = try self.initialFkRetirementAckVerifierTxn(&txn, group_id, identity);
                 const request = control.authorized_page;
                 try request.verify();
                 try request.page.validate(group_id);
@@ -25124,7 +25148,7 @@ pub const ApplyStore = struct {
                 if (!current.live or current.node_id != identity.node_id or current.reporter_incarnation != request.reporter_incarnation or
                     current.replica_root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key))
                     return error.InitialFkRetirementReporterChanged;
-                return self.fkInitialRetirementTicketPageTxn(alloc, &txn, group_id, request.page);
+                return self.fkInitialRetirementTicketPageTxn(alloc, &txn, group_id, request.page, if (ack_verifier) |public| StoreRootSigning.pqKeyId(public) else null);
             },
         }
     }
@@ -30318,6 +30342,15 @@ pub const ApplyStore = struct {
         try txn.put(enrollment_key, encoded);
     }
 
+    /// Page negotiation and final apply use the same enrollment and durable
+    /// decoder floor. A stale page can never relax the decision at commit.
+    fn initialFkRetirementAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return null;
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
+        return if (activation.version >= topology_protocol.initial_fk_retirement_pq_version) public else null;
+    }
+
     fn applyInitialFkRetirementAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
         var parsed = try std.json.parseFromSlice(fk_initial_retirement_wire.AckRequest, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -30336,10 +30369,10 @@ pub const ApplyStore = struct {
     ) ![]u8 {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        return self.fkInitialRetirementTicketPageTxn(alloc, &txn, metadata_group_id, request);
+        return self.fkInitialRetirementTicketPageTxn(alloc, &txn, metadata_group_id, request, null);
     }
 
-    fn fkInitialRetirementTicketPageTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group_id: u64, request: fk_initial_retirement_wire.PageRequest) ![]u8 {
+    fn fkInitialRetirementTicketPageTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group_id: u64, request: fk_initial_retirement_wire.PageRequest, ack_pq_key_id: ?[32]u8) ![]u8 {
         try request.validate(metadata_group_id);
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -30411,7 +30444,7 @@ pub const ApplyStore = struct {
                 break;
             }
         }
-        const response: fk_initial_retirement_wire.PageResponse = .{ .items = tickets.items, .next_key = next_key };
+        const response: fk_initial_retirement_wire.PageResponse = .{ .items = tickets.items, .next_key = next_key, .ack_pq_key_id = ack_pq_key_id };
         try response.validate(metadata_group_id, request);
         return std.json.Stringify.valueAlloc(alloc, response, .{});
     }
@@ -30455,7 +30488,7 @@ pub const ApplyStore = struct {
         const current_node = (try self.loadNodeRecordTxn(txn, metadata_group_id, ticket.replica.node_id)) orelse
             return error.InitialFkRetirementReporterChanged;
         defer metadata_table_manager.freeNode(self.alloc, current_node);
-        try self.requireStoreRootEnrollmentTxn(txn, metadata_group_id, .{
+        const ack_verifier = try self.initialFkRetirementAckVerifierTxn(txn, metadata_group_id, .{
             .metadata_incarnation = cluster_incarnation,
             .node_id = current_store.node_id,
             .store_id = current_store.store_id,
@@ -30491,6 +30524,7 @@ pub const ApplyStore = struct {
                         current_store.live and !metadata_table_manager.nodeLifecycleFinalizing(current_node.lifecycle),
                 },
                 .public_key = current_store.replica_root_public_key,
+                .pq_public_key = ack_verifier,
             },
         );
         if (disposition == .newly_acked) {

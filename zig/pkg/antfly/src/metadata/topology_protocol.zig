@@ -534,7 +534,9 @@ pub const quepaxa_raft_restore_placement_version: u16 = 336;
 pub const quepaxa_graph_registry_version: u16 = 337;
 /// Store installation acknowledgments can carry the enrolled ML-DSA-87 countersignature.
 pub const managed_file_installation_pq_version: u16 = 338;
-pub const current_version: u16 = managed_file_installation_pq_version;
+/// Enrolled retirement workers must countersign fresh physical unlink ACKs.
+pub const initial_fk_retirement_pq_version: u16 = 339;
+pub const current_version: u16 = initial_fk_retirement_pq_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

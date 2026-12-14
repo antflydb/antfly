@@ -3576,7 +3576,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         request: storage_snapshot_source.RestoreRequest,
     ) !EncodedRestoreRequest {
         const recipient = if (self.raft_directory_keys) context: {
-            if (request.manifest.format != .portable) return error.LsmDirectoryKeyRequired;
             break :context (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable;
         } else null;
         const manifest_json = try std.json.Stringify.valueAlloc(self.alloc, request.manifest.*, .{

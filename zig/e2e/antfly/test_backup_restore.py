@@ -6685,6 +6685,25 @@ def test_quepaxa_to_keyed_raft_restore(monkeypatch, storage_mode):
 
 
 @e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_native_to_keyed_raft_restore(monkeypatch, storage_mode):
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("native-recipient") as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            "raft",
+            "raft",
+            "native",
+            False,
+            storage_mode,
+            volume_offline,
+            raft_recipient=True,
+        )
+
+
+@e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
@@ -6865,9 +6884,10 @@ def _cross_backend_table_recovery(
             target_primary_keyring = configure_quepaxa()
         else:
             for setting in keyrings:
-                Path(os.environ[setting]).unlink()
-                monkeypatch.delenv(setting)
-            monkeypatch.delenv(snapshot_scope)
+                if setting in os.environ:
+                    Path(os.environ[setting]).unlink()
+                    monkeypatch.delenv(setting)
+            monkeypatch.delenv(snapshot_scope, raising=False)
             if raft_recipient:
                 target_primary_keyring = keyring(
                     work / "raft-primary.json", "migration"
