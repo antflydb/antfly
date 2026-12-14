@@ -5406,8 +5406,11 @@ pgwire, Antfly decrypts a fragmented PostgreSQL `unicode-mode=1` message as
 both UTF-8 text and the original bytes. PostgreSQL also verifies the literal
 packet type emitted by Antfly for Unicode text and for binary values.
 The pgwire test also verifies PostgreSQL's optional CRLF conversion.
-Antfly accepts ZIP and ZLIB payloads only after verifying the OpenPGP
-integrity check. Compression and decompression use the SQL work budget,
+After verifying OpenPGP integrity, Antfly accepts ZIP, ZLIB and
+algorithm-zero containers. Algorithm zero carries an uncompressed
+literal packet. PostgreSQL 18.7 also decoded both definite-length and
+indeterminate-length fixtures. The codec suite covers fragmented input.
+Compression and decompression use the SQL work budget,
 and the expanded value is subject to the SQL output limit. The pgwire
 test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7
 in both directions, including 32 KiB binary values.
@@ -6283,6 +6286,34 @@ stable metadata leadership, the original table and shard identities and
 the full healthy voter count. Check the pre-upgrade row locally on every
 restarted data voter. Stop the rollout if a check fails. A binary roll
 alone leaves the source storage plaintext.
+
+The v0.3.10 metadata-first roll with stripped Debug CLI `ac6659a51c14`
+passed on encrypted APFS for document and indexed relational tables.
+After each voter restart the test sends an insert and a progress update
+to the reported data leader and checks all rows locally on every voter.
+Before the next write after a data restart, the test requires a
+read-index lookup of the original row on the restarted voter. After
+the roll it kills all six processes together, restarts the cluster from
+the same roots and repeats the row and relational index checks.
+
+Data-first passed for both storage modes. Node-order passed for documents.
+The relational node-order roll returned HTTP 500 `Unavailable` on a
+mixed-version batch both before and after adding the read-index check.
+Read success alone does not establish write readiness. Keep this order
+unqualified for relational traffic.
+
+All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
+transfers to encrypted Raft passed initially. Both portable relational
+restores timed out, one in each key configuration, and passed on separate
+reruns. Restore reliability under concurrent load remains unqualified.
+
+Mixed-version forwarding remains unqualified. Set
+`ANTFLY_QUALIFY_MIXED_FORWARDING=1` to send each data-step batch through
+the restarted voter. An upgraded follower returned `InvalidResponse`
+during an overwrite. In a separate insert-only run the v0.3.10 leader
+rejected a forwarded batch with HTTP 400 and the caller reported an
+unknown outcome. Stop the roll and reconcile the transaction before
+attempting further writes.
 
 The v0.3.9 test also exercises the reverse group order and a metadata-first
 roll with data voters restarted in node-number order. After the roll it
@@ -7578,7 +7609,10 @@ restore capability 5 and the physical root has enrolled its ML-DSA-87 key.
 Re-enroll roots staged during a rolling upgrade to advance activation.
 The first accepted hybrid binding pins the requirement for that store
 across reporter and physical-root changes. Earlier version 1 receipts keep
-their Ed25519 verification policy.
+their Ed25519 verification policy. Clean adoption and restore image
+replacement also check the signed predecessor. A version 1 predecessor
+can advance to a hybrid binding. Once a chain reaches version 2, a
+version 1 successor fails even when its Ed25519 signature is valid.
 
 The 4 KiB relation lifetime row cannot hold a 4,627-byte ML-DSA signature.
 Metadata stores the raw signature separately under the binding digest.
@@ -7770,6 +7804,12 @@ restored a retained archive to encrypted Lite on encrypted APFS using
 simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery
 identity and mixed native repository prefixes need separate evidence.
+
+When inventory prefixes overlap, the verifier compares evidence for the
+same S3 object version or GCS generation across reports. Conflicting key
+assignments or ciphertext digests block retirement. Distinct versions
+can use different storage keys even if the encrypted payload is identical.
+GCS restore tokens distinguish soft-deleted copies.
 [GCS archive key reconciliation](../docs/reference/backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys) ·
 [GCS recovery drill](../docs/reference/backup-preflight.md#recover-a-retained-gcs-generation-to-encrypted-lite) ·
 [GCS key retirement](../docs/reference/backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) ·

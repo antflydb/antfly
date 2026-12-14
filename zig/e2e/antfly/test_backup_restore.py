@@ -3679,7 +3679,9 @@ def _exercise_encrypted_document_merge(cluster):
         cold_reopen(all_voters)
 
 
-def _assert_group_local_rows(cluster, topology, documents, *, voters=None):
+def _assert_group_local_rows(
+    cluster, topology, documents, *, voters=None, consistency="stale"
+):
     table_id, groups = topology
     snapshot = cluster.last_metadata_snapshots[0]
     assert snapshot is not None
@@ -3716,7 +3718,7 @@ def _assert_group_local_rows(cluster, topology, documents, *, voters=None):
                 def row_matches(url=url, expected=expected, observations=observations):
                     try:
                         response = session.get(
-                            url, params={"read_consistency": "stale"}, timeout=5
+                            url, params={"read_consistency": consistency}, timeout=5
                         )
                         if response.status_code == 200:
                             row = response.json()
@@ -3734,7 +3736,7 @@ def _assert_group_local_rows(cluster, topology, documents, *, voters=None):
                     return False
 
                 assert wait_until(row_matches, timeout_s=30, interval_s=0.25), (
-                    f"group {group} row {key!r} unavailable locally at {data_url}, "
+                    f"group {group} row {key!r} unavailable ({consistency}) at {data_url}, "
                     f"observations={observations}\n"
                     f"{cluster.debug_logs()}"
                 )
@@ -6808,6 +6810,7 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
             assert not any((path / "directory.key").exists() for path in primaries)
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
+            retained = before.copy()
             roles = [(True, cluster.metadata_procs), (False, cluster.data_procs)]
             if roll_order == "data-first":
                 roles.reverse()
@@ -6837,26 +6840,89 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
                     assert wait_until(lambda: topology() == original, timeout_s=90), (
                         cluster.debug_logs()
                     )
+                    # A healthy leader can conceal a follower that lost a
+                    # previous mixed-version write. Check before writing again.
                     if not metadata:
                         _assert_group_local_rows(
-                            cluster, original, before, voters=[index]
+                            cluster, original, retained, voters=[index]
                         )
+                    role = "metadata" if metadata else "data"
+                    step = f"{role}-{index}"
+                    changes = {
+                        step: {"body": "indexed_step" + secrets.token_hex(24)},
+                        "progress": {
+                            "body": "indexed_progress" + secrets.token_hex(24)
+                        },
+                    }
+                    (group,) = original[1]
+                    # A stale projection can be readable before the new term
+                    # has a quorum. Require a read-index barrier before using
+                    # the reported route for a non-replayable mutation.
+                    if not metadata:
+                        _assert_group_local_rows(
+                            cluster,
+                            original,
+                            before,
+                            voters=[index],
+                            consistency="read_index",
+                        )
+                    active = cluster.wait_for_group_leader(group)["leader_store_id"]
+                    # Separate replication compatibility from forwarding a
+                    # new request envelope to a released leader.
+                    target = cluster.data_node_ids.index(int(active))
+                    if (
+                        not metadata
+                        and os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
+                    ):
+                        target = index
+                    _seed_cluster_docs_when_writable(
+                        cluster,
+                        session,
+                        table,
+                        changes,
+                        api_url=cluster.data_api_urls[target],
+                    )
+                    retained.update(changes)
+                    _assert_group_local_rows(cluster, original, retained)
             after = {"after": {"body": "indexed_afterupgrade" + secrets.token_hex(24)}}
             _seed_cluster_docs_when_writable(cluster, session, table, after)
-            _assert_group_local_rows(cluster, original, before | after)
+            retained.update(after)
+            _assert_group_local_rows(cluster, original, retained)
             # Upsert the original key on a pre-registry schema.
-            before = {"before": {"body": "indexed_changed" + secrets.token_hex(24)}}
-            _seed_cluster_docs_when_writable(cluster, session, table, before)
-            _assert_group_local_rows(cluster, original, before | after)
-            if storage_mode == "relational":
-                version = _check_response(
-                    session.get(
-                        f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
+            changed = {"before": {"body": "indexed_changed" + secrets.token_hex(24)}}
+            _seed_cluster_docs_when_writable(cluster, session, table, changed)
+            retained.update(changed)
+
+            def verify_roll():
+                _assert_group_local_rows(cluster, original, retained)
+                if storage_mode == "relational":
+                    version = _check_response(
+                        session.get(
+                            f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
+                        )
+                    )["schema"]["version"]
+                    _assert_indexed_relational_rows(
+                        cluster, session, table, version, retained, fields=("body",)
                     )
-                )["schema"]["version"]
-                _assert_indexed_relational_rows(
-                    cluster, session, table, version, before | after, fields=("body",)
-                )
+
+            verify_roll()
+            # Remove every in-memory copy at once. Only the original
+            # plaintext roots and the upgraded binaries survive this cut.
+            for process in [*cluster.data_procs, *cluster.metadata_procs]:
+                process.kill()
+            for process in [*cluster.data_procs, *cluster.metadata_procs]:
+                process.wait(timeout=10)
+            cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+            assert cluster.metadata_stable_leader_id(timeout_s=30) is not None
+            cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+            assert wait_until(lambda: topology() == original, timeout_s=90), (
+                cluster.debug_logs()
+            )
+            verify_roll()
+            assert all(
+                path.is_dir() and not (path / "directory.key").exists()
+                for path in primaries
+            )
         finally:
             cluster.stop()
 
