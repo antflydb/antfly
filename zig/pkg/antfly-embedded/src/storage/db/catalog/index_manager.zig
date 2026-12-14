@@ -19950,18 +19950,25 @@ pub const IndexManager = struct {
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
-        if (active_dense_vector_load_session != null) return null;
-        const store = self.primary_store orelse return null;
-        const context = entry.vector_loader_context orelse return null;
-        var ann = entry.index.captureQuerySnapshot() orelse return null;
+        if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
+        const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
+        const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
+        var ann = entry.index.captureQuerySnapshot() orelse return declineSnapshotCapture("no_posting_generation", sequence);
         var ann_owned = true;
         defer if (ann_owned) ann.deinit();
-        if (ann.sourceSequence() != sequence) return null;
-        const generation = self.acquireVectorBlockGeneration() orelse return null;
+        if (ann.sourceSequence() != sequence) {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=ann target={d} actual={d}", .{ sequence, ann.sourceSequence() });
+            return null;
+        }
+        const generation = self.acquireVectorBlockGeneration() orelse return declineSnapshotCapture("no_vector_generation", sequence);
         var generation_owned = true;
         defer if (generation_owned) generation.release();
         if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32) return null;
+            generation.opened.scorePrecision() != .authoritative_float32)
+        {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
+            return null;
+        }
         const native_only = if (self.resource_manager) |rm| rm.dense_query_snapshot_native_only else false;
         const retain_primary = !native_only or require_primary;
         // Proof metadata may retain a primary snapshot independently of the
@@ -19971,8 +19978,12 @@ pub const IndexManager = struct {
         var txn = if (retain_primary) try store.beginReadTxn() else try store.beginProbeTxn();
         var txn_owned = true;
         defer if (txn_owned) txn.abort();
-        if (try store.lastReplaySequenceFromTxn(&txn, 0) != sequence) return null;
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return null;
+        const primary_sequence = try store.lastReplaySequenceFromTxn(&txn, 0);
+        if (primary_sequence != sequence) {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
+            return null;
+        }
+        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
         if (!retain_primary) txn.abort();
         txn_owned = false;
         ann_owned = false;
@@ -19994,6 +20005,11 @@ pub const IndexManager = struct {
                 .cache_decoded_vectors = false,
             },
         };
+    }
+
+    fn declineSnapshotCapture(reason: []const u8, sequence: u64) ?DenseReadSnapshot {
+        if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason={s} target={d}", .{ reason, sequence });
+        return null;
     }
 
     pub fn searchDenseEntryWithRequest(
@@ -54315,6 +54331,16 @@ test "dense scoped snapshot keeps two tenant rankings across physical publicatio
 }
 
 fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: bool) !void {
+    try testDenseSnapshotProjection(native_only, with_authority, with_scope, .none, false);
+    if (with_scope) {
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .immediate, false);
+        try testDenseSnapshotProjection(native_only, with_authority, with_scope, .deferred, false);
+        if (!native_only and !with_authority) try testDenseSnapshotProjection(false, false, true, .deferred, true);
+    }
+}
+
+fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_scope: bool, mode: enum { none, immediate, deferred }, text_scope: bool) !void {
+    const projected = mode != .none;
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
     if (IndexManager.denseVectorBlockPreferredEncoding() != .float32) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -54340,7 +54366,9 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
     });
     defer db.close();
     if (with_scope) {
-        try db.addIndex(.{
+        if (text_scope) {
+            try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        } else try db.addIndex(.{
             .name = "by_tenant",
             .kind = .algebraic,
             .config_json =
@@ -54348,7 +54376,7 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
             ,
         });
         try db.batch(.{ .writes = &.{
-            .{ .key = "doc:a", .value = "{\"tenant\":\"alpha\"}" },
+            .{ .key = "doc:a", .value = "{\"tenant\":\"alpha\",\"body\":\"original\"}" },
             .{ .key = "doc:b", .value = "{\"tenant\":\"beta\"}" },
         }, .sync_level = .full_index });
     } else try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"alpha\"}" }} });
@@ -54451,10 +54479,22 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
         // Exercise the production scoped default with the broad experiment off.
         resources.dense_query_snapshot = false;
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
+        if (projected) {
+            scoped.include_stored = true;
+            scoped.include_all_fields = false;
+            scoped.defer_stored_projection = mode == .deferred;
+            if (mode == .deferred) {
+                scoped.privacy_policy_version = @splat(0);
+                scoped.response_table_name = "docs";
+                scoped.graph_owning_table = "docs";
+            }
+            scoped.fields = &.{"tenant"};
+        }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();
         try std.testing.expectEqualStrings(expected_route, allowed.profiled.profile.search_route);
         try std.testing.expectEqual(@as(u32, 1), allowed.profiled.result.total_hits);
+        if (projected) try std.testing.expectEqualStrings(if (mode == .deferred) "{\"tenant\":\"alpha\",\"body\":\"original\"}" else "{\"tenant\":\"alpha\"}", allowed.profiled.result.hits[0].stored_data.?);
         if (!native_only and !with_authority) {
             const Held = struct {
                 db: *DB,
@@ -54476,15 +54516,38 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                     try std.testing.expectEqualStrings("hbc_snapshot", page.profiled.profile.search_route);
                     try std.testing.expectEqual(@as(u32, 1), page.profiled.result.total_hits);
                     try std.testing.expectEqualStrings("doc:a", page.profiled.result.hits[0].id);
+                    if (h.req.include_stored) try std.testing.expectEqualStrings(if (h.req.defer_stored_projection) "{\"tenant\":\"alpha\",\"body\":\"original\"}" else "{\"tenant\":\"alpha\"}", page.profiled.result.hits[0].stored_data.?);
                 }
                 fn run(h: *@This()) void {
                     h.outcome = h.read();
                 }
             };
             var tenant = scoped;
+            if (text_scope) tenant.primary_text_index_name = "text";
             tenant.filter_doc_ids = &.{};
             tenant.filter_doc_ids_positive = false;
             tenant.filter_query_json = "{\"term\":{\"tenant\":\"alpha\"}}";
+            if (text_scope) {
+                // Exact ID predicates use primary identity even if the named
+                // text index failed to open. Never consult it for these IDs.
+                try manager.recordFailedIndexLoad(.{ .name = "offline", .kind = .full_text, .config_json = "{}" }, error.IncompleteBulkPublish);
+                var point = tenant;
+                point.primary_text_index_name = "offline";
+                point.filter_query_json = "{\"doc_id\":[\"doc:a\"]}";
+                var exact = try db.searchDenseProfiledWithCapturedRequest(alloc, point, dense);
+                defer exact.profiled.result.deinit();
+                try std.testing.expectEqualStrings(expected_route, exact.profiled.profile.search_route);
+                try std.testing.expectEqual(@as(usize, 1), exact.profiled.result.hits.len);
+                try std.testing.expectEqualStrings("doc:a", exact.profiled.result.hits[0].id);
+
+                // Prove eligibility before waiting on a post-capture hook.
+                // A fallback should fail with the actual route, not a timeout.
+                var check = try db.searchDenseProfiledWithCapturedRequest(alloc, tenant, dense);
+                defer check.profiled.result.deinit();
+                try std.testing.expectEqualStrings(expected_route, check.profiled.profile.search_route);
+                try std.testing.expectEqual(@as(usize, 1), check.profiled.result.hits.len);
+                try std.testing.expectEqualStrings("doc:a", check.profiled.result.hits[0].id);
+            }
             var held: Held = .{ .db = &db, .req = tenant, .vector = dense };
             const thread = try std.Thread.spawn(.{}, Held.run, .{&held});
             {
@@ -54503,7 +54566,34 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                     return error.ColdQueryHeldApply;
                 }
                 manager.installVectorBlockGeneration(successor);
-                db.core.unlockApply();
+                if (projected) {
+                    // Change just the physical primary row after capture. A
+                    // late read of the current store would expose the new value.
+                    {
+                        defer db.core.unlockApply();
+                        const key = try internal_keys.documentKeyAlloc(alloc, "doc:a");
+                        defer alloc.free(key);
+                        try primary.put(key, "{\"tenant\":\"changed\"}");
+                    }
+                    var fresh = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
+                    defer fresh.profiled.result.deinit();
+                    try std.testing.expectEqualStrings(expected_route, fresh.profiled.profile.search_route);
+                    try std.testing.expectEqual(@as(usize, 1), fresh.profiled.result.hits.len);
+                    try std.testing.expectEqualStrings("{\"tenant\":\"changed\"}", fresh.profiled.result.hits[0].stored_data.?);
+                    // Leave the posting and identity intact to exercise orphan
+                    // filtering without relying on a newer tombstone summary.
+                    {
+                        if (!db.core.tryLockApplyExclusive()) return error.ColdQueryHeldApply;
+                        defer db.core.unlockApply();
+                        const key = try internal_keys.documentKeyAlloc(alloc, "doc:a");
+                        defer alloc.free(key);
+                        try primary.delete(key);
+                    }
+                    var gone = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
+                    defer gone.profiled.result.deinit();
+                    try std.testing.expectEqualStrings(expected_route, gone.profiled.profile.search_route);
+                    try std.testing.expectEqual(@as(usize, 0), gone.profiled.result.hits.len);
+                } else db.core.unlockApply();
                 // One paused reader and one successor pin consume the two
                 // distinct generation slots. A third independent owner must
                 // wait for ordinary synchronized search, while another reader
@@ -54524,6 +54614,7 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
                 try std.testing.expectEqualStrings(expected_route, second.profiled.profile.search_route);
                 try std.testing.expectEqual(@as(u32, 1), second.profiled.result.total_hits);
                 try std.testing.expectEqualStrings("doc:b", second.profiled.result.hits[0].id);
+                if (projected) try std.testing.expectEqualStrings("{\"tenant\":\"beta\"}", second.profiled.result.hits[0].stored_data.?);
             }
             try held.outcome;
         }

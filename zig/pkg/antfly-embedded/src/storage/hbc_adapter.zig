@@ -19157,17 +19157,8 @@ pub const HBCIndex = struct {
         if (!self.nativeHbcAuthoritative()) return null;
         const epoch = self.beginSearchCacheFill();
         const generation = self.acquireExperimentalPostingReadGeneration() orelse return null;
-        // Native tree and flat readers use the same immutable storage owner.
-        // A tree additionally requires its authenticated compact directory.
-        const flat = vectorindex_spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, generation.search_view.active_count);
-        const compact_tree = if (experimentalPostingRootState(generation)) |root|
-            if (root.quantized_directory) |*directory| directory.reader.posting_count != 0 else false
-        else
-            false;
-        if (!flat and !compact_tree) {
-            generation.release();
-            return null;
-        }
+        // The native owner pins both checkpoint and WAL records. The
+        // compact directory controls bandwidth prediction, not visibility.
         return .{ .index = self, .generation = generation, .cache_fill_epoch = epoch, .source_sequence = generation.covered_source_sequence.load(.acquire) };
     }
 
@@ -19322,6 +19313,18 @@ pub const HBCIndex = struct {
         return lease;
     }
 
+    const NativeScanAdmission = enum { flat, progressive, upfront };
+
+    fn nativeScanAdmission(self: *const HBCIndex, generation: *ExperimentalPostingReadGeneration) NativeScanAdmission {
+        if (vectorindex_spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, generation.search_view.active_count)) return .flat;
+        if (experimentalPostingRootState(generation)) |root| {
+            if (root.quantized_directory) |*directory| {
+                if (directory.reader.posting_count != 0) return .progressive;
+            }
+        }
+        return .upfront;
+    }
+
     fn acquireSearchAdmissionWork(
         self: *HBCIndex,
         active_count: u64,
@@ -19329,22 +19332,24 @@ pub const HBCIndex = struct {
         req: SearchRequest,
     ) !SearchAdmissionLease {
         if (self.boundQuerySnapshot()) |snapshot| {
-            const flat = vectorindex_spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, snapshot.generation.search_view.active_count);
-            snapshot.generation.retain();
-            return .{
-                .generation = snapshot.generation,
-                .generation_identity = snapshot.generation,
+            const generation = snapshot.generation;
+            const mode = self.nativeScanAdmission(generation);
+            const view = generation.search_view;
+            var lease: SearchAdmissionLease = .{
+                .generation_identity = generation,
                 .cache_fill_epoch = snapshot.cache_fill_epoch,
-                .search_view = snapshot.generation.search_view,
-                .deferred_flat_bandwidth = flat,
-                .progressive_tree_bandwidth = !flat,
-                .estimated_scan_bytes = self.estimateSearchAdmissionBytes(
-                    snapshot.generation.search_view.active_count,
-                    snapshot.generation.search_view.node_count,
-                    req,
-                    snapshot.generation.scan_admission,
-                ),
+                .search_view = view,
+                .deferred_flat_bandwidth = mode == .flat,
+                .progressive_tree_bandwidth = mode == .progressive,
+                .estimated_scan_bytes = self.estimateSearchAdmissionBytes(view.active_count, view.node_count, req, generation.scan_admission),
             };
+            // Match ordinary native admission for a WAL-only tree. The
+            // snapshot owns the generation during a cancellable wait. Never
+            // resample a successor after acquiring bandwidth.
+            if (mode == .upfront) try self.reserveSelectedScanBandwidth(&lease, lease.estimated_scan_bytes, req);
+            generation.retain();
+            lease.generation = generation;
+            return lease;
         }
         const manager = self.resource_manager;
         const cancellation: ?resource_manager_mod.DenseSearchCancellation = if (req.cancellation) |token|
@@ -19356,19 +19361,15 @@ pub const HBCIndex = struct {
             const sampled_cache_epoch = self.beginSearchCacheFill();
             const sampled_generation = self.acquireExperimentalPostingReadGeneration();
             if (sampled_generation) |generation| {
-                const flat = vectorindex_spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, generation.search_view.active_count);
-                const compact_tree = if (experimentalPostingRootState(generation)) |root|
-                    if (root.quantized_directory) |*directory| directory.reader.posting_count != 0 else false
-                else
-                    false;
-                if (self.nativeHbcAuthoritative() and (flat or compact_tree)) {
+                const mode = self.nativeScanAdmission(generation);
+                if (self.nativeHbcAuthoritative() and mode != .upfront) {
                     return .{
                         .generation = generation,
                         .cache_fill_epoch = sampled_cache_epoch,
                         .generation_identity = generation,
                         .search_view = generation.search_view,
-                        .deferred_flat_bandwidth = flat,
-                        .progressive_tree_bandwidth = !flat,
+                        .deferred_flat_bandwidth = mode == .flat,
+                        .progressive_tree_bandwidth = mode == .progressive,
                         .estimated_scan_bytes = self.estimateSearchAdmissionBytes(
                             generation.search_view.active_count,
                             generation.search_view.node_count,
@@ -37238,11 +37239,12 @@ fn testCaptureCacheIsolation(shared: bool) !void {
 }
 
 test "query snapshot retains ANN membership and metadata across publication" {
-    try testQuerySnapshotPublication(.flat_rabitq);
-    try testQuerySnapshotPublication(.hbc);
+    try testQuerySnapshotPublication(.flat_rabitq, false);
+    try testQuerySnapshotPublication(.hbc, true);
+    try testQuerySnapshotPublication(.hbc, false);
 }
 
-fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode) !void {
+fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode, checkpoint: bool) !void {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -37277,10 +37279,7 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode)
         .metadata = "original",
     }}, .{ .skip_vector_store = true });
     try idx.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
-    if (directory_mode == .hbc) {
-        // Tree admission requires a populated authenticated directory; an
-        // empty bootstrap base plus uncheckpointed mutations must decline.
-        try std.testing.expect(idx.captureQuerySnapshot() == null);
+    if (checkpoint) {
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .full));
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
         try idx.experimental_posting_checkpoint_build.?.stageReaders(idx.alloc);
@@ -37297,6 +37296,21 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode)
         captured.activate();
         defer captured.deactivate();
         try std.testing.expectEqual(@as(u64, 64), idx.stats().active_count);
+        // A tree built entirely in the WAL has no compact scan directory.
+        // Charge it up front, against the original generation, even after
+        // deletion has published a smaller tree.
+        {
+            var lease = try idx.acquireSearchAdmission(62, 0, .{ .query = &.{ 1, 1 }, .k = 64 });
+            defer idx.releaseSearchAdmission(&lease);
+            try std.testing.expect(lease.generation_identity == captured.generation);
+            try std.testing.expectEqual(@as(u64, 64), lease.search_view.?.active_count);
+            if (directory_mode == .hbc and !checkpoint) {
+                try std.testing.expect(!lease.progressive_tree_bandwidth and !lease.deferred_flat_bandwidth);
+                try std.testing.expect(lease.estimated_scan_bytes > 0);
+                try std.testing.expectEqual(lease.estimated_scan_bytes, lease.scan_credit_bytes);
+                try std.testing.expectEqual(@as(u64, 1), lease.scan_reservations);
+            }
+        }
         var results = try idx.search(&.{ 1, 1 }, 64);
         defer results.deinit();
         try std.testing.expectEqual(@as(usize, 64), results.getHits().len);

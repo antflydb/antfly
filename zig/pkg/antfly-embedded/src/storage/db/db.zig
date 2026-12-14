@@ -49570,18 +49570,7 @@ pub const DB = struct {
         }
     };
 
-    fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
-        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
-            try selection.bind(self, req);
-            if (!selection.preparing and selection.resolved != null) {
-                var next = req;
-                next.filter_query_json = "";
-                next.resolved_doc_filter = &selection.resolved.?;
-                next.resolved_doc_filter_owned = false;
-                return .{ .req = next };
-            }
-        };
-        if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
+    fn resolvePrimaryOrTextFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
         // `_id` is the primary identity access path, not a user-provisioned
         // secondary index. Resolve a closed ID union directly even for callers
         // that require exact native resolution (notably canonical MATCH anchor
@@ -49610,6 +49599,22 @@ pub const DB = struct {
         if (!req.require_algebraic_filter_resolution and req.doc_filter_bindings.len == 0) {
             if (try self.searchRequestWithDynamicStructuredDocFilterAlloc(req)) |direct| return direct;
         }
+        return null;
+    }
+
+    fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
+        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
+            try selection.bind(self, req);
+            if (!selection.preparing and selection.resolved != null) {
+                var next = req;
+                next.filter_query_json = "";
+                next.resolved_doc_filter = &selection.resolved.?;
+                next.resolved_doc_filter_owned = false;
+                return .{ .req = next };
+            }
+        };
+        if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
+        if (try self.resolvePrimaryOrTextFilterAlloc(req)) |direct| return direct;
         const entry = self.core.index_manager.algebraicIndex(null) orelse {
             self.recordUnsupportedDocSetFilterShape();
             if (req.require_algebraic_filter_resolution) return error.UnsupportedQueryRequest;
@@ -50139,12 +50144,29 @@ pub const DB = struct {
 
     fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
         if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return "document_authority_mode";
-        if (req.include_stored) return "include_stored";
+        // The HTTP adapter defers ordinary field projection to the response
+        // encoder. The primary reader must supply the same pinned afterimage
+        // in either mode. Derived fields require additional reader lifetimes.
+        if (req.include_stored) {
+            if (req.fields.len == 0) return "all_stored_fields";
+            if (req.document_authority_mode != .none) return "stored_authority";
+            if (!RelationalProjectionPlan.supports(req.fields, req.include_all_fields)) return "special_fields";
+        }
         if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
-        // Default-deny future request fields. This first snapshot path handles
-        // document-member score pages with explicit ID constraints; hydration, grouping and
-        // composed queries keep their existing synchronization.
+        // Default-deny future request fields.
         var remaining = req;
+        // Retained HTTP requests explicitly bind the unprotected serving
+        // version. Never normalize a real policy digest (including ASCII 0).
+        if (req.privacy_policy_version) |version| {
+            if (!std.mem.allEqual(u8, &version, 0)) return "privacy_policy_version";
+            remaining.privacy_policy_version = null;
+        }
+        // Public query transport attaches response and graph labels even
+        // to plain dense requests. Keep the originals for encoding. Actual
+        // graph operations and graph coverage claims remain unsupported.
+        remaining.response_table_name = null;
+        if (req.graph_queries.len == 0) remaining.graph_owning_table = "";
+        if (req.include_stored) remaining.fields = &.{};
         const defaults: types.SearchRequest = .{};
         inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
             @field(remaining, field) = @field(defaults, field);
@@ -50169,6 +50191,8 @@ pub const DB = struct {
     const DenseSnapshotExecutor = struct {
         snapshot: *index_manager_mod.IndexManager.DenseReadSnapshot,
         identity_generation: u64,
+        db: *DB,
+        schema_view: ?schema_registry_mod.SchemaView,
 
         fn from(ctx: ?*anyopaque) *@This() {
             return @ptrCast(@alignCast(ctx.?));
@@ -50206,6 +50230,17 @@ pub const DB = struct {
         fn projected(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8) anyerror![]u8 {
             return error.UnsupportedQueryRequest;
         }
+        fn projectedMany(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8) anyerror![]?[]u8 {
+            const self = from(ctx);
+            // Only ordinary primary rows can establish presence via the same
+            // batched read that projects them. Artifacts require their own
+            // membership proof and must retry through ordinary admission.
+            for (keys) |id| if (internal_keys.isInternalUserKey(id)) return error.DenseSnapshotNeedsPrimary;
+            return self.db.loadProjectedSearchDocumentManyAt(alloc, req, keys, .{
+                .txn = try self.snapshot.documentReadTxn(),
+                .schema = self.schema_view,
+            });
+        }
         fn search(ctx: ?*anyopaque, entry: *index_manager_mod.IndexManager.DenseIndex, req: vectorindex_mod.SearchRequest) anyerror!vectorindex_mod.SearchResults {
             return from(ctx).snapshot.source.context.manager.searchDenseEntryWithRequest(entry, req);
         }
@@ -50226,7 +50261,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -50239,10 +50274,6 @@ pub const DB = struct {
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
-        var privacy_arena = std.heap.ArenaAllocator.init(alloc);
-        defer privacy_arena.deinit();
-        const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return null;
         const manager = self.async_context.resource_manager orelse return null;
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
@@ -50257,6 +50288,12 @@ pub const DB = struct {
         defer if (apply_held) self.core.unlockApplyShared();
         if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
         defer self.endPublishedDenseSearch();
+        // Bind the actual policy under the same catalog lease as the index.
+        // A zero transport version alone never proves eligibility.
+        var privacy_arena = std.heap.ArenaAllocator.init(alloc);
+        defer privacy_arena.deinit();
+        const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
+        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return declineDenseSnapshot("privacy_policy");
         const admitted = if (include_profile) platform_time.monotonicNs() else 0;
         // Publication can close admission while this query waits for apply.
         // Recheck under the same fence as the ordinary dense search path.
@@ -50267,7 +50304,7 @@ pub const DB = struct {
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return declineDenseSnapshot("identity_summary");
         if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return declineDenseSnapshot("visibility");
-        const pin_primary = structured_scope or document_scope or req.document_authority_mode != .none;
+        const pin_primary = req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
         var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), pin_primary)) orelse return declineDenseSnapshot("generation_bundle");
         defer captured.deinit();
         // Resolve indexed policy/field predicates against this catalog and
@@ -50275,15 +50312,23 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer scope.deinit();
         if (structured_scope) {
-            const algebraic = self.core.index_manager.algebraicIndex(null) orelse return declineDenseSnapshot("filter_index");
-            if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
-            scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+            if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
+                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
+                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+            } else {
+                // Ordinary tables lower structured predicates through the text
+                // index. Resolve both sides under apply, retaining only owned
+                // document sets. Named bindings require the algebraic planner.
+                if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
+                    return declineDenseSnapshot("filter_index");
+                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
+            }
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return declineDenseSnapshot("filter_residual");
         }
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
-        var schema_view = if (req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
+        var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (schema_view) |*view| view.release();
         // Every mutable input is now captured; index lifetime remains protected
         // by the catalog lease until result metadata is fully materialized.
@@ -50292,7 +50337,7 @@ pub const DB = struct {
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         captured.activate();
         defer captured.deactivate();
-        var context: DenseSnapshotExecutor = .{ .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
+        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot captured=1 source_sequence={d} native_only={}", .{ captured.ann.sourceSequence(), captured.source.snapshot_native_only });
         const metric_name = entry.config.name;
         const started = platform_time.monotonicNs();
@@ -53203,10 +53248,20 @@ pub const DB = struct {
         req: types.SearchRequest,
         keys: []const []const u8,
     ) ![]?[]u8 {
+        return loadProjectedSearchDocumentManyAt(self, alloc, req, keys, null);
+    }
+
+    fn loadProjectedSearchDocumentManyAt(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        keys: []const []const u8,
+        pinned_read: ?PinnedSearchRead,
+    ) ![]?[]u8 {
         const bench_profile = benchQueryProfileEnabled();
         const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         const direct_fields = if (req.defer_stored_projection) null else ordinalProjectionFields(req.fields, req.include_all_fields);
-        const loaded = try loadStoredSearchDocumentsMany(self, alloc, keys, direct_fields);
+        const loaded = try loadStoredSearchDocumentsManyAt(self, alloc, keys, direct_fields, pinned_read);
         errdefer freeOptionalOwnedBytes(alloc, loaded);
 
         var project_ns: u64 = 0;
@@ -53644,11 +53699,28 @@ fn ordinalProjectionFields(fields: []const []const u8, include_all_fields: bool)
     return fields;
 }
 
+// Both handles are borrowed from the query's generation bundle. A null
+// schema in a pinned read is the captured schemaless state.
+const PinnedSearchRead = struct {
+    txn: *docstore_mod.DocStore.Txn,
+    schema: ?schema_registry_mod.SchemaView,
+};
+
 fn loadStoredSearchDocumentsMany(
     self: *DB,
     alloc: Allocator,
     keys: []const []const u8,
     direct_fields: ?[]const []const u8,
+) ![]?[]u8 {
+    return loadStoredSearchDocumentsManyAt(self, alloc, keys, direct_fields, null);
+}
+
+fn loadStoredSearchDocumentsManyAt(
+    self: *DB,
+    alloc: Allocator,
+    keys: []const []const u8,
+    direct_fields: ?[]const []const u8,
+    pinned_read: ?PinnedSearchRead,
 ) ![]?[]u8 {
     const bench_profile = benchQueryProfileEnabled();
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
@@ -53838,8 +53910,10 @@ fn loadStoredSearchDocumentsMany(
     // Pin the active keyspace once for the whole batch. This both avoids one
     // schema-registry acquisition per hit and prevents a mixed key encoding if
     // schema publication races search-result hydration.
-    var schema_view = self.core.acquireSchemaView();
-    defer if (schema_view) |*view| view.release();
+    var schema_view = if (pinned_read) |read| read.schema else self.core.acquireSchemaView();
+    defer if (pinned_read == null) {
+        if (schema_view) |*view| view.release();
+    };
 
     const key_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     try pending.ensureTotalCapacity(alloc, keys.len);
@@ -53868,8 +53942,14 @@ fn loadStoredSearchDocumentsMany(
     for (pending.items, 0..) |item, i| read_keys[i] = item.store_key;
 
     const txn_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    var txn = try self.core.store.beginProbeTxn();
-    defer txn.abort();
+    // Lite retains borrowed row bodies for the transaction lifetime. Give
+    // each projection batch independent scratch at the original visibility cut.
+    var owned_txn = if (pinned_read) |read| read.txn.forkRead() catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.DenseSnapshotNeedsPrimary,
+        else => return err,
+    } else try self.core.store.beginProbeTxn();
+    defer owned_txn.abort();
+    const txn = &owned_txn;
     if (bench_profile) txn_ns = platform_time.monotonicNs() - txn_start_ns;
     const get_many_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     {
@@ -53884,7 +53964,7 @@ fn loadStoredSearchDocumentsMany(
     }
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
-    for (read_keys, read_values) |key, *value| value.* = try members.override(&txn, key, value.*);
+    for (read_keys, read_values) |key, *value| value.* = try members.override(txn, key, value.*);
     if (bench_profile) get_many_ns = platform_time.monotonicNs() - get_many_start_ns;
 
     const materialize_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
@@ -53900,9 +53980,11 @@ fn loadStoredSearchDocumentsMany(
     defer privacy_arena.deinit();
     const privacy = @import("privacy_read.zig");
     const policy = try privacy.capture(self, privacy_arena.allocator());
+    if (pinned_read != null and policy != null and policy.?.prepared.policy.mode != .monitor)
+        return error.DenseSnapshotNeedsPrimary;
     var virtual_pages = std.heap.ArenaAllocator.init(alloc);
     defer virtual_pages.deinit();
-    try hydrateVirtualPdfPageUnits(self, virtual_pages.allocator(), &txn, read_keys, read_values);
+    try hydrateVirtualPdfPageUnits(self, virtual_pages.allocator(), txn, read_keys, read_values);
     for (pending.items, 0..) |item, i| {
         const value = read_values[i] orelse continue;
         if (policy != null and policy.?.prepared.policy.mode != .monitor) {
@@ -53912,9 +53994,9 @@ fn loadStoredSearchDocumentsMany(
             const row = row_arena.allocator();
             const id = keys[item.original_index];
             const safe = (if (internal_keys.isInternalUserKey(id))
-                privacy.projectArtifact(row, policy.?, item.store_key, &txn)
+                privacy.projectArtifact(row, policy.?, item.store_key, txn)
             else
-                privacy.project(row, policy.?, id, value, &txn)) catch |err| {
+                privacy.project(row, policy.?, id, value, txn)) catch |err| {
                 if (privacy.pending(err)) continue;
                 return err;
             };
@@ -147809,6 +147891,22 @@ test "db identity summary restored before reopened query admission" {
     try std.testing.expect(!(try db.allDocsVisibleAtGeneration(db.core.nextDerivedSequence())));
 }
 
+test "query snapshot eligibility declines residual projection without a forkable read" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("projection-fork");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    var probe = try db.core.store.beginProbeTxn();
+    defer probe.abort();
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, db.loadProjectedSearchDocumentManyAt(
+        alloc,
+        .{ .include_stored = true, .fields = &.{"tenant"} },
+        &.{"doc:a"},
+        .{ .txn = &probe, .schema = null },
+    ));
+}
+
 test "query snapshot eligibility declines residual and future request features" {
     const req: types.SearchRequest = .{ .dense = .{ .vector = &.{ 1, 2 }, .k = 1 }, .include_stored = false };
     try std.testing.expect(DB.snapshotDenseRequestBlocker(req) == null);
@@ -147818,8 +147916,24 @@ test "query snapshot eligibility declines residual and future request features" 
     decoded.fields = empty_fields[0..0];
     decoded.filter_prefix = empty_prefix[0..0];
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.privacy_policy_version = @splat(0);
+    decoded.response_table_name = "docs";
+    decoded.graph_owning_table = "docs";
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.graph_index_complete_snapshot = true;
+    try std.testing.expectEqualStrings("graph_index_complete_snapshot", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.graph_index_complete_snapshot = false;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.privacy_policy_version = @splat('0');
+    try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);
     var changed = req;
     changed.include_stored = true;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
+    changed.fields = &.{"page"};
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
+    changed.fields = &.{"_embeddings.vec"};
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
+    changed.fields = &.{"*"};
     try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
     changed = req;
     changed.public_query_started_ns = 12345;

@@ -500,6 +500,7 @@ def qualify(
     index_status,
     write,
     timeout,
+    expected_initial_target=None,
 ):
     """The write callback must return only after the sync_level=write ACK."""
     with probes.serving(active_query, active_row) as wake_reader:
@@ -516,11 +517,16 @@ def qualify(
                 "replacement preflight requires a successful empty result"
             )
         before_write_target = None
-        if probes.scheduled:
+        if probes.scheduled or expected_initial_target is not None:
             before_write_target = index_status()["dense_replay_target_sequence"]
             if type(before_write_target) is not int or before_write_target < 0:
                 raise ValueError("invalid pre-write replacement target")
             probes.record("sequence_preflight", target=before_write_target)
+            if expected_initial_target is not None and (
+                type(expected_initial_target) is not int
+                or before_write_target != expected_initial_target
+            ):
+                raise ValueError("unexpected pre-write replacement target")
         probes.record("write_dispatch")
         dispatch = time.monotonic() - probes.start
         wake_reader()
@@ -648,6 +654,7 @@ def run_http(
     timeout=120,
     write_schedule=None,
     preflight_absent_ids=(),
+    expected_initial_target=None,
     profile_replacement=False,
     scheduled=False,
 ):
@@ -739,6 +746,7 @@ def run_http(
             table + "/indexes/vec", writer_auth, after_write=True
         )[1]["status"],
         write=dispatch,
+        expected_initial_target=expected_initial_target,
         timeout=timeout,
     )
 
@@ -763,6 +771,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Diagnostic only. Request dense timing counters on replacement queries.",
     )
+    parser.add_argument(
+        "--expected-initial-target",
+        type=int,
+        help="Abort before writing if the retained replacement target differs.",
+    )
     args = parser.parse_args()
     result = run_http(
         args.url,
@@ -773,6 +786,7 @@ if __name__ == "__main__":
         writer_auth=os.environ["ANTFLY_WRITER_AUTH"],
         timeout=args.timeout,
         scheduled=args.scheduled,
+        expected_initial_target=args.expected_initial_target,
         profile_replacement=args.profile_replacement,
     )
     print(json.dumps(result))
