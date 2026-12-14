@@ -1507,6 +1507,12 @@ pub const MetadataHttpClient = struct {
             if (response.status == 405 and std.mem.eql(u8, response.body, "ExtensionOwnedObject")) return error.ExtensionOwnedObject;
         }
         if (input.isRelationalIndexOwnerCall()) if (@import("relational_index/publication.zig").ownerAckHttpFailure(response.status, response.body)) |err| return err;
+        // v0.3.9 understands report updates but predates the canonical
+        // basis lookup used after a conflict. Keep the original conflict so
+        // the publisher discards its cursor and collects a fresh full report.
+        // Never infer a committed cursor or acknowledge the disputed write.
+        if (input == .store_report_basis and response.status == 400 and std.mem.eql(u8, response.body, "invalid catalog request"))
+            return error.StoreReportBaseMismatch;
         if (response.status != 200) return switch (response.status) {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
@@ -7027,6 +7033,33 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
     executor.metadata_group = "21";
     executor.incarnation = "1123456789abcdef0123456789abcdef";
     try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSystemCatalog("http://metadata.invalid", input, 25, null));
+}
+
+test "store report basis preserves the conflict only for the released unknown selector response" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 400,
+        body: []const u8 = "invalid catalog request",
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("report-basis-test-secret", "report-basis-test");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .store_report_basis = 20 };
+    const uri = "http://metadata.invalid";
+    try std.testing.expectError(error.StoreReportBaseMismatch, client.readSystemCatalog(uri, call, 25, null));
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog(uri, .snapshot, 25, null));
+    executor.status = 403;
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog(uri, call, 25, null));
+    executor.status = 400;
+    executor.body = "InvalidCatalogName";
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog(uri, call, 25, null));
+    executor.status = 200;
+    executor.body = "null";
+    try std.testing.expectError(error.MetadataIncarnationUnavailable, client.readSystemCatalog(uri, call, 25, null));
 }
 
 test "metadata.lake index owner projection read negotiates older peers without weakening grants" {

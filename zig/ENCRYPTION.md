@@ -5863,9 +5863,22 @@ admission unchanged.
 Stripped Debug CLI `c50c411ebe38` passed all six one-shard v0.3.9
 rolling tests on encrypted APFS. Two additional leader-first runs saw
 no report conflicts. Replaying each negotiated transfer preserved its
-bytes. An earlier build lost a voter with `InvalidCatalogName` during
-a data-first document upgrade. Three additional data-first document
-runs passed on this build. The cause of that earlier exit remains open.
+bytes.
+
+During a data-first roll, v0.3.9 metadata can reject the
+`store_report_basis` lookup after a report conflict. A forced conflict
+reproduced the `InvalidCatalogName` voter exit on the earlier build.
+Only the exact HTTP 400 response `invalid catalog request` for this
+lookup causes the reporter to discard its cursor and send a fresh
+full report. The disputed update is never treated as acknowledged.
+Permission, identity and ordinary validation failures remain errors.
+
+On stripped Debug CLI `99310c5178bd`, a forced conflict on each of
+three data voters triggered a full report and then resumed incremental
+updates. All voters returned both pre- and post-upgrade writes. The same
+package passed all six v0.3.9 rolling tests on encrypted APFS.
+Older metadata peers can still reject unrelated background maintenance
+requests during the mixed-version interval.
 
 The transfer test uses a fresh encrypted QuePaxa cluster. Native backup
 staging needs an encrypted volume. The portable path uses a rewrapped
