@@ -2493,7 +2493,10 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     )
     api.post(
         "/tables/links/indexes/manual",
-        {"type": "graph", "edge_types": [{"name": "cites"}, {"name": "records"}]},
+        {
+            "type": "graph",
+            "edge_types": [{"name": "cites"}, {"name": "records"}, {"name": "blocks"}],
+        },
     )
     # MATCH resolves the declared alias to its durable table identity.
     # Use the same physical endpoint a generated edge records.
@@ -2562,6 +2565,32 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             marker=marker,
             target_table="targets",
         )
+        # A correlated absence check reads the source's manual graph.
+        # The resulting document still needs the target producer's grants.
+        query = _manual_match(mode="return", target_table="targets")
+        matches = query["graph_queries"]["matches"]
+        probe = {"from": "a", "to": "b", "types": ["blocks"], "direction": "out"}
+        matches["match"]["where"] = {
+            "and": [
+                {"not_equal": {"left": {"alias": "a"}, "right": {"alias": "b"}}},
+                {"not_exists": {"edges": [probe]}},
+            ]
+        }
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        if allowed:
+            assert result.status_code == 200, result.text
+            (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
+            assert marker in str(row["b"]["document"]["_artifacts"]["brief"])
+            probe["types"] = ["records"]
+            excluded = api.request_raw("POST", "/tables/links/query", json=query)
+            assert excluded.status_code == 200, excluded.text
+            assert not excluded.json()["responses"][0]["graph_results"]["matches"].get(
+                "rows"
+            )
+            assert marker not in excluded.text
+        else:
+            assert result.status_code == 403, result.text
+            assert marker not in result.text
         for projection in ("_artifacts.brief", "_artifacts"):
             response = walk(["body", projection])
             if allowed:

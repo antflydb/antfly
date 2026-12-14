@@ -1705,7 +1705,9 @@ only the new issuer, restoring the previous certificates failed even
 with the required hybrid key exchange. After listener recovery and data
 process restart, all three data endpoints returned rows written before,
 during and after the transition. The drill used a cold trust cutover.
-Rolling CA removal with live connections remains unqualified.
+Stripped Debug CLI `1f9fb185d8b9` repeated the nine-listener drill with
+HAProxy 3.2.13 and OpenSSL 3.5.9. Rolling CA removal with live connections
+remains unqualified.
 
 The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
 and data Raft peers and data-to-metadata control calls. It checks that both
@@ -3097,14 +3099,24 @@ evaluation also checks generated fields used only for computation or
 filtering. The owner loads the combined set of inputs under the same
 grants. The response projects only the requested return fields.
 A qualified terminal target can use a single outward hop with an
-explicit anchor, no optional groups and no predicates. Document predicates,
-unbounded projections, and generated evaluation with whole bindings,
+explicit anchor and no optional groups. MATCH can compare bound identities
+with `not_equal` and test for an absent edge with `not_exists`. A probe
+involving the qualified target must follow a single outward hop from
+the source. The target cannot start another expansion. The target's
+table, row and producer grants still govern the returned document.
+Document predicates, unbounded projections, and generated evaluation with whole bindings,
 wildcards or exclusions remain unsupported. Legacy patterns exclude
 document predicates. Stripped Debug CLI `4ac15fb3913c`
 verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source
 row policy excluding an input denied the query.
+
+Stripped Debug CLI `1f9fb185d8b9` passed the cross-table inequality
+and absence checks on one and three shards in directories and on encrypted
+APFS. A matching edge excluded the row. Revoking producer access denied
+the projection through restart and regrant restored it. A restrictive
+source row policy also denied the projection.
 
 Stripped Debug CLI `0cffd8028834` passed four cross-table and four
 same-table [MATCH cases](e2e/antfly/test_context_sources_auth.py)
@@ -6314,6 +6326,8 @@ then reconciled shutdown using the replacement keys.
 This drill rotates the directory wrapping keys for apply stores, table
 primaries and change journals. It leaves data keys and checkpoint transfer
 keys unchanged. Audit external copies separately before retiring any key.
+Stripped Debug CLI `1f9fb185d8b9` repeated all four replacement cases,
+including both retirement decisions in the two-group outage drill.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
 #### Replacing an encrypted QuePaxa data voter
