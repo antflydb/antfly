@@ -1297,13 +1297,14 @@ pub const Entry = struct {
         } else if (retained.request.cut_index < old.request.cut_index or retained.request.cut_term < old.request.cut_term) {
             return error.InvalidMetadataSnapshot;
         }
-        // Fresh transitions on an enrolled root cannot downgrade either proof.
-        if (old.cutover.?.hybrid != null and (retained.cutover.?.hybrid == null or next.cutover.?.hybrid == null))
-            return error.InvalidMetadataSnapshot;
-        if (old.completion == .selected) {
-            if (old.completion.selected.hybrid != null and (retained.completion != .selected or retained.completion.selected.hybrid == null or
-                (next.request.sequence > old.request.sequence and next.cutover.?.hybrid == null)))
-                return error.InvalidMetadataSnapshot;
+        // Enrollment can first appear at selection. Preserve that exact
+        // historical cutover, but require both proofs for every later
+        // rotation, including a selection skipped by this replica.
+        if (old.cutover.?.hybrid != null or (old.completion == .selected and old.completion.selected.hybrid != null)) {
+            if (retained.request.sequence > old.request.sequence)
+                retained.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
+            if (new_head.request.sequence > old.request.sequence)
+                new_head.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
         }
     }
 
@@ -1614,6 +1615,44 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             const selected = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
             try selected.verifyHybridRotationProofs(a, &public);
             try std.testing.expectError(error.Forbidden, selected.verifyHybridRotationProofs(a, &other));
+
+            if (installation.mldsa87 == null) {
+                // Enrollment between cutover and selection permits the first
+                // classical cutover, but no later one, even when a snapshot
+                // skips the entire intervening rotation.
+                var middle = intent;
+                middle.rotation.previous_selected_sequence = intent.rotation.sequence;
+                middle.rotation.sequence += 1;
+                middle.rotation.predecessor_sha256 = try selected.rotation.?.selectionDigest(a);
+                const pending: Entry = .{ .plan = cohort_plan, .installed = installation, .previous_selection = selected.rotation, .rotation = .{ .request = middle.rotation } };
+                try pending.validateRotation(a);
+                try pending.requireSnapshotRetainsRotation(selected);
+                for ([_]bool{ false, true }) |countersigned| {
+                    const retained_state: RotationState = .{
+                        .request = middle.rotation,
+                        .cutover = if (countersigned)
+                            try RotationCutover.signHybrid(a, middle, reporter, generation, owner_root, &pq)
+                        else
+                            try RotationCutover.sign(a, middle, reporter, owner_root),
+                        .completion = .{ .selected = try RotationSelection.signHybrid(a, middle, reporter, generation, owner_root, &pq) },
+                    };
+                    var latest = middle;
+                    latest.rotation.previous_selected_sequence = middle.rotation.sequence;
+                    latest.rotation.sequence += 1;
+                    latest.rotation.predecessor_sha256 = try retained_state.selectionDigest(a);
+                    const incoming: Entry = .{ .plan = cohort_plan, .installed = installation, .previous_selection = retained_state, .rotation = .{
+                        .request = latest.rotation,
+                        .cutover = try RotationCutover.signHybrid(a, latest, reporter, generation, owner_root, &pq),
+                    } };
+                    const parsed_next = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incoming, .{}));
+                    try parsed_next.verifyHybridRotationProofs(a, &public);
+                    if (countersigned) {
+                        try parsed_next.requireSnapshotRetainsRotation(selected);
+                    } else {
+                        try std.testing.expectError(error.InvalidMetadataSnapshot, parsed_next.requireSnapshotRetainsRotation(selected));
+                    }
+                }
+            }
 
             entry.rotation = .{
                 .request = intent.rotation,

@@ -4582,6 +4582,9 @@ a countersigned cancellation also checks later reservations and any
 intervening selection for hybrid proofs when installing a snapshot.
 On a classical installation this comparison needs the older receipt.
 A cold restore cannot infer the previous cancellation after it is gone.
+A countersigned selection also requires hybrid proofs for subsequent
+rotations, including intervening rotations retained by a newer snapshot.
+This applies even when the original cutover predates enrollment.
 Historical decisions signed
 before ML-DSA enrollment remain readable. The rotation fence records the
 prepared successor and the retiring owner's exact committed Raft state in
