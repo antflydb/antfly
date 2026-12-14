@@ -2075,8 +2075,7 @@ fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode, requi
         if (node.table == null) continue;
         const pattern = required orelse return error.UnsupportedQueryRequest;
         const anchor = pattern.anchor_alias orelse return error.UnsupportedQueryRequest;
-        if (std.mem.eql(u8, node.alias, anchor) or pattern.optional.len != 0)
-            return error.UnsupportedQueryRequest;
+        if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
         var terminal = false;
         for (pattern.edges) |edge| {
             if (!try artifactTerminalStep(node.alias, edge)) continue;
@@ -2084,16 +2083,29 @@ fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode, requi
             terminal = true;
         }
         if (!terminal) return error.UnsupportedQueryRequest;
-        // Inequality compares already admitted table/key identities. A
-        // correlated anti-join performs fresh adjacency reads, so constrain
-        // each probe to the same source-owned edge scope as positive reads.
-        for (pattern.predicates) |predicate| switch (predicate) {
-            .not_equal => {},
-            .not_exists => |edges| for (edges) |edge| {
-                _ = try artifactTerminalStep(node.alias, edge);
-            },
-        };
+        try requireArtifactPredicates(node.alias, pattern.predicates);
+        for (pattern.optional) |branch| {
+            // Optional expansion may start at either bound endpoint. Leave
+            // the qualified alias terminal even in later optional groups.
+            for (branch.edges) |edge| {
+                if (std.mem.eql(u8, edge.from, node.alias) or std.mem.eql(u8, edge.to, node.alias))
+                    return error.UnsupportedQueryRequest;
+            }
+            try requireArtifactPredicates(node.alias, branch.predicates);
+        }
     }
+}
+
+// Inequality compares already admitted table/key identities. A correlated
+// anti-join performs fresh adjacency reads, so constrain every probe to the
+// same source-owned edge scope as positive reads.
+fn requireArtifactPredicates(alias: []const u8, predicates: []const graph_pattern_mod.MatchPredicate) !void {
+    for (predicates) |predicate| switch (predicate) {
+        .not_equal => {},
+        .not_exists => |edges| for (edges) |edge| {
+            _ = try artifactTerminalStep(alias, edge);
+        },
+    };
 }
 
 fn artifactTerminalStep(alias: []const u8, edge: graph_pattern_mod.MatchEdge) !bool {
@@ -15214,6 +15226,25 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     const distinct = graph_pattern_mod.MatchPredicate{ .not_equal = .{ .left = "origin", .right = "target" } };
     pattern.predicates = &.{ distinct, .{ .not_exists = pattern.edges } };
     try requireArtifactTraversal(request);
+    const source_branch = graph_pattern_mod.OptionalPattern{
+        .nodes = &.{.{ .alias = "peer" }},
+        .edges = &.{.{ .from = "origin", .to = "peer" }},
+        .predicates = pattern.predicates,
+    };
+    pattern.optional = &.{source_branch};
+    try requireArtifactTraversal(request);
+    for ([_]graph_pattern_mod.MatchEdge{
+        .{ .from = "target", .to = "later" },
+        .{ .from = "later", .to = "target" },
+    }) |edge| {
+        pattern.optional = &.{ source_branch, .{
+            .nodes = &.{.{ .alias = "later" }},
+            .edges = &.{edge},
+        } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+        try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    }
+    pattern.optional = &.{};
     // Even a later negative edge cannot start at a target or read its graph.
     for ([_]graph_pattern_mod.MatchEdge{
         .{ .from = "target", .to = "origin" },
@@ -15222,7 +15253,14 @@ test "artifact graph expansion scopes every named traversal before fanout" {
         .{ .from = "origin", .to = "target", .step = .{ .min_hops = 0 } },
         .{ .from = "origin", .to = "target", .step = .{ .max_hops = 2 } },
     }) |unsafe_probe| {
-        pattern.predicates = &.{ distinct, .{ .not_exists = &.{ pattern.edges[0], unsafe_probe } } };
+        var unsafe_branch = source_branch;
+        unsafe_branch.predicates = &.{ distinct, .{ .not_exists = &.{ pattern.edges[0], unsafe_probe } } };
+        pattern.predicates = &.{};
+        pattern.optional = &.{unsafe_branch};
+        try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+        try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+        pattern.optional = &.{};
+        pattern.predicates = unsafe_branch.predicates;
         try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
         try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
     }

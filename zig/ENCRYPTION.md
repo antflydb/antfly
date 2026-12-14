@@ -3111,7 +3111,9 @@ evaluation also checks generated fields used only for computation or
 filtering. The owner loads the combined set of inputs under the same
 grants. The response projects only the requested return fields.
 A qualified terminal target can use a single outward hop with an
-explicit anchor and no optional groups. MATCH can compare bound identities
+explicit anchor. Optional branches may bind additional source-table
+nodes, but cannot declare a qualified target or expand an edge to or
+from the required remote terminal. MATCH can compare bound identities
 with `not_equal` and test for an absent edge with `not_exists`. A probe
 involving the qualified target must follow a single outward hop from
 the source. The target cannot start another expansion. The target's
@@ -3123,6 +3125,14 @@ verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source
 row policy excluding an input denied the query.
+
+Stripped Debug CLI `814d1c428e66` passed four cross-table tests with
+optional source branches on one and three shards in ordinary directories
+and on encrypted APFS. Local and remote bindings with the same key
+remained distinct, and a missing optional binding returned null.
+The local row could not authorize the remote producer after revocation
+or restart. Regrant restored both bindings and a source row restriction
+denied the query.
 
 Stripped Debug CLI `1f9fb185d8b9` passed the cross-table inequality
 and absence checks on one and three shards in directories and on encrypted

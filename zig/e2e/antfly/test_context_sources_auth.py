@@ -2531,7 +2531,12 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         "/tables/links/indexes/manual",
         {
             "type": "graph",
-            "edge_types": [{"name": "cites"}, {"name": "records"}, {"name": "blocks"}],
+            "edge_types": [
+                {"name": "cites"},
+                {"name": "records"},
+                {"name": "blocks"},
+                {"name": "notes"},
+            ],
         },
     )
     # MATCH resolves the declared alias to its durable table identity.
@@ -2555,7 +2560,13 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             "inserts": {
                 "origin": {
                     "body": "public origin",
-                    "_edges": {"manual": {"cites": [edge], "records": [qualified]}},
+                    "_edges": {
+                        "manual": {
+                            "cites": [edge],
+                            "records": [qualified],
+                            "notes": [{"target": "destination"}],
+                        }
+                    },
                 },
                 "destination": {"body": "wrong table"},
             },
@@ -2624,6 +2635,35 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 "rows"
             )
             assert marker not in excluded.text
+        else:
+            assert result.status_code == 403, result.text
+            assert marker not in result.text
+        # An optional local branch can bind the same key as the remote
+        # terminal. Its public row cannot authorize the remote publication.
+        query = _manual_match(mode="return", target_table="targets")
+        matches = query["graph_queries"]["matches"]
+        matches["match"]["optional"] = [
+            {
+                "nodes": {"local": {}},
+                "edges": [{"from": "a", "to": "local", "types": ["notes"]}],
+                "where": {
+                    "not_equal": {"left": {"alias": "local"}, "right": {"alias": "b"}}
+                },
+            },
+            {
+                "nodes": {"missing": {}},
+                "edges": [{"from": "local", "to": "missing", "types": ["blocks"]}],
+            },
+        ]
+        matches["return"]["bindings"].extend(["local", "missing"])
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        if allowed:
+            assert result.status_code == 200, result.text
+            (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
+            assert row["local"]["key"] == row["b"]["key"] == "destination"
+            assert row["local"]["document"] == {"body": "wrong table"}
+            assert row["missing"] is None
+            assert marker in str(row["b"]["document"]["_artifacts"]["brief"])
         else:
             assert result.status_code == 403, result.text
             assert marker not in result.text
