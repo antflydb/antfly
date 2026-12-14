@@ -179,10 +179,12 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
-    // A distributed traversal rechecks the same producer audience on
-    // every edge read and ranked list, including manually maintained
-    // indexes when the document projection itself uses a producer.
-    const pin_traversal = (all_artifacts or roots.count() != 0) and request.graph_queries.len != 0;
+    // A traversal rechecks one audience on every edge read and ranked
+    // list. Collect their generations before deciding whether a producer
+    // is involved. A ranked list can be the only producer and can appear
+    // after the manual graph in catalog order. Retrievers are expanded
+    // into named traversals after admission.
+    const traversal = request.graph_queries.len != 0 or request.graph_retrievers.len != 0 or request.query == .graph;
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -192,16 +194,24 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         var names: [64][]const u8 = undefined;
         const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
         for (sources) |artifact| try roots.put(a, artifact, {});
-        if (sources.len == 0 and !pin_traversal) continue;
+        if (sources.len == 0 and !traversal) continue;
         const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
+        try fences.append(a, .{ .name = name, .incarnation = incarnation });
+    }
+    if (!all_artifacts and roots.count() == 0) return .{};
+    var kept: usize = 0;
+    for (fences.items) |candidate| {
         for (request.index_alias_fences) |existing| {
-            if (!same(existing.name, name)) continue;
-            if (existing.incarnation != incarnation) return error.CatalogGenerationChanged;
+            if (!same(existing.name, candidate.name)) continue;
+            if (existing.incarnation != candidate.incarnation) return error.CatalogGenerationChanged;
             break;
-        } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
+        } else {
+            fences.items[kept] = candidate;
+            kept += 1;
+        }
     }
 
-    return .{ .roots = roots.keys(), .index_fences = fences.items, .all_artifacts = all_artifacts };
+    return .{ .roots = roots.keys(), .index_fences = fences.items[0..kept], .all_artifacts = all_artifacts };
 }
 
 const Visit = struct { table: u64, name: []const u8 };
@@ -546,4 +556,45 @@ test "auth row filter wildcard reads cover historical producers without declarat
     const named = try selectAlloc(a, "", .{ .fields = &.{ "-_chunks", "_artifacts.summary.*" } });
     try std.testing.expect(!named.all_artifacts);
     try std.testing.expectEqualStrings("summary", named.roots[0]);
+}
+
+test "auth row filter search scopes pin ranked lists and manual graph generations together" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const graph = db.NamedGraphQuery{
+        .name = "walk",
+        .query = .{ .query_type = .traverse, .index_name = "links", .start_nodes = .{ .result_ref = .{ .ref = "$query_results", .limit = 1 } } },
+    };
+    const catalogs = [_][]const u8{
+        \\{"links":{"type":"graph","_index_incarnation":41},"text":{"type":"full_text","_index_incarnation":42,"sources":[{"artifact":"brief"}]}}
+        ,
+        \\{"text":{"type":"full_text","_index_incarnation":42,"sources":[{"artifact":"brief"}]},"links":{"type":"graph","_index_incarnation":41}}
+        ,
+        \\{"text":{"type":"full_text","_index_incarnation":42},"links":{"type":"graph","_index_incarnation":41,"source":{"artifact":"brief"}}}
+        ,
+    };
+    for (catalogs) |catalog| {
+        var request = db.SearchRequest{
+            .graph_queries = &.{graph},
+            .full_text_queries = &.{.{ .name = "base", .index_name = "text", .query = .{ .match_all = {} } }},
+        };
+        const selected = try selectAlloc(a, catalog, request);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"brief"}), selected.roots);
+        try std.testing.expectEqual(2, selected.index_fences.len);
+        request.index_alias_fences = selected.index_fences;
+        request.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"srv:20"} };
+        try @import("distributed_graph.zig").requireArtifactTraversal(request);
+        request.graph_queries = &.{};
+        request.graph_retrievers = &.{.{ .name = "walk", .start_set = "base", .query = graph.query }};
+        request.index_alias_fences = &.{.{ .name = "text", .incarnation = 42 }};
+        const retriever = try selectAlloc(a, catalog, request);
+        try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "links", .incarnation = 41 }}), retriever.index_fences);
+        request.index_alias_fences = &.{.{ .name = "links", .incarnation = 40 }};
+        try std.testing.expectError(error.CatalogGenerationChanged, selectAlloc(a, catalog, request));
+    }
+    const public = try selectAlloc(a,
+        \\{"links":{"type":"graph","_index_incarnation":41}}
+    , .{ .graph_queries = &.{graph} });
+    try std.testing.expectEqual(0, public.index_fences.len);
 }

@@ -3016,6 +3016,15 @@ retrievers pass their authorized identities to expansion and retain
 the audience and index checks. Graph metrics and unnamed retrieval
 inputs remain unsupported for protected combined queries.
 
+When the ranked index is the only source of generated data, admission
+pins both the ranked index and the manual graph generation regardless
+of catalog order. Stripped Debug CLI `b69f23745ee2` passed the combined
+search and highlight cases on one and three shards in directories and on
+encrypted APFS. Revocation denied the combined request before and after
+restart while the public manual traversal remained readable. Regrant
+restored the combined response. A source row filter also denied it until
+the filter was removed.
+
 Stripped Debug CLI `1f140b0d533c` passed the combined full-text,
 highlight and traversal checks in directories and on encrypted APFS
 with one and three shards. The cases included revocation, restart,

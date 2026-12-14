@@ -401,7 +401,7 @@ def test_context_asset_point_projection_requires_source_access(
             "proof_consumers",
             {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
         )
-        downstream = _wait_until(lambda: consumed(marker), timeout=30)
+        downstream = _wait_until(lambda marker=marker: consumed(marker), timeout=30)
         assert downstream is not None
         if downstream["complete"]:
             manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
@@ -1224,7 +1224,9 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 
     def assert_ranked_allowed():
         for query in (search, alias_search):
-            ranked = _wait_until(lambda: ranked_index_ready(query), timeout=30)
+            ranked = _wait_until(
+                lambda query=query: ranked_index_ready(query), timeout=30
+            )
             assert ranked is not None, (
                 query,
                 api.request_raw("POST", query_path, json=query).text,
@@ -1731,7 +1733,9 @@ def test_context_sources_honor_auth_and_row_policies(
             },
         )
         assert _wait_until(
-            lambda: body in (_statement(api, "people", warmup_key, "brief") or ""),
+            lambda body=body: (
+                body in (_statement(api, "people", warmup_key, "brief") or "")
+            ),
             timeout=30,
         ), api._server.debug_logs()
         if _artifact_row_manifest(owner_url, warmup_key, "brief") is not None:
@@ -2146,6 +2150,9 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "limit": 10,
     }
     ranked_walk = {**search, **graph}
+    # The ranked index is the only consumer of generated data. Its grant
+    # must cover the combined response, including the manual edge read.
+    ranked_manual = {**search, **manual_public}
     count = {**search, "count": True, "limit": 0}
 
     reachable = {
@@ -2229,10 +2236,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                         if binding["key"] == "origin"
                         else "public target"
                     }
-        combined = api.post(query_path, ranked_walk)
-        _assert_artifact_highlight(combined, "origin", "brief", "classified")
-        walk = combined["responses"][0]["graph_results"]["walk"]
-        assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
+        for query in (ranked_walk, ranked_manual):
+            combined = api.post(query_path, query)
+            _assert_artifact_highlight(combined, "origin", "brief", "classified")
+            walk = combined["responses"][0]["graph_results"]["walk"]
+            assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         result = api.post(query_path, fused)["responses"][0]
         assert {hit["_id"] for hit in result["hits"]["hits"]} == {"origin", "fact"}, (
             result
@@ -2258,6 +2266,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             patterns,
             search,
             ranked_walk,
+            ranked_manual,
             count,
             reachable,
             fused,
