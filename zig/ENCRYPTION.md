@@ -5077,7 +5077,9 @@ existing integrity-protected AES messages that use MD5 for passphrase
 derivation so callers can migrate them to a supported SHA profile.
 Clients can state these PostgreSQL defaults explicitly with
 `s2k-mode=3,disable-mdc=0`. Encryption rejects `s2k-mode=0`, `s2k-mode=1`
-and `disable-mdc=1`.
+and `disable-mdc=1`. Decryption accepts explicit `s2k-mode=0` and
+`s2k-mode=1` options for historical values. The message packet determines
+the actual derivation mode. Integrity protection remains mandatory.
 For text transport, `armor(bytea)` emits PostgreSQL-compatible OpenPGP
 ASCII armor. The three-argument `armor(bytea, text[], text[])` overload
 accepts paired one-dimensional ASCII header arrays. `dearmor(text)`

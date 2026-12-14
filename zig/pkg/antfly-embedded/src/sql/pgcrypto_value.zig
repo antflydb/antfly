@@ -125,6 +125,10 @@ fn parseBoolOption(value: []const u8) bool {
 }
 
 pub fn parseOptions(options: []const u8) !Options {
+    return parseOptionsFor(options, .encrypt);
+}
+
+pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }) !Options {
     var result: Options = .{};
     var remaining = options;
     const spaces = " \t\r\n";
@@ -146,10 +150,14 @@ pub fn parseOptions(options: []const u8) !Options {
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
             result.s2k_count_code = try parseS2kCount(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-mode")) {
-            // New messages always use iterated, salted S2K. The explicit
-            // PostgreSQL default is accepted for callers supplying a profile.
-            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 3)
-                return error.PgpInvalidOption;
+            // PostgreSQL clients can supply the original profile on reads.
+            // The packet determines the actual mode. Writers always use mode 3.
+            const mode = std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption;
+            switch (mode) {
+                3 => {},
+                0, 1 => if (operation == .encrypt) return error.PgpInvalidOption,
+                else => return error.PgpInvalidOption,
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "disable-mdc")) {
             if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 0)
                 return error.PgpInvalidOption;
@@ -1167,6 +1175,10 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
     try std.testing.expectEqual(Options{}, try parseOptions("s2k-mode=3,DISABLE-MDC = 0"));
+    for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=3" }) |option|
+        try std.testing.expectEqual(Options{}, try parseOptionsFor(option, .decrypt));
+    for ([_][]const u8{ "s2k-mode=2", "s2k-mode=4", "s2k-mode=1,disable-mdc=1" }) |option|
+        try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor(option, .decrypt));
     for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=4", "s2k-mode=3x", "disable-mdc=1", "disable-mdc=unknown" }) |option|
         try std.testing.expectError(error.PgpInvalidOption, parseOptions(option));
     for ([_][]const u8{ "unicode-mode=1", "unicode-mode=+2", "unicode-mode=-1", "unicode-mode=09", "unicode-mode=1x" }) |option|

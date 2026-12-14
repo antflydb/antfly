@@ -6989,7 +6989,7 @@ const Evaluator = struct {
                         if (options.sql_null) break :blk .{};
                         if (options.value != .string) return error.SqlTypeMismatch;
                         try self.workOwner().charge(options.value.string.len);
-                        break :selected try codec.parseOptions(options.value.string);
+                        break :selected try codec.parseOptionsFor(options.value.string, if (pgp.encrypting) .encrypt else .decrypt);
                     } else codec.Options{};
                     const limit = self.limits.output_bytes -| self.outputBytes().*;
                     const bytes = if (pgp.encrypting) encrypted: {
@@ -12205,6 +12205,8 @@ test "pgcrypto SQL functions bind typed values and require entropy only for non-
         .{ .sql = "pgp_key_id(pgp_sym_encrypt('message', 'pw'))", .expected = "SYMKEY", .binary = false },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('snow 雪', 'pw'), 'pw')", .expected = "snow 雪", .binary = false },
         .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('mode', 'pw'), 'pw', 's2k-mode=0')", .expected = "mode", .binary = false },
+        .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw', 's2k-mode=1')", .expected = &.{ 0, 255, 1 }, .binary = true },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('rotated', 'pw', 'cipher-algo=aes256'), 'pw', 'cipher-algo=aes128')", .expected = "rotated", .binary = false },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw', 'convert-crlf=1')", .expected = "left\nright", .binary = false },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw')", .expected = "left\r\nright", .binary = false },

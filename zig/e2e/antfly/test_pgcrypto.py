@@ -412,6 +412,10 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                                 ).fetchone()[0]
                                 == data
                             )
+                            decrypt = f"SELECT pgp_sym_decrypt{suffix}(%s, %s, %s)"
+                            params = (ciphertext, password, options)
+                            for db in (reference, antfly):
+                                assert db.execute(decrypt, params).fetchone()[0] == data
             for weaker in (
                 "s2k-mode=0",
                 "s2k-mode=1",
