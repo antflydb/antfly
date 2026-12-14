@@ -207,6 +207,22 @@ def run(args, root, report):
     repository.mkdir()
     staging = root / "scratch-unavailable"
     staging.write_bytes(b"reserved")
+    batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
+    seed_shards = []
+    seed_report = {"max_rows_per_batch": batch_rows, "shards": seed_shards}
+    report.update(
+        binary_sha256=archive_sha256(args.binary),
+        backend=args.backend,
+        rows=args.rows,
+        raw_value_bytes_per_row=args.value_bytes,
+        replicas_per_shard=3,
+        protected_quepaxa_replicas=protect_source,
+        protected_quepaxa_restore_replicas=protect_restore,
+        backup_deadline_seconds=args.backup_deadline_seconds,
+        restore_wait_seconds=args.restore_wait_seconds,
+        shards=3,
+        source_seed=seed_report,
+    )
 
     def replicated(cluster, table):
         topology = wait_until(
@@ -237,6 +253,7 @@ def run(args, root, report):
             )
             shard_keys[group].append(key)
         assert shard_keys.keys() == groups, shard_keys.keys()
+        report["rows_per_shard"] = sorted(map(len, shard_keys.values()))
         markers = []
         for keys in shard_keys.values():
             key = keys[0]
@@ -248,9 +265,7 @@ def run(args, root, report):
         print(
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
-        batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
         seed_started = time.monotonic()
-        seed_shards = []
         for group, keys in shard_keys.items():
             api_url = None
             if args.backend == "raft":
@@ -272,9 +287,18 @@ def run(args, root, report):
                     key: documents[key] for key in keys[offset : offset + batch_rows]
                 }
                 batch_started = time.monotonic()
-                result = _seed_cluster_docs_when_writable(
-                    cluster, session, source, batch, timeout_s=120, api_url=api_url
-                )
+                seed_report["pending_batch"] = {
+                    "shard": len(seed_shards) + 1,
+                    "offset": offset,
+                    "rows": len(batch),
+                }
+                try:
+                    result = _seed_cluster_docs_when_writable(
+                        cluster, session, source, batch, timeout_s=120, api_url=api_url
+                    )
+                finally:
+                    seed_report["seconds"] = time.monotonic() - seed_started
+                del seed_report["pending_batch"]
                 batch_times.append(time.monotonic() - batch_started)
                 verified_uncertain_batches += result is None
             ordered_times = sorted(batch_times)
@@ -295,10 +319,9 @@ def run(args, root, report):
                 file=sys.stderr,
                 flush=True,
             )
-        seed_seconds = time.monotonic() - seed_started
         verification_started = time.monotonic()
         _assert_group_local_rows(cluster, replicated(cluster, source), documents)
-        source_verification = {
+        report["source_verification"] = {
             "seconds": time.monotonic() - verification_started,
             "verified_replica_rows": len(documents) * len(cluster.data_procs),
         }
@@ -307,7 +330,7 @@ def run(args, root, report):
             if args.backup_deadline_seconds is not None
             else ()
         )
-        snapshot = measure_cli(
+        report["snapshot"] = measure_cli(
             args.binary,
             *backup_deadline,
             "backup",
@@ -330,28 +353,7 @@ def run(args, root, report):
 
     samples = {"afb": [], "afe": []}
     failed_samples = []
-    report.update(
-        binary_sha256=archive_sha256(args.binary),
-        backend=args.backend,
-        rows=args.rows,
-        rows_per_shard=sorted(map(len, shard_keys.values())),
-        raw_value_bytes_per_row=args.value_bytes,
-        replicas_per_shard=3,
-        protected_quepaxa_replicas=protect_source,
-        protected_quepaxa_restore_replicas=protect_restore,
-        backup_deadline_seconds=args.backup_deadline_seconds,
-        restore_wait_seconds=args.restore_wait_seconds,
-        shards=3,
-        source_seed={
-            "seconds": seed_seconds,
-            "max_rows_per_batch": batch_rows,
-            "shards": seed_shards,
-        },
-        source_verification=source_verification,
-        snapshot=snapshot,
-        samples=samples,
-        failed_samples=failed_samples,
-    )
+    report.update(samples=samples, failed_samples=failed_samples)
     first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
     for trial in range(args.trials):
         modes = first_pair if trial % 2 == 0 else first_pair[::-1]

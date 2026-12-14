@@ -1026,6 +1026,15 @@ def _batch_cluster_docs_when_writable(
         if (retry_delay := _precommit_batch_retry_delay(last_response)) is not None:
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
+        if last_response.status_code == 500:
+            try:
+                payload = last_response.json()
+            except ValueError:
+                payload = None
+            if payload == {"error": "Timeout", "message": "batch failed"}:
+                # An unclassified server timeout offers no proof of a
+                # pre-commit abort. Reconcile effects without another write.
+                return {"code": "transaction_outcome_unknown"}
         if last_response.status_code == 409:
             if last_response.text.strip() == "write outcome unknown":
                 return {"code": "transaction_outcome_unknown"}
@@ -2942,13 +2951,23 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
     assert len(calls) == 1
 
 
-def test_setup_batch_observes_ambiguous_raft_write_without_replaying(monkeypatch):
+@pytest.mark.parametrize(
+    "status,body,missing",
+    [
+        (409, b"write outcome unknown", False),
+        (500, b'{"error":"Timeout","message":"batch failed"}', False),
+        (500, b'{"error":"Timeout","message":"batch failed"}', True),
+    ],
+)
+def test_setup_batch_observes_ambiguous_write_without_replaying(
+    monkeypatch, status, body, missing
+):
     from types import SimpleNamespace
 
     docs = {"a": {"value": 1}, "b": {"value": 2}}
     response = requests.Response()
-    response.status_code = 409
-    response._content = b"write outcome unknown"
+    response.status_code = status
+    response._content = body
     posts = []
     reads = []
 
@@ -2958,24 +2977,35 @@ def test_setup_batch_observes_ambiguous_raft_write_without_replaying(monkeypatch
 
     def lookup(_session, base, _table, key, **_kwargs):
         reads.append((base, key))
-        return docs[key]
+        return None if missing else docs[key]
 
     monkeypatch.setitem(globals(), "_lookup_doc_from_url", lookup)
     cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None, data_api_urls=["http://fixture"]
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
     )
-    result = _batch_cluster_docs_when_writable(
-        cluster,
-        SimpleNamespace(post=post),
-        "rows",
-        inserts=docs,
-        api_url="http://leader",
-    )
-    assert result is None
+
+    def batch():
+        return _batch_cluster_docs_when_writable(
+            cluster,
+            SimpleNamespace(post=post),
+            "rows",
+            inserts=docs,
+            api_url="http://leader",
+            timeout_s=0.25 if missing else 30,
+        )
+
+    if missing:
+        with pytest.raises(AssertionError, match="did not expose every expected"):
+            batch()
+        assert reads and all(read == ("http://leader", "a") for read in reads)
+    else:
+        assert batch() is None
+        assert reads == [("http://leader", key) for key in docs]
     assert posts == [
         ("http://leader/tables/rows/batch", {"sync_level": "write", "inserts": docs})
     ]
-    assert reads == [("http://leader", key) for key in docs]
 
 
 @pytest.mark.parametrize("count", [0, 1, 8, 9, 35, 36])

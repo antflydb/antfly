@@ -720,8 +720,12 @@ reconcile an uncertain write response, and the report counts those outcomes
 separately. The volume-only and engine-encrypted modes seed the same canary
 values. A 36-document smoke run on `06fcf44cf28f` verified the timing fields
 and all 108 replica reads per archive in both protection modes.
-Once the source snapshot passes its checks, the runner preserves the
-source measurements and completed samples in JSON if a trial fails.
+The runner preserves completed source-shard measurements and the pending
+batch in JSON if source seeding stops before snapshot capture. A generic
+batch timeout has no pre-commit rejection evidence. The runner reads
+back every expected effect within the original batch deadline and never
+replays that write. Once the source snapshot passes its checks, the runner
+also preserves source measurements and completed samples if a trial fails.
 Every entry in `failed_samples` identifies a restore CLI failure by
 archive and trial, with the exit code and the last observed state of the
 admitted job when available. An unexpected interruption leaves the active
@@ -1082,6 +1086,13 @@ after cold restart with the recovery inputs removed.
 | Engine and volume | AES-256-GCM AFE | 67,315,342 | 263.37 s and 275.50 s | 37.6 MiB |
 | Volume only | AFB | 67,309,558 | 129.75 s and 188.19 s | 43.5 MiB |
 | Volume only | AES-256-GCM AFE | 67,315,349 | 144.76 s and 137.07 s | 37.8 MiB |
+
+The first 3,072-document scale attempt used stripped ReleaseFast CLI
+`514f09a803d6`, 64 KiB of seeded input per document, and engine
+encryption on encrypted APFS. The first 1,024-row shard seeded in
+607.36 seconds. Read-back confirmed 27 uncertain writes. A generic
+write timeout stopped seeding the second shard before snapshot capture,
+so this attempt yielded no export or restore measurements.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem
