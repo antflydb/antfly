@@ -2887,8 +2887,15 @@ it changed two source rows, restarted the standby and promoted it under
 a fence. The admin recovered all four original outputs and exactly
 one version each. The filtered reader saw the two unchanged outputs.
 All 19 standby tests passed on encrypted APFS with stripped Debug CLI
-`6879d617492c`, including the hybrid TLS cases. Promotion of graph,
-ranked search and embedding outputs needs separate qualification.
+`6879d617492c`, including the hybrid TLS cases. On stripped Debug CLI
+`1de398663fad`, the admin also recovered ranked hits and highlights
+for the two unchanged publications and traversed an edge from the
+streamed document to the seeded one. Readers with a source row filter
+or without source access received HTTP 403 for both queries before
+and after promotion. A broader search returned four hits on the
+primary and two on the promoted node while regeneration was offline.
+Search convergence for changed sources and embedding promotion
+remain unqualified.
 [Standby authorization](e2e/antfly/test_standby.py)
 
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
@@ -3132,9 +3139,8 @@ used.
 The packaged macOS ARM64 server passed all three clustered authorization
 cases. They exercised replicated source-row capture, suppression after an
 unprojected field changed, restoration of point access after republication,
-and privacy of row digests in public reports. The primary-to-standby
-qualification for these exact source changes still needs a packaged
-promotion drill. [Cluster authorization](e2e/antfly/test_context_sources_auth.py)
+and privacy of row digests in public reports. The packaged standby test covers suppression
+after a source change. Promotion after republication remains open. [Cluster authorization](e2e/antfly/test_context_sources_auth.py)
 
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer
@@ -5333,6 +5339,11 @@ SHA-256, SHA-384, SHA-512,
 SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
 Except for MD5-SHA1, these algorithms also accept canonical numeric
 ASN.1 object identifiers such as `2.16.840.1.101.3.4.2.1` for SHA-256.
+The SQL lookup accepts 29 OpenSSL signature names as digest aliases,
+including `RSA-SHA256` and `sha256WithRSAEncryption`. Both select
+SHA-256. Numeric signature OIDs are rejected. These aliases perform
+no signing or verification. A stripped component test matched all
+58 digest and HMAC outputs against PostgreSQL 18.7 for binary inputs.
 HMAC takes a key of the same SQL type as the input. The six SHA-2
 variants also accept `SHA2-224`, `SHA2-256`, `SHA2-384`, `SHA2-512`,
 `SHA2-512/224` and `SHA2-512/256`. Stripped Debug CLI `34be4b8a727a`
@@ -6181,6 +6192,33 @@ stripped Debug CLIs `e4f52355c285` and `1f140b0d533c` passed all four
 transfer cases with each current reader. Native backups covered one shard and encrypted portable backups covered three.
 Both formats recovered document and indexed relational tables, accepted
 a new write and served retained and new rows after cold restart.
+
+For a Raft destination, restore into a fresh cluster on protected
+volumes. Provision the primary keyring before opening the destination.
+For protected apply stores and live checkpoint transfer, also configure
+the data keyring, snapshot keyring and common snapshot scope before
+startup. Existing plaintext stores are never retagged as encrypted.
+Preserve the quiesced source for rollback until all voters have passed
+local reads and the destination indexes have recovered.
+
+The released Raft transfer drill checks both key configurations. It
+verifies distinct primary and change journal identities on every voter,
+plus the root and per-group apply identities when configured. The
+three-shard portable case checks 18 or 30 identities. The one-shard
+native case checks 6 or 12. It tests a new full-text index on document
+tables and the restored ordered index on relational tables, then kills
+all six processes, remounts the encrypted volume and checks local reads.
+
+Stripped Debug CLI `f091afbe0b6f` passed the six rolling upgrades and
+all eight transfer combinations from v0.3.9. An earlier primary-only
+relational portable run exceeded the 180-second job wait while one voter
+was still advancing through restore phases. A rerun completed within
+the same deadline. Stripped Debug CLI `1de398663fad` also passed all
+eight transfers after a scheduler change that keeps restore work
+runnable when index repair is paused or delegated. The longest case
+took 139 seconds including setup and recovery.
+Allow for variable repair time and require completion on every replica
+before retiring the rollback copy.
 
 From `zig/`, set `ANTFLY_RELEASED_RAFT_BIN` to the release executable
 and `ANTFLY_BIN` to the current executable. Run on a host that supports

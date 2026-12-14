@@ -85,6 +85,13 @@ def _table_directory_stores(root, group, identity, backend="quepaxa"):
     )
 
 
+def _raft_apply_directories(replica, groups, identity):
+    scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+    yield replica / "data-apply-store", f"{scope}/root"
+    for group in groups:
+        yield replica / "data-apply-groups" / f"group-{group}", f"{scope}/group-{group}"
+
+
 def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     verified = subprocess.run(
         [
@@ -4235,16 +4242,9 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
                     identity = (replica / "root_identity.checkpoint").read_bytes()
                     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                 if projection_ring:
-                    scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
-                    roots = [(replica / "data-apply-store", f"{scope}/root")]
-                    roots.extend(
-                        (
-                            replica / "data-apply-groups" / f"group-{group}",
-                            f"{scope}/group-{group}",
-                        )
-                        for group in topology[1]
-                    )
-                    for path, owner in roots:
+                    for path, owner in _raft_apply_directories(
+                        replica, topology[1], identity
+                    ):
                         report = _verify_directory_key(
                             cluster.cli_binary, path, owner, projection_ring, "test"
                         )
@@ -6760,6 +6760,39 @@ def test_released_plaintext_raft_to_encrypted_quepaxa(
 
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
+    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
+    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
+@pytest.mark.parametrize("protection", ["primary", "transfer"])
+def test_released_plaintext_raft_to_keyed_raft(
+    monkeypatch, storage_mode, backup_format, protection
+):
+    from encrypted_volumes import encrypted_disk
+
+    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    assert not os.path.samefile(released, current)
+    with encrypted_disk("released-to-keyed-raft") as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            "raft",
+            "raft",
+            backup_format,
+            False,
+            storage_mode,
+            volume_offline,
+            raft_recipient=True,
+            protect_apply=protection == "transfer",
+            evolve_index=storage_mode == "document",
+            released_raft_binary=released,
+        )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
@@ -6830,6 +6863,7 @@ def _cross_backend_table_recovery(
     volume_offline,
     *,
     raft_recipient=False,
+    protect_apply=False,
     evolve_index=False,
     released_raft_binary=None,
 ):
@@ -6844,6 +6878,14 @@ def _cross_backend_table_recovery(
         "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING",
         "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
     )
+    # Never inherit a wrapping key from the invoking developer or CI job.
+    for setting in (
+        "ANTFLY_RAFT_PRIMARY_KEYRING",
+        "ANTFLY_RAFT_DATA_KEYRING",
+        "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING",
+        "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
+    ):
+        monkeypatch.delenv(setting, raising=False)
     monkeypatch.setenv("TMPDIR", str(work))
     for setting in (*keyrings, snapshot_scope):
         monkeypatch.delenv(setting, raising=False)
@@ -6993,7 +7035,11 @@ def _cross_backend_table_recovery(
                     "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
                 )
         target = ThreeByThreeBackupCluster(
-            binary, backend=target_backend, root_parent=work
+            binary,
+            backend=target_backend,
+            root_parent=work,
+            protect_primary=raft_recipient,
+            protect_raft_transfer=protect_apply,
         )
         try:
             if encrypted_export:
@@ -7155,17 +7201,29 @@ def _cross_backend_table_recovery(
             values = [
                 row["body"].encode() for row in (*documents.values(), later_document)
             ]
+            markers = values + [base64.b64encode(value) for value in values]
             store_ids = set()
             for node in range(4, 7):
                 replica = target.root / f"data-{node}-replicas"
+                if target_backend == "quepaxa" or raft_recipient:
+                    identity = (replica / "root_identity.checkpoint").read_bytes()
+                    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                if protect_apply:
+                    projection_ring = target.process_env["ANTFLY_RAFT_DATA_KEYRING"]
+                    for path, owner in _raft_apply_directories(
+                        replica, topology[1], identity
+                    ):
+                        receipt = _verify_directory_key(
+                            binary, path, owner, projection_ring, "test"
+                        )
+                        store_ids.add(receipt["store_id"])
+                        _assert_markers_absent(path, markers)
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
                     if target_backend == "raft":
                         assert work.is_mount()
                         assert primary.stat().st_dev == work.stat().st_dev
                     if target_backend == "quepaxa" or raft_recipient:
-                        identity = (replica / "root_identity.checkpoint").read_bytes()
-                        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                         for store, owner in _table_directory_stores(
                             replica, group, identity, target_backend
                         ):
@@ -7178,14 +7236,12 @@ def _cross_backend_table_recovery(
                             )
                             store_ids.add(receipt["store_id"])
                         assert list((primary / "wal").glob("*.log")), primary
-                        for path in primary.rglob("*"):
-                            if path.is_file():
-                                contents = path.read_bytes()
-                                assert all(value not in contents for value in values), (
-                                    path
-                                )
+                        _assert_markers_absent(primary, markers)
             if target_backend == "quepaxa" or raft_recipient:
-                assert len(store_ids) == 2 * 3 * shard_count
+                expected = 2 * 3 * shard_count
+                if protect_apply:
+                    expected += 3 * (1 + shard_count)
+                assert len(store_ids) == expected
 
             if volume_offline is not None:
                 # The fixture holds diagnostic streams open between restarts.
@@ -7200,13 +7256,14 @@ def _cross_backend_table_recovery(
                 ):
                     for index, path in enumerate(paths):
                         logs[index] = path.open("a")
-                for index in range(3):
-                    target.restart_crashed_node(metadata=True, index=index)
 
             if plaintext_migration:
                 target.restart_crashed_nodes(metadata=True, indices=range(3))
                 target.restart_crashed_nodes(metadata=False, indices=range(3))
             else:
+                if volume_offline is not None:
+                    for index in range(3):
+                        target.restart_crashed_node(metadata=True, index=index)
                 for index in range(3):
                     target.restart_crashed_node(metadata=False, index=index)
             assert (

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -2331,6 +2332,23 @@ def test_standby_promotion_preserves_artifact_source_access(
             },
         ),
     )
+    api.post(
+        "/tables/outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    api.post(
+        "/tables/outputs/indexes/relations",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "cites"}],
+            "source": {
+                "artifact": "brief",
+                "path": "$",
+                "nodes": {"source": "{{ _doc.key }}", "target": "seeded"},
+                "edge": {"type": "cites", "edge_id": "{{ _doc.key }}"},
+            },
+        },
+    )
     _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
     _create_user(api, "owner_only", [("outputs", "read")])
     api.put(
@@ -2339,9 +2357,21 @@ def test_standby_promotion_preserves_artifact_source_access(
     source = {"org": "permitted", "title": "protected title", "layout": 1}
     documents = ("seeded", "current", "stale", "denied")
 
+    # Only unchanged publications have a stable search audience while
+    # invalidation is pending and the generator is offline.
+    unchanged = ("seeded", "current")
+
     def publish(keys, *, replicated):
         for table, rows in (
-            ("inputs", {key: source for key in keys}),
+            (
+                "inputs",
+                {
+                    key: {**source, "title": "protected title evergreen"}
+                    if key in unchanged
+                    else source
+                    for key in keys
+                },
+            ),
             ("outputs", {key: {"source": key, "body": key} for key in keys}),
         ):
             payload = {
@@ -2363,8 +2393,62 @@ def test_standby_promotion_preserves_artifact_source_access(
     def projection(client, key):
         return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
 
+    ranked = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "evergreen"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 10,
+    }
+    traversal = {
+        "graph_queries": {
+            "walk": {
+                "index": "relations",
+                "traverse": {
+                    "start": {"keys": ["current"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+
+    def derived_ready(client):
+        response = client.request_raw("POST", "/tables/outputs/query", json=ranked)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if len(hits) != len(unchanged):
+            return False
+
+        def part(value):
+            return base64.urlsafe_b64encode(value.encode()).rstrip(b"=").decode()
+
+        assert {hit["_id"] for hit in hits} == {
+            f"af1:asset:{part(key)}:{part('brief')}" for key in unchanged
+        }
+        for hit in hits:
+            assert any(
+                "evergreen" in fragment["text"].lower()
+                for fragment in hit["_highlights"]["statement"]
+            )
+        response = client.request_raw("POST", "/tables/outputs/query", json=traversal)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        walk = response.json()["responses"][0]["graph_results"]["walk"]
+        return {node["key"] for node in walk["nodes"]} == {"seeded"}
+
+    def denied_derived(client):
+        for query in (ranked, traversal):
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            assert response.status_code == 403, response.text
+            assert "protected" not in response.text and '"seeded"' not in response.text
+
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert _wait_until(lambda: derived_ready(client), timeout=30)
         for key in documents:
             assert projection(client, key) == accepted[key], key
             report = client.get(
@@ -2372,11 +2456,13 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             assert len(report["versions"]) == 1, report
         _as(client, "filtered", "filtered")
+        denied_derived(client)
         for key in ("seeded", "current"):
             assert "protected title" in json.dumps(projection(client, key)), key
         for key in ("stale", "denied"):
             assert projection(client, key) == {"body": key}
         _as(client, "owner_only", "owner_only")
+        denied_derived(client)
         for key in documents:
             assert projection(client, key) == {"body": key}
 

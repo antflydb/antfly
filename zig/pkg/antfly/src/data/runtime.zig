@@ -10066,6 +10066,14 @@ pub const DataServer = struct {
         // repair is parked solely in its durable intent. Neither should keep
         // startup catch-up runnable or feed its zero-progress quarantine.
         stats.groups_with_debt += 1;
+        // Index ownership does not include the generation's restore
+        // marker. A successful inspection has already cleared the exact
+        // deferral key, so another full scan must advance that marker.
+        if (result.restore_repair_pending) {
+            stats.debt_remaining = true;
+            stats.unparked_debt_remaining = true;
+            stats.full_scan_retry_required = true;
+        }
         return true;
     }
 
@@ -61248,6 +61256,25 @@ fn consumerTests() type {
             const delegated = DataServer.startupCatchUpCompletion(delegated_stats, true, 7, 7);
             try std.testing.expect(!delegated.dirty);
             try std.testing.expectEqual(@as(u64, 0), delegated.not_before_ms);
+
+            // A separate index queue (or an operator pause) must not
+            // swallow the only wakeup for a partially restored replica.
+            for ([_]bool{ false, true }) |paused| {
+                var mixed = DataServer.ProvisionedStartupCatchUpStats{
+                    .earliest_retry_at_ms = retry_at_ms,
+                };
+                try std.testing.expect(DataServer.accountParkedIndexRepair(&mixed, .{
+                    .had_debt = true,
+                    .index_repair_pending = !paused,
+                    .index_repair_paused = paused,
+                    .restore_repair_pending = true,
+                }));
+                try std.testing.expectEqual(@as(u64, 1), mixed.groups_with_debt);
+                const retry = DataServer.startupCatchUpCompletion(mixed, true, 7, 7);
+                try std.testing.expect(retry.dirty);
+                try std.testing.expectEqual(@as(u64, 0), retry.not_before_ms);
+                try std.testing.expect(!DataServer.startupCatchUpCompletesFullScan(true, mixed, 9, 9));
+            }
 
             const exact_retry = DataServer.ProvisionedStartupCatchUpStats{
                 .debt_remaining = true,
