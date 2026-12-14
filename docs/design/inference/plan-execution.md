@@ -111,7 +111,10 @@ work a graph cannot hold (host copies, `cuMemAlloc` on an allocation-cache
 miss, synchronization).
 
 Upload nodes (`fromFloat32Shape`, `fromInt32Shape`, `fromFloat32`) run before
-the frame opens, since their host copies cannot be captured. A segment whose
+the frame opens, since their host copies cannot be captured. For the same
+reason `ComputeBackend.embeddingLookup` under a plan uploads its ids as such a
+node and gathers with `embeddingLookupTensor`; a lookup that copied its ids
+itself made every decode step's frame fail. A segment whose
 frame fails is cancelled. Nothing in it has run, so the forward fails with
 `PlanDiverged` and `Session` reruns it. After three failures under one key and
 segment ordinal, that segment runs unframed for good. `Stats.declined_frames`
@@ -127,13 +130,116 @@ time goes. On the Parakeet test clip in Chrome on Apple silicon,
 bind group cache keyed by buffer identity hit only 2–6% of dispatches,
 because uniform slots move with batch boundaries, so it was not kept.
 
+### Metal command frames
+
+A Metal segment is one command frame holding one compute scope, so calls
+that would each open and close a pass share it. Three things keep a small
+frame, such as one decode step, from costing more than its kernels.
+
+**Streaming.** An Apple GPU clocks down when it idles between command
+buffers. The same frame (211 single-row projections at SmolLM2-135M's shapes
+and 272 small dispatches) takes 1.5 ms of GPU time when frames run back to
+back, 2.1 ms after a 0.5 ms idle gap, 3.3 ms after 1 ms and 4.2–4.9 ms after
+4 ms. A step that encodes its whole frame and then commits it leaves the
+device idle for as long as the encoding takes, then runs slowly. So the plan
+hands the device what the frame has encoded so far every
+`ANTFLY_INFERENCE_PLAN_STREAM_NODES` nodes (default 32, 0 keeps the frame
+whole), through `regions.decoder.streamFrame`. The command buffer is
+committed without waiting and the frame continues in a new one. Submitting
+waits for all of them. A cancelled frame waits for the parts already
+committed before releasing their buffers; the forward then reruns and
+writes the same cache rows again.
+
+**Parallel rows.** The serial single-row kernels fix a summation order that
+recorded token histories depend on. A plan frame answers to its own parity
+checks, so it asks for kernels that reduce a row across a SIMD group
+(`setParallelRowKernels`): RMS norm, and the generated
+`quant_metal.dense_gemv` family, which computes four output rows per group
+for f32, f16 and bf16 weights.
+
+**Wide decode attention.** The ordered single-query kernel over a paged
+cache walks a head's keys in a loop on each thread. A loop iteration costs
+about 0.45 µs on an Apple GPU, so SmolLM2-135M's 30 attention calls per
+token took 63 µs each at 128 tokens and grew with the context. Under
+parallel rows the frame takes the generated `attention.decode_wide` family
+(`tile/families/native/metal_attention_decode_wide.zig`) instead: each
+thread scores its own keys with four-wide loads, the group reduces the
+maximum and the sum, and the keys of a four-wide output block are split
+across the threads that own it. It has 256- and 1024-thread variants, for
+one query row over an F16 cache with a power-of-two head width from 32 to
+512, and up to 4096 keys. Other shapes keep the ordered kernel.
+`attention_decode_wide_calls` in the runtime's memory snapshot counts its
+dispatches.
+
+**Staged readback.** The `toFloat32` that ends a step reads private
+storage, which took a second command buffer, a wait, and an idle device in
+between. When the call ending a segment is a readback, the plan tells the
+backend before submitting (`regions.decoder.stageReadback`), and the frame
+itself copies the tensor into a mapped buffer. `toFloat32` then copies from
+that buffer. The staged copy is used once, only for the same tensor and
+storage, and only if the frame was submitted by the plan and no frame began
+since.
+
 ### Backend traits
 
 Architecture code asks `cb.traits()` (`ops.BackendTraits`) for what it used
 to infer from `cb.kind()`: whether the backend prefers resident inputs, has
 command frames, holds buffers in frames, runs batched relative attention,
-warms cache rows, and their row alignment. A backend answers through its
+warms cache rows, and their row alignment; whether its frames are device
+recordings that cannot hold a host copy (`frames_are_recordings`, CUDA); and
+whether one sequence decodes faster as planned steps than through the
+backend's own decode loop (`planned_decode`). A backend answers through its
 `backendTraits` vtable entry, otherwise `BackendTraits.forKind` applies.
+
+### Relaunching a frame
+
+A frame is relaunchable (`PlanSegmentFrame.relaunchable`) when the forward is
+guided and no node's signature took a dynamic scalar or host data, apart
+from uploads, which run before the frame. Every run under the forward's key
+then makes the same calls on the same operands. The plan gives the backend
+the segment's inputs, in first-use order, and whether the segment frees
+each. On submit, it also passes the results that outlive the segment.
+
+CUDA (`plan_frame.zig`) records more than the graph for such a frame. Every
+place it takes in the planned arena and every place it frees is noted, along
+with the arena's state (`layout.Planner.state`: forward, buffer, cursor and
+live set), and a hash of the recorded graph: each node's function, launch
+dimensions and argument bytes. The arguments carry the address of everything
+a call touched, including scratch the arena never sees. When two recordings
+under one key agree, the frame keeps its own executable. From then on
+`regions.plan_segment.relaunch` runs the segment without any call:
+
+- it checks that the inputs are the recorded tensors and that the arena is
+  in the recorded state;
+- it replays the arena events, freeing dying inputs in place;
+- it makes result headers at their recorded places;
+- it launches the executable.
+
+The plan then does its bookkeeping as if every node had run.
+`Stats.relaunched` counts these segments, and
+`ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off. An allocation
+outside the arena, a result header that is not plain, or a free of a tensor
+outside the arena leaves the frame unrelaunchable. The arena reuses places,
+so the log tells an input's free apart from a later free of the same address
+by whether the frame placed it in between. If a replay ever answers
+differently, the arena is put back, the frame loses its executable and is
+recorded again.
+
+A loop step becomes relaunchable once its state lives in fixed buffers.
+Parakeet's device prediction network keeps its LSTM state and output in
+tensors that each step overwrites with `cacheWrite`, and takes its token as
+an upload. Where the backend can relaunch, every step runs as one keyed
+forward under `beginDynamic(key, &.{})`, which hashes host slices by length.
+
+### Plans and backend contexts
+
+A plan reports the kind of the backend it wraps, so policy written against
+`kind()` keeps working. Its `ptr`, though, is the plan's own. Code that casts
+`cb.ptr` to a backend's context has to ask `cb.isDirect(kind)`, or
+`MetalCompute.owns(cb)` / `cuda_compute.owns(cb)` inside the backends. These
+are false for any table with `VTable.wraps` set. About 120 casts guarded only
+by `kind()` were changed. One of them, `reserveHiddenStatePair`, crashed the
+first planned GPT step on Metal.
 
 ## Plans as data
 
@@ -210,16 +316,42 @@ normalization. Against the host front end the largest difference is 5e-5.
   `cacheWrite` over `copyRows2D`. A decode step of writes and attention is
   then one segment up to its readback.
 - **GPT.** `gpt.PlainKvCache` keeps one sequence's per-layer key and value
-  rows in plain tensors for batch-1 decode without sinks, sliding windows or
-  masks. Attention writes them with `cacheWrite` and reads them with
-  `cacheAttention`, which takes grouped key heads (`kv_heads`; native
-  kernel). On the one-layer Llama fixture, cached steps match full
-  recomputation eagerly and through a plan, with 6 of 9 steps guided. The
-  generation pipeline uses it with `ANTFLY_GPT_PLAIN_KV=1` (eager) or `plan`
-  (keyed steps, dynamic position). SmolLM2-135M on native CPU generates the
-  same 32 greedy tokens as the paged default, at 53.0 tok/s paged, 49.2
-  eager plain and 54.2 planned plain. Paged KV through a `KvManager` is
-  unchanged and still not plannable.
+  rows for batch-1 decode without sinks, sliding windows or masks. Attention
+  writes and reads them with `cacheAppendAttention` (else `kvCacheWrite` and
+  `cacheAttention`, which takes grouped key heads). The cache is either
+  dense, device-resident tensors, or views of the backend's paged KV
+  (below). On the one-layer Llama fixture, cached steps match full
+  recomputation eagerly and through a plan, with 6 of 9 steps guided.
+- **Paged KV.** `pagedKvView` makes a tensor standing for one layer's keys
+  or values of one sequence in the backend's paged storage. It has no bytes
+  of its own; a plan adopts it like any cache. `kvCacheWrite` writes a
+  step's key and value rows together and `cacheAttention` attends over the
+  sequence's pages, with the block table read when the call runs. Native
+  goes through `KvManager.writeLayerKvSuffix` and
+  `gqaPagedAttentionDirect`. Metal and CUDA implement
+  `cacheAppendAttention` as their paged attention path, from a decode
+  context built from the view, with the result left on the device so the
+  call joins an open frame. A decode step over the KV that prefill filled
+  is then one segment up to its logits readback.
+- **Decode modes.** `ANTFLY_GPT_PLAIN_KV` picks the step: `0` (the
+  pipeline's own decode), `1` and `plan` (dense cache, eager or planned),
+  `paged` and `paged-plan` (views, eager or planned). Unset, a sequence
+  decodes with planned paged steps when all of these hold:
+  - the backend's `planned_decode` trait is set (native and Metal);
+  - `gpt.plainKvServes` accepts the model: rotary positions, no sliding
+    window, no expert routing, and a family whose step has no state besides
+    the cache (Llama, Mistral, Phi, Qwen 2, Qwen 3);
+  - the pipeline has the backend to itself (`execution_lock == null`: the
+    CLI, and server requests that are not isolated parallel generations,
+    whose steps the scheduler batches across requests);
+  - at each step, the sequence's stored rows are its positions: no trimmed
+    prefix, no selection capture, and a length within one of the step.
+
+  A step that fails the last check decodes through the pipeline's own
+  attention. A planned step that diverges, or whose frame the backend
+  declines, runs again and writes the same cache rows. Explicit modes apply
+  only to models `plainKvServes` accepts, since other attention paths
+  ignore the cache.
 - **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
   so `tdtGreedyWindowed` evaluates the joint network of a window of frames
   (default 8) in one call with one readback. It then walks the window with
@@ -418,20 +550,39 @@ On host backends the gain is memory:
 
 ## Not done
 
-- **Decoders.** GPT and the Gemma family don't run through plans yet.
-  Whisper's decoder does where no dense schedule drives it. The pieces are
-  in place: cache writes, attention over a cache, device argmax, implicit
-  adoption, and per-request plans with shared guides. Each decoder still has
-  to be rewritten onto them, its region and `kind()` paths replaced by
-  rewrite rules, with the decode step as one keyed forward
-  (`beginDynamic`). That replaces `regions.replay` and `regions.decoder`.
-- **Graph replay without capture.** Each framed segment is captured again
-  and then updates its cached executable. Replaying an executable directly,
-  with only the step's inputs changed, would skip the capture.
-- **TDT.** With `tdtGreedyDevice` the prediction network and joint input
-  stay on the device, and a window of frames costs one readback. What
-  remains per emitted token is the prediction network's ~25 small kernels,
-  which a captured step graph would collapse.
+- **Decoders beyond the plain step.** A planned decode step serves the
+  models `gpt.plainKvServes` accepts, one sequence at a time, on native and
+  Metal. Everything else keeps its own decode loop and the regions behind
+  it (`regions.replay`, `regions.decoder`):
+  - the Gemma family, Qwen 3.5, Qwen3-VL and DeepSeek on Metal, which the
+    live whole-model executor decodes with kernels tuned per family;
+  - models with expert routing, sliding windows, learned positions, or
+    state between steps besides the cache;
+  - server requests the scheduler batches across sequences, and any batch
+    above one;
+  - prefill, which fills the paged KV through the pipeline's own attention
+    before the first planned step.
+
+  Moving one of these over means expressing its step as cache writes and
+  cache attention, then checking it against the loop it replaces on release
+  timing before the loop goes.
+- **Decode frames on CUDA.** A planned paged step runs unframed there: the
+  paged attention path allocates scratch while the step is being captured,
+  so the capture is declined (`CudaGraphCaptureUnsafeTempAlloc`). Dense
+  planned steps capture but are slower than the backend's decode loop. So
+  `planned_decode` is off for CUDA. Relaunching a decode step needs paged
+  attention that takes its scratch from the arena, and the step's position
+  and length held in device buffers rather than in call arguments.
+- **Generated cache attention beyond Metal decode.** Metal's single-query
+  step over an F16 paged cache runs the generated `attention.decode_wide`
+  family. Still on each backend's hand-written paged or dense kernels: CPU,
+  CUDA and WGSL; F32 caches; more than one query row; and contexts past
+  4096 keys.
+- **TDT.** The device prediction network runs as a relaunched step where
+  the backend can relaunch. The joint network and the token walk are still
+  one readback per window.
 - **Plan-safe architectures.** None yet on the shared path; each needs its
   region fast paths moved into rewrite rules and its speed checked.
-- **Regions.** Entries inside `VTable.regions` are not deferred.
+- **Regions.** Entries inside `VTable.regions` are not deferred. A forward
+  that calls one under a plan reruns eagerly (`fallback`), or does not see
+  it (`hidden`).
