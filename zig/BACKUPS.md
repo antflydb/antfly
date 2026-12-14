@@ -417,6 +417,12 @@ every payload and search term after reopen, and the stored files
 contained none of the sampled plaintext markers. This qualifies the
 rebuild and cold search at that size. The Debug run logged a 254 ms
 activation pause against a 250 ms budget. Production timings remain open.
+The same fixture produced a 96,319,625-byte AES-256-GCM portable archive.
+Restoring it with an independent destination key verified all 32,768
+payloads and search terms and left the reserved scratch path untouched.
+The restore reported success after the full-text loader reported
+`CapacityUnavailable`. The first named query returned no hit for a
+verified source row. Large indexed portable restore remains unqualified.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
