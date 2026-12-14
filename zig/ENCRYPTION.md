@@ -743,6 +743,17 @@ The final column gives the logical file size after verification.
 | 512 | 32.2 MiB | 45.27 s | 0.36 s | 1,079 MiB | 209.3 MiB |
 | 1,024 | 64.4 MiB | 21.69 s | 0.94 s | 1,929 MiB | 428.5 MiB |
 
+A paired run with the same 1,024 documents isolated the cost of the
+default full-text indexes. Pass `--without-text` to `prepare` with a fresh
+fixture path to drop both indexes before writing. After reopening, the
+benchmark checks each table's text index document count or confirms the
+index is absent. Both archives rounded to 64.4 MiB.
+
+| Text indexes | Create, import and close | Peak RSS | Restored Lite file |
+| --- | ---: | ---: | ---: |
+| Absent | 6.70 s | 226 MiB | 80.4 MiB |
+| Default on both tables | 30.50 s | 1,906 MiB | 424.5 MiB |
+
 The shared host showed substantial timing variability. Each sweep point
 is a single observation. The high-water marks include Python and native
 memory. Restore memory and file growth need profiling within import before

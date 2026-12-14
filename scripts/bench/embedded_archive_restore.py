@@ -53,8 +53,9 @@ def measure_export(source, source_key, archive, archive_key):
     }
 
 
-def prepare(root, rows, size, *, encrypted_source=False):
+def prepare(root, rows, size, *, encrypted_source=False, without_text=False):
     root.mkdir(mode=0o700, parents=True)
+    info = {"rows": rows, "value_bytes": size, "without_text": without_text}
     archive_key = write_keyring(root / "archive-key.json", "archive")
     write_keyring(root / "restore-key.json", "destination")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -68,6 +69,10 @@ def prepare(root, rows, size, *, encrypted_source=False):
             db.create_table("named", {})
             with db.open_table("named") as named:
                 for parity, table in enumerate((db, named)):
+                    if without_text and not table.delete_index("full_text_index_v0"):
+                        raise ValueError(
+                            "expected the default text index on both tables"
+                        )
                     for start in range(parity, rows, 64):
                         table.batch_json(
                             {
@@ -88,8 +93,8 @@ def prepare(root, rows, size, *, encrypted_source=False):
                 cost = pool.submit(
                     measure_export, source, source_key, root / "backup.afe", archive_key
                 ).result()
-            print(json.dumps({"rows": rows, "value_bytes": size, **cost}))
-    (root / "fixture.json").write_text(json.dumps({"rows": rows, "value_bytes": size}))
+            print(json.dumps({**info, **cost}))
+    (root / "fixture.json").write_text(json.dumps(info))
 
 
 def restore(root):
@@ -112,6 +117,21 @@ def restore(root):
             af.open_readonly(path, file_keyring=recovery) as db,
             db.open_table("named") as named,
         ):
+            if "without_text" in info:
+                for parity, table in enumerate((db, named)):
+                    indexes = table.status()["stats"]["indexes"]
+                    text = [
+                        index
+                        for index in indexes
+                        if index["name"] == "full_text_index_v0"
+                    ]
+                    expected = (
+                        []
+                        if info["without_text"]
+                        else [(info["rows"] + 1 - parity) // 2]
+                    )
+                    if [index["doc_count"] for index in text] != expected:
+                        raise ValueError(f"unexpected restored text index: {text}")
             for i in range(info["rows"]):
                 table = named if i % 2 else db
                 if table.lookup(str(i)) != document(i, info["value_bytes"]):
@@ -143,6 +163,11 @@ def main():
         action="store_true",
         help="seed with a temporary file key and measure export in a new process",
     )
+    create.add_argument(
+        "--without-text",
+        action="store_true",
+        help="drop both default text indexes before seeding to isolate primary restore cost",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     commands.add_parser("restore", help="measure one restore").add_argument(
@@ -157,6 +182,7 @@ def main():
             args.rows,
             args.value_bytes,
             encrypted_source=args.encrypted_source,
+            without_text=args.without_text,
         )
     else:
         restore(args.directory)
