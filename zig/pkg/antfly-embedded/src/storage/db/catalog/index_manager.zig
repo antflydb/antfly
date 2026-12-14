@@ -57173,6 +57173,18 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
             tenant.filter_doc_ids_positive = false;
             tenant.filter_query_json = "{\"term\":{\"tenant\":\"alpha\"}}";
             if (text_scope) {
+                // Exact ID predicates use primary identity even if the named
+                // text index failed to open. Never consult it for these IDs.
+                try manager.recordFailedIndexLoad(.{ .name = "offline", .kind = .full_text, .config_json = "{}" }, error.IncompleteBulkPublish);
+                var point = tenant;
+                point.primary_text_index_name = "offline";
+                point.filter_query_json = "{\"doc_id\":[\"doc:a\"]}";
+                var exact = try db.searchDenseProfiledWithCapturedRequest(alloc, point, dense);
+                defer exact.profiled.result.deinit();
+                try std.testing.expectEqualStrings(expected_route, exact.profiled.profile.search_route);
+                try std.testing.expectEqual(@as(usize, 1), exact.profiled.result.hits.len);
+                try std.testing.expectEqualStrings("doc:a", exact.profiled.result.hits[0].id);
+
                 // Prove eligibility before waiting on a post-capture hook.
                 // A fallback should fail with the actual route, not a timeout.
                 var check = try db.searchDenseProfiledWithCapturedRequest(alloc, tenant, dense);
