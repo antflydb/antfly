@@ -24829,7 +24829,7 @@ pub const ApplyStore = struct {
                     if (initial.plan.child.table_id != table or !std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest))
                         return error.SqlRelationOwnerChanged;
                     if (initial.phase == .canceling or initial.phase == .canceled) return null;
-                    if (initial.native_child_binding) |binding| {
+                    if (initial.effectiveNativeChildBinding()) |binding| {
                         try binding.verify();
                         const range = for (initial.plan.child_ranges) |candidate| {
                             if (candidate.table_id == table) break candidate;
@@ -25591,7 +25591,7 @@ pub const ApplyStore = struct {
         if (!boot.unclean_restart or boot.identity.store_id != descriptor.owner_store_id or
             std.mem.eql(u8, &boot.instance, &descriptor.generation_instance))
             return false;
-        if (publication.native_child_binding) |proof| if (boot.generation <= proof.boot_generation) return false;
+        if (publication.effectiveNativeChildBinding()) |proof| if (boot.generation <= proof.boot_generation) return false;
         return self.sqlRelationRegistrationCurrentTxn(txn, group, boot);
     }
 
@@ -25683,7 +25683,8 @@ pub const ApplyStore = struct {
     }
 
     fn requireNativeInitialFkChildTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.InitialPublication, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_initial_fk_receipt_version);
+        const version = if (proof.kind == .adopted) topology_protocol.native_initial_fk_adoption_version else topology_protocol.native_initial_fk_receipt_version;
+        _ = try self.requireTopologyActivationTxn(txn, group, version);
         try proof.verify();
         try requireSqlRelationInitializedTarget(proof, publication.plan.child, publication.plan.child_ranges);
         try requireHiddenInitialChildReservationTxn(txn, group, publication, publication.plan.child_ranges[0]);
@@ -25702,7 +25703,7 @@ pub const ApplyStore = struct {
             => return error.InitialChildRootReceiptChanged,
             else => return err,
         };
-        if (boot.generation != proof.boot_generation or boot.reporter_incarnation != proof.reporter_incarnation or
+        if ((proof.kind == .adopted and boot.unclean_restart) or boot.generation != proof.boot_generation or boot.reporter_incarnation != proof.reporter_incarnation or
             !std.mem.eql(u8, &boot.instance, &proof.binding.native_instance) or
             !std.meta.eql(boot.identity, proof.identity)) return error.InitialChildRootReceiptChanged;
     }
@@ -25962,8 +25963,18 @@ pub const ApplyStore = struct {
                     return error.StaleInitialFkCreateCommand;
                 try requireHiddenInitialChildReservationTxn(txn, group_id, previous, previous.plan.child_ranges[0]);
             }
+            if (command.native_child_adoption) |proof| {
+                if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof);
+            }
             if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
+                    const phase_matches = switch (receipt.action) {
+                        .provision => previous.phase == .provisioning_child,
+                        .release => previous.phase == .published_hidden,
+                        .cancel => false,
+                    };
+                    if (!phase_matches) return error.InitialChildRootReceiptChanged;
                     // Verify the exact phase and signed binding before joining
                     // it to the current enrolled owner and hidden reservation.
                     try previous.plan.verifyChildReceipt(previous.candidate, previous.plan_digest, receipt);
@@ -25972,7 +25983,7 @@ pub const ApplyStore = struct {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
                 }
             }
-            if (command.action == .publish_child) if (previous.native_child_binding) |binding| {
+            if (command.action == .publish_child) if (previous.effectiveNativeChildBinding()) |binding| {
                 try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, binding);
             };
             if (command.parent_receipt) |receipt| try self.requireNativeFkPlanReceiptTxn(txn, group_id, previous.plan, receipt);
@@ -26019,7 +26030,7 @@ pub const ApplyStore = struct {
                 const overlay = try creationSequenceOverlay(a, sealed_counters);
                 var prepared_child = (try self.prepareTableRecordWithSequenceOverlayTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, publication.plan.child.table_id), publication.plan.child, true, overlay)) orelse return error.GenerationPublicationChanged;
                 defer prepared_child.deinit(self.alloc);
-                prepared_child.native_initialized = publication.native_child_binding;
+                prepared_child.native_initialized = publication.effectiveNativeChildBinding();
                 if (sealed_counters) |counters| {
                     var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group_id);
                     for (counters.sequences) |item| {
@@ -65541,6 +65552,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkBinding(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_receipt_version);
+                if (@import("../schema_reader_wire.zig").hasNativeInitialFkAdoption(row.value))
+                    required_version = @max(required_version, topology_protocol.native_initial_fk_adoption_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkCancellation(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_cancel_version);
             }
@@ -88167,16 +88180,60 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, replacement_bytes));
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = replacement_bytes });
 
+    var successor = boot;
+    successor.generation += 1;
+    successor.instance = @splat(13);
+    var adopt_template = template;
+    adopt_template.kind = .adopted;
+    adopt_template.boot_generation = successor.generation;
+    adopt_template.binding.native_instance = successor.instance;
+    adopt_template.previous_descriptor_fingerprint = try native.fingerprint();
+    adopt_template.previous_binding_digest = try binding.digest();
+    const adopted = try Attestation.sign(adopt_template, root);
+    var adopt: fk_generation_publication.InitialCommand = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .expected_revision = 2,
+        .action = .adopt_native_child,
+        .native_child_adoption = adopted,
+    };
+    const adopt_bytes = try std.json.Stringify.valueAlloc(a, adopt, .{});
+    try std.testing.expectEqual(topology_protocol.native_initial_fk_adoption_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = adopt_bytes }));
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, adopt_bytes));
+    {
+        var update = try restored.store.beginWriteTxn();
+        errdefer update.abort();
+        var key: [320]u8 = undefined;
+        try update.put(try sql_relation_boots.key(&key, group, successor.node_id), try std.json.Stringify.valueAlloc(a, successor, .{}));
+        try update.commit();
+    }
+    adopt_template.binding.physical_root_incarnation += 1;
+    adopt.native_child_adoption = try Attestation.sign(adopt_template, root);
+    const substituted_adoption = try std.json.Stringify.valueAlloc(a, adopt, .{});
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, substituted_adoption));
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = substituted_adoption });
+    try restored.preflightFkInitialCreateCommand(group, adopt_bytes);
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = adopt_bytes });
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = adopt_bytes });
+    const resumed = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expectEqual(try adopted.digest(), try resumed.initialized.?.digest());
+
+    // An old holder that wins proposal selection still cannot release.
+    ack.expected_revision = 3;
     ack.child_receipt = try child_receipt.signNative(binding, root);
+    const old_release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, old_release_bytes));
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = old_release_bytes });
+    ack.child_receipt = try child_receipt.signNative(adopted, root);
     const release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
-    try std.testing.expectError(error.GenerationPublicationChanged, canceled.preflightFkInitialCreateCommand(group, release_bytes));
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, canceled.preflightFkInitialCreateCommand(group, release_bytes));
     try canceled.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
     try restored.preflightFkInitialCreateCommand(group, release_bytes);
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
     const publish: fk_generation_publication.InitialCommand = .{
         .plan_id = plan.id,
         .child_table_id = child.table_id,
-        .expected_revision = 3,
+        .expected_revision = 4,
         .action = .publish_child,
     };
     const publish_bytes = try std.json.Stringify.valueAlloc(a, publish, .{});
@@ -88186,7 +88243,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     try std.testing.expectEqualStrings(child.name, visible.name);
     query.creation_scope = null;
     const published = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
-    try std.testing.expectEqual(try binding.digest(), try published.initialized.?.digest());
+    try std.testing.expectEqual(try adopted.digest(), try published.initialized.?.digest());
 }
 
 test "SQL native image publication captures recovering hidden proof before creating its public lifetime" {

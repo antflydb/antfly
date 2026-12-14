@@ -2146,7 +2146,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const proof = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
         try proof.verify();
         const binding = proof.binding;
-        if (proof.kind != .initialized or proof.metadata_group_id != metadata_group or
+        if (proof.metadata_group_id != metadata_group or
             !std.mem.eql(u8, &proof.identity.metadata_incarnation, &metadata_incarnation) or
             !std.meta.eql(proof.creation_scope, @as(?attestation.CreationScope, scope)) or
             !std.meta.eql(proof.identity, boot.identity) or proof.boot_generation != boot.generation or
@@ -2326,12 +2326,26 @@ pub const ProvisionedKernelOwnerSource = struct {
         try boot.validate();
         const actual = try self.nativeExecutionInstance();
         const lifetime = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
-        if (boot.phase != .recovering or boot.unclean_restart or lifetime.kind != .unlogged or
+        const hidden_fk = descriptor.initial_child_bootstrap_json.len != 0;
+        if ((if (hidden_fk) boot.phase != .ready else boot.phase != .recovering) or boot.unclean_restart or lifetime.kind != .unlogged or
             metadata_group != before.metadata_group_id or !before.binding.descriptor.eql(lifetime) or
             !std.mem.eql(u8, &actual, &boot.instance) or !std.mem.eql(u8, &try before.identity.digest(), &try boot.identity.digest()) or
             boot.generation <= before.boot_generation or before.binding.table_id != descriptor.identity.table_id or
             before.binding.shard_id != descriptor.identity.shard_id or before.binding.range_id != descriptor.identity.range_id)
             return error.SqlRelationOwnerChanged;
+        if (hidden_fk) {
+            const attestation = @import("../metadata/sql/relation_lifecycle/attestation.zig");
+            const bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+            defer bootstrap.deinit();
+            const scope: attestation.CreationScope = .{ .plan_id = bootstrap.value.plan_id, .plan_digest = bootstrap.value.plan_digest };
+            if (!std.meta.eql(before.creation_scope, @as(?attestation.CreationScope, scope)))
+                return error.InitialChildPublicationChanged;
+            const observed = try self.catalog.sqlRelationBinding(alloc, .{ .node = boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, normalized.deadline_ns);
+            const current_boot = try observed.requireReady();
+            const current_binding = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
+            if (!std.meta.eql(boot, current_boot) or !std.mem.eql(u8, &try before.digest(), &try current_binding.digest()))
+                return error.SqlRelationOwnerChanged;
+        }
         const guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         var lease = try self.acquireDescriptorWithMode(group, table_name, path, descriptor, true, .transient, .{
             .native_adoption = .{ .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = false, .adoption = guard } },
@@ -10069,6 +10083,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .lsm_root_generation = raw_descriptor.lsm_root_generation,
                 .identity = raw_descriptor.identity,
                 .sql_persistence = lifetime,
+                .initial_child_bootstrap_json = raw_descriptor.initial_child_bootstrap_json,
             };
             return self.acquireProjectedDescriptorOnce(group_id, table_name, path, binding, &.{ .bytes = "" }, admission, residency, controls);
         }
@@ -10435,7 +10450,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .sql_persistence_context_json = .fromSlice(lifetime_context_json),
             .persistence_boot_json = .fromSlice(lifetime_boot_json),
             .restore_bootstrap_json = .fromSlice(if (controls.native_adoption != null) "" else descriptor.restore_bootstrap_json),
-            .initial_child_bootstrap_json = .fromSlice(if (controls.native_adoption != null) "" else descriptor.initial_child_bootstrap_json),
+            .initial_child_bootstrap_json = .fromSlice(descriptor.initial_child_bootstrap_json),
             .restore_cancel_recovery = @intFromBool(controls.native_adoption == null and descriptor.restore_cancel_recovery),
             .restore_ha_replay = @intFromBool(controls.native_adoption == null and descriptor.restore_ha_replay),
             .online_source_authority = if (descriptor.sql_persistence != null) 2 else @backingInt(self.online_source_authority),
@@ -17852,9 +17867,42 @@ test "native initial FK provisions an empty physical owner before signing its bi
     fixture.observation.initialized = try attestation.SignedBinding.sign(wrong, root);
     try std.testing.expectError(error.SqlRelationOwnerChanged, cold.releaseNativeInitialChildAtRoot(a, group, child, descriptor, bootstrap, 1, incarnation, .{}));
     fixture.observation.initialized = provisioned;
+    var restarted_context: client.Context = .{};
+    try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &restarted_context.handle));
+    defer restarted_context.deinit();
+    var next_boot = boot;
+    next_boot.generation += 1;
+    next_boot.instance = (try restarted_context.metrics()).execution_instance;
+    try std.testing.expect(!std.mem.eql(u8, &next_boot.instance, &boot.instance));
+    var restarted = ProvisionedKernelOwnerSource.init(a, root_path, cold.catalog, read_gate.alreadyReadSafeBarrier());
+    defer restarted.deinit();
+    _ = restarted.withStorageContextHandle(restarted_context.handle.?);
+    fixture.observation.record = next_boot;
+    try restarted.admitRelationHost(.{ .node_id = 9, .store_id = 11, .execution_instance = next_boot.instance, .generation_instance = next_boot.instance, .data_generation = 1 }, next_boot.boot());
+    const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ root_path, group });
+    defer a.free(path);
+    var crossed = bootstrap;
+    crossed.plan_digest[0] ^= 1;
+    const crossed_json = try std.json.Stringify.valueAlloc(a, crossed, .{});
+    defer a.free(crossed_json);
+    var crossed_descriptor = descriptor;
+    crossed_descriptor.initial_child_bootstrap_json = crossed_json;
+    try std.testing.expectError(error.InitialChildPublicationChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, crossed_descriptor, provisioned, next_boot, root, .{}));
+    const adopted = restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, provisioned, next_boot, root, .{}) catch |err| {
+        std.debug.print("hidden native FK adoption failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    try std.testing.expectEqual(provisioned.binding.physical_root_incarnation, adopted.binding.physical_root_incarnation);
+    try std.testing.expectEqual(provisioned.binding.catalog_fingerprint, adopted.binding.catalog_fingerprint);
+    try std.testing.expectEqual(.adopted, adopted.kind);
+    fixture.observation.initialized = adopted;
+    try std.testing.expectError(error.SqlRelationOwnerChanged, cold.releaseNativeInitialChildAtRoot(a, group, child, descriptor, bootstrap, 1, incarnation, .{}));
     for (0..2) |_| {
-        const released = try cold.releaseNativeInitialChildAtRoot(a, group, child, descriptor, bootstrap, 1, incarnation, .{});
-        try std.testing.expectEqual(try provisioned.digest(), try released.digest());
+        const released = restarted.releaseNativeInitialChildAtRoot(a, group, child, descriptor, bootstrap, 1, incarnation, .{}) catch |err| {
+            std.debug.print("hidden native FK release after adoption failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        try std.testing.expectEqual(try adopted.digest(), try released.digest());
     }
 
     // Reopen discovery after provision and replay only the exact authorized
@@ -17865,8 +17913,8 @@ test "native initial FK provisions an empty physical owner before signing its bi
     try std.testing.expectEqualDeep(marker, recovered);
     var write = table_writes.ProvisionedTableWriteSource.init(root_path, cold.catalog);
     defer write.deinit();
-    _ = write.withLocalWriteSource(cold.writeSource());
-    var exclusion = try cold.snapshotSource().beginPublication(.{ .group_id = group, .table_name = table, .io = io });
+    _ = write.withLocalWriteSource(restarted.writeSource());
+    var exclusion = try restarted.snapshotSource().beginPublication(.{ .group_id = group, .table_name = table, .io = io });
     defer exclusion.deinit();
     const Authorization = struct {
         source: *ProvisionedKernelOwnerSource,
@@ -17879,13 +17927,13 @@ test "native initial FK provisions an empty physical owner before signing its bi
             try check.intent.requireColdImage(image, check.root_incarnation);
         }
     };
-    var authorization: Authorization = .{ .source = &cold, .intent = recovered, .root_incarnation = wrong.binding.physical_root_incarnation };
+    var authorization: Authorization = .{ .source = &restarted, .intent = recovered, .root_incarnation = wrong.binding.physical_root_incarnation };
     const authorize: table_writes.ProvisionedTableWriteSource.QuiescedReplicaAction = .{ .ptr = &authorization, .run = Authorization.verify };
     try std.testing.expectError(error.InitialChildPublicationChanged, write.retireMarkedNativeFkReplica(a, group, table, authorize));
-    try std.testing.expect((try cold.inspectUnpublishedNativeImage(a, group, null)).primary_present);
+    try std.testing.expect((try restarted.inspectUnpublishedNativeImage(a, group, null)).primary_present);
     authorization.root_incarnation = provisioned.binding.physical_root_incarnation;
     try write.retireMarkedNativeFkReplica(a, group, table, authorize);
-    try std.testing.expect(!(try cold.inspectUnpublishedNativeImage(a, group, null)).root_present);
+    try std.testing.expect(!(try restarted.inspectUnpublishedNativeImage(a, group, null)).root_present);
     try scan.complete(io, recovered);
     scan.deinit();
     try std.testing.expect((try scan.next(a, io, root_path)) == null);

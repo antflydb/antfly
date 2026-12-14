@@ -294,6 +294,10 @@ pub fn requiresSqlCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "command_fence");
 }
 
+pub fn hasNativeInitialFkAdoption(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_adoption");
+}
+
 pub fn hasNativeInitialFkCancellation(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_unpublished_cancellation");
 }

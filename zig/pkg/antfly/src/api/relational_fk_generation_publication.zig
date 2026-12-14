@@ -150,7 +150,7 @@ pub const InitialChildReceipt = struct {
         const scope = binding.creation_scope orelse return error.InvalidGenerationPublication;
         const image = binding.binding;
         if (self.root_attestation != null or self.applied_term != 0 or self.applied_index != 0 or
-            self.action == .cancel or binding.kind != .initialized or image.descriptor.kind != .unlogged or
+            self.action == .cancel or (self.action == .provision and binding.kind != .initialized) or image.descriptor.kind != .unlogged or
             image.has_user_data or image.has_transaction_state or image.schema_version != self.schema_version or
             image.table_id != self.namespace.table_id or image.shard_id != self.namespace.shard_id or image.range_id != self.namespace.range_id or
             !std.mem.eql(u8, &scope.plan_id, &self.plan_id) or !std.mem.eql(u8, &scope.plan_digest, &self.plan_digest))

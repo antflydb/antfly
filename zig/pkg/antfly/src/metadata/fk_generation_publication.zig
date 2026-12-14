@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "native_loss_reset")) value.native_loss_reset != null else true;
+        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "native_loss_reset")) value.native_loss_reset != null else if (comptime std.mem.eql(u8, field, "native_child_adoption")) value.native_child_adoption != null else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1079,8 +1079,8 @@ pub const InitialCreatePlan = struct {
         const range = self.child_ranges[0];
         const binding = proof.binding;
         try proof.verify();
-        if (proof.kind != .initialized or !binding.descriptor.eql(descriptor) or binding.has_user_data or binding.has_transaction_state or
-            !std.mem.eql(u8, &binding.native_instance, &descriptor.generation_instance) or
+        if (!binding.descriptor.eql(descriptor) or binding.has_user_data or binding.has_transaction_state or
+            (proof.kind == .initialized and !std.mem.eql(u8, &binding.native_instance, &descriptor.generation_instance)) or
             binding.table_id != self.child.table_id or binding.shard_id != table_manager.rangeDocIdentityShardId(range) or
             binding.range_id != table_manager.rangeDocIdentityRangeId(range) or binding.schema_version != candidate.schema_version or
             !std.mem.eql(u8, &scope.plan_id, &self.id) or !std.mem.eql(u8, &scope.plan_digest, &digest_value))
@@ -1224,10 +1224,11 @@ pub const InitialCommand = struct {
     plan_id: Id,
     child_table_id: u64,
     expected_revision: u64,
-    action: enum { begin, seal_support, child_provisioned, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
+    action: enum { begin, seal_support, child_provisioned, adopt_native_child, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
     plan: ?InitialCreatePlan = null,
     child_receipt: ?@import("../api/relational_fk_generation_publication.zig").InitialChildReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
+    native_child_adoption: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
 
     pub fn jsonStringify(self: InitialCommand, writer: anytype) !void {
         try writeCoverageFields(self, writer);
@@ -1236,7 +1237,10 @@ pub const InitialCommand = struct {
     pub fn validateShape(self: InitialCommand) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0) return error.InvalidGenerationPublication;
         if (self.plan) |plan| if (plan.catalog_coverage != self.catalog_coverage) return error.InvalidGenerationPublication;
+        if ((self.native_child_adoption != null) != (self.action == .adopt_native_child)) return error.InvalidGenerationPublication;
         switch (self.action) {
+            .adopt_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
+                self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
             .begin => if (self.expected_revision != 0 or self.plan == null or self.child_receipt != null or self.parent_receipt != null or
                 !std.mem.eql(u8, &self.plan_id, &self.plan.?.id) or self.child_table_id != self.plan.?.child.table_id) return error.InvalidGenerationPublication,
             .seal_support => if (self.expected_revision == 0 or self.plan == null or self.plan.?.support_pending or self.child_receipt != null or self.parent_receipt != null or
@@ -1263,6 +1267,7 @@ pub const InitialPublication = struct {
     parent_canceled: []const Receipt = &.{},
 
     native_child_binding: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
+    native_child_adoption: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
     partition_journal: ?@import("schema_validation/read.zig").Lookup = null,
     partition_ready: bool = false,
     unpublished_cancellation: bool = false,
@@ -1271,7 +1276,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else if (comptime std.mem.eql(u8, field, "native_unpublished_cancellation")) self.native_unpublished_cancellation else true;
+            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "native_child_adoption")) self.native_child_adoption != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else if (comptime std.mem.eql(u8, field, "native_unpublished_cancellation")) self.native_unpublished_cancellation else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1333,6 +1338,34 @@ pub const InitialPublication = struct {
         next.phase = .canceling;
         try next.validateState(alloc);
         return next;
+    }
+
+    pub fn effectiveNativeChildBinding(self: InitialPublication) ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding {
+        return self.native_child_adoption orelse self.native_child_binding;
+    }
+
+    pub fn canAdoptNativeChild(self: InitialPublication) bool {
+        if (self.native_child_binding == null) return false;
+        return switch (self.phase) {
+            .provisioning_child, .staging_parents, .activating_parents, .acknowledging_parents, .published_hidden, .publishing_child => true,
+            else => false,
+        };
+    }
+
+    fn requireSameNativeChildImage(
+        self: InitialPublication,
+        before: @import("sql/relation_lifecycle/attestation.zig").SignedBinding,
+        after: @import("sql/relation_lifecycle/attestation.zig").SignedBinding,
+    ) !void {
+        const pins = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin;
+        try self.plan.requireNativeChildBinding(self.candidate, self.plan_digest, after);
+        if (after.kind != .adopted or after.boot_generation <= before.boot_generation or
+            after.metadata_group_id != before.metadata_group_id or !std.meta.eql(before.identity, after.identity) or
+            !std.mem.eql(u8, &before.binding.schema_digest, &after.binding.schema_digest) or
+            before.binding.catalog_generation != after.binding.catalog_generation or
+            !std.mem.eql(u8, &before.binding.catalog_fingerprint, &after.binding.catalog_fingerprint) or
+            !(try pins.fromBinding(before.binding)).eql(try pins.fromBinding(after.binding)))
+            return error.InitialChildRootReceiptChanged;
     }
 
     pub fn canCancelUnpublished(self: InitialPublication) bool {
@@ -1424,6 +1457,14 @@ pub const InitialPublication = struct {
                 next.plan_digest = try sealed.digest(alloc);
                 next.phase = .provisioning_child;
             },
+            .adopt_native_child => {
+                if (!self.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
+                const before = self.effectiveNativeChildBinding().?;
+                const adopted = command.native_child_adoption.?;
+                try self.requireSameNativeChildImage(before, adopted);
+                @import("sql/relation_lifecycle/lifetimes.zig").requireAdoption(before, adopted) catch return error.InitialChildRootReceiptChanged;
+                next.native_child_adoption = adopted;
+            },
             .child_provisioned, .child_released, .child_canceled => {
                 const receipt = command.child_receipt.?;
                 const expected_action: @import("../api/relational_fk_generation_publication.zig").InitialChildAction = switch (command.action) {
@@ -1445,7 +1486,7 @@ pub const InitialPublication = struct {
                     },
                     .child_released => {
                         if (self.phase != .published_hidden) return error.GenerationPublicationChanged;
-                        if (self.native_child_binding) |binding| {
+                        if (self.effectiveNativeChildBinding()) |binding| {
                             const released = receipt.native_attestation orelse return error.InvalidGenerationPublication;
                             if (!std.mem.eql(u8, &try binding.digest(), &try released.binding.digest()))
                                 return error.InitialChildRootReceiptChanged;
@@ -1535,7 +1576,11 @@ pub const InitialPublication = struct {
         if (self.revision == 0 or std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidGenerationPublication;
         if (self.native_child_binding) |proof| {
             try self.plan.requireNativeChildBinding(self.candidate, self.plan_digest, proof);
-            if (self.child_provisioned.len != 1) return error.InvalidGenerationPublication;
+            if (proof.kind != .initialized or self.child_provisioned.len != 1) return error.InvalidGenerationPublication;
+        }
+        if (self.native_child_adoption) |proof| {
+            const before = self.native_child_binding orelse return error.InvalidGenerationPublication;
+            try self.requireSameNativeChildImage(before, proof);
         }
         if (self.partition_journal) |lookup| {
             const birth = self.plan.partition_birth orelse return error.InvalidGenerationPublication;

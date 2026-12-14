@@ -5071,7 +5071,7 @@ pub fn storageOwnerOpen(
     if (lifetime_recovery and (request.historical_raft_apply != 0 or request.has_identity_namespace != 1 or
         request.online_source_authority != 2 or request.dense_embedding_storage != .persisted or
         request.schema_json.len != 0 or request.indexes_json.len != 0 or request.restore_bootstrap_json.len != 0 or
-        request.initial_child_bootstrap_json.len != 0 or request.has_initial_range != 0 or
+        request.has_initial_range != 0 or
         request.restore_cancel_recovery != 0 or request.restore_ha_replay != 0 or request.sql_persistence_json.len == 0 or
         request.sql_persistence_context_json.len == 0 or request.persistence_boot_json.len == 0)) return .invalid_argument;
     const path = request.path.slice();
@@ -5272,7 +5272,7 @@ pub fn storageOwnerOpen(
         .resource_manager = if (owner_context) |context| &context.resources.resource_manager else null,
         .backend_runtime = if (owner_context) |context| context.backend_runtime.ptr() else null,
         .identity_namespace = identity_namespace,
-        .initial_child_bootstrap = if (initial_child_bootstrap) |value| value.value else null,
+        .initial_child_bootstrap = if (!lifetime_recovery and initial_child_bootstrap != null) initial_child_bootstrap.?.value else null,
         .prefer_existing_identity_namespace = !durable_catalog and identity_namespace != null,
         .transaction_recovery = if (recovery) |value| value.dbConfig() else .{},
         .resolution_candidate_source = if (runtime_hooks) |value| value.candidateSource() catch |err| return storageOwnerStatusFromError(err) else null,
@@ -5412,8 +5412,14 @@ pub fn storageOwnerOpen(
         // controls carry no public descriptor and authorize no reconciliation.
         if (handle.db.local_execution.restore_staging_required.load(.acquire))
             return storageOwnerStatusFromError(error.RestoreStagingScopeChanged);
-        if (handle.db.local_execution.initial_child_hidden.load(.acquire))
+        if (lifetime_recovery and initial_child_bootstrap != null) {
+            const record = (handle.db.readInitialChildPublicationRecord() catch |err| return storageOwnerStatusFromError(err)) orelse
+                return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
+            if (record.phase == .canceled or !initial_child_bootstrap.?.value.matches(record))
+                return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
+        } else if (handle.db.local_execution.initial_child_hidden.load(.acquire)) {
             return storageOwnerStatusFromError(error.InitialChildNotPublished);
+        }
         if (request.owner_catalog_deferred_out) |out| out.* = 1;
     } else if (restore_bootstrap) |bootstrap| {
         local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| return storageOwnerStatusFromError(err);

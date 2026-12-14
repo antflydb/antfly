@@ -8013,7 +8013,7 @@ pub const DataServer = struct {
         server.native_relation_retry_at_ns.store(server.backgroundMonotonicNs() +| (if (did_work) @as(u64, 25 * std.time.ns_per_ms) else std.time.ns_per_s), .release);
     }
 
-    fn recoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, context: antfly.public_api.operation.RequestContext) !void {
+    fn recoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !void {
         const publication = @import("../metadata/fk_generation_publication.zig");
         const marker = (try self.native_initial_fk_cleanup.next(a, io, self.write_source.replica_root_dir)) orelse return;
         if (!std.mem.eql(u8, &marker.metadata_incarnation, &boot.identity.metadata_incarnation))
@@ -8084,9 +8084,58 @@ pub const DataServer = struct {
                 };
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
             },
-            else => return,
+            else => {
+                if (boot.phase == .ready and !boot.unclean_restart and state.value.canAdoptNativeChild()) {
+                    const before = state.value.effectiveNativeChildBinding().?;
+                    if (before.boot_generation < boot.generation)
+                        try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, authority);
+                }
+                return;
+            },
         }
         try self.native_initial_fk_cleanup.complete(io, marker);
+    }
+
+    fn adoptHiddenNativeFkImage(
+        self: *DataServer,
+        a: std.mem.Allocator,
+        marker: @import("native_initial_fk_retirement.zig").Marker,
+        state: @import("../metadata/fk_generation_publication.zig").InitialPublication,
+        before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding,
+        boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record,
+        root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        const plan = state.plan;
+        if (plan.child_ranges.len != 1) return error.InvalidInitialChildPublication;
+        const range = plan.child_ranges[0];
+        if (range.group_id != marker.group_id or before.binding.descriptor.owner_node_id != boot.identity.node_id or
+            before.binding.descriptor.owner_store_id != boot.identity.store_id)
+            return error.SqlRelationOwnerChanged;
+        const bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = .{
+            .plan_id = marker.plan_id,
+            .plan_digest = marker.plan_digest,
+            .namespace = marker.namespace,
+            .schema_version = state.candidate.schema_version,
+            .schema_digest = state.candidate.schema_digest,
+            .public_schema_json_digest = state.candidate.public_schema_json_digest,
+            .catalog_digest = state.candidate.catalog_digest,
+        };
+        const descriptor = try self.nativeInitialFkDescriptor(a, plan.child, range, bootstrap);
+        defer a.free(descriptor.initial_child_bootstrap_json);
+        const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, range.group_id });
+        defer a.free(path);
+        const owner = try self.ensureKernelOwnerSource();
+        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, context);
+        const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = .{
+            .catalog_coverage = plan.catalog_coverage,
+            .plan_id = marker.plan_id,
+            .child_table_id = marker.namespace.table_id,
+            .expected_revision = state.revision,
+            .action = .adopt_native_child,
+            .native_child_adoption = adopted,
+        } });
+        defer a.free(response);
     }
 
     /// One existing-maintenance-executor slice; never network or disk work on
@@ -8122,7 +8171,7 @@ pub const DataServer = struct {
         const now = self.backgroundMonotonicNs();
         if (now >= self.native_initial_fk_cleanup_after_ns) {
             self.native_initial_fk_cleanup_after_ns = now +| std.time.ns_per_s;
-            self.recoverNativeInitialFkImage(a, io, boot, context) catch |err| {
+            self.recoverNativeInitialFkImage(a, io, boot, root, context) catch |err| {
                 std.log.warn("native initial FK cleanup deferred store={d} err={s}", .{ registration.store_id, @errorName(err) });
             };
         }
@@ -16444,6 +16493,23 @@ pub const DataServer = struct {
         return receipt;
     }
 
+    fn nativeInitialFkDescriptor(
+        self: *DataServer,
+        a: std.mem.Allocator,
+        table: @import("../metadata/table_manager.zig").TableRecord,
+        range: @import("../metadata/table_manager.zig").RangeRecord,
+        bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap,
+    ) !@import("../storage/kernel_owner_descriptor.zig").Descriptor {
+        return .{
+            .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(range.group_id),
+            .identity = .{ .table_id = bootstrap.namespace.table_id, .shard_id = bootstrap.namespace.shard_id, .range_id = bootstrap.namespace.range_id },
+            .initial_range = .{ .start = range.start_key, .end = range.end_key orelse "" },
+            .sql_persistence = table.sql_persistence,
+            .initial_child_bootstrap_json = try std.json.Stringify.valueAlloc(a, bootstrap, .{}),
+            .table_storage = table.storage,
+        };
+    }
+
     fn nativeFkInitialChildControl(
         self: *DataServer,
         scratch: std.mem.Allocator,
@@ -16464,15 +16530,7 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(scratch, io, self.write_source.replica_root_dir);
-        const encoded = try std.json.Stringify.valueAlloc(scratch, bootstrap, .{});
-        const descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor = .{
-            .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(group_id),
-            .identity = .{ .table_id = bootstrap.namespace.table_id, .shard_id = bootstrap.namespace.shard_id, .range_id = bootstrap.namespace.range_id },
-            .initial_range = .{ .start = decision.range.start_key, .end = decision.range.end_key orelse "" },
-            .sql_persistence = native,
-            .initial_child_bootstrap_json = encoded,
-            .table_storage = decision.child.storage,
-        };
+        const descriptor = try self.nativeInitialFkDescriptor(scratch, decision.child, decision.range, bootstrap);
         const binding = switch (request.action) {
             .provision => provision: {
                 const scoped = try self.write_source.catalog.sqlRelationBinding(scratch, .{

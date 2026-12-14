@@ -3897,7 +3897,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
                 parents: []const Parent = &.{},
                 child: ?struct { sql_persistence: ?struct {} = null } = null,
-            } = null, child_receipt: ?struct { native_attestation: ?struct {} = null } = null };
+            } = null, child_receipt: ?struct { native_attestation: ?struct { binding: ?struct { kind: []const u8 = "" } = null } = null } = null };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
@@ -3905,8 +3905,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             defer parsed.deinit();
             if (std.mem.eql(u8, parsed.value.action, "cancel_native_unpublished") or std.mem.eql(u8, parsed.value.action, "cancel_native_lost"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_cancel_version);
-            if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation != null) {
-                required = @max(required, metadata_topology_protocol.native_initial_fk_receipt_version);
+            if (std.mem.eql(u8, parsed.value.action, "adopt_native_child"))
+                required = @max(required, metadata_topology_protocol.native_initial_fk_adoption_version);
+            if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation) |native| {
+                const adopted = if (native.binding) |binding| std.mem.eql(u8, binding.kind, "adopted") else false;
+                required = @max(required, if (adopted) metadata_topology_protocol.native_initial_fk_adoption_version else metadata_topology_protocol.native_initial_fk_receipt_version);
             };
             if (parsed.value.plan) |plan| {
                 if (plan.child != null and plan.child.?.sql_persistence != null)
