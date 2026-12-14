@@ -6582,7 +6582,10 @@ pub const DB = struct {
         }
         self.publication_recovery.deinit();
         self.backend_runtime.durable_jobs.closeOwner(self.repair_cleanup_owner_id);
+        traceClose("primary_drain");
+        if (self.core.primary_store_owner.lsmBackend()) |primary| primary.stopOptionalMerges();
         self.backend_runtime.durable_jobs.closeOwner(self.backend_owner_id);
+        traceClose("primary_drained");
         self.clearLiveDocSetCache();
         self.clearNonVisibleDocSetCache();
         self.clearEmbeddingActivityCache();

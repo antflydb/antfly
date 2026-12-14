@@ -5368,3 +5368,19 @@ with `antfly_l0_pressure` intervals on the monotonic clock. The latter
 record hard-limit pressure only. A long interval before a checkpoint
 handoff alone does not establish that checkpoint installation blocked.
 Keep close time separate from the deadline for observing rank one.
+
+On v0.3.x `363de132a5`, 16,384 writes took 12.18 s with 1,087
+overlapping reads. A broad request crossed from posting/source/primary
+8,715/8,812/8,845 (reuse refused) to a current source. It loaded 586
+primary keys in 18.59 s and 4,079 native keys. A subsequent request at
+8,812/8,845/8,845 permitted reuse. Catch-up took 103.14 s and broad
+rank one 105.34 s, exceeding the 90 s gate. This single trial does
+not isolate the effect of reuse from the timing of publication.
+
+Close took 649.35 s, including 649.17 s between projection shutdown
+and executor deinitialization. An LSM table was being written in that
+interval. The subsequent owner cancellation change brackets the primary
+lane drain with `primary_drain` and `primary_drained`. The standalone
+suite checks optional merge cleanup and acknowledged versions across
+reopen for both per-owner and shared shutdown. Required merges continue
+to honor their own cancellation contract.
