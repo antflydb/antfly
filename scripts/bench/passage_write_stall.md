@@ -5410,3 +5410,26 @@ with 1,025 eligible vectors in the synthetic fixture. Separate HBC probes
 on either side of close require identical IDs and pages at every rank.
 They do not change the timed request plan. Neither check substitutes for
 the independent frozen-query oracle or a process restart.
+
+One matched pair on v0.3.x `04c990ea58` (4 vCPU, 8 GiB, 300 read IOPS,
+4-bit retained shard, writer images and split reference advice enabled)
+used the same ReleaseFast binary. The control ran first. The second run
+confirmed deferral at sequence 8,812 with 181,806,124 captured WAL bytes.
+
+| Measurement | Forced | Deferred |
+| --- | ---: | ---: |
+| Close | 20.056 s | 1.022 s |
+| Reopen | 12.765 s | 1.249 s |
+| First targeted read | 1.23 ms | 1.08 ms |
+| First broad read after reopen | 6.437 s | 0.867 s |
+| Write p95 | 244.6 ms | 243.0 ms |
+| First broad read during replay | 65.43 s | 63.90 s |
+| Catch-up after final acknowledgement | 97.18 s | 94.36 s |
+| First broad rank one | 99.28 s | 96.24 s |
+
+Both acknowledged all 16,384 writes, reached 8,845 in the original
+process, and retained all 100 ordered hits and pages on both routes.
+Both failed the 90 s observation gate. Close occurs after that gate's
+measurements. The same-process reopen may benefit from retained pages
+and leaves compaction work outstanding. Measure a cold process restart
+and subsequent maintenance before extrapolating this pair.
