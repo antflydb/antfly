@@ -1830,8 +1830,8 @@ def test_context_sources_honor_auth_and_row_policies(
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
-    echo_generator,
-    num_shards,  # noqa: F811 - imported pytest fixture
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    num_shards,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
