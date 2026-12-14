@@ -5195,6 +5195,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
         assert private_rows() == rows
 
+        # A decrypt grant permits streaming, but does not make protected
+        # cells eligible for a held cursor's materialized result.
+        with psycopg.ClientCursor(reads) as cursor:
+            with pytest.raises(psycopg.errors.SyntaxError):
+                cursor.execute(
+                    "DECLARE held_private CURSOR WITH HOLD FOR "
+                    "SELECT _id, visits, notes FROM range_records WHERE visits >= 3"
+                )
+            cursor.execute(
+                "DECLARE held_public CURSOR WITH HOLD FOR "
+                "SELECT _id, visits FROM range_records WHERE visits >= 3"
+            )
+            assert cursor.execute("FETCH 1 FROM held_public").fetchone() in [
+                row[:2] for row in rows
+            ]
+            control.execute(f"REVOKE {role_names[0]} FROM {reader[0]}")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                cursor.execute("FETCH ALL FROM held_public")
+            control.execute(f"GRANT {role_names[0]} TO {reader[0]}")
+        assert private_rows() == rows
+
         # The exclusive bound at the start of the upper shard skips it.
         bounded = (
             "SELECT _id, visits, notes FROM range_records "
@@ -5428,27 +5449,34 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     f"first row {first_row:.3f}s, total {elapsed:.3f}s, "
                     f"{mib / elapsed:.2f} MiB/s"
                 )
-            # Cancel an active protected scan. The client may already have
-            # buffered rows, but it must receive a cancellation before EOF.
-            # Reuse this session across a grant change to check that the
-            # previous result and its decryption authority are both gone.
-            with reads.cursor(binary=True) as cursor:
-                stream = cursor.stream(load_query, binary=True)
-                assert next(stream)[2] == payload
-                reads.cancel()
-                delivered = 1
-                with pytest.raises(psycopg.errors.QueryCanceled):
-                    for _, _, notes in stream:
-                        assert notes == payload
-                        delivered += 1
-                assert delivered < load_rows
-            control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
-            with reads.cursor(binary=True) as cursor:
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                    next(cursor.stream(load_query, binary=True))
-            assert public_rows() == [("z-upper", 5)]
-            control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
-            assert private_rows() == rows
+            # The socket can already contain authorized rows when the client
+            # stops reading. Neither interruption may deliver a complete result.
+            for revoke_during_scan in (False, True):
+                with reads.cursor(binary=True) as cursor:
+                    stream = cursor.stream(load_query, binary=True)
+                    assert next(stream)[2] == payload
+                    if revoke_during_scan:
+                        control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                        expected_error = psycopg.errors.InsufficientPrivilege
+                    else:
+                        reads.cancel()
+                        expected_error = psycopg.errors.QueryCanceled
+                    delivered = 1
+                    with pytest.raises(expected_error):
+                        for _, _, notes in stream:
+                            assert notes == payload
+                            delivered += 1
+                    assert delivered < load_rows
+                # Reuse the same session and query. No row may be returned
+                # under the previous statement's decryption authority.
+                if not revoke_during_scan:
+                    control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                with reads.cursor(binary=True) as cursor:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        next(cursor.stream(load_query, binary=True))
+                assert public_rows() == [("z-upper", 5)]
+                control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+                assert private_rows() == rows
             load_marker = payload[:33]
             time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
             expired_page = retained(

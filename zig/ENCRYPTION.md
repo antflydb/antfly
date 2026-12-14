@@ -3563,8 +3563,23 @@ row. Pgwire reported SQLSTATE `57014` before all rows were delivered.
 After the administrator revoked the decrypt role, the same connection
 retried the identical query and received `42501` before its first row.
 The public projection still worked, and a new private read succeeded
-after the grant was restored. This checks authorization on a new statement.
-The test cancels the active statement before changing the grant.
+after the grant was restored.
+
+A separate scan on that package received its first protected row before
+the administrator revoked the decrypt role. Without a client cancellation,
+the active scan returned `42501` before delivering the full result.
+Pgwire checks managed permissions before pulling a page and again before
+publishing it. Rows already sent can still arrive after revocation.
+Retrying the same query on the same connection failed before returning
+any rows. The client could still read public columns.
+
+A held SQL cursor can materialize public columns. The test fetched one
+row, revoked the reader role and verified that the next fetch failed
+with `42501`. Pgwire rejected a `DECLARE ... CURSOR WITH HOLD` that
+projected the protected column even while the reader held the decrypt
+role. This keeps decrypted cells out of the held cursor's spool.
+[Pgwire page checks](pkg/antfly/src/api/sql/transport/pgwire.zig) ·
+[Clustered range test](e2e/antfly/test_managed_enrollment.py)
 
 The populated 2,304-row encrypted APFS fixture on macOS arm64 was reopened with
 ReleaseFast package `514f09a803d6`, built with `-Dstrip=true`. Two
