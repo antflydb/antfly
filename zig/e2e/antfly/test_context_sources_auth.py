@@ -1917,6 +1917,31 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         },
         "limit": 10,
     }
+    paths = {
+        "graph_queries": {
+            "incoming": {
+                "index": "relations",
+                "shortest_path": {
+                    "from": {"key": "fact"},
+                    "to": {"key": "origin"},
+                    "direction": "in",
+                    "edge_types": ["cites"],
+                    "max_depth": 3,
+                },
+            },
+            "outgoing": {
+                "index": "relations",
+                "k_shortest_paths": {
+                    "from": {"key": "origin"},
+                    "to": {"key": "fact"},
+                    "k": 2,
+                    "edge_types": ["cites"],
+                    "max_depth": 3,
+                },
+            },
+        },
+        "limit": 10,
+    }
     search = {
         "full_text_index": "brief_search",
         "full_text_search": {"field": "statement", "match": "comet"},
@@ -1980,6 +2005,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             assert "origin" in {node["key"] for node in results[direction]["nodes"]}, (
                 results
             )
+        results = api.post(query_path, paths)["responses"][0]["graph_results"]
+        for name, expected in (
+            ("incoming", ["fact", "origin"]),
+            ("outgoing", ["origin", "fact"]),
+        ):
+            (found,) = results[name]["paths"]
+            assert [node["key"] for node in found["path"]["nodes"]] == expected
         result = api.post(query_path, fused)["responses"][0]
         assert {hit["_id"] for hit in result["hits"]["hits"]} == {"origin", "fact"}, (
             result
@@ -1992,7 +2024,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     def denied():
         _as(api, reader, reader)
-        for query in (graph, reverse, search, count, reachable, fused):
+        for query in (graph, reverse, paths, search, count, reachable, fused):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert "classified" not in response.text and '"fact"' not in response.text

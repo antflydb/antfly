@@ -279,6 +279,7 @@ pub const Worker = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?IncomingSourceGroupsResponse {
         try self.ensureActive();
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.resolve_incoming_source_groups orelse return null;
         var response = try func(self.ptr, alloc, table_name, req, consistency);
         errdefer response.deinit(alloc);
@@ -292,6 +293,7 @@ pub const Worker = struct {
         req: IncomingSourceGroupsRequest,
         response: IncomingSourceGroupsResponse,
     ) !void {
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.record_incoming_source_groups orelse return;
         try func(self.ptr, table_name, req, response);
     }
@@ -1984,14 +1986,25 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
         return error.UnsupportedQueryRequest;
     for (req.graph_queries) |named| {
         const query = named.query;
-        if ((query.query_type != .traverse and query.query_type != .neighbors) or
-            query.start_nodes == .result_ref or
-            query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
+        if (query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
             return error.UnsupportedQueryRequest;
-        if (query.start_nodes == .identities) {
-            for (query.start_nodes.identities) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+        try requireArtifactSelector(query.start_nodes);
+        switch (query.query_type) {
+            .neighbors, .traverse => {},
+            .shortest_path, .k_shortest_paths => try requireArtifactSelector(query.target_nodes orelse return error.UnsupportedQueryRequest),
+            .pattern => return error.UnsupportedQueryRequest,
         }
         _ = try artifactIndexIncarnation(req, query.index_name);
+    }
+}
+
+fn requireArtifactSelector(selector: graph_query_mod.NodeSelector) !void {
+    switch (selector) {
+        .keys => {},
+        .identities => |nodes| for (nodes) |node| {
+            if (node.table != null) return error.UnsupportedQueryRequest;
+        },
+        .result_ref => return error.UnsupportedQueryRequest,
     }
 }
 
@@ -3931,7 +3944,9 @@ const CanonicalEdgeBatch = struct {
             else
                 try table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog));
             entry.groups_loaded = true;
-            if (self.path_prefetch and params.direction == .in) try self.prepareIncoming(reader, entry, state);
+            // An incoming projection has no artifact audience. Leave the
+            // complete group set intact and prefetch only scoped edge pages.
+            if (self.path_prefetch and params.direction == .in and reader.worker.artifact_source == null) try self.prepareIncoming(reader, entry, state);
             if (entry.keys.items.len < 2 and entry.groups.len < 2) continue;
             const plan = planGraphFanout(reader.worker.fanoutIo() != null, reader.worker.fanoutWidthCap(), entry.groups.len);
             const dispatched = if (plan.parallel) try self.parallelPrefix(reader, entry, ti, state, prepared, params, reader.worker.fanoutIo().?, plan.width) else 0;
@@ -4696,7 +4711,7 @@ const PathEdgeStream = struct {
                     }
                 };
             }
-            const probe_incoming = params.direction == .in and !cached_all and !resolved_incoming and
+            const probe_incoming = params.direction == .in and reader.worker.artifact_source == null and !cached_all and !resolved_incoming and
                 (reader.worker.vtable.resolve_incoming_source_groups != null or reader.worker.recordsIncomingSourceGroups());
             if (probe_incoming) appendIncomingProbeBatches(
                 tracked,
@@ -6519,7 +6534,7 @@ fn executeDistributedTraverse(
         try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
     // Contributor selection may hide physical rows. Serial dispatch keeps
     // one request-wide scan ceiling authoritative across shard reads.
-    const graph_canonical_edges = try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
     const metric_reads = try graphMetricExecutionReadsAlloc(alloc, graph_query.query);
     defer freeGraphMetricReads(alloc, metric_reads);
     var metric_status_seen_groups = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -7729,7 +7744,7 @@ fn findDistributedShortestPath(
 ) !?ShortestPathResult {
     const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or
         try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
-    const graph_canonical_edges = try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
     var state = QueryState{
         .name = try alloc.dupe(u8, graph_query.name),
         .work_budget = request_work_budget,
@@ -14717,6 +14732,19 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     const Probe = struct {
         seen: [2]bool = .{ false, false },
 
+        paged: bool = false,
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: IncomingSourceGroupsRequest, _: raft_mod.ReadConsistency) !IncomingSourceGroupsResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, request: GraphEdgesRequest, _: raft_mod.ReadConsistency) !GraphEdgesResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const scope = request.artifact_scope orelse return error.MissingArtifactScope;
+            try std.testing.expectEqual(47, scope.incarnation);
+            try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
+            try std.testing.expect(!request.allow_legacy_wire_fallback);
+            self.paged = true;
+            return error.GraphEdgesBatchUnsupported;
+        }
         fn expand(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
             return error.UnexpectedTestCall;
         }
@@ -14767,6 +14795,28 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     }
     try std.testing.expectEqual(2, results.len);
     try std.testing.expect(probe.seen[0] and probe.seen[1]);
+
+    // Even when route hints are available the reader must query all
+    // pinned owners. Scalar fallback must preserve the batch scope.
+    probe = .{};
+    const paged_worker = Worker{ .ptr = &probe, .vtable = &.{
+        .execute_graph_expand = Probe.expand,
+        .execute_graph_hydrate = Probe.hydrate,
+        .execute_graph_get_edges = Probe.edges,
+        .execute_graph_get_edges_batch = Probe.batch,
+        .resolve_incoming_source_groups = Probe.lookup,
+    } };
+    queries[0].query.query_type = .shortest_path;
+    queries[1].query.query_type = .k_shortest_paths;
+    queries[1].query.k = 2;
+    for (&queries) |*query| query.query.target_nodes = .{ .keys = &.{"target"} };
+    const paths = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, base, .read_index);
+    defer {
+        for (paths) |*result| result.deinit(alloc);
+        alloc.free(paths);
+    }
+    try std.testing.expectEqual(2, paths.len);
+    try std.testing.expect(probe.paged and probe.seen[0] and probe.seen[1]);
 }
 
 test "artifact graph expansion binds audience and incarnation through the worker wire" {
@@ -14798,9 +14848,21 @@ test "artifact graph expansion binds audience and incarnation through the worker
     try std.testing.expectEqual(47, first_scope.scope.incarnation);
     try std.testing.expectEqual(91, second_scope.scope.incarnation);
     try std.testing.expectEqualDeep(audience, second_scope.scope.audience);
-    second.query.query_type = .shortest_path;
-    source.graph_queries = &.{ named, second };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    for ([_]@TypeOf(second.query.query_type){ .shortest_path, .k_shortest_paths }) |kind| {
+        second.query.query_type = kind;
+        second.query.target_nodes = null;
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        second.query.target_nodes = .{ .identities = &.{.{ .key = "target", .table = "outside" }} };
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        second.query.target_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        second.query.target_nodes = .{ .keys = &.{"target"} };
+        source.graph_queries = &.{ named, second };
+        try requireArtifactTraversal(source);
+    }
 
     var req = GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "relations"),
