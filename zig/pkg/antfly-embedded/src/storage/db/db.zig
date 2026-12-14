@@ -122516,6 +122516,9 @@ fn runScopedSplitQuality(path: []const u8) !void {
     const a = std.heap.smp_allocator;
     const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(384 << 20));
     defer a.free(raw);
+    var fixture_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &fixture_digest, .{});
+    std.debug.print("split_quality_fixture sha256={s}\n", .{std.fmt.bytesToHex(fixture_digest, .lower)});
     const parsed = try std.json.parseFromSlice(Plan, a, raw, .{});
     defer parsed.deinit();
     const plan = parsed.value;

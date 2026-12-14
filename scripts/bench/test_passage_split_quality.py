@@ -27,6 +27,7 @@ from passage_split_quality import (
 
 def make_log(seed, reuse):
     lines = ["split_reuse members=10 decoded=8 exact_suffix=2"] if reuse else []
+    lines.append("split_quality_fixture sha256=" + "a" * 64)
     for phase in range(2):
         for index in range(72):
             scope = index // 9
@@ -34,7 +35,7 @@ def make_log(seed, reuse):
                 f"split_quality order={seed} pass={phase} ordinal={index} scope={scope} "
                 f"tenant={scope % 2} held_out={str(index % 9 != 0).lower()} hits10=7 hits100={84 + reuse}"
             )
-    return "\n".join(lines + ["1 passed; 0 skipped; 0 failed; 0 leaked."])
+    return "\n".join(lines + ["1 passed; 0 skipped; 0 failed; 0 leaked.", ""])
 
 
 class SplitQuality(unittest.TestCase):
@@ -269,11 +270,21 @@ class SplitQuality(unittest.TestCase):
             text.replace("ordinal=7 ", "ordinal=6 "),
             text.replace("hits10=7", "hits10=11"),
             text.replace("1 passed", "0 passed"),
+            text.replace("1 passed", "11 passed"),
+            text + "\n1 passed; 0 skipped; 0 failed; 0 leaked.",
         ):
             with self.assertRaises(ValueError):
                 receipts(bad, 17, True)
         with self.assertRaises(ValueError):
             receipts(text, 17, False)
+
+    def test_reject_mismatched_corpora_and_oracles(self):
+        pairs = {k: (make_log(k, False), make_log(k, True)) for k in (17, 31)}
+        a, b = pairs[31]
+        changed = b.replace("a" * 64, "b" * 64)
+        for other in (a, a.replace("a" * 64, "b" * 64)):
+            with self.assertRaisesRegex(ValueError, "unpaired quality fixtures"):
+                compare({**pairs, 31: (other, changed)})
 
     def test_reject_unpaired_tenant(self):
         pairs = {k: (make_log(k, False), make_log(k, True)) for k in (17, 31)}
