@@ -49,12 +49,21 @@ pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
     };
 }
 
+/// A durable SQL proof floor does not enable additional restore commands.
+pub fn catalogDecoderVersion(version: u16) ?u16 {
+    if (version == topology_protocol.sql_binding_pq_version) return version;
+    return restoreTopologyDecoderVersion(version);
+}
+
 test "QuePaxa restore topology admits audience bindings with an explicit voter decoder" {
     try std.testing.expectEqual(@as(?u16, restore_activation_decoder_version), restoreTopologyDecoderVersion(restore_topology_version));
     try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_audience_bindings_version));
     try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_single_audience_binding_version));
     try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.managed_table_file_cipher_version));
     try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.native_restore_mldsa87_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.sql_binding_pq_version), catalogDecoderVersion(topology_protocol.sql_binding_pq_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.sql_binding_pq_version));
+    try std.testing.expectEqual(@as(?u16, null), catalogDecoderVersion(topology_protocol.initial_fk_retirement_pq_version));
 }
 
 /// Application decoder capability. SQL admission still uses the catalog's
@@ -504,7 +513,7 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .store = self.store, .group = group };
             const cut = try self.captureReadCut(&capture);
             const current = capture.activation;
-            if (current) |activation| if (restoreTopologyDecoderVersion(activation.version) == null)
+            if (current) |activation| if (catalogDecoderVersion(activation.version) == null)
                 return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
@@ -821,7 +830,7 @@ pub fn Group(comptime Peer: type) type {
                 defer parsed.deinit();
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
-                    const decoder = restoreTopologyDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
+                    const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }

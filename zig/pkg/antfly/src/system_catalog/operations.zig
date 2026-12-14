@@ -1058,6 +1058,18 @@ pub fn storeRootPage(svc: anytype, alloc: std.mem.Allocator, context: operation.
     return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .authorized_page = request });
 }
 
+pub fn readSqlRelationBoot(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return switch (input) {
+        .sql_relation_boot_read => |query| store.sqlRelationBootJson(alloc, svc.metadata_group_id, query),
+        .sql_relation_lifetime_page => |query| store.sqlRelationLifetimesJson(alloc, svc.metadata_group_id, query.selection, query.after, query.limit, query.include_hidden),
+        else => error.InvalidArgument,
+    };
+}
+
 pub fn storeRootEnrollmentStatus(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, identity: @import("../metadata/store_root_enrollment.zig").Identity) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try identity.validate();
@@ -3287,20 +3299,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             callBackupRestore(svc, alloc, context, input)
         else
             error.UnsupportedOperation,
-        .sql_relation_boot_read => |query| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlRelationBootJson(alloc, svc.metadata_group_id, query);
-        },
-        .sql_relation_lifetime_page => |query| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlRelationLifetimesJson(alloc, svc.metadata_group_id, query.selection, query.after, query.limit, query.include_hidden);
-        },
+        .sql_relation_boot_read, .sql_relation_lifetime_page => readSqlRelationBoot(svc, alloc, context, input),
         .sql_relation_boot_submit => |bytes| @import("../metadata/sql/relation_lifecycle/boot_service.zig").submit(svc, alloc, context, bytes),
         .fk_generation_publication_begin => |plan| mutateFkGenerationPublication(svc, alloc, context, .{ .plan_id = plan.id, .child_table_id = plan.child_before.table_id, .expected_revision = 0, .action = .begin, .plan = plan, .catalog_coverage = plan.catalog_coverage }),
         .fk_generation_publication_mutate => |command| mutateFkGenerationPublication(svc, alloc, context, command),

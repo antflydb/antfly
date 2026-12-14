@@ -319,12 +319,15 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (Catalog.restoreTopologyDecoderVersion(ready) == null) return error.TableTopologyProtocolUpgradeRequired;
-                if (self.restore_control and ready != Catalog.graph_topology_version) return;
+                // Hybrid root enrollment requires the full SQL proof decoder.
+                // Neither a restore nor a lower intermediate floor enables it.
+                const proof = ready == topology_protocol.pq_store_root_version or ready == topology_protocol.sql_binding_pq_version;
+                if (!proof and Catalog.restoreTopologyDecoderVersion(ready) == null) return error.TableTopologyProtocolUpgradeRequired;
+                if (!proof and self.restore_control and ready != Catalog.graph_topology_version) return;
                 // Some ordinary operations inherit the stored decoder floor.
                 // They may retain it without enabling new catalog commands.
                 const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
-                if (!active.satisfies(self.group.topologyActivation(ready))) return error.TableTopologyProtocolUpgradeRequired;
+                if (!active.satisfies(self.group.topologyActivation(if (proof) topology_protocol.sql_binding_pq_version else ready))) return error.TableTopologyProtocolUpgradeRequired;
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -441,14 +444,14 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
-                // Graph registry admission may activate its own decoder.
-                // The voter rechecks the live membership before publishing it.
-                if (required_version != Catalog.graph_topology_version)
+                // Graph and hybrid enrollment may activate their own decoder.
+                // The voter checks every live member before publication.
+                if (required_version != Catalog.graph_topology_version and required_version != topology_protocol.sql_binding_pq_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
                 const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
-                if (Catalog.restoreTopologyDecoderVersion(required.version) == null) return error.TableTopologyProtocolUpgradeRequired;
+                if (Catalog.catalogDecoderVersion(required.version) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
@@ -469,12 +472,14 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     try service.transitionRequiredCoordinatedDecoderVersion(self.group.peer.alloc, command);
                 const activation = try self.group.store.topologyActivation(cut.group);
-                const supported = if (self.restore_control and command == .apply_restore_staging)
+                const supported = if (command == .apply_sql_relation_boot and required == topology_protocol.sql_binding_pq_version)
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restoreTopologyDecoderVersion(required) != null
                 else
                     required <= Catalog.table_topology_version;
                 if (!supported) return error.TableTopologyProtocolUpgradeRequired;
-                if (activation) |active| if (Catalog.restoreTopologyDecoderVersion(active.version) == null)
+                if (activation) |active| if (Catalog.catalogDecoderVersion(active.version) == null)
                     return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -973,11 +978,13 @@ fn AdapterFor(comptime Group: type) type {
                 .schema_validation_receipt_read,
                 => return operations.callSchemaValidation(&session, a, request, input),
                 .schema_validation_submit => |command| return retryUnapplied(&session, request, submitSchemaValidation, .{ a, request, command }),
+                .sql_relation_boot_read, .sql_relation_lifetime_page => return operations.readSqlRelationBoot(&session, a, request, input),
+                .sql_relation_boot_submit => |bytes| return retryUnapplied(&session, request, @import("sql/relation_lifecycle/boot_service.zig").submit, .{ a, request, bytes }),
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();
                     try session.ensureCatalogDecoderActivation(request, topology_protocol.store_root_enrollment_version);
-                    return operations.storeRootMutation(&session, a, request, input);
+                    return retryUnapplied(&session, request, operations.storeRootMutation, .{ a, request, input });
                 },
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
                 .native_raft_return_cutover => |command| {
@@ -1408,7 +1415,7 @@ fn AdapterFor(comptime Group: type) type {
             defer self.peer.mutex.unlock(self.peer.io);
             const index = try self.appliedIndex(cfg.group);
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
-            return snapshotSource(self, index).snapshot_status;
+            return (try activatedSnapshotSource(self, index)).snapshot_status;
         }
 
         fn runtimeTopology(raw: *anyopaque) !api.MetadataRuntimeTopology {
@@ -1433,6 +1440,17 @@ fn AdapterFor(comptime Group: type) type {
             };
         }
 
+        fn activatedSnapshotSource(self: *Group, index: u64) !AdminSnapshotSource {
+            var source = snapshotSource(self, index);
+            // Do not trigger repeated registration probes before enrollment.
+            if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
+                const version = topology_protocol.sql_binding_pq_version;
+                if (active.satisfies(self.topologyActivation(version)))
+                    source.snapshot_status.store_registration_protocol_version = version;
+            }
+            return source;
+        }
+
         const AdminCapture = struct {
             group: *Group,
             budget: RoutingBudget,
@@ -1446,7 +1464,7 @@ fn AdapterFor(comptime Group: type) type {
                 // cancellation hooks that may acquire other storage locks.
                 var capture_budget = self.budget;
                 capture_budget.cancellation = .none;
-                self.result = try api.captureSnapshotProjection(self.group.peer.alloc, snapshotSource(self.group, index), capture_budget);
+                self.result = try api.captureSnapshotProjection(self.group.peer.alloc, try activatedSnapshotSource(self.group, index), capture_budget);
             }
         };
 

@@ -34,6 +34,10 @@ from conftest import (
     setting_authority_header,
 )
 from helpers import wait_until
+from test_backup_restore import _quepaxa_backend
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 def _close_cleanly(server):
@@ -51,11 +55,11 @@ def _metadata_runs(server):
         yield path.read_bytes()
 
 
-def _sql(server, statement):
+def _sql(server, statement, *, api_url=None):
     deadline = time.monotonic() + 30
     while True:
         response = requests.post(
-            server.api_url + "/sql",
+            (api_url or server.api_url) + "/sql",
             json={"statement": statement},
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=30,
@@ -181,13 +185,13 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         server.stop()
 
 
-def _boot_observation(server, table_id=None):
-    query = {"node": 2}
+def _boot_observation(metadata_url, table_id=None, *, node=2):
+    query = {"node": node}
     if table_id is not None:
         query["binding_table"] = table_id
     body = json.dumps({"sql_relation_boot_read": query}).encode()
     response = requests.post(
-        server.metadata_admin_url + "/internal/v1/system-catalog",
+        metadata_url + "/internal/v1/system-catalog",
         data=body,
         headers={
             **internal_service_headers(),
@@ -228,7 +232,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         key_id = proof["identity"]["pq_key_id"]
 
         def ready():
-            observed = _boot_observation(server)
+            observed = _boot_observation(server.metadata_admin_url)
             if not observed or not observed["registration_current"]:
                 return None
             record = observed["record"]
@@ -244,14 +248,14 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         )
         table_id = int(created["ddl_receipt"]["table_id"])
         assert _sql(server, "INSERT INTO raft_image VALUES (7)")["rows_affected"] == 1
-        original = _boot_observation(server, table_id)["initialized"]
+        original = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert original["kind"] == "initialized" and original["version"] == 2
         assert original["boot_generation"] == first["generation"]
 
         # Observe the signed clean drain on the still-running metadata process.
         server.data_proc.send_signal(signal.SIGTERM)
         assert server.data_proc.wait(timeout=30) == 0, server.debug_logs()
-        closed = _boot_observation(server)["record"]
+        closed = _boot_observation(server.metadata_admin_url)["record"]
         assert (
             closed["phase"] == "clean" and closed["generation"] == first["generation"]
         )
@@ -266,7 +270,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         assert second["instance"] != first["instance"]
         assert not second["unclean_restart"]
         assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["7"]]
-        adopted = _boot_observation(server, table_id)["initialized"]
+        adopted = _boot_observation(server.metadata_admin_url, table_id)["initialized"]
         assert adopted["kind"] == "adopted" and adopted["version"] == 2
         assert adopted["boot_generation"] == second["generation"]
         assert (
@@ -275,3 +279,114 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
         )
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
+        _quepaxa_backend(auth_enabled=True),
+    ],
+    indirect=True,
+)
+def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+        baseline = cluster.metadata_snapshot(0)["status"]
+        assert baseline.get("store_registration_protocol_version", 0) == 0
+    cluster._enroll_store_roots(prepare_pq=True)
+    if cluster.backend == "quepaxa":
+        for index in range(len(cluster.metadata_procs)):
+            status = cluster.metadata_snapshot(index)["status"]
+            assert status["store_registration_protocol_version"] >= 340
+            assert (
+                status["table_topology_protocol_version"]
+                == baseline["table_topology_protocol_version"]
+            )
+        # Root enrollment activates the proof decoder after the initial
+        # registration. Re-register immediately instead of waiting for a probe.
+        owner = cluster.data_procs[0]
+        owner.send_signal(signal.SIGTERM)
+        assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=False, index=0)
+    leader = (
+        1
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert leader, cluster.debug_logs()
+    node = cluster.data_node_ids[0]
+    writer = cluster.data_api_urls[0]
+
+    def observe(voter, *, table_id=None, phase="ready"):
+        def current():
+            reply = _boot_observation(
+                cluster.metadata_admin_urls[voter - 1], table_id, node=node
+            )
+            if not reply or not reply["registration_current"]:
+                return None
+            if (
+                table_id is None
+                and phase == "ready"
+                and not reply.get("sql_binding_pq_key_id")
+            ):
+                return None
+            return reply if reply["record"]["phase"] == phase else None
+
+        value = wait_until(current, timeout_s=30, interval_s=0.25)
+        assert value, cluster.debug_logs()
+        return value
+
+    before = observe(leader)
+    pin = bytes(before["sql_binding_pq_key_id"])
+    assert len(pin) == 32 and any(pin)
+    created = _sql(
+        cluster,
+        "CREATE UNLOGGED TABLE failover_image (id BIGINT PRIMARY KEY)",
+        api_url=writer,
+    )
+    table = int(created["ddl_receipt"]["table_id"])
+    inserted = _sql(cluster, "INSERT INTO failover_image VALUES (8)", api_url=writer)
+    assert inserted["rows_affected"] == 1
+    original = observe(leader, table_id=table)["initialized"]
+    assert original["kind"] == "initialized" and original["version"] == 2
+    assert original["boot_generation"] == before["record"]["generation"]
+
+    # Keep the original metadata voter offline for the drain and new claim.
+    old = cluster.metadata_procs[leader - 1]
+    old.kill()
+    old.wait(timeout=10)
+    successor = (
+        2
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert successor and successor != leader, cluster.debug_logs()
+    assert bytes(observe(successor)["sql_binding_pq_key_id"]) == pin
+    assert observe(successor, table_id=table)["initialized"] == original
+
+    owner = cluster.data_procs[0]
+    owner.send_signal(signal.SIGTERM)
+    assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+    closed = observe(successor, phase="clean")
+    assert closed["record"]["generation"] == original["boot_generation"]
+    cluster.restart_crashed_node(metadata=False, index=0)
+    reopened = observe(successor)
+    assert bytes(reopened["sql_binding_pq_key_id"]) == pin
+    current = reopened["record"]
+    assert current["generation"] == original["boot_generation"] + 1
+    assert current["instance"] != before["record"]["instance"]
+    assert not current["unclean_restart"]
+    adopted = observe(successor, table_id=table)["initialized"]
+    assert adopted["kind"] == "adopted" and adopted["version"] == 2
+    assert adopted["boot_generation"] == current["generation"]
+    assert (
+        adopted["binding"]["physical_root_incarnation"]
+        == original["binding"]["physical_root_incarnation"]
+    )
+    assert _sql(cluster, "SELECT id FROM failover_image", api_url=writer)["rows"] == [
+        ["8"]
+    ]

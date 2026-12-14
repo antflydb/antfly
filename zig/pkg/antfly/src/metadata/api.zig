@@ -54,6 +54,9 @@ pub const MetadataStatus = struct {
     reallocation_barrier_protocol_version: u16 = 0,
     /// Zero means the peer cannot decode atomic table-topology transitions.
     table_topology_protocol_version: u16 = 0,
+    /// Optional separate decoder ceiling for store registration. The owner
+    /// must also observe durable activation before advertising a capability.
+    store_registration_protocol_version: u16 = 0,
     /// Maximum embedded runtime-status record version this replica can apply;
     /// zero means the peer predates rolling-safe format negotiation.
     runtime_status_record_version: u16 = 0,

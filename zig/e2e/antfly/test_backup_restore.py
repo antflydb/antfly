@@ -1815,6 +1815,8 @@ class ThreeByThreeBackupCluster:
         identity = proof["identity"]
         identity["root_incarnation"] = int(identity["root_incarnation"])
         identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+        if "pq_key_id" in identity:
+            identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
         proof["signature"] = list(bytes.fromhex(proof["signature"]))
 
         def call(voter, query):

@@ -34463,7 +34463,7 @@ pub const DataServer = struct {
             uri
         else
             "";
-        const capabilities = storeCapabilitiesForMetadata(@min(activated_version, protocol_snapshot.status.table_topology_protocol_version));
+        const capabilities = registrationCapabilities(protocol_snapshot.status, activated_version);
         var record: antfly.metadata.table_manager.StoreRecord = .{
             .store_id = registration.store_id,
             .node_id = registration.node_id,
@@ -35265,7 +35265,7 @@ pub const DataServer = struct {
             // A new leader can support more than the mixed membership has
             // activated. Bound probes while waiting for that membership to upgrade.
             if (self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire) < 60_000) break :stale false;
-            const supported = storeCapabilitiesForMetadata(snapshot.status.table_topology_protocol_version);
+            const supported = registrationCapabilities(snapshot.status, std.math.maxInt(u16));
             break :stale record.native_generation_restore_version < supported.native_restore or
                 record.artifact_sources_protocol_version < supported.artifact_sources or
                 (self.data_raft != null and record.relational_topology_protocol_version < supported.relational);
@@ -48596,7 +48596,18 @@ fn runtimeStatusReadyForStoreRegistration(ready_version: u16) bool {
 }
 
 /// Registration and subsequent reports cross the same strict store decoder.
-fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16, native_restore: u16, artifact_sources: u16 } {
+fn registrationCapabilities(status: antfly.metadata_api.MetadataStatus, activated: u16) RegistrationCapabilities {
+    var caps = storeCapabilitiesForMetadata(@min(activated, status.table_topology_protocol_version));
+    // QuePaxa can decode SQL binding proofs independently of table DDL.
+    // Keep relational and artifact capabilities under the ordinary ceiling.
+    if (status.store_registration_protocol_version != 0)
+        caps.native_restore = storeCapabilitiesForMetadata(@min(activated, status.store_registration_protocol_version)).native_restore;
+    return caps;
+}
+
+const RegistrationCapabilities = struct { relational: u16, native_restore: u16, artifact_sources: u16 };
+
+fn storeCapabilitiesForMetadata(topology_version: u16) RegistrationCapabilities {
     const topology = @import("../metadata/topology_protocol.zig");
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
