@@ -45335,17 +45335,24 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
             try std.testing.expectEqual(self.capture_mask, self.closed_mask);
 
-            request.statement = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes";
-            self.beginRangeStatement(.protected_join, false);
-            try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
-            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
-            self.route.sql_authority.?.roles = &authorizing_roles;
-            self.beginRangeStatement(.protected_join, false);
-            {
+            for ([_][]const u8{
+                "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes",
+                "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)",
+                "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC",
+            }, 0..) |statement, index| {
+                request.statement = statement;
+                self.route.sql_authority.?.roles = initial_roles;
+                self.beginRangeStatement(.protected_join, false);
+                try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+                try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+                self.route.sql_authority.?.roles = &authorizing_roles;
+                self.beginRangeStatement(.protected_join, false);
                 var result = try backend.vtable.execute(backend.context, alloc, login, request);
                 defer result.deinit();
                 try self.requireConfirmed();
                 try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+                if (index == 2)
+                    try std.testing.expectEqualStrings("trip\x00\xff", (try result.cell(alloc, 0, 0)).bytea.?);
             }
 
             self.beginRangeStatement(.protected, false);
@@ -45888,7 +45895,6 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     }
     for ([_]struct { sql: []const u8, predicate: bool = false }{
         .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'" },
-        .{ .sql = "SELECT notes FROM research.records WHERE _id = 'row' ORDER BY notes" },
         .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
     }) |statement| {
         const calls_before = fixture.delivered;
@@ -45905,7 +45911,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         }
         try std.testing.expectEqual(calls_before, fixture.delivered);
     }
-    req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row'";
+    req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row' ORDER BY notes";
     {
         var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
         defer result.deinit();

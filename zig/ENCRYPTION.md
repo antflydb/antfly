@@ -3693,7 +3693,10 @@ open cursors.
 
 Direct equijoins can compare qualified protected columns and return
 qualified public or protected columns. An `ON` clause may combine
-column equalities with `AND`, including nested conjunctions. Every
+column equalities with `AND`, including nested conjunctions. An explicit
+`USING` list can match one or more same-named columns. The outermost
+join can return a merged key by its unqualified name. Both inputs still
+require authorization. `NATURAL JOIN` is outside this path. Every
 protected operand needs its own decrypt grant, even when the query
 returns only public IDs.
 Matching rows can reveal equality. The coordinator therefore retains
@@ -3705,6 +3708,10 @@ both `notes` decrypt grants.
 SELECT r._id, l._id
 FROM range_records r JOIN range_labels l ON r.notes = l.notes
 ```
+
+On encrypted APFS, stripped Debug CLI `fd6b3ce06558` passed two Pgwire
+cases covering a merged protected binary key, a mixed native and managed
+join, and a prepared composite `USING` join across grant changes.
 
 Stripped Debug CLI `59747ce4f1cf` passed three clustered SQL cases on
 encrypted APFS. A prepared self-join compared two independently protected

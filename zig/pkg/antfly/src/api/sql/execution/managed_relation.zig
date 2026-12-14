@@ -54,7 +54,11 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
         select.locking != null or select.columns.len == 0 or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
-        if (column.wildcard or column.expression != null or std.mem.indexOfScalar(u8, column.field, 0) == null) return false;
+        if (column.wildcard or column.expression != null) return false;
+        // A USING output names the merged key. Both underlying columns
+        // already participate in the same grant checks as hidden keys.
+        if (std.mem.indexOfScalar(u8, column.field, 0) == null and
+            (source.join.keys != .using or columnOrdinal(source.join.keys.using, column.field) == null)) return false;
     }
     root.managed_join = source;
     root.managed_plaintext_order = select.order_by;
@@ -68,10 +72,9 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
     switch (source.*) {
         .table => |t| return t.search == null and t.graph == null and t.graph_search == null and !t.prepared_rows and !t.mutation_target,
         .join => |join| {
-            if (join.keys != .none or join.membership != null or join.demand != null or join.single_row) return false;
-            const on = join.condition orelse return false;
+            if (join.membership != null or join.demand != null or join.single_row) return false;
             if (!directJoin(join.left, depth - 1) or !directJoin(join.right, depth - 1)) return false;
-            visitEqualities(on, 32, null) catch return false;
+            visitJoinKeys(source, null) catch return false;
             return true;
         },
         else => return false,
@@ -80,14 +83,18 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
 
 fn projectsFrom(source: *const local.sql_ast.Relation, target: domain.Target, field: []const u8) bool {
     const end = std.mem.lastIndexOfScalar(u8, field, 0) orelse return false;
+    return containsTable(source, target, field[0..end]);
+}
+
+fn containsTable(source: *const local.sql_ast.Relation, target: domain.Target, qualifier: ?[]const u8) bool {
     switch (source.*) {
         .table => |t| {
             if (!std.mem.eql(u8, t.name.table, target.table)) return false;
             if (t.name.namespace) |ns| if (!std.mem.eql(u8, ns, target.namespace)) return false;
             if (t.name.database) |db| if (!std.mem.eql(u8, db, target.database)) return false;
-            return std.mem.eql(u8, field[0..end], t.alias orelse t.name.table);
+            return qualifier == null or std.mem.eql(u8, qualifier.?, t.alias orelse t.name.table);
         },
-        .join => |join| return projectsFrom(join.left, target, field) or projectsFrom(join.right, target, field),
+        .join => |join| return containsTable(join.left, target, qualifier) or containsTable(join.right, target, qualifier),
         else => return false,
     }
 }
@@ -121,9 +128,28 @@ fn visitEqualities(on: *const local.sql_ast.Scalar, depth: usize, selection: ?Jo
     }
 }
 
+fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?JoinSelection) !void {
+    const join = source.join;
+    switch (join.keys) {
+        .none => try visitEqualities(join.condition orelse return error.UnsupportedSqlExecution, 32, selection),
+        .natural => return error.UnsupportedSqlExecution,
+        .using => |names| {
+            if (names.len == 0 or join.condition != null or join.kind == .cross) return error.UnsupportedSqlExecution;
+            const policy = selection orelse return;
+            // Resolve each USING name on both inputs before the binder
+            // merges them. A sibling join cannot request this table's keys.
+            if (!containsTable(source, policy.target, null)) return;
+            for (names) |name| {
+                const ordinal = columnOrdinal(policy.names, name) orelse continue;
+                policy.selected.set(ordinal);
+            }
+        },
+    }
+}
+
 fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
     if (source.* != .join) return;
-    try visitEqualities(source.join.condition.?, 32, .{
+    try visitJoinKeys(source, .{
         .source = source,
         .target = target,
         .names = protected_names,

@@ -4908,16 +4908,22 @@ def test_clustered_relational_column_replacement(
             assert reads.execute(
                 attachment_select, (row_key,), prepare=True
             ).fetchall() == [(attachment,)]
-            hidden_composite = (
+            composite_prefix = (
                 "SELECT a._id, b._id FROM column_records a JOIN column_records b "
-                "ON a.attachment = b.attachment AND (b.notes = a.notes AND a.visits = b.visits)"
+            )
+            composite_conditions = (
+                "ON a.attachment = b.attachment AND (b.notes = a.notes AND a.visits = b.visits)",
+                "USING (attachment, notes, visits)",
             )
 
-            def composite_rows():
-                return reads.execute(hidden_composite, prepare=True).fetchall()
+            def composite_rows(condition):
+                return reads.execute(
+                    composite_prefix + condition, prepare=True
+                ).fetchall()
 
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                composite_rows()
+            for condition in composite_conditions:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    composite_rows(condition)
             for statement in (notes_select, readback):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     reads.execute(statement, (row_key,), prepare=True)
@@ -4926,11 +4932,13 @@ def test_clustered_relational_column_replacement(
             assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
                 (notes_marker, attachment, 2)
             ]
-            assert composite_rows() == [(row_key, row_key)]
+            for condition in composite_conditions:
+                assert composite_rows(condition) == [(row_key, row_key)]
             with connect(admin) as conn:
                 conn.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                composite_rows()
+            for condition in composite_conditions:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    composite_rows(condition)
             for statement in (attachment_select, readback):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     reads.execute(statement, (row_key,), prepare=True)
@@ -4939,7 +4947,8 @@ def test_clustered_relational_column_replacement(
             ]
             with connect(admin) as conn:
                 conn.execute(f"GRANT {role_names[2]} TO {reader[0]}")
-            assert composite_rows() == [(row_key, row_key)]
+            for condition in composite_conditions:
+                assert composite_rows(condition) == [(row_key, row_key)]
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (notes_marker, attachment, 2)
         ]
@@ -5175,7 +5184,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     native = {**target, "table": "range_native"}
     with connect(admin) as conn:
         conn.execute(
-            "CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT, code BYTEA)"
+            "CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT, notes BYTEA)"
         )
         conn.execute(
             "INSERT INTO range_native VALUES ('0-lower', 9, %s), ('z-upper', 11, %s)",
@@ -5369,11 +5378,26 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         expected_matches = [("0-lower", "z-upper")]
 
+        def using_rows():
+            return reads.execute(
+                "SELECT notes, r._id, l._id FROM range_records r "
+                "JOIN range_labels l USING (notes)",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def mixed_using():
+            return reads.execute(
+                "SELECT n.score, l._id FROM range_native n "
+                "JOIN range_labels l USING (notes)",
+                prepare=True,
+            ).fetchall()
+
         def mixed_key_rows(composite=False):
             extra = " AND l.visits = n.score" if composite else ""
             return reads.execute(
                 "SELECT n.score, l._id FROM range_native n "
-                "JOIN range_labels l ON n.code = l.notes" + extra,
+                "JOIN range_labels l ON n.notes = l.notes" + extra,
                 prepare=True,
             ).fetchall()
 
@@ -5381,8 +5405,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            matched_ids()
+        for query in (matched_ids, using_rows, mixed_using):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             hidden_order()
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
@@ -5394,6 +5419,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
         assert matched_ids() == expected_matches
+        assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
+        assert mixed_using() == [(9, "label-only")]
         assert mixed_key_rows() == [(9, "label-only")]
         assert mixed_key_rows(composite=True) == [(9, "label-only")]
         # The only equal protected pair has different public IDs.
@@ -5411,8 +5438,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            matched_ids()
+        for query in (matched_ids, using_rows, mixed_using):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             hidden_order()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
