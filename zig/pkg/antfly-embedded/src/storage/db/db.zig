@@ -149926,6 +149926,57 @@ test "db runUntilIdle defers full text merge pressure without failing" {
     try std.testing.expect(text_index.snapshot().segments.len > 1);
 }
 
+test "native idle drain publishes deferred full text under merge pressure" {
+    const alloc = std.testing.allocator;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 1,
+    };
+    var resources = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    var backend = mem_backend_mod.Backend.init(alloc, .{});
+    defer backend.close();
+    var runtime_store = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer runtime_store.deinit();
+    var repair_storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer repair_storage.deinit();
+    var path_tmp = try TestDirectory.init("native-idle-text");
+    defer path_tmp.cleanup();
+    var db = try DB.open(alloc, path_tmp.path(), .{
+        .primary_backend = .{ .mem = .{} },
+        .primary_runtime_store = &runtime_store,
+        .physical_root_mode = .external_backend,
+        .resource_manager = &resources,
+        .index_repair_checkpoint_storage = repair_storage.storage(),
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+
+    for (0..24) |index| {
+        var key_buffer: [24]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buffer, "doc:{d}", .{index});
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"body\":\"checkpoint marker\"}" }} });
+    }
+    const previous_batch_size = index_manager_mod.test_text_backfill_batch_size;
+    index_manager_mod.test_text_backfill_batch_size = 1;
+    defer index_manager_mod.test_text_backfill_batch_size = previous_batch_size;
+    try std.testing.expect((try db.admitManagedIndex(.{ .name = "late_text", .kind = .full_text, .config_json = "{}" })) != null);
+
+    const request: types.SearchRequest = .{
+        .index_name = "late_text",
+        .query = .{ .match = .{ .field = "body", .text = "checkpoint" } },
+        .limit = 24,
+    };
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, request));
+    try db.runUntilIdle();
+    var results = try db.search(alloc, request);
+    defer results.deinit();
+    try std.testing.expectEqual(@as(u32, 24), results.total_hits);
+    try std.testing.expectEqual(@as(usize, 0), (try db.indexRepairIntentSummaryForIndex(alloc, "late_text")).runnable);
+}
+
 test "db phrase query survives text compaction deletes and reopen" {
     const alloc = std.testing.allocator;
 

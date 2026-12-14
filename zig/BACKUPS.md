@@ -384,12 +384,20 @@ limit during the foreground drain. The drain exited successfully while
 the index repair entered backoff. A named query confirmed the index
 remained unavailable. The benchmark now addresses the intended index
 by name so a pending build is distinguishable from an empty result.
+The focused storage regression publishes a deferred index with a
+one-byte merge budget and verifies all 24 documents through that index.
 The stripped Debug recovery test admitted a deferred index on an
 AES-256-GCM Lite file, resumed the build after reopening, and verified a
 named search after a second reopen. The results included a document
 written after admission. The test checked every file under the database
 storage directory for the source marker before and after the drain and
 verified that opening the database without the key fails.
+During a separate 4,096-document encrypted build, two of twelve
+concurrent status opens returned `UnexpectedNativePageKind`. The
+writer completed and the file passed a cold check. The matching
+plaintext build returned the same error on three of twelve probes, then
+passed a cold check and 64 named index queries twice. Concurrent status
+reads during either build remain unqualified.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
