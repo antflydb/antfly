@@ -122411,9 +122411,27 @@ test "passage replacement times final acknowledgement through autonomous dense c
     var active = try DB.open(a, active_dir.path(), options);
     defer active.close();
     const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
+    const prepare_images = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES");
+    if (prepare_images and (frozen_shard == null or builtin.os.tag != .linux or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_VECTOR_METADATA") or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_SOURCE_SHARING"))) return error.RequiresFrozenSharingFixture;
     var replacement_options = options;
     if (frozen_shard) |path| {
         try copyFrozenPassageShard(a, path, replacement_dir.path());
+        if (prepare_images) {
+            const blocks = @import("../vector_block_store.zig");
+            const started_images = monotonicTimeNs();
+            const root = try std.fs.path.join(a, &.{ replacement_dir.path(), "source-vectors" });
+            defer a.free(root);
+            var disk = try lsm_backend_mod.NativeStorage.init(a, .threaded);
+            defer disk.deinit();
+            var source = try blocks.Store.openReadOnlyWithBlocks(a, disk.storage(), root);
+            defer source.deinit();
+            // Write only into the isolated scratch copy. Keep this entire
+            // offline reconstruction outside DB open and replay timing.
+            const bytes = try blocks.buildSplitBenchmarkImages(&source, &source.store, true);
+            std.debug.print("passage_replacement_images bytes={} ns={}\n", .{ bytes, monotonicTimeNs() - started_images });
+        }
         replacement_options.prefer_existing_identity_namespace = true;
         replacement_options.table_storage = null;
     }

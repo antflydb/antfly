@@ -6261,7 +6261,10 @@ pub const CheckpointSharing = struct {
         }
         // A hot value justifies one expansion, regardless of its frequency.
         // Otherwise a few common vectors retain an unrelated unique tail.
-        const limit = @min(@as(usize, 65536), 256 + self.repeated_samples * 8);
+        // Once several distinct payloads recur, admit a larger sample
+        // before the early-stop check. Frequency alone earns no credit.
+        const credit: usize = if (self.repeated_samples < 3) 8 else 128;
+        const limit = @min(@as(usize, 65536), 256 + self.repeated_samples * credit);
         if (self.samples.count() >= limit) return;
         // Leave room for hit-list growth even when payloads fill the budget.
         if (self.budget.load(.monotonic) >= sample_limit - 8 * 1024 * 1024) {
@@ -9362,6 +9365,77 @@ test "retained split matrix native lookup benchmark rejects discontinuous captur
     try std.testing.expectError(error.InvalidPlan, splitOracleWidths(rows[0..834], &widths, 1334));
 }
 
+// Offline replay only. Write the same optional metadata as a streaming
+// checkpoint from an already populated, disposable benchmark copy.
+pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, writer_series: bool) !u64 {
+    if (!builtin.is_test or builtin.os.tag != .linux) return error.RequiresLinuxBenchmark;
+    const alloc = destination.alloc;
+    const storage = destination.storage;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    var peak: usize = 0;
+    var live: usize = 0;
+    var matches: usize = 0;
+    var size: u64 = 0;
+    var i: usize = 0;
+    while (i < original.readers.len) {
+        const gen = original.readers[i].generation;
+        var batch: std.ArrayList(ValidatedBlock) = .empty;
+        defer batch.deinit(alloc);
+        while (i < original.readers.len and original.readers[i].generation == gen) : (i += 1) {
+            const block = original.blocks[i];
+            if (block.exclusiveMappedPages()) |mapping| @import("benchmark_payload_aliases.zig").prepareScan(mapping);
+            try batch.append(alloc, .{ .reader = original.readers[i], .block = block });
+        }
+        if (writer_series) {
+            // Feed the same bounded collector in physical writer order.
+            // This offline scan estimates coverage only. Measure live
+            // checkpoint overhead using the incremental WAL fixture.
+            var capture: CheckpointSharing = .{ .alloc = alloc };
+            defer capture.deinit();
+            for (batch.items) |item| {
+                const block_reader = item.reader;
+                if (block_reader.encoding != .float32) continue;
+                for (0..block_reader.count) |row| {
+                    const found = try block_reader.locationAt(row);
+                    if (found != .vector) continue;
+                    const loc = found.vector;
+                    const bytes = block_reader.data[loc.vector_offset..][0..loc.vector_len];
+                    _ = try loc.projectionValueFromPayload(bytes);
+                    try capture.record(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, bytes);
+                }
+            }
+            peak = @max(peak, capture.peak);
+            live += capture.live;
+            matches += capture.hits.items.len;
+            capture.releaseSamples();
+            try cacheCheckpoint(destination, batch.items, &capture);
+        } else try cacheValidatedGeneration(destination, batch.items);
+        const image = try metadataPath(destination, gen);
+        defer alloc.free(image);
+        size += try storage.fileSize(image);
+        const f = try std.Io.Dir.cwd().openFile(io, image, .{});
+        defer f.close(io);
+        const map = try std.posix.mmap(null, @intCast(try storage.fileSize(image)), .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+        defer std.posix.munmap(map);
+        _ = try bench.evictMappedFile(alloc, f, map);
+    }
+    if (destination == &original.store) {
+        // The private DB copy must not inherit warm payloads from reconstruction.
+        for (original.blocks, original.store.manifest_segments) |block, segment| {
+            if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+            const path = try checkpointBlockPathAlloc(alloc, original.store.root_dir, segment.generation, segment.shard_id);
+            defer alloc.free(path);
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            try file.sync(io);
+            _ = try bench.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+        }
+    }
+    if (writer_series) std.debug.print("split_writer live={} matches={} peak_bytes={}\n", .{ live, matches, peak });
+    return size;
+}
+
 test "retained split matrix native lookup benchmark" {
     const plan_path = std.c.getenv("ANTFLY_BENCH_SPLIT_PLAN") orelse return error.SkipZigTest;
     const table_path = std.c.getenv("ANTFLY_BENCH_SPLIT_TABLE") orelse return error.MissingTablePath;
@@ -9427,47 +9501,7 @@ test "retained split matrix native lookup benchmark" {
         const before = try bench.Device.baseline() orelse return error.MissingBenchmarkDevice;
         const started = readWindowClock({});
         var destination: Store = .{ .alloc = alloc, .storage = storage, .root_dir = path };
-        var size: u64 = 0;
-        var i: usize = 0;
-        while (i < original.readers.len) {
-            const gen = original.readers[i].generation;
-            var batch: std.ArrayList(ValidatedBlock) = .empty;
-            defer batch.deinit(alloc);
-            while (i < original.readers.len and original.readers[i].generation == gen) : (i += 1) {
-                const block = original.blocks[i];
-                if (block.exclusiveMappedPages()) |mapping| @import("benchmark_payload_aliases.zig").prepareScan(mapping);
-                try batch.append(alloc, .{ .reader = original.readers[i], .block = block });
-            }
-            if (writer_series) {
-                // Feed the same bounded collector in physical writer order.
-                // This offline scan estimates coverage only. Measure live
-                // checkpoint overhead using the incremental WAL fixture.
-                var capture: CheckpointSharing = .{ .alloc = alloc };
-                defer capture.deinit();
-                for (batch.items) |item| {
-                    const block_reader = item.reader;
-                    if (block_reader.encoding != .float32) continue;
-                    for (0..block_reader.count) |row| {
-                        const found = try block_reader.locationAt(row);
-                        if (found != .vector) continue;
-                        const loc = found.vector;
-                        const bytes = block_reader.data[loc.vector_offset..][0..loc.vector_len];
-                        _ = try loc.projectionValueFromPayload(bytes);
-                        try capture.record(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, bytes);
-                    }
-                }
-                capture.releaseSamples();
-                try cacheCheckpoint(&destination, batch.items, &capture);
-            } else try cacheValidatedGeneration(&destination, batch.items);
-            const image = try metadataPath(&destination, gen);
-            defer alloc.free(image);
-            size += try storage.fileSize(image);
-            const f = try std.Io.Dir.cwd().openFile(io, image, .{});
-            defer f.close(io);
-            const map = try std.posix.mmap(null, @intCast(try storage.fileSize(image)), .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
-            defer std.posix.munmap(map);
-            _ = try bench.evictMappedFile(alloc, f, map);
-        }
+        const size = try buildSplitBenchmarkImages(&original, &destination, writer_series);
         const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
         std.debug.print("split_checkpoint build_ns={} image_bytes={} reads={} bytes={}\n", .{ readWindowClock({}) - started, size, after.reads - before.reads, after.bytes - before.bytes });
     }
@@ -9990,6 +10024,24 @@ test "cold mapped vector blocks validate every shard under an aggregate metadata
     try std.testing.expectEqual(264, mixed.samples.count());
     try std.testing.expectEqual(2047, mixed.hits.items.len);
     for (mixed.hits.items) |hit| try std.testing.expectEqual(0, hit.from.row);
+
+    // A diverse repeated prefix can fund representatives beyond row 280.
+    {
+        var diverse: CheckpointSharing = .{ .alloc = std.testing.allocator };
+        defer diverse.deinit();
+        for (0..515) |n| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(if (n < 512) n else n - 512), .little);
+            try diverse.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+        }
+        for (515..644) |n| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(@min(n, 642)), .little);
+            try diverse.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+        }
+        try std.testing.expectEqual(4, diverse.hits.items.len);
+        try std.testing.expectEqual(642, diverse.hits.items[3].from.row);
+    }
 
     // Race four independent builders against the last 256 KiB of the
     // sampling allowance. Hold them all until reservations have settled.
