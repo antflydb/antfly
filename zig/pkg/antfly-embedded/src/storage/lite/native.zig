@@ -5349,6 +5349,10 @@ pub const OpenOptions = struct {
     /// visible, or (pre-fix) not -- whether to defer its own reclaim.
     test_recovery_mid_scan_hook: if (builtin.is_test) ?*const fn (?*anyopaque) void else void = if (builtin.is_test) null else {},
     test_recovery_mid_scan_ctx: if (builtin.is_test) ?*anyopaque else void = if (builtin.is_test) null else {},
+    test_before_plain_reader_fence: if (builtin.is_test) ?struct {
+        ptr: *anyopaque,
+        run: *const fn (*anyopaque) anyerror!void,
+    } else void = if (builtin.is_test) null else {},
 };
 
 /// Per-owner writer-lease timing, exposed under `background_publications`.
@@ -8079,6 +8083,7 @@ pub const NativeFile = struct {
         }
         errdefer if (result.reader_fence) |fence| opts.reader_coordinator.?.unregister(fence);
         if (plain_reader) {
+            if (builtin.is_test) if (opts.test_before_plain_reader_fence) |hook| try hook.run(hook.ptr);
             // Register with the coordinator *before* acquiring the
             // registry grant below, so `blocks_exclusive` reflects whether
             // this reader actually ended up with a live region slot
@@ -8118,6 +8123,12 @@ pub const NativeFile = struct {
                     else => return err,
                 };
                 if (!std.meta.eql(named, inode_entry.identity)) return error.ReadSnapshotReclaimed;
+                // The inode can stay the same while the writer replaces the
+                // recovered slot and reuses pages before our fence lands.
+                // Validate the on-disk base captured before redo recovery.
+                // Once the fence is held, its retained pages are protected.
+                const retained = loadCheckpointSlot(cipher, file, io, header.page_size, file_size, recovered.index);
+                if (!std.meta.eql(retained, header.checkpoints[recovered.index])) return error.ReadSnapshotReclaimed;
             }
         }
         errdefer if (result.reader_fence_lock) |handle| handle.release(io);
@@ -29363,6 +29374,33 @@ test "lite native file active writer permits readers but blocks second writer" {
     try std.testing.expectEqual(@as(u64, 1), report.commit_sequence);
 
     try std.testing.expectError(error.WouldBlock, writer.vacuum());
+}
+
+test "lite plain reader rejects a checkpoint replaced before admission" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(alloc, tmp, "reader-checkpoint-replaced.aflite");
+    defer alloc.free(path);
+    var writer = try NativeFile.createWithIo(alloc, io, path, .{ .no_sync = true });
+    defer writer.close();
+    _ = try writer.allocatePage("before reader");
+
+    const ReplaceCheckpoint = struct {
+        fn run(ptr: *anyopaque) !void {
+            const file: *NativeFile = @ptrCast(@alignCast(ptr));
+            _ = try file.allocatePage("next checkpoint");
+            _ = try file.allocatePage("replace recovered checkpoint");
+        }
+    };
+    try std.testing.expectError(error.ReadSnapshotReclaimed, NativeFile.openWithIo(alloc, io, path, .{
+        .read_only = true,
+        .test_before_plain_reader_fence = .{ .ptr = &writer, .run = ReplaceCheckpoint.run },
+    }));
+    var reader = try NativeFile.openWithIo(alloc, io, path, .{ .read_only = true });
+    defer reader.close();
+    try std.testing.expectEqual(writer.activeCheckpoint().commit_sequence, reader.activeCheckpoint().commit_sequence);
 }
 
 const FairLockProbe = struct {

@@ -398,6 +398,10 @@ writer completed and the file passed a cold check. The matching
 plaintext build returned the same error on three of twelve probes, then
 passed a cold check and 64 named index queries twice. Concurrent status
 reads during either build remain unqualified.
+The native reader now verifies its recovered on-disk checkpoint after
+acquiring the read fence. A focused test replaces that checkpoint
+between recovery and admission. The stale open requests a fresh
+snapshot, and a retry observes the current checkpoint.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
