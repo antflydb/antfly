@@ -4052,6 +4052,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed cohort checkpoint offers bind the enrolled sender channel and message type",
             "managed table file acknowledgment",
             "managed table file journal",
+            "managed table file authenticated reads",
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",

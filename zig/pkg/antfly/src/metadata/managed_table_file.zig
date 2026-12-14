@@ -45,14 +45,27 @@ pub const Placement = struct {
     }
 };
 
+const base64 = std.base64.standard_no_pad;
+const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+
+fn encodeSignature(signature: *const signing.PqSignature) EncodedSignature {
+    var encoded: EncodedSignature = undefined;
+    _ = base64.Encoder.encode(&encoded, signature);
+    return encoded;
+}
+
+fn verifySignature(encoded: *const EncodedSignature, public: *const signing.PqPublicKey, message: []const u8, domain: []const u8) !void {
+    var signature: signing.PqSignature = undefined;
+    base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
+    if (!std.mem.eql(u8, encoded, &encodeSignature(&signature))) return error.Forbidden;
+    signing.verifyPq(public, message, domain, &signature) catch return error.Forbidden;
+}
+
 pub const Acknowledgment = struct {
     file: keys.ManagedFileProof,
     root: RootProof,
     mldsa87: ?EncodedSignature = null,
 
-    const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
-
-    const base64 = std.base64.standard_no_pad;
     const context = "antfly/managed-table/accepted-install/mldsa87/v1";
 
     pub fn nativeJsonSkipField(self: *const Acknowledgment, comptime field: []const u8) bool {
@@ -70,9 +83,7 @@ pub const Acknowledgment = struct {
         const digest = self.file.installedDigest();
         try self.root.verify(digest);
         const signature = try pq.sign(&try self.root.commitment(digest), context);
-        var encoded: EncodedSignature = undefined;
-        _ = base64.Encoder.encode(&encoded, &signature);
-        self.mldsa87 = encoded;
+        self.mldsa87 = encodeSignature(&signature);
     }
 
     pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: enum { fresh, retained }) !void {
@@ -82,11 +93,7 @@ pub const Acknowledgment = struct {
             if (mode == .fresh and public != null) return error.Forbidden;
             return;
         });
-        var signature: signing.PqSignature = undefined;
-        base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
-        var canonical: EncodedSignature = undefined;
-        if (!std.mem.eql(u8, encoded, base64.Encoder.encode(&canonical, &signature))) return error.Forbidden;
-        signing.verifyPq(public orelse return error.Forbidden, &try self.root.commitment(digest), context, &signature) catch return error.Forbidden;
+        try verifySignature(encoded, public orelse return error.Forbidden, &try self.root.commitment(digest), context);
     }
 
     /// Read the selected native file and field wrappers through their mounted
@@ -274,6 +281,30 @@ pub const OfferPort = struct {
     offer_fn: *const fn (*anyopaque, std.mem.Allocator, OfferRequest, local.api_operation.RequestContext) anyerror!ReservationOffer,
 };
 
+// Read proofs are never journaled. Their classical digest already binds
+// the endpoint, enrolled identity, reporter and all pagination/rotation fields.
+const read_context = "antfly/managed-table/catalog-read/mldsa87/v1";
+
+fn readMessage(digest: [32]u8, signature: [64]u8, key: [32]u8) [128]u8 {
+    return digest ++ signature ++ key;
+}
+
+fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIdentity) !void {
+    if (request.identity.root_incarnation != root.root_incarnation) return error.StoreRootEnrollmentChanged;
+    signing.verify(request.identity.public_key, &digest, request.signature) catch return error.Forbidden;
+    const signature = try root.sign(&readMessage(digest, request.signature, root.key_id), read_context);
+    request.mldsa87 = encodeSignature(&signature);
+}
+
+fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublicKey) !void {
+    const key = public orelse {
+        if (request.mldsa87 != null) return error.Forbidden;
+        return;
+    };
+    const encoded = &(request.mldsa87 orelse return error.Forbidden);
+    try verifySignature(encoded, key, &readMessage(digest, request.signature, signing.pqKeyId(key)), read_context);
+}
+
 pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };
 
 /// Store possession authorizes a read of the exact enrolled root's ticket.
@@ -286,18 +317,24 @@ pub const TicketRequest = struct {
     signature: [64]u8 = @splat(0),
     rotation_sequence: ?u64 = null,
     rotation_recovery: bool = false,
+    mldsa87: ?EncodedSignature = null,
+
+    pub fn nativeJsonSkipField(self: *const TicketRequest, comptime name: []const u8) bool {
+        return (std.mem.eql(u8, name, "rotation_sequence") and self.rotation_sequence == null) or
+            (std.mem.eql(u8, name, "rotation_recovery") and !self.rotation_recovery) or
+            (std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null);
+    }
 
     pub fn jsonStringify(self: TicketRequest, stream: anytype) @TypeOf(stream.*).Error!void {
-        try stream.beginObject();
-        inline for (@typeInfo(TicketRequest).@"struct".field_names) |name| {
-            if ((!std.mem.eql(u8, name, "rotation_sequence") or self.rotation_sequence != null) and
-                (!std.mem.eql(u8, name, "rotation_recovery") or self.rotation_recovery))
-            {
-                try stream.objectField(name);
-                try stream.write(@field(self, name));
-            }
-        }
-        try stream.endObject();
+        try enrollment.writeFields(self, stream);
+    }
+
+    pub fn countersign(self: *TicketRequest, purpose: TicketPurpose, root: *const signing.PqIdentity) !void {
+        try countersignRead(self, try self.digest(purpose), root);
+    }
+
+    pub fn verifyPq(self: *const TicketRequest, purpose: TicketPurpose, public: ?*const signing.PqPublicKey) !void {
+        try verifyRead(self, try self.digest(purpose), public);
     }
 
     fn digest(self: TicketRequest, purpose: TicketPurpose) ![32]u8 {
@@ -337,6 +374,7 @@ pub const TicketRequest = struct {
         if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
             return error.StoreRootEnrollmentChanged;
         var request = self;
+        request.mldsa87 = null;
         request.signature = try root.sign(&try self.digest(purpose));
         return request;
     }
@@ -355,6 +393,24 @@ pub const WorkRequest = struct {
     after_group: ?u64 = null,
     limit: u16 = max_work_page_items,
     signature: [64]u8 = @splat(0),
+
+    mldsa87: ?EncodedSignature = null,
+
+    pub fn nativeJsonSkipField(self: *const WorkRequest, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: WorkRequest, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
+
+    pub fn countersign(self: *WorkRequest, root: *const signing.PqIdentity) !void {
+        try countersignRead(self, try self.digest(), root);
+    }
+
+    pub fn verifyPq(self: *const WorkRequest, public: ?*const signing.PqPublicKey) !void {
+        try verifyRead(self, try self.digest(), public);
+    }
 
     fn digest(self: WorkRequest) ![32]u8 {
         if (self.metadata_group == 0 or self.reporter == 0 or self.limit == 0 or self.limit > max_work_page_items)
@@ -378,6 +434,7 @@ pub const WorkRequest = struct {
         if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
             return error.StoreRootEnrollmentChanged;
         var request = self;
+        request.mldsa87 = null;
         request.signature = try root.sign(&try self.digest());
         return request;
     }

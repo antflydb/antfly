@@ -5362,7 +5362,7 @@ pub const ManagedCohortMount = struct {
             !std.meta.eql(catalog.status.metadata_incarnation, @as(?[32]u8, self.plan.identity.metadata_incarnation)) or
             decoder < versions.managed_file_provision_ticket_version or decoder >= versions.pq_store_root_version)
             return error.CheckpointProofDowngrade;
-        const bytes = try server.status_source.systemCatalog(self.alloc, context, .{ .managed_raft_bootstrap_ticket = request });
+        const bytes = try DataServer.callManagedFileCatalog(server, self.alloc, context, .{ .managed_raft_bootstrap_ticket = request });
         defer self.alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > wire.max_bootstrap_ticket_bytes) return error.InvalidCheckpointVerifier;
         const checked = try std.json.parseFromSlice(wire.BootstrapTicket, self.alloc, bytes, .{});
@@ -5392,7 +5392,7 @@ pub const ManagedCohortMount = struct {
             .reporter = self.reporter,
         }).sign(root, .bootstrap);
         const context = checkpointContext(server);
-        const bytes = server.status_source.systemCatalog(self.alloc, context, .{ .managed_checkpoint_authority = .{
+        const bytes = DataServer.callManagedFileCatalog(server, self.alloc, context, .{ .managed_checkpoint_authority = .{
             .ticket = ticket,
             .peer = peer.node_id,
             .cohort = commitment,
@@ -5507,7 +5507,7 @@ pub const ManagedCohortMount = struct {
         const other = if (source.node_id == identity.node_id) for (self.link.voter_ids) |node| {
             if (node != identity.node_id) break node;
         } else identity.node_id else source.node_id;
-        const bytes = try server.status_source.systemCatalog(self.alloc, checkpointContext(server), .{ .managed_checkpoint_authority = .{
+        const bytes = try DataServer.callManagedFileCatalog(server, self.alloc, checkpointContext(server), .{ .managed_checkpoint_authority = .{
             .ticket = ticket,
             .peer = other,
             .cohort = cut.cohort,
@@ -9531,6 +9531,7 @@ pub const DataServer = struct {
     checkpoint_read_issuer: ?CheckpointReadCapability.Issuer = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
     managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
+    managed_read_auth: @import("managed_replica.zig").ManagedReadAuth = .{},
     managed_file_next_at_ns: u64 = 0,
     graph_cleanup_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
@@ -13488,7 +13489,7 @@ pub const DataServer = struct {
             .metadata_group_id = identity.metadata_group_id,
             .metadata_incarnation = identity.metadata_incarnation,
         }, group, try self.reporterIncarnation());
-        const bytes = try self.status_source.systemCatalog(a, context, .{ .managed_raft_bootstrap_ticket = request });
+        const bytes = try callManagedFileCatalog(self, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
         if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
         const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{ .allocate = .alloc_always });
@@ -13580,7 +13581,7 @@ pub const DataServer = struct {
 
     fn callManagedFileCatalog(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.status_source.systemCatalog(a, context, input);
+        return self.managed_read_auth.call(a, self.dataRaftIo(), self.write_source.replica_root_dir, self.status_source, context, input);
     }
 
     fn runManagedFileRound(self: *DataServer) !void {
@@ -13751,7 +13752,7 @@ pub const DataServer = struct {
             .range_group = mount.plan.group.group_id,
             .reporter = mount.reporter,
         }).sign(root, .bootstrap);
-        const bytes = self.status_source.systemCatalog(self.alloc, ManagedCohortMount.checkpointContext(self), .{ .managed_checkpoint_authority = .{
+        const bytes = callManagedFileCatalog(self, self.alloc, ManagedCohortMount.checkpointContext(self), .{ .managed_checkpoint_authority = .{
             .ticket = ticket,
             .peer = peer,
             .cohort = commitment,
@@ -19298,7 +19299,7 @@ pub const DataServer = struct {
             .reporter = mounted.reporter,
         }).sign(root, .bootstrap);
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
-        const bytes = try self.status_source.systemCatalog(a, context, .{ .managed_raft_bootstrap_ticket = request });
+        const bytes = try callManagedFileCatalog(self, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
         if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
         const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
@@ -19307,7 +19308,7 @@ pub const DataServer = struct {
         const cohort = try ticket.value.verifiedCohort(a, request);
         defer cohort.deinit();
         const checkpoint_policy = @import("../metadata/managed_checkpoint_policy.zig");
-        const authority_bytes = self.status_source.systemCatalog(a, context, .{ .managed_checkpoint_authority = .{
+        const authority_bytes = callManagedFileCatalog(self, a, context, .{ .managed_checkpoint_authority = .{
             .ticket = request,
             .peer = if (role == .source) transfer.to else transfer.from,
             .cohort = commitment,

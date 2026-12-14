@@ -456,7 +456,8 @@ pub const Node = struct {
     }
 
     pub fn managedFileWorkRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, after: ?u64, limit: u16) !managed_file.WorkRequest {
-        const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const request: managed_file.WorkRequest = .{
             .identity = self.managedFileIdentity(authority, root),
             .metadata_group = authority.metadata_group_id,
@@ -663,6 +664,112 @@ pub const ManagedFileProvisioning = struct {
 
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
 const RequestContext = local.api_operation.RequestContext;
+
+/// A store can stage its verifier before metadata enrolls it. Negotiate
+/// only on reads, then keep issuing hybrid requests. A failed countersignature
+/// or missing signer must never trigger a downgrade.
+pub const ManagedReadAuth = struct {
+    hybrid: std.atomic.Value(bool) = .init(false),
+
+    pub fn call(self: *@This(), a: std.mem.Allocator, io: ?std.Io, root_dir: []const u8, source: anytype, context: RequestContext, input: CatalogCall) ![]u8 {
+        const root = switch (input) {
+            .managed_file_work_page => |work| work.identity.root_incarnation,
+            inline .managed_file_provision_ticket, .managed_raft_bootstrap_ticket, .managed_cohort_attestation_scope, .managed_file_offer_assignment => |ticket| ticket.identity.root_incarnation,
+            .managed_checkpoint_authority => |query| query.ticket.identity.root_incarnation,
+            else => return source.systemCatalog(a, context, input),
+        };
+        if (!self.hybrid.load(.acquire)) {
+            if (source.systemCatalog(a, context, input)) |bytes| return bytes else |err| {
+                if (err != error.Forbidden) return err;
+            }
+        }
+        try context.ensureActive();
+        var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io orelse return error.BackendRuntimeUnavailable, root_dir, root)) orelse return error.Forbidden;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        var signed = input;
+        switch (signed) {
+            .managed_file_work_page => |*work| try work.countersign(&pq),
+            .managed_file_provision_ticket => |*ticket| try ticket.countersign(.provision, &pq),
+            .managed_raft_bootstrap_ticket => |*ticket| try ticket.countersign(.bootstrap, &pq),
+            .managed_cohort_attestation_scope => |*ticket| try ticket.countersign(.attest_cohort, &pq),
+            .managed_file_offer_assignment => |*ticket| try ticket.countersign(.offer_file, &pq),
+            .managed_checkpoint_authority => |*query| try query.ticket.countersign(.bootstrap, &pq),
+            else => unreachable,
+        }
+        const response = try source.systemCatalog(a, context, signed);
+        self.hybrid.store(true, .release);
+        return response;
+    }
+};
+
+test "managed table file authenticated reads negotiate once and bind purpose and page" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const signing = local.storage_db_root_signing_identity;
+    var root = try signing.loadOrCreate(a, io, path);
+    defer std.crypto.secureZero(u8, &root.seed);
+    var pq = try signing.preparePqIdentity(a, io, path);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq.seed)).public_key.toBytes();
+    const identity: @import("../metadata/store_root_enrollment.zig").Identity = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .node_id = 7,
+        .store_id = 8,
+        .root_incarnation = root.root_incarnation,
+        .public_key = root.public_key,
+    };
+    const Fixture = struct {
+        public_key: ?*const signing.PqPublicKey = null,
+        calls: usize = 0,
+
+        pub fn systemCatalog(self: *@This(), alloc: std.mem.Allocator, _: RequestContext, input: CatalogCall) ![]u8 {
+            self.calls += 1;
+            switch (input) {
+                .managed_file_work_page => |page| {
+                    try page.verify();
+                    try page.verifyPq(self.public_key);
+                },
+                .managed_raft_bootstrap_ticket => |ticket| {
+                    try ticket.verify(.bootstrap);
+                    try ticket.verifyPq(.bootstrap, self.public_key);
+                },
+                else => return error.Forbidden,
+            }
+            return alloc.dupe(u8, "ok");
+        }
+    };
+    var source: Fixture = .{};
+    var auth: ManagedReadAuth = .{};
+    const page = try (managed_file.WorkRequest{ .metadata_group = 21, .identity = identity, .reporter = 13 }).sign(root);
+    const request: CatalogCall = .{ .managed_file_work_page = page };
+    // A prepared but unenrolled key must not change the old catalog wire.
+    a.free(try auth.call(a, io, path, &source, .{}, request));
+    try std.testing.expectEqual(1, source.calls);
+    source.public_key = &public;
+    a.free(try auth.call(a, io, path, &source, .{}, request));
+    try std.testing.expectEqual(3, source.calls);
+    var ticket = try (managed_file.TicketRequest{ .metadata_group = 21, .identity = identity, .range_group = 401, .reporter = 13 }).sign(root, .bootstrap);
+    a.free(try auth.call(a, io, path, &source, .{}, .{ .managed_raft_bootstrap_ticket = ticket }));
+    try std.testing.expectEqual(4, source.calls);
+    source.public_key = null;
+    try std.testing.expectError(error.Forbidden, auth.call(a, io, path, &source, .{}, request));
+    try std.testing.expectEqual(5, source.calls);
+    var signed_page = page;
+    try signed_page.countersign(&pq);
+    signed_page.limit -= 1;
+    try std.testing.expectError(error.Forbidden, signed_page.verifyPq(&public));
+    try ticket.countersign(.bootstrap, &pq);
+    try std.testing.expectError(error.Forbidden, ticket.verifyPq(.provision, &public));
+    const wire = try std.json.Stringify.valueAlloc(a, ticket, .{});
+    defer a.free(wire);
+    const parsed = try std.json.parseFromSlice(managed_file.TicketRequest, a, wire, .{});
+    defer parsed.deinit();
+    try parsed.value.verifyPq(.bootstrap, &public);
+}
 
 pub const ManagedFileCatalog = struct {
     ptr: *anyopaque,

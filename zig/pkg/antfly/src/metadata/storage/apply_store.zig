@@ -26619,8 +26619,9 @@ pub const ApplyStore = struct {
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
         if (!std.mem.eql(u8, &authority.pending.cluster, &request.identity.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
         const scope = try managed_cohort.Scope.fromAuthority(a, authority);
-        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, scope.requiredVersion());
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, scope.requiredVersion());
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, request.identity, request.reporter);
+        try request.verifyPq(.attest_cohort, try self.managedReadVerifierTxn(&txn, group, request.identity, activation));
         return scope;
     }
 
@@ -29215,6 +29216,12 @@ pub const ApplyStore = struct {
         return runtime;
     }
 
+    fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !?*const StoreRootSigning.PqPublicKey {
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        return if (activation.version >= topology_protocol.managed_file_installation_pq_version) verifier else null;
+    }
+
     pub fn managedFileWorkPageJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.WorkRequest) ![]u8 {
         try request.verify();
         if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
@@ -29226,7 +29233,7 @@ pub const ApplyStore = struct {
         const store = try self.requireManagedFileStoreTxn(&txn, group, request.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
-        try self.requireStoreRootEnrollmentTxn(&txn, group, request.identity);
+        try request.verifyPq(try self.managedReadVerifierTxn(&txn, group, request.identity, activation));
         var key: [160]u8 = undefined;
         const start = try managed_file.workStorePrefix(&key, group, store.store_id, store.replica_root_incarnation);
         var after_buf: [160]u8 = undefined;
@@ -29260,7 +29267,8 @@ pub const ApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
+        try input.verifyPq(.offer_file, try self.managedReadVerifierTxn(&txn, group, input.identity, activation));
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, input.range_group)) orelse return error.StoreRootEnrollmentChanged;
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
         var key: [128]u8 = undefined;
@@ -29346,7 +29354,10 @@ pub const ApplyStore = struct {
         const store = try self.requireManagedFileStoreTxn(txn, group, request.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
-        try self.requireStoreRootEnrollmentTxn(txn, group, request.identity);
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
+        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        const active = activation.version >= topology_protocol.managed_file_installation_pq_version;
+        try request.verifyPq(purpose, if (active) verifier else null);
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
         var key: [256]u8 = undefined;
         const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
@@ -29367,8 +29378,6 @@ pub const ApplyStore = struct {
                     decision.committed.confirm_selection and !entry.hasRotationSelection()) or
                 (decision == .cancelled and entry.pendingCancellationRecovery() != null)))
             {
-                const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
-                _ = try self.storeRootPqKeyTxn(txn, group, enrolled);
                 rotation_pq_key_id = enrolled.pq_key_id;
             } else if (decision == .pending) {
                 if (decision.pending.previous_selected_sequence == null and decision.pending.wrapping_key_refs == null) {
@@ -29396,19 +29405,13 @@ pub const ApplyStore = struct {
                 }
             }
         }
-        var installation_pq_key_id: ?[32]u8 = null;
-        if (entry.hasHybridInstallation() and activation.version < topology_protocol.managed_file_installation_pq_version)
-            return error.InvalidCatalogRecord;
-        if (activation.version >= topology_protocol.managed_file_installation_pq_version or (ticket_entry.rotation != null and entry.hasHybridRotationProofs())) {
-            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
-            const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
-            if (activation.version >= topology_protocol.managed_file_installation_pq_version) {
-                installation_pq_key_id = enrolled.pq_key_id;
-                if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
-            }
-            if (ticket_entry.rotation != null and entry.hasHybridRotationProofs())
-                try entry.verifyHybridRotationProofs(a, verifier orelse return error.StoreRootEnrollmentChanged);
+        const installation_pq_key_id = if (active) enrolled.pq_key_id else null;
+        if (entry.hasHybridInstallation()) {
+            if (!active) return error.InvalidCatalogRecord;
+            try entry.installed.?.verifyEnrollment(verifier, .retained);
         }
+        if (ticket_entry.rotation != null and entry.hasHybridRotationProofs())
+            try entry.verifyHybridRotationProofs(a, verifier orelse return error.StoreRootEnrollmentChanged);
         return .{
             .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id, .installation_pq_key_id = installation_pq_key_id },
             .cohort_json = cohort_bytes,
