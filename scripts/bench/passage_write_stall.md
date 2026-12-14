@@ -5384,3 +5384,29 @@ lane drain with `primary_drain` and `primary_drained`. The standalone
 suite checks optional merge cleanup and acknowledged versions across
 reopen for both per-owner and shared shutdown. Required merges continue
 to honor their own cancellation contract.
+
+### Measure the cost of deferring a full posting rewrite
+
+On `563aa85530` the primary lane drained in 24 and 37 ms. Closing the
+replacement still took 24.00 and 23.02 s. Both trials acknowledged all
+16,384 writes and verified 100 projected hits and tenant scope. Broad
+rank one took 84.24 and 103.34 s, so only one met the 90 s deadline.
+
+Use the isolated replacement suite filter above. Set
+`ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN=1` in both arms. Only the
+control sets `ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT=1`. This forces the
+old close behavior, which intentionally fails the paused rewrite test
+if run without the suite filter. Check the log for an actual deferred
+full checkpoint before attributing a difference to cancellation.
+
+The extra probes run after timing and never extend the freshness gate.
+Compare close, reopen, targeted and broad lookup separately and together
+in `passage_verified_reopen`. This is a same-process reopen without cache
+eviction. Both default searches must return the marker first, retain the
+hit count and match the primary projections and tenant. Record
+`default_same_rank` alongside `default_hits`. Adaptive costs can switch
+between exhaustive filtered scoring and HBC after reopen, as observed
+with 1,025 eligible vectors in the synthetic fixture. Separate HBC probes
+on either side of close require identical IDs and pages at every rank.
+They do not change the timed request plan. Neither check substitutes for
+the independent frozen-query oracle or a process restart.
