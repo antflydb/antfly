@@ -43734,6 +43734,10 @@ pub const ApplyStore = struct {
     }
 
     fn restoreReplacementMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, target: restore_staging.Target) !bool {
+        return self.restoreReplacementMatchesWithLossTxn(txn, group_id, target, null);
+    }
+
+    fn restoreReplacementMatchesWithLossTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, target: restore_staging.Target, canceled: ?fk_generation_publication.Publication) !bool {
         var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
         const name_value = try stagingGet(txn, try tableNameIndexKey(&key_buf, group_id, target.table.name));
         const old = target.replace orelse return name_value == null;
@@ -43750,7 +43754,13 @@ pub const ApplyStore = struct {
         // Restoring an identical declaration can still replace its physical
         // generations and data. Join the same schema locks and shared FK
         // target leases before creating any restore reservation.
-        if (try self.fkGenerationTableLockedTxn(txn, group_id, old.table.table_id) or
+        const lifecycle = @import("../table_lifecycle_lock.zig");
+        if (try lifecycle.read(txn, group_id, old.table.table_id)) |lock| {
+            const publication = canceled orelse return false;
+            if (lock.kind != .generation or publication.plan.child_before.table_id != old.table.table_id or
+                !std.mem.eql(u8, &lock.id, &publication.plan.id)) return false;
+        }
+        if (try @import("../retirement/scope/fence.zig").occupied(txn, group_id, "table", old.table.table_id) or
             try @import("../schema_validation/dependencies.zig").isLeased(txn, group_id, old.table.table_id)) return false;
         const fence = try self.loadTableTransitionFenceTxn(txn, group_id, old.table.table_id);
         if (fence.active() or try backupCohortLocksTableTxn(txn, group_id, old.table.table_id) or
@@ -44362,6 +44372,46 @@ pub const ApplyStore = struct {
             // Exactly one irreversible reset may own an old physical image.
             if (try stagingGet(txn, try recovery.indexKey(&key, group, try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(before.binding))) != null) return error.SqlRelationRecoveryIncomplete;
         };
+    }
+
+    /// Called only after the reset's signed predecessor and recovering Boot
+    /// have been rejoined by requireSqlRelationResetPlanTxn on this transaction.
+    fn prepareNativeFkLossCancellationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: restore_staging.Plan) !?fk_generation_publication.Publication {
+        if (plan.targets.len != 1) return null;
+        const target = plan.targets[0];
+        const loss = target.native_reset orelse return null;
+        const old = target.replace orelse return null;
+        const lifecycle = @import("../table_lifecycle_lock.zig");
+        const lock = (try lifecycle.read(txn, group, old.table.table_id)) orelse return null;
+        if (lock.kind != .generation or old.ranges.len != 1 or old.ranges[0].group_id != loss.source_group_id) return null;
+        _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.native_fk_loss_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return null,
+            else => return err,
+        };
+        var key: [160]u8 = undefined;
+        const raw = (try stagingGet(txn, try fk_generation_publication.key(&key, group, old.table.table_id))) orelse return null;
+        const prior = try std.json.parseFromSliceLeaky(fk_generation_publication.Publication, a, raw, .{ .allocate = .alloc_always });
+        if (!std.mem.eql(u8, &prior.plan.id, &lock.id) or !try metadataIncarnationMatchesTxn(txn, group, prior.plan.expected_incarnation) or
+            !metadata_table_manager.tableDefinitionsEqual(prior.plan.child_before, old.table) or prior.plan.child_ranges.len != 1 or
+            !metadata_table_manager.rangeRecordsEqual(prior.plan.child_ranges[0], old.ranges[0])) return null;
+        try prior.validate(a);
+        return prior.cancelForNativeLoss(a, plan.id);
+    }
+
+    fn stageNativeFkLossCancellationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.Publication) !void {
+        const table = publication.plan.child_before;
+        const bytes = try std.json.Stringify.valueAlloc(a, publication, .{});
+        if (bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication;
+        try self.setFkGenerationTableLocksTxn(txn, group, publication.plan, false);
+        try self.preserveFkCompletionTxn(txn, group, table.table_id, publication.plan.id, false);
+        if (try relation_reconciliation.readSourceRevision(txn, group) != 0) try relation_reconciliation.advanceSource(txn, group);
+        var work_buf: [160]u8 = undefined;
+        try txn.delete(try fk_generation_publication.workKey(&work_buf, group, table.table_id));
+        var key_buf: [160]u8 = undefined;
+        const key = try fk_generation_publication.key(&key_buf, group, table.table_id);
+        try txn.put(key, bytes);
+        self.notifyCommittedKeyListeners(.{ .metadata_group_id = group, .key = key });
+        self.notifyProjectionListeners(.{ .kind = .table, .metadata_group_id = group, .table_name = table.name, .table_id = table.table_id });
     }
 
     fn stageSqlRelationResetFencesTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: restore_staging.Plan, plan_digest: [32]u8) !void {
@@ -45067,6 +45117,7 @@ pub const ApplyStore = struct {
             const native_loss_reservation = for (plan.targets) |target| {
                 if (target.native_reset != null) break true;
             } else false;
+            const lost_fk = try self.prepareNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, plan);
             // Check every collision before writing anything. All names and
             // fresh IDs are reserved together, including interdependent FKs.
             for (plan.targets) |target| {
@@ -45083,7 +45134,7 @@ pub const ApplyStore = struct {
                     try stagingGet(txn, try restore_staging.nameKey(&key_buf, group_id, target.table.name)) != null or
                     try stagingGet(txn, try fk_generation_publication.initialPhysicalNameKey(&key_buf, group_id, target.table.name)) != null or
                     try stagingGet(txn, try restore_staging.identityKey(&key_buf, group_id, .table, target.table.table_id)) != null) return;
-                if (!try self.restoreReplacementMatchesTxn(txn, group_id, target)) return;
+                if (!try self.restoreReplacementMatchesWithLossTxn(txn, group_id, target, lost_fk)) return;
                 if (target.replace) |old| if (try restoreStagingLocksTableTxn(txn, group_id, old.table.table_id)) return;
                 const fence = try self.loadTableTransitionFenceTxn(txn, group_id, target.table.table_id);
                 if (fence.generation != 0 or fence.active() or fence.range_membership.count != 0) return;
@@ -45141,6 +45192,7 @@ pub const ApplyStore = struct {
             // owner drainage. It breaks prepared cross-owner recovery cycles
             // without claiming the empty successor is already published.
             try stageSqlRelationResetFencesTxn(catalog_arena.allocator(), txn, group_id, plan, job.plan_digest);
+            if (lost_fk) |publication| try self.stageNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, publication);
             var active_key_buf: [256]u8 = undefined;
             try txn.put(try restore_staging.activeKey(&active_key_buf, group_id, command.id), &command.id);
             for (plan.targets) |target| {

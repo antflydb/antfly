@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else true;
+        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "native_loss_reset")) value.native_loss_reset != null else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1807,6 +1807,38 @@ pub const Publication = struct {
     child_canceled: []const Receipt = &.{},
     parent_canceled: []const Receipt = &.{},
 
+    /// Restore reservation that retired this unpublished, single-root job.
+    /// A lost root cannot author a source or parent cancellation receipt.
+    native_loss_reset: ?Id = null,
+
+    pub fn jsonStringify(self: Publication, writer: anytype) !void {
+        try writeCoverageFields(self, writer);
+    }
+
+    fn confinedToUnloggedRoot(self: Plan) bool {
+        const owner = self.child_before.sql_persistence orelse return false;
+        if (owner.kind != .unlogged or self.sql_drop != null or self.table_retirement != null or self.child_ranges.len != 1) return false;
+        for (self.parents) |parent| {
+            if (parent.scope_retirement != null or !table_manager.tableDefinitionsEqual(self.child_before, parent.table) or parent.ranges.len != 1 or
+                !table_manager.rangeRecordsEqual(self.child_ranges[0], parent.ranges[0])) return false;
+        }
+        return true;
+    }
+
+    pub fn cancelForNativeLoss(self: Publication, a: std.mem.Allocator, reset_id: Id) !?Publication {
+        if (!confinedToUnloggedRoot(self.plan)) return null;
+        switch (self.phase) {
+            .fencing_child, .staging_parents, .activating_parents, .acknowledging_parents, .publishing_child, .canceling => {},
+            else => return null,
+        }
+        var next = self;
+        next.revision = try std.math.add(u64, self.revision, 1);
+        next.phase = .canceled;
+        next.native_loss_reset = reset_id;
+        try next.validateState(a);
+        return next;
+    }
+
     pub fn validate(self: Publication, alloc: std.mem.Allocator) !void {
         if (self.revision == 0 or !std.mem.eql(u8, &self.plan_digest, &try self.plan.digest(alloc))) return error.InvalidGenerationPublication;
         try self.validateState(alloc);
@@ -1848,6 +1880,11 @@ pub const Publication = struct {
         try validateReceipts(coverage_groups.items, self.parent_coverage_acknowledged);
         if (self.parent_coverage_acknowledged.len != 0 and (!self.plan.historical_reference_coverage or (self.phase != .acknowledging_reference_coverage and self.phase != .published and !(self.plan.sql_drop != null and self.phase == .publishing_child)))) return error.InvalidGenerationPublication;
         try validateReceipts(parent_groups.items, self.parent_canceled);
+        if (self.native_loss_reset) |reset| {
+            if (self.phase != .canceled or std.mem.allEqual(u8, &reset, 0) or !confinedToUnloggedRoot(self.plan) or
+                self.child_installed.len != 0 or self.parent_coverage_acknowledged.len != 0) return error.InvalidGenerationPublication;
+            return;
+        }
         if (self.phase != .canceling and self.phase != .canceled and (self.child_canceled.len != 0 or self.parent_canceled.len != 0)) return error.InvalidGenerationPublication;
         switch (self.phase) {
             .fencing_child => if (self.parent_staged.len != 0 or self.parent_activated.len != 0 or self.parent_acknowledged.len != 0 or self.child_installed.len != 0) return error.InvalidGenerationPublication,
@@ -2310,6 +2347,33 @@ test "self-FK generation plan binds both roles to one exact dual owner fence" {
     checked.catalog_coverage = .checks_v1;
     checked.child_after.read_schema_json = before_json;
     try checked.validate(alloc);
+    var native = checked;
+    const persistence: records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(2), .data_generation = 1 };
+    native.child_before.sql_persistence = persistence;
+    native.child_after.sql_persistence = persistence;
+    var native_parent = native.parents[0];
+    native_parent.table.sql_persistence = persistence;
+    native.parents = &.{native_parent};
+    try native.validate(alloc);
+    var active: Publication = .{ .plan = native, .plan_digest = try native.digest(alloc), .child_identity = try native.childIdentity(alloc), .revision = 1, .phase = .fencing_child };
+    const absent_marker = try std.json.Stringify.valueAlloc(alloc, active, .{});
+    try std.testing.expect(std.mem.indexOf(u8, absent_marker, "native_loss_reset") == null);
+    const reset_id: Id = @splat(42);
+    const canceled = (try active.cancelForNativeLoss(alloc, reset_id)).?;
+    try std.testing.expectEqual(Phase.canceled, canceled.phase);
+    try std.testing.expectEqual(@as(u64, 2), canceled.revision);
+    try std.testing.expectEqual(reset_id, canceled.native_loss_reset.?);
+    try std.testing.expectEqual(@as(usize, 0), canceled.child_canceled.len);
+    try std.testing.expectEqual(@as(usize, 0), canceled.parent_canceled.len);
+    try canceled.validate(alloc);
+    try std.testing.expect((try canceled.cancelForNativeLoss(alloc, reset_id)) == null);
+    active.phase = .installing_child;
+    try std.testing.expect((try active.cancelForNativeLoss(alloc, reset_id)) == null);
+    active.phase = .fencing_child;
+    native_parent.table.table_id += 1;
+    active.plan.parents = &.{native_parent};
+    try std.testing.expect((try active.cancelForNativeLoss(alloc, reset_id)) == null);
+
     var forged_images = checked;
     forged_images.child_after.description = "unrelated metadata mutation";
     try std.testing.expectError(error.InvalidGenerationPublication, forged_images.validate(alloc));

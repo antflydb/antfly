@@ -651,10 +651,16 @@ test "QuePaxa HTTP fenced FK decoder activation uses all voters and survives a v
     for (&cluster.peers) |*peer| Set.decoder(peer, native_version);
     try adapter.activateNativeSchemaMigration(&mounted, owner, .{});
     try std.testing.expectEqualDeep(mounted.topologyActivation(native_version), (try store.topologyActivation(group)).?);
+    const committed_native = try mounted.readCut();
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, adapter.activateSchemaPublicationDecoders(&mounted, owner, .{}));
+    try std.testing.expectEqualDeep(committed_native, try mounted.readCut());
+    const loss_version = antfly.metadata.topology_protocol.native_fk_loss_version;
+    for (&cluster.peers) |*peer| Set.decoder(peer, loss_version);
+    try adapter.activateSchemaPublicationDecoders(&mounted, owner, .{});
+    try std.testing.expectEqualDeep(mounted.topologyActivation(loss_version), (try store.topologyActivation(group)).?);
     const committed = try mounted.readCut();
     cluster.stop(2);
-    try adapter.activateFencedFkGeneration(&mounted, owner, .{});
-    try adapter.activateNativeSchemaMigration(&mounted, owner, .{});
+    try adapter.activateSchemaPublicationDecoders(&mounted, owner, .{});
     try std.testing.expectEqualDeep(committed, try mounted.readCut());
 }
 

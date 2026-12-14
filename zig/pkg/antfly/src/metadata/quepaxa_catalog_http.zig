@@ -483,6 +483,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.fenced_initial_create_version and
                     required_version != topology_protocol.fenced_fk_generation_version and
                     required_version != topology_protocol.native_schema_migration_version and
+                    required_version != topology_protocol.native_fk_loss_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -1915,6 +1916,7 @@ pub fn activateNativeSchemaMigration(group: anytype, owner: WorkToken, request: 
 pub fn activateSchemaPublicationDecoders(group: anytype, owner: WorkToken, request: operation.RequestContext) !void {
     try activateFencedFkGeneration(group, owner, request);
     try activateNativeSchemaMigration(group, owner, request);
+    try activateMaintenanceDecoder(group, owner, request, topology_protocol.native_fk_loss_version);
 }
 
 fn activateMaintenanceDecoder(group: anytype, owner: WorkToken, request: operation.RequestContext, version: u16) !void {
