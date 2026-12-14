@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
@@ -330,7 +331,11 @@ pub const MetadataHttpClient = struct {
         while (true) {
             const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
             defer self.alloc.free(body);
-            var response = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .timeout_ms = default_request_timeout_ms }, budget);
+            const headers = [_]http_common.RequestHeader{.{
+                .name = runtime_status_protocol.snapshot_profile_header,
+                .value = std.fmt.comptimePrint("{d}", .{runtime_status_protocol.current_record_version}),
+            }};
+            var response = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .headers = &headers, .timeout_ms = default_request_timeout_ms }, budget);
             defer response.deinit(self.alloc);
             if (response.status == 413) return error.ResourceRequestTooLarge;
             if (response.status == 503 and response.header(http_common.metadata_not_leader_header) == null) {

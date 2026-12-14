@@ -6158,7 +6158,8 @@ def test_cross_backend_table_recovery(
     reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode):
+@pytest.mark.parametrize("roll_order", ["metadata-first", "data-first", "node-order"])
+def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll_order):
     """Require the original plaintext roster to recover before migrating bytes."""
     from encrypted_volumes import encrypted_image
 
@@ -6189,11 +6190,10 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode):
             assert not any((path / "directory.key").exists() for path in primaries)
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
-            # Keep the incumbent in each group until its followers reopen.
-            for metadata, processes in (
-                (True, cluster.metadata_procs),
-                (False, cluster.data_procs),
-            ):
+            roles = [(True, cluster.metadata_procs), (False, cluster.data_procs)]
+            if roll_order == "data-first":
+                roles.reverse()
+            for metadata, processes in roles:
                 order = list(range(len(processes)))
                 if metadata:
                     leader = cluster.metadata_stable_leader_id(timeout_s=30)
@@ -6203,8 +6203,9 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode):
                     (group,) = original[1]
                     leader = cluster.wait_for_group_leader(group)["leader_store_id"]
                     incumbent = cluster.data_node_ids.index(int(leader))
-                order.remove(incumbent)
-                order.append(incumbent)
+                if metadata or roll_order != "node-order":
+                    order.remove(incumbent)
+                    order.append(incumbent)
                 for index in order:
                     process = processes[index]
                     process.kill()
@@ -6224,6 +6225,10 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode):
                         )
             after = {"after": {"body": "indexed_afterupgrade" + secrets.token_hex(24)}}
             _seed_cluster_docs_when_writable(cluster, session, table, after)
+            _assert_group_local_rows(cluster, original, before | after)
+            # Upsert the original key on a pre-registry schema.
+            before = {"before": {"body": "indexed_changed" + secrets.token_hex(24)}}
+            _seed_cluster_docs_when_writable(cluster, session, table, before)
             _assert_group_local_rows(cluster, original, before | after)
             if storage_mode == "relational":
                 version = _check_response(

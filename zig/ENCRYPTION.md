@@ -5800,25 +5800,34 @@ block-and-WAL protection, median batch and checkpoint time was 321 and
 block-protected batch took 3.82 s. Larger release-build workloads remain
 to be measured.
 
-**Released Raft upgrades and encrypted transfer.** The rolling test
-restarts metadata voters and then data voters one at a time using the
-same plaintext directories. In each group the drill upgrades the
-followers before the incumbent leader. It waits for stable metadata
-leadership after each restart.
-Each restart must recover the original table and shard identities
-and the full healthy voter count. A restarted data voter must also return the pre-upgrade row locally. The test writes
-another row after the roll and checks both rows on every data voter.
-For relational tables it queries the ordered index on all three nodes.
-Stripped Debug CLI `1f140b0d533c` passed two consecutive one-shard
-rolls from v0.3.9 for document and relational tables on encrypted APFS.
-A binary roll alone leaves the source storage plaintext.
+**Released Raft upgrades and encrypted transfer.** Upgrade metadata
+voters first and then data voters, restarting followers before each
+incumbent leader. Keep a rollback copy. After each restart, wait for
+stable metadata leadership, the original table and shard identities and
+the full healthy voter count. Check the pre-upgrade row locally on every
+restarted data voter. Stop the rollout if a check fails. A binary roll
+alone leaves the source storage plaintext.
 
-Do not assume arbitrary restart orders work. In separate runs, restarting
-data voters in node-number order stalled on `StoreReportBaseMismatch`
-during mixed-version operation. Restarting the data group before metadata
-returned `InvalidSqlBackendResponse` on the first post-upgrade write.
-These failures remain open. Keep a rollback copy and stop the rollout
-if the health or local row checks fail.
+The v0.3.9 test also exercises the reverse group order and a metadata-first
+roll with data voters restarted in node-number order. After the roll it
+inserts a row, overwrites the original row and checks both rows on every
+data voter. For relational tables it queries the ordered index on all
+three nodes. A released schema without a column identity registry can
+accept writes only when the pinned schema has no stored trigger state.
+The write path does not assign persistent column IDs.
+
+Paged metadata snapshots negotiate the runtime status profile before
+freezing the first page. An unversioned v0.3.9 reader receives at most
+V19 so it can continue reporting its dense storage capability while
+current readers use V20. This leaves durable activation and report
+admission unchanged.
+
+Stripped Debug CLI `c50c411ebe38` passed all six one-shard v0.3.9
+rolling tests on encrypted APFS. Two additional leader-first runs saw
+no report conflicts. Replaying each negotiated transfer preserved its
+bytes. An earlier build lost a voter with `InvalidCatalogName` during
+a data-first document upgrade. Three additional data-first document
+runs passed on this build. The cause of that earlier exit remains open.
 
 The transfer test uses a fresh encrypted QuePaxa cluster. Native backup
 staging needs an encrypted volume. The portable path uses a rewrapped

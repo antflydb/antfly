@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const store_report_baseline = @import("store_report_baseline.zig");
+const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
@@ -3354,6 +3355,8 @@ pub const MetadataHttpServer = struct {
             else
                 try self.source.adminSnapshot();
             defer self.source.freeAdminSnapshot(&snapshot);
+            // Negotiate once, before freezing the bytes for every page of this transfer.
+            runtime_status_protocol.projectSnapshotProfile(&snapshot.status, ctx.header(runtime_status_protocol.snapshot_profile_header));
             const bytes = try snapshot_transfer.encodeBounded(self.alloc, snapshot, transfer.snapshot_limit);
             errdefer self.alloc.free(bytes);
             try requestContext(ctx).ensureActive();
