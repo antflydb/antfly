@@ -5040,6 +5040,13 @@ blocked directory removal, preserved that sibling and imported a corrected
 source under the same name with a fresh file ID. Power loss during sync
 remains unqualified.
 
+With `ANTFLY_PLAINTEXT_COPY_ROWS=65537`, the same stripped Debug library
+resumed a killed copy of 65,537 documents with 1 KiB private strings.
+The test decrypted and compared every row, checked public redaction at
+both ends of each 256-row page including the final singleton, and verified
+the original file digest. The harness generates one batch at a time and
+hashes the input as a stream. This run qualifies correctness only.
+
 #### Rotating a named table’s wrapping keys
 
 Stage the successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. The operation selects that key independently of the keyring's active entry. A row grant cannot authorize this operation.

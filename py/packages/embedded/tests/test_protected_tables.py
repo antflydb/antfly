@@ -232,7 +232,12 @@ def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
     source = tmp_path / "input.aflite"
     path = tmp_path / "main"
     secret, options, schema = _migration_config(tmp_path)
-    total = 4096
+    total = 4096 if cancel else int(os.environ.get("ANTFLY_PLAINTEXT_COPY_ROWS", "4096"))
+    assert total >= 4096
+    width = len(str(total)) + 1
+
+    def key(i):
+        return f"visit-{i:0{width}}"
 
     def row(i):
         if cancel and i == total - 1:
@@ -242,8 +247,9 @@ def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
 
     with af.create(source, storage=af.Storage.LITE) as writer:
         for start in range(0, total, 256):
-            writer.batch_json({"inserts": {f"visit-{i:05}": row(i) for i in range(start, start + 256)}})
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            writer.batch_json({"inserts": {key(i): row(i) for i in range(start, min(start + 256, total))}})
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     child = subprocess.Popen(
         [
             sys.executable,
@@ -324,12 +330,17 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         assert db.migrate_plaintext_table("reports", schema, **request) == receipt
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        read = _proof(secret, policy, ["reader"], "read", relational=False)
-        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
-        for i in (0, receipt["resumed_rows"] - 1, receipt["resumed_rows"], total - 1):
-            key = f"visit-{i:05}"
-            assert table.get(read, key) == ({"count": i}, None)
-            assert table.get(decrypt, key, decrypt=True) == (row(i), None)
+        for start in range(0, total, 256):
+            # Renew the short-lived grants during long qualification runs.
+            read = _proof(secret, policy, ["reader"], "read", relational=False)
+            decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+            stop = min(start + 256, total)
+            for i in range(start, stop):
+                assert table.get(decrypt, key(i), decrypt=True) == (row(i), None)
+            for i in (start, stop - 1):
+                assert table.get(read, key(i)) == ({"count": i}, None)
+    with offline.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
 def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
