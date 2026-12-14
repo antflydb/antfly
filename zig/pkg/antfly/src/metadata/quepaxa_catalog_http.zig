@@ -972,8 +972,7 @@ fn AdapterFor(comptime Group: type) type {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
             if (command.plan) |plan| {
-                if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null)
-                    return error.UnsupportedOperation;
+                if (plan.retirement_scope != .hosted_store) return error.UnsupportedOperation;
             }
             const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
             defer a.free(bytes);
@@ -982,9 +981,14 @@ fn AdapterFor(comptime Group: type) type {
             // Partition birth can outlive the current catalog quorum. Enable
             // its parent owner's prefix receipts before accepting a plan that
             // will need them during recovery.
+            const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
             const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
                 command.action == .begin and command.plan.?.partition_birth != null;
-            const required = if (requires_quepaxa_prefix)
+            const required = if (native_begin)
+                // Enroll the decoder for recovery before reserving a root.
+                // A clean successor can then recover on a surviving quorum.
+                @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
+            else if (requires_quepaxa_prefix)
                 @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
             else
                 command_decoder;
