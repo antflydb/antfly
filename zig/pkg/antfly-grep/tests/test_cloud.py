@@ -465,6 +465,9 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourceNotSearchable", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"permission renewal", result.stderr)
                 self.assertFalse(self.content_requests)
 
     def test_policy_changes_on_snapshot_continuation_preserve_partial_results(self):
@@ -474,8 +477,23 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourceAccessChanged", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"access changed during search", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
                 self.assertTrue(self.content_requests[-1][1])
+
+    def test_incomplete_source_json_identifies_the_failed_publication(self):
+        self.mode = "source-publication-changed"
+        result = self.run_cli("--json", "--source", "manuals", "retry budget")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        errors = [row for row in events if row["type"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["path"], "manuals")
+        self.assertEqual(errors[0]["message"], "SourcePublicationChanged")
+        self.assertFalse(errors[0]["complete"])
+        self.assertIn("Rerun", errors[0]["hint"])
 
     def test_publication_changes_on_continuations_fail_closed(self):
         for mode in ("source-publication-changed", "source-publication-header-changed"):
@@ -484,6 +502,9 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourcePublicationChanged", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"Rerun the search from the beginning", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
 
     def test_private_rows_require_authenticated_response_context(self):

@@ -628,6 +628,18 @@ pub const Search = struct {
             self.stop = true;
             if (self.shared_limits) |limits| limits.cancel.store(true, .monotonic);
         }
+        if (self.options.sourced()) {
+            const hint: []const u8 = switch (err) {
+                error.SourcePublicationChanged => "source was republished during search. Rerun the search from the beginning",
+                error.SourceAccessChanged => "access changed during search. Check your access and rerun the search",
+                error.SourceNotSearchable => "source is unavailable or its permissions expired. Check source status and permission renewal",
+                error.IndexSnapshotExpired => "search snapshot expired. Rerun the search from the beginning",
+                else => "check the source and rerun the search",
+            };
+            if (self.options.json) try self.json(.{ .type = "error", .path = path, .message = @errorName(err), .complete = false, .hint = hint });
+            if (!self.options.no_messages) std.debug.print("antfly-grep: {f}: {s}. Results are incomplete. {s}\n", .{ std.zig.fmtString(path), @errorName(err), hint });
+            return;
+        }
         if (self.options.json) try self.json(.{ .type = "error", .path = path, .message = @errorName(err) });
         if (!self.options.no_messages) std.debug.print("antfly-grep: {s}: {s}\n", .{ path, @errorName(err) });
     }

@@ -394,6 +394,13 @@ pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zi
         if (current.valid_until) |until| if (std.Io.Clock.real.now(io).toSeconds() >= until) return error.SourceNotSearchable;
         var binding = expected;
         binding.selected_stream = null; // Request-local selection is not catalog authority.
+        // Accept only an extension of an unexpired grant. Compare every other
+        // field and keep the original deadline on this search's continuations.
+        if (binding.published_revision != null and binding.valid_until != null and current.valid_until != null and
+            binding.valid_until.? > std.Io.Clock.real.now(io).toSeconds() and current.valid_until.? > binding.valid_until.?)
+        {
+            binding.valid_until = current.valid_until;
+        }
         const before = try std.json.Stringify.valueAlloc(a, binding, .{});
         defer a.free(before);
         const after = try std.json.Stringify.valueAlloc(a, current, .{});
