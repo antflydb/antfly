@@ -603,9 +603,40 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     == b"\x00\n\r\n\xff"
                 )
 
+            for conn in (reference, antfly):
+                for option in (
+                    "compress-level=-1",
+                    "compress-level=10x",
+                    "compress-algo=2 tail",
+                    "compress-level=1=2",
+                ):
+                    with pytest.raises(psycopg.Error) as failure:
+                        conn.execute(
+                            "SELECT pgp_sym_encrypt(%s, %s, %s)",
+                            (text, password, option),
+                        )
+                    assert failure.value.sqlstate == "39000"
+
             compressed_text = "雪\nfirst\r\nsecond\rlast\n\r" * 2500
             compressed_binary = random.Random(1).randbytes(32 * 1024)
             for src, dst in ((antfly, reference), (reference, antfly)):
+                for options, compressed in (
+                    ("compress-algo=+1zip,compress-level=9junk", True),
+                    ("compress-algo=2_1,compress-level=9_0", True),
+                    ("compress-algo=2,compress-level=none", False),
+                    ("compress-algo=0_2", False),
+                ):
+                    message = src.execute(
+                        "SELECT pgp_sym_encrypt(%s::text, %s, %s)",
+                        (compressed_text, password, options),
+                        prepare=True,
+                    ).fetchone()[0]
+                    assert (len(message) < 4096) == compressed
+                    assert dst.execute(
+                        "SELECT pgp_sym_decrypt(%s::bytea, %s, %s)",
+                        (message, password, options),
+                        prepare=True,
+                    ).fetchone() == (compressed_text,)
                 for algorithm in (1, 2):
                     options = f"compress-algo={algorithm},s2k-count=1024"
                     message = src.execute(

@@ -6767,6 +6767,9 @@ pub const DB = struct {
         if (context.replication_async_effect_mirror != null or context.replication_write_gate != null or
             context.context_replication.mirror != null or context.context_replication.gate != null)
             bundle.runtime.?.publish_context_asset = publishContextAssetFromEnrichment;
+        if (self.local_execution.table_storage.dense_embeddings == .primary_lsm and
+            (context.context_replication.mirror != null or context.replication_async_effect_mirror != null))
+            bundle.runtime.?.publish_embeddings = publishEmbeddingsFromEnrichment;
         if (!runtime_cfg.recovery_only) try mergeEnrichmentTerminalFailureEnvelope(resources.store, bundle.runtime.?);
         return bundle;
     }
@@ -71736,6 +71739,12 @@ fn appendReplicatedDerivedEffectContext(ctx: *const BatchExecutionContext, chang
     defer if (graph_mutation) |*mutation| mutation.deinit(ctx.alloc);
     if (primary) |effect| {
         for (effect.writes) |write| try writes.append(ctx.alloc, .{ .key = write.key, .value = write.value });
+        // Derive counters against the receiver's catalog in the LSN transaction.
+        for (effect.writes) |write| {
+            if (!internal_keys.isEmbeddingArtifactKey(write.key) and !internal_keys.isDerivedEmbeddingArtifactKey(write.key)) continue;
+            try DB.appendDenseArtifactCounterMutations(ctx.alloc, ctx.store, ctx.index_manager, &writes, effect.deletes, &owned_keys, &owned_values);
+            break;
+        }
         try deletes.appendSlice(ctx.alloc, effect.deletes);
         if (effect.graph_retirement) |retirement| {
             graph_mutation = try prepareReplicatedGraphRetirement(ctx, retirement);
@@ -73122,6 +73131,70 @@ fn requireResolutionSchedulingHintsOnly(batch: derived_types.DerivedBatch) !void
 fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool) !u64 {
     const sequence = try appendDerivedBatchRecordContextWithProducerFence(batch_ctx, batch, producer);
     return finishEnrichmentAppend(ctx, batch_ctx, batch, sequence);
+}
+
+// Replicate accepted vectors with their original guarded write. The
+// generated window still owns local projection and coverage.
+fn publishEmbeddingsFromEnrichment(ptr: *anyopaque, publication: enrichment_runtime_mod.LocalEmbeddings) !void {
+    const owner: *EnrichmentAppendContext = @ptrCast(@alignCast(ptr));
+    if (owner.read_only) return error.ReadOnly;
+    var ctx = owner.batchContext();
+    if (owner.context_replication.mirror) |mirror| ctx.replication_async_effect_mirror = mirror;
+    if (owner.context_replication.gate) |gate| ctx.replication_write_gate = gate;
+    if (ctx.replication_async_effect_mirror == null) return error.ReplicationPublisherUnavailable;
+    var mutation = acquireReplicationMutationSharedContext(&ctx);
+    defer releaseReplicationMutationShared(&mutation);
+    try enforceReplicationWriteGateContext(&ctx);
+    var snapshot = acquireSnapshotMutationContext(&ctx);
+    defer if (snapshot) |*lease| lease.release();
+    try lockApplyForPortableRuntimeContext(&ctx);
+    var locked = true;
+    defer if (locked) ctx.apply_mutex.unlockExclusive();
+    try enforceReplicationWriteGateContext(&ctx);
+    try requireArtifactProducerMutableContext(&ctx);
+    var effect: PrimaryReplicationEffect = .{};
+    defer effect.deinit(ctx.alloc);
+    {
+        var plan = try ctx.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        var txn = try ctx.store.beginWriteTxn();
+        var committed = false;
+        defer if (!committed) txn.abort();
+        try publication.prepare(&txn, plan.plan());
+        var writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty;
+        defer writes.deinit(ctx.alloc);
+        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer keys.deinit(ctx.alloc);
+        for (publication.writes, publication.accepted) |write, accepted| {
+            if (!accepted) continue;
+            try writes.append(ctx.alloc, .{ .key = write.key, .value = write.value });
+            try keys.append(ctx.alloc, write.key);
+        }
+        if (writes.items.len == 0) return;
+        // The receiver assigns its own replay sequence.
+        const payload = try change_journal_mod.encodeRecord(ctx.alloc, .{
+            .sequence = ctx.store.lastReplaySequence(0),
+            .changed_artifact_keys = keys.items,
+            .target_hints = &.{ .dense_vector, .sparse_vector },
+        });
+        defer ctx.alloc.free(payload);
+        effect = try PrimaryReplicationEffect.prepare(&ctx, writes.items, &.{}, payload);
+        try txn.put(effect.key.?, effect.value.?);
+        try publication.validateLease(&txn);
+        if (ctx.async_context) |async_ctx| async_ctx.primary_replication_outbox_pending.store(true, .release);
+        try txn.commit();
+        committed = true;
+    }
+    var gates = ReplicationDeferredCommitGates.begin(replicationTransitionMutexFromContext(&ctx));
+    defer gates.releaseTransition();
+    gates.append(try effect.appendLocked(&ctx));
+    ctx.apply_mutex.unlockExclusive();
+    locked = false;
+    if (snapshot) |*lease| lease.release();
+    snapshot = null;
+    releaseReplicationMutationShared(&mutation);
+    try gates.waitForDurabilityAndAuthority(ctx.replication_write_gate);
+    try effect.clear(&ctx);
 }
 
 fn publishContextAssetFromEnrichment(ptr: *anyopaque, asset: enrichment_runtime_mod.LocalContextAsset) !void {

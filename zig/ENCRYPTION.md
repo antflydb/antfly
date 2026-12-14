@@ -2925,6 +2925,21 @@ The row-filtered reader loses direct access to those two outputs. Both
 restricted readers are denied ranked search and traversal.
 [Standby authorization](e2e/antfly/test_standby.py)
 
+For dense embeddings stored in the primary LSM, the primary commits
+accepted vectors and their standby delivery record together. The receiver
+updates coverage using its local catalog. Downstream chunkers validate
+the source receipt against the stored context fingerprint and base input
+without fetching the context again.
+
+Stripped Debug CLI `6c10741cfbd7` passed the encrypted APFS promotion
+test with the generator and embedder stopped. The test checks each
+seeded and streamed chunk ID in search and compares the chunk text
+and vectors with the primary once the local projection catches up.
+Both restricted readers received only the public body and could neither
+search nor count vector hits. This test covers local publication with
+primary LSM storage. Ordered publication and separate vector stores
+need their own recovery tests.
+
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
 source-authorization cases on both directory storage and encrypted APFS.
 A row-filtered reader first queried an alias backed by a public index.
@@ -5325,6 +5340,11 @@ integrity check. Compression and decompression use the SQL work budget,
 and the expanded value is subject to the SQL output limit. The pgwire
 test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7
 in both directions, including 32 KiB binary values.
+For `compress-algo` and `compress-level`, Antfly reads a signed decimal
+prefix from a single token, treating a missing numeric prefix as zero.
+For example, `compress-algo=2_1` selects ZLIB and `compress-level=none`
+disables compression. Direct codec tests exchanged four such profiles
+with PostgreSQL 18.7 in both directions.
 With `sess-key=1`, a random AES session key encrypts each value and
 the passphrase-derived key encrypts that session key. The supported
 `s2k-cipher-algo` options are `aes`, `aes128`, `aes192` and `aes256`. The pgwire

@@ -2371,6 +2371,140 @@ def _promote_context_standby(cluster, lsn):
     return promoted
 
 
+def test_standby_promotion_preserves_context_vectors(
+    ha_cluster, monkeypatch, echo_generator, progressive_openai_embedder
+):
+    cluster = ha_cluster
+    api = _setup_context_standby(cluster, monkeypatch, echo_generator)
+    artifacts = "/tables/outputs/artifacts"
+    api.put(
+        f"{artifacts}/chunks/enrichment",
+        {
+            "kind": "chunk",
+            "field": "statement",
+            "source_artifact_name": "brief",
+            "chunk_size": 128,
+            "chunk_overlap": 16,
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed-bert-tokenizer",
+                "store_chunks": True,
+                "text": {"target_tokens": 64, "overlap_tokens": 8},
+            },
+        },
+    )
+    api.put(
+        f"{artifacts}/dense/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "expected_dims": 3,
+            "producer": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    api.post(
+        "/tables/outputs/indexes/semantic",
+        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+    )
+    search = {
+        "embeddings": {"semantic": [1.0, 0.0, 0.0]},
+        "indexes": ["semantic"],
+        "limit": 20,
+    }
+    path = "/tables/outputs/query"
+
+    def projection(client, key):
+        return client.get(
+            f"/tables/outputs/documents/{key}"
+            "?fields=body,_chunks.chunks,_artifacts.dense&artifact_view=seed"
+        )
+
+    def ready(client, keys, expected_ids=None):
+        response = client.request_raw("POST", path, json=search)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if expected_ids is not None:
+            return sorted(hit["_id"] for hit in hits) == expected_ids
+        return {
+            hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+        } == set(keys)
+
+    def publish(key, replicated):
+        for table, row in (
+            ("inputs", {"org": "permitted", "title": f"protected {key}"}),
+            ("outputs", {"source": key, "body": key}),
+        ):
+            response = api.request_raw(
+                "POST",
+                f"/tables/{table}/batch",
+                json={
+                    "inserts": {key: row},
+                    "sync_level": "write" if table == "inputs" else "enrichments",
+                },
+                timeout=60,
+            )
+            if replicated:
+                _wait_for_batch_durability(cluster, response)
+            else:
+                assert response.ok, response.text
+
+    publish("seeded", False)
+    assert _wait_until(lambda: ready(api, ["seeded"]))
+    _seed_context_standby(cluster, monkeypatch, api)
+    publish("streamed", True)
+    keys = ("seeded", "streamed")
+    assert _wait_until(lambda: ready(api, keys))
+    expected = {key: projection(api, key) for key in keys}
+    expected_ids = []
+    for key, row in expected.items():
+        chunks = row["_chunks"]["chunks"]
+        vectors = row["_artifacts"]["dense"]["value"]
+        assert f"protected {key}" in json.dumps(chunks)
+        assert {vector["chunk_id"] for vector in vectors} == {
+            chunk["_chunk_id"] for chunk in chunks
+        }
+        encoded = base64.urlsafe_b64encode(key.encode()).rstrip(b"=").decode()
+        name = base64.urlsafe_b64encode(b"chunks").rstrip(b"=").decode()
+        for vector in vectors:
+            assert len(vector["vector"]) == 3
+            expected_ids.append(f"af1:chunk:{encoded}:{name}:{vector['chunk_id']}")
+    expected_ids.sort()
+    echo_generator.stop()
+    progressive_openai_embedder.stop()
+
+    def verify(client):
+        _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        # The local chunk projection can finish after the vector index on promotion.
+        assert _wait_until(
+            lambda: (
+                ready(client, keys, expected_ids)
+                and all(projection(client, key) == expected[key] for key in keys)
+            )
+        )
+        for key in keys:
+            assert projection(client, key) == expected[key]
+        for user in ("filtered", "owner_only"):
+            _as(client, user, user)
+            for key in keys:
+                assert projection(client, key) == {"body": key}
+            for query in (search, {**search, "count": True}):
+                response = client.request_raw("POST", path, json=query)
+                assert response.status_code == 403, response.text
+                assert '"hits"' not in response.text
+
+    verify(api)
+    lsn = _primary_lsn(cluster)
+    _wait_for_standby_applied(cluster, lsn)
+    verify(_promote_context_standby(cluster, lsn))
+
+
 def test_standby_promotion_preserves_artifact_source_access(
     ha_cluster, monkeypatch, echo_generator
 ):

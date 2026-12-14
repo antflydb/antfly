@@ -113,6 +113,22 @@ fn parseS2kCount(value: []const u8) !u8 {
     unreachable;
 }
 
+// pgcrypto reads the signed decimal prefix of a compression option,
+// defaulting to zero when there are no digits. Values are single tokens.
+// Bound each step before narrowing, even for an arbitrarily long prefix.
+fn compressionOption(value: []const u8, maximum: u4) !u4 {
+    if (std.mem.indexOfAny(u8, value, "= \t\r\n") != null) return error.PgpInvalidOption;
+    const negative = value[0] == '-';
+    const digits = if (negative or value[0] == '+') value[1..] else value;
+    var result: u8 = 0;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) break;
+        result = result * 10 + (digit - '0');
+        if (result > maximum or (negative and result != 0)) return error.PgpInvalidOption;
+    }
+    return @intCast(result);
+}
+
 fn parseBoolOption(value: []const u8) bool {
     // PostgreSQL uses atoi and tests whether the result is nonzero.
     const digits = if (value[0] == '+' or value[0] == '-') value[1..] else value;
@@ -166,12 +182,9 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
         } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
             result.convert_crlf = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "compress-algo")) {
-            const id = std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption;
-            result.compression = std.enums.fromInt(Compression, id) orelse return error.PgpInvalidOption;
+            result.compression = @fromBackingInt(@intCast(try compressionOption(value, 2)));
         } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
-            const level = std.fmt.parseInt(u4, value, 10) catch return error.PgpInvalidOption;
-            if (level > 9) return error.PgpInvalidOption;
-            result.compression_level = level;
+            result.compression_level = try compressionOption(value, 9);
         } else return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -880,6 +893,26 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         written += 1;
     }
     return result;
+}
+
+test "pgcrypto compression options follow PostgreSQL 18.7 decimal prefixes" {
+    for ([_]struct { []const u8, Compression, u4 }{
+        .{ "compress-algo=+1zip,compress-level=0009junk", .zip, 9 },
+        .{ "compress-algo=2_1,compress-level=9_0", .zlib, 9 },
+        .{ "compress-algo=2,compress-level=none", .zlib, 0 },
+        .{ "compress-algo=off,compress-level=-0", .none, 0 },
+        .{ "compress-algo=0_2,compress-level=+1", .none, 1 },
+    }) |case| {
+        const options = try parseOptions(case[0]);
+        try std.testing.expectEqual(case[1], options.compression);
+        try std.testing.expectEqual(case[2], options.compression_level);
+        try std.testing.expectEqual(options, try parseOptionsFor(case[0], .decrypt));
+    }
+    for ([_][]const u8{
+        "compress-level=-1",         "compress-level=10x", "compress-algo=3zip",
+        "compress-algo=2 tail",      "compress-level=1=2", "compress-level=",
+        "compress-level=4294967297",
+    }) |invalid| try std.testing.expectError(error.PgpInvalidOption, parseOptions(invalid));
 }
 
 test "pgcrypto authenticates and bounds ZIP and ZLIB message expansion" {
