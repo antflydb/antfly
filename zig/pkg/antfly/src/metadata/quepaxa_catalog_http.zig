@@ -480,6 +480,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.quepaxa_index_delivery_version and
+                    required_version != topology_protocol.fenced_fk_generation_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -522,7 +523,8 @@ fn AdapterFor(comptime Group: type) type {
                 const index_delivery = Catalog.isRelationalIndexDelivery(command) and
                     (required == topology_protocol.index_delivery_version or required == topology_protocol.quepaxa_index_delivery_version);
                 const index_receipt = command == .ack_relational_index_publication and required == topology_protocol.quepaxa_index_receipt_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt) or
+                const fenced_fk_generation = command == .apply_fk_generation_publication and required == topology_protocol.fenced_fk_generation_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_generation) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;

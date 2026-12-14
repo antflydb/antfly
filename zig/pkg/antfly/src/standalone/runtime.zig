@@ -3905,7 +3905,7 @@ const LocalStandaloneMetadata = struct {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
                 defer alloc.free(bytes);
                 if (bytes.len > publication.max_bytes) return error.CatalogCommandTooLarge;
-                if (command.plan) |plan| if (plan.constraint_name_guard != null)
+                if (command.plan) |plan| if (plan.command_fence != null or plan.constraint_name_guard != null)
                     try store.preflightFkGenerationNameAdmission(group_ids.main_metadata_group_id, plan);
                 try context.ensureActive();
                 const prior_projection_revision = self.durable_revision;

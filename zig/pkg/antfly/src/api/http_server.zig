@@ -7617,7 +7617,9 @@ pub const ApiHttpServer = struct {
         var trusted = context;
         trusted.setting_admin = true;
         trusted.fk_generation_publication_authority = true;
-        const response = self.source.systemCatalog(a, trusted, .{ .fk_generation_publication_begin = plan }) catch |err| switch (err) {
+        const input: @import("../system_catalog/server_call.zig").Call = .{ .fk_generation_publication_begin = plan };
+        const bound = try input.withCommandFence(context.sql_command_fence);
+        const response = self.source.systemCatalog(a, trusted, bound) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown, error.OutOfMemory => {
                 var unknown = result;
                 unknown.state = .admission_unknown;

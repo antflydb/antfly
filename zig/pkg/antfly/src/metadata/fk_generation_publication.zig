@@ -337,6 +337,7 @@ pub const Plan = struct {
     table_retirement: ?@import("retirement/table/manifest.zig").Reference = null,
     id: Id,
     expected_incarnation: ?[32]u8 = null,
+    command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
 
     child_before: records.TableRecord,
     child_after: records.TableRecord,
@@ -370,7 +371,7 @@ pub const Plan = struct {
     pub fn jsonStringify(self: Plan, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Plan).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "expected_incarnation")) self.expected_incarnation != null else if (comptime std.mem.eql(u8, field, "table_retirement")) self.table_retirement != null else if (comptime std.mem.eql(u8, field, "sql_drop")) self.sql_drop != null else if (comptime std.mem.eql(u8, field, "constraint_name_guard")) self.constraint_name_guard != null else if (comptime std.mem.eql(u8, field, "object_rename_guard")) self.object_rename_guard != null else if (comptime std.mem.eql(u8, field, "catalog_coverage")) self.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) self.historical_reference_coverage else true;
+            const include = if (comptime std.mem.eql(u8, field, "command_fence")) self.command_fence != null else if (comptime std.mem.eql(u8, field, "expected_incarnation")) self.expected_incarnation != null else if (comptime std.mem.eql(u8, field, "table_retirement")) self.table_retirement != null else if (comptime std.mem.eql(u8, field, "sql_drop")) self.sql_drop != null else if (comptime std.mem.eql(u8, field, "constraint_name_guard")) self.constraint_name_guard != null else if (comptime std.mem.eql(u8, field, "object_rename_guard")) self.object_rename_guard != null else if (comptime std.mem.eql(u8, field, "catalog_coverage")) self.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) self.historical_reference_coverage else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -410,6 +411,7 @@ pub const Plan = struct {
     }
 
     pub fn validate(self: Plan, alloc: std.mem.Allocator) !void {
+        if (self.command_fence) |fence| try fence.validate();
         if (self.isDocumentSource()) return self.validateDocumentSource(alloc);
         if (self.table_retirement) |root| {
             try root.validate();

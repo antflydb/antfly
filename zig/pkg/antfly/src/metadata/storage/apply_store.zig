@@ -10466,6 +10466,41 @@ test "system catalog relation namespace transaction FK generation publication be
         try store.applyStandaloneCommand(group_id, .{ .apply_fk_generation_publication = stale });
         try std.testing.expectError(error.GenerationPublicationNotFound, store.fkGenerationPublicationStatusJson(alloc, group_id, child.table_id));
     }
+    {
+        var stale_plan = plan;
+        stale_plan.command_fence = .{
+            .group = group_id,
+            .backend = .{ .incarnation = @splat(9), .id = @splat(2), .fence = 1 },
+            .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) },
+            .principal = @splat(5),
+            .database = 1,
+            .standalone = true,
+        };
+        const stale = try std.json.Stringify.valueAlloc(alloc, fk_generation_publication.Command{
+            .plan_id = id,
+            .child_table_id = child.table_id,
+            .expected_revision = 0,
+            .action = .begin,
+            .plan = stale_plan,
+        }, .{});
+        defer alloc.free(stale);
+        const activation = try std.json.Stringify.valueAlloc(alloc, topology_protocol.Activation{
+            .version = topology_protocol.fenced_fk_generation_version,
+            .incarnation = "11111111111111111111111111111111".*,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        defer alloc.free(activation);
+        var write = try store.store.beginWriteTxn();
+        defer write.abort();
+        var buf: [160]u8 = undefined;
+        try write.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id), activation);
+        try store.applyFkGenerationPublicationTxn(&write, group_id, stale);
+        try std.testing.expectError(error.NotFound, write.get(try fk_generation_publication.key(&buf, group_id, child.table_id)));
+        for ([_]u64{ child.table_id, parent.table_id }) |table_id| {
+            try std.testing.expectError(error.NotFound, write.get(try fk_generation_publication.tableLockKey(&buf, group_id, table_id)));
+        }
+    }
     var altered_index_plan = plan;
     altered_index_plan.child_after.indexes_json = "{\"unexpected\":{}}";
     try std.testing.expectError(error.InvalidGenerationPublication, altered_index_plan.validate(alloc));
@@ -27765,6 +27800,9 @@ pub const ApplyStore = struct {
             try prior.value.validate(self.alloc);
             if (prior.value.phase != .published and prior.value.phase != .canceled) return error.GenerationPublicationChanged;
         }
+        if (plan.command_fence) |fence| {
+            try @import("../../system_catalog/command_fence.zig").check(self.alloc, &txn, group_id, try catalogIncarnationTxn(&txn, group_id), fence);
+        }
         try self.validateFkGenerationBeginAdmissionTxn(&txn, group_id, plan);
     }
 
@@ -30346,6 +30384,13 @@ pub const ApplyStore = struct {
         if (command.action == .begin) {
             const plan = command.plan.?;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, command.plan.?.expected_incarnation)) return;
+            if (plan.command_fence) |fence| {
+                _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_fk_generation_version);
+                @import("../../system_catalog/command_fence.zig").check(alloc, txn, group_id, try catalogIncarnationTxn(txn, group_id), fence) catch |err| switch (err) {
+                    error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return,
+                    else => return err,
+                };
+            }
             const plan_digest = try plan.digest(alloc);
             var completion_buf: [200]u8 = undefined;
             const retired = txn.get(try fk_generation_publication.completionKey(&completion_buf, group_id, .{ .child_table_id = table_id, .publication_id = command.plan_id })) catch |err| switch (err) {

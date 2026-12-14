@@ -2658,7 +2658,12 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     if (command.plan) |plan| try plan.requireAdmissionCoverage();
     // The full generation lifecycle shares one decoder floor, including
     // recovery commands which do not repeat the immutable plan.
-    const required = if (command.plan != null and command.plan.?.sql_drop != null) protocol.sql_drop_generation_version else protocol.fk_generation_column_addition_version;
+    const required = if (command.plan != null and command.plan.?.command_fence != null)
+        protocol.fenced_fk_generation_version
+    else if (command.plan != null and command.plan.?.sql_drop != null)
+        protocol.sql_drop_generation_version
+    else
+        protocol.fk_generation_column_addition_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2666,7 +2671,7 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     defer if (gate_held) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    if (command.plan) |plan| if (plan.constraint_name_guard != null or plan.sql_drop != null)
+    if (command.plan) |plan| if (plan.command_fence != null or plan.constraint_name_guard != null or plan.sql_drop != null)
         try store.preflightFkGenerationNameAdmission(svc.metadata_group_id, plan);
     if (command.plan) |plan| try store.requireMetadataIncarnation(svc.metadata_group_id, plan.expected_incarnation);
     const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});

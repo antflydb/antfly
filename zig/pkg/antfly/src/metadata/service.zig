@@ -3908,6 +3908,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             }
         },
         .apply_fk_generation_publication, .apply_restore_staging => |bytes| {
+            if (command == .apply_fk_generation_publication and wire.requiresSqlCommandFence(bytes))
+                required = @max(required, metadata_topology_protocol.fenced_fk_generation_version);
             const Header = struct { plan: ?@import("restore_staging.zig").PlanGuard = null };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -26952,6 +26954,14 @@ test "FK historical reference decoder protects new writers without widening lega
     try std.testing.expectEqual(metadata_topology_protocol.fk_generation_column_addition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_generation_publication = "{\"plan\":{}}" })));
     try std.testing.expectEqual(metadata_topology_protocol.fk_historical_references_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_generation_publication = "{\"plan\":{\"historical_reference_coverage\":true}}" })));
     try std.testing.expectEqual(metadata_topology_protocol.fk_historical_references_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_initial_create = "{\"plan\":{\"historical_reference_coverage\":true}}" })));
+}
+
+test "FK historical reference and fenced generation publications retain distinct decoder floors" {
+    const protocol = metadata_topology_protocol;
+    const a = std.testing.allocator;
+    const command = "{\"plan\":{\"command_fence\":{}}}";
+    try std.testing.expectEqual(protocol.fenced_fk_generation_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = command }));
+    try std.testing.expectEqual(protocol.fk_generation_column_addition_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = "{\"plan\":{\"command_fence\":null}}" }));
 }
 
 test "system catalog resource comments require decoder activation for annotation removal too" {
