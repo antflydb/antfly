@@ -133,6 +133,25 @@ pub const InitialChildReceipt = struct {
         try writer.endObject();
     }
 
+    pub fn fromNativeBootstrap(group_id: u64, action: InitialChildAction, bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, binding: native_binding.SignedBinding, root: root_signing.State) !InitialChildReceipt {
+        const receipt: InitialChildReceipt = .{
+            .plan_id = bootstrap.plan_id,
+            .child_table_id = bootstrap.namespace.table_id,
+            .child_group_id = group_id,
+            .action = action,
+            .namespace = bootstrap.namespace,
+            .plan_digest = bootstrap.plan_digest,
+            .schema_version = bootstrap.schema_version,
+            .schema_digest = bootstrap.schema_digest,
+            .public_schema_json_digest = bootstrap.public_schema_json_digest,
+            .catalog_digest = bootstrap.catalog_digest,
+            .row_count = 0,
+            .applied_term = 0,
+            .applied_index = 0,
+        };
+        return receipt.signNative(binding, root);
+    }
+
     pub fn signNative(self: InitialChildReceipt, binding: native_binding.SignedBinding, root: root_signing.State) !InitialChildReceipt {
         if (self.native_attestation != null or self.root_attestation != null or
             binding.identity.root_incarnation != root.root_incarnation or

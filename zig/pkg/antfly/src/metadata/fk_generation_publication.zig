@@ -1224,7 +1224,7 @@ pub const InitialCommand = struct {
     plan_id: Id,
     child_table_id: u64,
     expected_revision: u64,
-    action: enum { begin, seal_support, child_provisioned, adopt_native_child, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
+    action: enum { begin, seal_support, child_provisioned, adopt_native_child, recover_native_child, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
     plan: ?InitialCreatePlan = null,
     child_receipt: ?@import("../api/relational_fk_generation_publication.zig").InitialChildReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
@@ -1237,8 +1237,12 @@ pub const InitialCommand = struct {
     pub fn validateShape(self: InitialCommand) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0) return error.InvalidGenerationPublication;
         if (self.plan) |plan| if (plan.catalog_coverage != self.catalog_coverage) return error.InvalidGenerationPublication;
-        if ((self.native_child_adoption != null) != (self.action == .adopt_native_child)) return error.InvalidGenerationPublication;
+        if ((self.native_child_adoption != null) != (self.action == .adopt_native_child or self.action == .recover_native_child)) return error.InvalidGenerationPublication;
         switch (self.action) {
+            .recover_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
+                self.plan != null or self.parent_receipt != null or self.child_receipt == null or
+                self.child_receipt.?.action != .provision or self.child_receipt.?.native_attestation == null)
+                return error.InvalidGenerationPublication,
             .adopt_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
                 self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
             .begin => if (self.expected_revision != 0 or self.plan == null or self.child_receipt != null or self.parent_receipt != null or
@@ -1457,10 +1461,23 @@ pub const InitialPublication = struct {
                 next.plan_digest = try sealed.digest(alloc);
                 next.phase = .provisioning_child;
             },
-            .adopt_native_child => {
-                if (!self.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
-                const before = self.effectiveNativeChildBinding().?;
+            .adopt_native_child, .recover_native_child => {
                 const adopted = command.native_child_adoption.?;
+                const before = if (command.action == .recover_native_child) origin: {
+                    if (self.phase != .provisioning_child or self.native_child_binding != null or
+                        self.child_provisioned.len != 0 or self.plan.child_ranges.len != 1 or self.plan.partition_birth != null)
+                        return error.InitialChildRootReceiptChanged;
+                    const receipt = command.child_receipt.?;
+                    try self.plan.verifyChildReceipt(self.candidate, self.plan_digest, receipt);
+                    const original = receipt.native_attestation.?.binding;
+                    next.native_child_binding = original;
+                    next.child_provisioned = try appendReceipt(alloc, self.child_provisioned, .{ .group_id = receipt.child_group_id, .digest = receipt.digest() });
+                    next.phase = if (self.plan.parents.len == 0) .published_hidden else .staging_parents;
+                    break :origin original;
+                } else current: {
+                    if (!self.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
+                    break :current self.effectiveNativeChildBinding().?;
+                };
                 try self.requireSameNativeChildImage(before, adopted);
                 @import("sql/relation_lifecycle/lifetimes.zig").requireAdoption(before, adopted) catch return error.InitialChildRootReceiptChanged;
                 next.native_child_adoption = adopted;

@@ -2805,7 +2805,11 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
         0;
     const cancel_minimum: u16 = if (command.action == .cancel_native_unpublished or command.action == .cancel_native_lost) protocol.native_initial_fk_cancel_version else 0;
     const native_begin_minimum: u16 = if (command.plan) |plan| (if (plan.child.sql_persistence != null) protocol.native_initial_fk_cancel_version else 0) else 0;
-    const adoption_minimum: u16 = if (command.action == .adopt_native_child) protocol.native_initial_fk_adoption_version else 0;
+    const adoption_minimum: u16 = switch (command.action) {
+        .adopt_native_child => protocol.native_initial_fk_adoption_version,
+        .recover_native_child => protocol.native_initial_fk_provision_recovery_version,
+        else => 0,
+    };
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);

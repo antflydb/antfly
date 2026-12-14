@@ -24777,9 +24777,9 @@ pub const ApplyStore = struct {
                     // of a child that already issued a provision receipt.
                     if (initial.phase != .provisioning_child or initial.child_provisioned.len != 0 or boot.phase != .ready)
                         return null;
-                    if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id or
-                        !std.mem.eql(u8, &native.generation_instance, &boot.instance))
+                    if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id)
                         return error.SqlRelationOwnerChanged;
+                    if (!std.mem.eql(u8, &native.generation_instance, &boot.instance)) return null;
                     _ = try self.requireReadySqlRelationTxn(txn, group, native);
                     const range = initial.plan.child_ranges[0];
                     try requireHiddenInitialChildReservationTxn(txn, group, initial, range);
@@ -25964,10 +25964,12 @@ pub const ApplyStore = struct {
                 try requireHiddenInitialChildReservationTxn(txn, group_id, previous, previous.plan.child_ranges[0]);
             }
             if (command.native_child_adoption) |proof| {
-                if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
+                if (command.action == .recover_native_child) {
+                    _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_provision_recovery_version);
+                } else if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
                 try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof);
             }
-            if (command.child_receipt) |receipt| {
+            if (command.action != .recover_native_child) if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
                     const phase_matches = switch (receipt.action) {
                         .provision => previous.phase == .provisioning_child,
@@ -25982,7 +25984,7 @@ pub const ApplyStore = struct {
                 } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
                 }
-            }
+            };
             if (command.action == .publish_child) if (previous.effectiveNativeChildBinding()) |binding| {
                 try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, binding);
             };
@@ -88077,6 +88079,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     try std.testing.expectError(error.InitialChildRootReceiptChanged, store.preflightFkInitialCreateCommand(group, stale_bytes));
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = stale_bytes });
 
+    const unpublished_checkpoint = try store.snapshotBuilder().buildSnapshot(a, group);
     ack.child_receipt = try child_receipt.signNative(binding, root);
     const ack_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     {
@@ -88190,6 +88193,43 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     adopt_template.previous_descriptor_fingerprint = try native.fingerprint();
     adopt_template.previous_binding_digest = try binding.digest();
     const adopted = try Attestation.sign(adopt_template, root);
+    // Lose the first catalog ACK entirely. The owner journal can recover
+    // provision and adopt together while the namespace is still hidden.
+    const lost_reply_path = try std.fmt.allocPrint(a, "{s}-no-provision-ack", .{path});
+    var lost_reply = try ApplyStore.init(backing, .{ .root_dir = lost_reply_path });
+    defer lost_reply.deinit();
+    try std.testing.expect(try lost_reply.snapshotBuilder().installSnapshot(a, group, 100, unpublished_checkpoint));
+    {
+        var update = try lost_reply.store.beginWriteTxn();
+        errdefer update.abort();
+        var key: [320]u8 = undefined;
+        try update.put(try sql_relation_boots.key(&key, group, successor.node_id), try std.json.Stringify.valueAlloc(a, successor, .{}));
+        try update.commit();
+    }
+    const before_recovery = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try lost_reply.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expect(before_recovery.initialized == null and before_recovery.uninitialized == null);
+    var recovered_provision = child_receipt;
+    recovered_provision.action = .provision;
+    const recover: fk_generation_publication.InitialCommand = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .expected_revision = 1,
+        .action = .recover_native_child,
+        .child_receipt = try recovered_provision.signNative(binding, root),
+        .native_child_adoption = adopted,
+    };
+    const recover_bytes = try std.json.Stringify.valueAlloc(a, recover, .{});
+    try std.testing.expectEqual(topology_protocol.native_initial_fk_provision_recovery_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = recover_bytes }));
+    try lost_reply.preflightFkInitialCreateCommand(group, recover_bytes);
+    try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = recover_bytes });
+    try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
+    const after_recovery = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try lost_reply.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expectEqual(try adopted.digest(), try after_recovery.initialized.?.digest());
+    const recovered_state = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, try lost_reply.fkInitialCreateStatusJson(a, group, child.table_id), .{});
+    try std.testing.expectEqual(.published_hidden, recovered_state.phase);
+    try std.testing.expectEqual(try binding.digest(), try recovered_state.native_child_binding.?.digest());
+    try std.testing.expect((try lost_reply.getTable(a, group, child.table_id)) == null);
+
     var adopt: fk_generation_publication.InitialCommand = .{
         .plan_id = plan.id,
         .child_table_id = child.table_id,

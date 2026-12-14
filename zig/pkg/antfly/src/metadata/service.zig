@@ -3905,6 +3905,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             defer parsed.deinit();
             if (std.mem.eql(u8, parsed.value.action, "cancel_native_unpublished") or std.mem.eql(u8, parsed.value.action, "cancel_native_lost"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_cancel_version);
+            if (std.mem.eql(u8, parsed.value.action, "recover_native_child"))
+                required = @max(required, metadata_topology_protocol.native_initial_fk_provision_recovery_version);
             if (std.mem.eql(u8, parsed.value.action, "adopt_native_child"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_adoption_version);
             if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation) |native| {

@@ -8085,10 +8085,17 @@ pub const DataServer = struct {
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
             },
             else => {
-                if (boot.phase == .ready and !boot.unclean_restart and state.value.canAdoptNativeChild()) {
-                    const before = state.value.effectiveNativeChildBinding().?;
-                    if (before.boot_generation < boot.generation)
-                        try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, authority);
+                if (boot.phase == .ready and !boot.unclean_restart) {
+                    if (state.value.canAdoptNativeChild()) {
+                        const before = state.value.effectiveNativeChildBinding().?;
+                        if (before.boot_generation < boot.generation)
+                            try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, false, authority);
+                    } else if (state.value.phase == .provisioning_child and state.value.child_provisioned.len == 0) {
+                        if (try self.native_initial_fk_cleanup.loadProvision(a, io, marker)) |before| {
+                            if (before.boot_generation < boot.generation)
+                                try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, true, authority);
+                        }
+                    }
                 }
                 return;
             },
@@ -8104,6 +8111,7 @@ pub const DataServer = struct {
         before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding,
         boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record,
         root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
+        recover_provision: bool,
         context: antfly.public_api.operation.RequestContext,
     ) !void {
         const plan = state.plan;
@@ -8126,13 +8134,17 @@ pub const DataServer = struct {
         const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, range.group_id });
         defer a.free(path);
         const owner = try self.ensureKernelOwnerSource();
-        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, context);
+        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (recover_provision) .local_provision else .catalog, context);
         const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = .{
             .catalog_coverage = plan.catalog_coverage,
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
             .expected_revision = state.revision,
-            .action = .adopt_native_child,
+            .action = if (recover_provision) .recover_native_child else .adopt_native_child,
+            .child_receipt = if (recover_provision)
+                try antfly.public_api.relational_fk_generation_publication.InitialChildReceipt.fromNativeBootstrap(range.group_id, .provision, bootstrap, before, root)
+            else
+                null,
             .native_child_adoption = adopted,
         } });
         defer a.free(response);
@@ -8235,7 +8247,7 @@ pub const DataServer = struct {
                     return err;
                 };
                 defer descriptor.deinit(a);
-                const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, identity.metadata_group_id, descriptor.group_id, descriptor.table_name, descriptor.loaded.path, descriptor.loaded.view(), before, boot, root, context);
+                const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, identity.metadata_group_id, descriptor.group_id, descriptor.table_name, descriptor.loaded.path, descriptor.loaded.view(), before, boot, root, .catalog, context);
                 _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = identity.metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = instance, .command = .{ .adopted = adopted } }, root, context);
             } else {
                 // Metadata still has no initialized receipt: no row ACK was
@@ -8337,7 +8349,7 @@ pub const DataServer = struct {
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-            const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, target.table.name, path, owned.descriptor, before, boot, root, context);
+            const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, target.table.name, path, owned.descriptor, before, boot, root, .catalog, context);
             _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .adopted = adopted } }, root, context);
         } else try self.initializeNativeDescriptor(a, metadata_group, boot, hidden.group, target.table.name, path, owned.descriptor, hidden.plan, context);
     }
@@ -16541,35 +16553,33 @@ pub const DataServer = struct {
                 const boot = try scoped.requireReady();
                 if (!std.mem.eql(u8, &boot.identity.metadata_incarnation, &decision.metadata_incarnation))
                     return error.SqlRelationOwnerChanged;
-                try @import("native_initial_fk_retirement.zig").persist(scratch, io, self.write_source.replica_root_dir, .{
+                const journal = @import("native_initial_fk_retirement.zig");
+                const marker: journal.Marker = .{
                     .group_id = group_id,
                     .metadata_incarnation = decision.metadata_incarnation,
                     .namespace = bootstrap.namespace,
                     .plan_id = bootstrap.plan_id,
                     .plan_digest = bootstrap.plan_digest,
                     .descriptor_fingerprint = try native.fingerprint(),
-                });
-                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, context);
+                };
+                try journal.persist(scratch, io, self.write_source.replica_root_dir, marker);
+                const Provision = struct {
+                    alloc: std.mem.Allocator,
+                    io: std.Io,
+                    path: []const u8,
+                    marker: journal.Marker,
+                    fn persist(raw: *anyopaque, proof: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
+                        const self_journal: *@This() = @ptrCast(@alignCast(raw));
+                        try journal.persistProvision(self_journal.alloc, self_journal.io, self_journal.path, self_journal.marker, proof);
+                    }
+                };
+                var provision_journal: Provision = .{ .alloc = scratch, .io = io, .path = self.write_source.replica_root_dir, .marker = marker };
+                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, .{ .ptr = &provision_journal, .persist = Provision.persist }, context);
             },
             .release => try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context),
             .cancel => unreachable,
         };
-        const receipt: antfly.public_api.relational_fk_generation_publication.InitialChildReceipt = .{
-            .plan_id = bootstrap.plan_id,
-            .child_table_id = bootstrap.namespace.table_id,
-            .child_group_id = group_id,
-            .action = request.action,
-            .namespace = bootstrap.namespace,
-            .plan_digest = bootstrap.plan_digest,
-            .schema_version = bootstrap.schema_version,
-            .schema_digest = bootstrap.schema_digest,
-            .public_schema_json_digest = bootstrap.public_schema_json_digest,
-            .catalog_digest = bootstrap.catalog_digest,
-            .row_count = 0,
-            .applied_term = 0,
-            .applied_index = 0,
-        };
-        const signed = try receipt.signNative(binding, root);
+        const signed = try antfly.public_api.relational_fk_generation_publication.InitialChildReceipt.fromNativeBootstrap(group_id, request.action, bootstrap, binding, root);
         try signed.validate(request);
         return signed;
     }

@@ -76,16 +76,44 @@ fn fileName(buffer: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{x:0>16}.json", .{group});
 }
 
+const SignedBinding = @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding;
+
 pub fn persist(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker) !void {
     try marker.validate();
+    var name: [21]u8 = undefined;
+    try writeImmutable(a, io, root, try fileName(&name, marker.group_id), marker);
+}
+
+fn provisionName(buffer: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{x:0>16}.binding", .{group});
+}
+
+pub fn persistProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker, proof: SignedBinding) !void {
+    try requireProvision(marker, proof);
+    var name: [24]u8 = undefined;
+    try writeImmutable(a, io, root, try provisionName(&name, marker.group_id), proof);
+}
+
+fn requireProvision(marker: Marker, proof: SignedBinding) !void {
+    try proof.verify();
+    const scope = proof.creation_scope orelse return error.InitialChildPublicationChanged;
+    const image = proof.binding;
+    if (proof.kind != .initialized or
+        !std.mem.eql(u8, &proof.identity.metadata_incarnation, &marker.metadata_incarnation) or
+        !std.mem.eql(u8, &scope.plan_id, &marker.plan_id) or
+        !std.mem.eql(u8, &scope.plan_digest, &marker.plan_digest) or
+        image.table_id != marker.namespace.table_id or image.shard_id != marker.namespace.shard_id or image.range_id != marker.namespace.range_id or
+        !std.mem.eql(u8, &try image.descriptor.fingerprint(), &marker.descriptor_fingerprint))
+        return error.InitialChildPublicationChanged;
+}
+
+fn writeImmutable(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, value: anytype) !void {
     const path = try std.fs.path.join(a, &.{ root, directory });
     defer a.free(path);
     try fs.createDirPathPortable(io, path);
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    var name_buf: [21]u8 = undefined;
-    const name = try fileName(&name_buf, marker.group_id);
-    const encoded = try std.json.Stringify.valueAlloc(a, marker, .{});
+    const encoded = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(encoded);
     var file = try dir.createFileAtomic(io, name, .{ .replace = false });
     defer file.deinit(io);
@@ -93,8 +121,9 @@ pub fn persist(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marke
     try file.file.sync(io);
     file.link(io) catch |err| switch (err) {
         error.PathAlreadyExists => {
-            const before = try read(a, io, dir, name);
-            if (before == null or !std.meta.eql(before.?, marker)) return error.InitialChildPublicationChanged;
+            const before = try dir.readFileAlloc(io, name, a, .limited(max_marker_bytes));
+            defer a.free(before);
+            if (!std.mem.eql(u8, before, encoded)) return error.InitialChildPublicationChanged;
         },
         else => return err,
     };
@@ -128,16 +157,32 @@ pub const Cursor = struct {
         const path = try std.fs.path.join(a, &.{ root, directory });
         defer a.free(path);
         if (!try self.recovery.ensure(io, path)) return null;
-        const entry = (try self.recovery.iterator.next(io)) orelse {
-            self.deinit();
-            return null;
+        while (try self.recovery.iterator.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            if (try read(a, io, self.recovery.dir.?, entry.name)) |marker| return marker;
+        }
+        self.deinit();
+        return null;
+    }
+
+    pub fn loadProvision(self: *Cursor, a: std.mem.Allocator, io: std.Io, marker: Marker) !?SignedBinding {
+        const dir = self.recovery.dir orelse return error.InvalidInitialChildPublication;
+        var name: [24]u8 = undefined;
+        const bytes = dir.readFileAlloc(io, try provisionName(&name, marker.group_id), a, .limited(max_marker_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
         };
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) return null;
-        return read(a, io, self.recovery.dir.?, entry.name);
+        defer a.free(bytes);
+        const parsed = try std.json.parseFromSlice(SignedBinding, a, bytes, .{});
+        defer parsed.deinit();
+        try requireProvision(marker, parsed.value);
+        return parsed.value;
     }
 
     pub fn complete(self: *Cursor, io: std.Io, marker: Marker) !void {
         const dir = self.recovery.dir orelse return error.InvalidInitialChildPublication;
+        var provision: [24]u8 = undefined;
+        dir.deleteFile(io, try provisionName(&provision, marker.group_id)) catch |err| if (err != error.FileNotFound) return err;
         var name_buf: [21]u8 = undefined;
         const name = try fileName(&name_buf, marker.group_id);
         dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
