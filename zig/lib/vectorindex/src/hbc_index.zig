@@ -9659,22 +9659,34 @@ fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtim
     validateQuantizedSet(self, &prefix.quantized, n) catch return null;
     const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
     const row = try tmp.alloc(u8, codec.rowBytes());
-    const codes = &prefix.quantized.rabit;
-    for (0..n) |i| {
+    if (!decodeSplitRows(codec, &prefix.quantized.rabit, row, matrix, d, 0, n)) return null;
+    var result = try prefix.quantized.clone(self.alloc);
+    errdefer result.deinit(self.alloc);
+    try self.quantizer.quantizeWithSet(&result.rabit, matrix[n * d ..], leaf.members.len - n);
+    try validateQuantizedSet(self, &result, leaf.members.len);
+    var decoded = n;
+    if (builtin.is_test and @hasDecl(childType(@TypeOf(self)), "splitDiagnosticMode")) {
+        if (try self.splitDiagnosticMode() == .uniform_route) {
+            decoded = leaf.members.len;
+            if (!decodeSplitRows(codec, &result.rabit, row, matrix, d, n, decoded)) return error.InvalidSplitDiagnostic;
+            std.debug.print("split_diagnostic uniform_route\n", .{});
+        }
+    }
+    if (builtin.is_test) std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, decoded, leaf.members.len - decoded });
+    return result;
+}
+
+fn decodeSplitRows(codec: @import("antfly_vector").rabitq_ex.Codec, codes: *const proto.RaBitQuantizedVectorSet, row: []u8, matrix: []f32, d: usize, start: usize, end: usize) bool {
+    for (start..end) |i| {
         @memcpy(row[0..codec.codeBytes()], codes.exCode(i));
         for ([_]f32{ codes.centroid_distances[i], codes.ex_factors[2 * i], codes.ex_factors[2 * i + 1], codes.centroid_dot_products[i] }, 0..) |x, j|
             std.mem.writeInt(u32, row[codec.codeBytes() + j * 4 ..][0..4], @bitCast(x), .little);
         const out = matrix[i * d ..][0..d];
         codec.decode(codes.centroid, row, out);
         const norm = vec.normalize(out);
-        if (!(norm > 0) or !std.math.isFinite(norm)) return null;
+        if (!(norm > 0) or !std.math.isFinite(norm)) return false;
     }
-    var result = try prefix.quantized.clone(self.alloc);
-    errdefer result.deinit(self.alloc);
-    try self.quantizer.quantizeWithSet(&result.rabit, matrix[n * d ..], leaf.members.len - n);
-    try validateQuantizedSet(self, &result, leaf.members.len);
-    if (builtin.is_test) std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, n, leaf.members.len - n });
-    return result;
+    return true;
 }
 
 /// Every child member was in the pre-split cap. A lower cosine-distance
@@ -9764,6 +9776,13 @@ pub fn splitLeafWithOptions(
     var reused = if (can_reuse) try prepareSplitReuse(self, leaf, options, vec_data) else @as(?hbc_runtime.QuantizedSet, null);
     defer if (reused) |*set| set.deinit(self.alloc);
     if (builtin.is_test and can_reuse) self.recordSplitExperiment(options, count, reused != null);
+    // Test-only controls isolate the matrix used to choose members from
+    // the payload and radius published for each child. Both pay exact I/O.
+    const diagnostic = if (builtin.is_test and can_reuse) try self.splitDiagnosticMode() else .normal;
+    if (builtin.is_test and can_reuse and reused != null and diagnostic == .exact_route) {
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        std.debug.print("split_diagnostic exact_route\n", .{});
+    }
     if (reused == null and !try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
@@ -9803,6 +9822,14 @@ pub fn splitLeafWithOptions(
         self.alloc.free(split.g1);
         self.alloc.free(split.c2);
         self.alloc.free(split.g2);
+    }
+    if (builtin.is_test and can_reuse and reused != null and diagnostic == .fresh_children) {
+        // Keep the reconstructed partition but refresh the matrix before
+        // deriving child codes and covering radii from its actual members.
+        reused.?.deinit(self.alloc);
+        reused = null;
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        std.debug.print("split_diagnostic fresh_children\n", .{});
     }
 
     const finalize_start = now_fn();

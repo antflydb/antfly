@@ -5625,6 +5625,15 @@ pub const HBCIndex = struct {
         split_audit = .empty;
     }
 
+    pub fn splitDiagnosticMode(_: *HBCIndex) !enum { normal, exact_route, fresh_children, uniform_route } {
+        if (!builtin.is_test) return .normal;
+        const mode = platform.env.getenv("ANTFLY_BENCH_SPLIT_DIAGNOSTIC") orelse return .normal;
+        if (std.mem.eql(u8, mode, "exact_route")) return .exact_route;
+        if (std.mem.eql(u8, mode, "fresh_children")) return .fresh_children;
+        if (std.mem.eql(u8, mode, "uniform_route")) return .uniform_route;
+        return error.InvalidSplitDiagnostic;
+    }
+
     pub fn recordSplitExperiment(_: *HBCIndex, options: BatchInsertOptions, count: usize, reused: bool) void {
         if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE")) return;
         std.debug.print("split_experiment rows={} reused={} new={} batch={} bulk={} deferred={} suppress={} external={}\n", .{

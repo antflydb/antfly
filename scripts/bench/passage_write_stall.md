@@ -6215,3 +6215,29 @@ These timings cover partitioning only. They exclude storage reads
 and quantization. Because the assignments are unchanged for the
 same input matrix, this optimization cannot correct routing changes
 introduced by reconstructing the input matrix.
+
+### Separating split routing from child publication
+
+Repeat the seven-copy stress test using the standalone Debug binary.
+Leave reuse enabled and set `ANTFLY_BENCH_SPLIT_DIAGNOSTIC` to one
+mode below. Pass the same value as `diagnostic` to `receipts`.
+The scorer requires one marker per activated split and rejects
+diagnostic markers in a normal run. These settings are test-only.
+
+| Mode | Partition input | Child codes and bounds | Hits@10 of 240 | Hits@100 of 2,400 |
+| --- | --- | --- | ---: | ---: |
+| Reuse disabled | Exact | Fresh | 161 | 1,560 |
+| Default | Reconstructed prefix and exact suffix | Inherited | 146 | 1,423 |
+| `exact_route` | Exact | Inherited | 161 | 1,560 |
+| `fresh_children` | Reconstructed prefix and exact suffix | Fresh | 138 | 1,222 |
+| `uniform_route` | Reconstructed prefix and suffix | Inherited | 125 | 1,324 |
+
+On v0.3.x, exact routing with inherited child data matched the
+control hit counts on all 24 query/order pairs at both cutoffs.
+Each build preserved its own ranking across clean reopen. Main
+reproduced the default and disabled counts after distance reuse.
+The first two diagnostic modes load exact vectors and are unsuitable
+as performance measurements. Across successive splits, changing
+child codes also changes the input to later reconstructions. These
+checks implicate approximate partitioning on this synthetic fixture,
+without isolating a single split or proving a general recall effect.

@@ -207,7 +207,7 @@ def expand_questions(fixture, scoped, queries):
     return dict(rows=rows, probes=probes)
 
 
-def receipts(text, order, reuse, *, mutations=False, probes=None):
+def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=None):
     """Accept one complete fresh build plus its reopen, never a partial run."""
     count = 72 if probes is None else len(probes)
     if count < 8:
@@ -217,6 +217,14 @@ def receipts(text, order, reuse, *, mutations=False, probes=None):
     activations = text.count("split_reuse members=")
     if bool(activations) != reuse:
         raise ValueError("split activation mismatch")
+    if diagnostic is not None and (
+        not reuse
+        or diagnostic not in ("exact_route", "fresh_children", "uniform_route")
+    ):
+        raise ValueError("invalid split diagnostic")
+    markers = re.findall(r"split_diagnostic ([^\n]*)", text)
+    if markers != ([] if diagnostic is None else [diagnostic] * activations):
+        raise ValueError("wrong or incomplete split diagnostic")
     edits = re.findall(r"split_mutations [^\n]*", text)
     expected = [
         f"split_mutations pass={phase} moved_tenant=128 deleted=64 inserted=64 targeted=512"
