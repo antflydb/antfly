@@ -3943,6 +3943,7 @@ def assert_initial_placement(
         outage_replacement = voter_replacement in ("outage", "split")
         cross_shard = voter_replacement == "cross-shard"
         compacted_drain = voter_replacement == "automatic-compacted"
+        manual_learner = voter_replacement == "learner-precopy"
         live_drain = voter_replacement in (
             "automatic",
             "automatic-compacted",
@@ -4346,6 +4347,31 @@ def assert_initial_placement(
 
         if not automatic_replacement:
             control(donor, {"seal": {}}, grant=False, expected_status=403)
+        if manual_learner:
+            prepared = control(donor, {"prepare_learner": {}})
+            learner_index = prepared["index"]
+            assert learner_index > 0
+            copy = {"copy_learner": {"donor_node": donor, "index": learner_index}}
+            control(replacement, copy, grant=False, expected_status=403)
+            control(witness, copy, expected_status=409)
+            assert control(replacement, copy) == prepared
+            learner_home = cluster.root / f"data-{replacement}"
+            assert list(learner_home.rglob("*-learner-*.snapshot"))
+            assert not list(learner_home.rglob("*-quepaxa-epoch-2"))
+            processes[replacement].kill()
+            processes[replacement].wait(timeout=15)
+            start_data(replacement)
+            stores = await_data_restarts(stores, (replacement,))
+            status, body = json_request(
+                stores[donor]["api_url"] + batch_path,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "inserts": {"after-learner-copy": {"count": 17}},
+                },
+                headers={"Idempotency-Key": f"{group}:after-learner-copy"},
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
         lookup = {"quepaxa_successor_plan": {"group": group, "predecessor_epoch": 1}}
         if outage_replacement:
             voter = processes[retired]
@@ -4506,6 +4532,14 @@ def assert_initial_placement(
                     "Staged a replacement with a native snapshot and compacted consensus history",
                     flush=True,
                 )
+            elif manual_learner:
+                receipts = [
+                    control(donor, stage),
+                    control(
+                        replacement,
+                        {"stage": {**stage["stage"], "donor_node": witness}},
+                    ),
+                ]
             else:
                 receipts = [control(voter, stage) for voter in quorum]
             assert [receipt["node_id"] for receipt in receipts] == list(quorum)
@@ -4674,11 +4708,28 @@ def assert_initial_placement(
 
         restarted = cold_open_data_majority(stores, quorum, read_path)
         fresh = restarted[replacement]["api_url"]
-        if compacted_drain:
+        if compacted_drain or manual_learner:
             assert_compacted_checkpoint(replacement)
-            assert_mixed_document(
-                fresh, "before-compaction-15", 15, indexed=False, cold=True
+            adopted = (
+                f"QuePaxa successor adopted learner checkpoint group_id={group} index="
             )
+            learner_cuts = [
+                int(line.partition(adopted)[2])
+                for line in logs[replacement].read_text().splitlines()
+                if adopted in line
+            ]
+            assert learner_cuts and all(
+                index < ready["cut"]["index"] for index in learner_cuts
+            ), learner_cuts
+            if manual_learner:
+                assert learner_cuts == [learner_index], learner_cuts
+                assert_mixed_document(
+                    fresh, "after-learner-copy", 17, indexed=False, cold=True
+                )
+            else:
+                assert_mixed_document(
+                    fresh, "before-compaction-15", 15, indexed=False, cold=True
+                )
         if relocation_counts:
             for voter in quorum:
                 for key, count in relocation_counts.items():
@@ -7667,6 +7718,13 @@ if __name__ == "__main__":
         action="store_const",
         const="automatic-compacted",
         help="Drain a node after every predecessor voter has compacted its WAL",
+    )
+    qualification.add_argument(
+        "--learner-precopy-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="learner-precopy",
+        help="Restart a learner after checkpoint pre-copy and recover a write made before sealing",
     )
     qualification.add_argument(
         "--five-voter-replacement",

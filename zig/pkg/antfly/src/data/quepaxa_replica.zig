@@ -116,6 +116,8 @@ pub fn Replica(comptime voters: usize) type {
             retained: ?*const Self = null,
             /// An offline predecessor on the same physical application root.
             retained_root: ?[]const u8 = null,
+            /// Private spool written before the predecessor seal.
+            learner_checkpoint: ?[]const u8 = null,
             /// Optional combined application image from a voter of the same
             /// incarnation. Consensus history is still installed independently.
             application_snapshot: ?struct {
@@ -381,6 +383,84 @@ pub fn Replica(comptime voters: usize) type {
             return self.stageMountedCompaction(pin.cut, .{ .pinned = &pin });
         }
 
+        /// The runtime validated the catalog plan and holds the reconciliation
+        /// lock. Pin a consistent cut while the predecessor keeps serving.
+        pub fn prepareLearnerCheckpoint(self: *Self, plan: successor_plan.Plan, context: operation.RequestContext) !u64 {
+            if (comptime !linked_storage) return error.UnsupportedOperation;
+            if (self.registration == null or self.application_quiesced or !self.mount.publicServing())
+                return error.ReplicaNotServing;
+            const cfg = self.log.config;
+            if (cfg.group != plan.group or cfg.epoch != plan.predecessor_epoch or cfg.application != plan.application or
+                !std.meta.eql(cfg.incarnation, @as(?[32]u8, plan.metadata_incarnation)) or plan.successor.len != voters)
+                return error.WrongReplicaPlacement;
+            const digest = try plan.digest();
+            const io = self.peer.io;
+            {
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                if (self.peer.learner_snapshot) |image| {
+                    if (std.meta.eql(image.plan, digest) and
+                        image.expires_ns > std.Io.Clock.now(.awake, io).nanoseconds + 35 * std.time.ns_per_s)
+                        return image.index;
+                }
+            }
+            var learners: [voters]u64 = @splat(0);
+            for (plan.successor, &learners) |member, *node| {
+                for (plan.predecessor) |prior| {
+                    if (std.meta.eql(member, prior)) break;
+                } else node.* = member.node_id;
+            }
+            if (std.mem.allEqual(u64, &learners, 0)) return error.WrongReplicaPlacement;
+            try context.ensureActive();
+            const entropy: std.Random.IoSource = .{ .io = io };
+            const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
+            defer pin.deinit();
+            const dir = self.genesis.dir;
+            const partial = Peer.learner_snapshot_name ++ ".partial";
+            const file = try dir.createFile(io, partial, .{ .read = true });
+            defer file.close(io);
+            defer dir.deleteFile(io, partial) catch {};
+            try pin.writeFile(io, file, self.peer.config.key, staged_snapshot_limit);
+            try context.ensureActive();
+            try file.sync(io);
+            try self.peer.mutex.lock(io);
+            defer self.peer.mutex.unlock(io);
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            self.peer.learner_snapshot = null;
+            try std.Io.Dir.rename(dir, partial, dir, Peer.learner_snapshot_name, io);
+            self.peer.learner_snapshot = .{
+                .dir = dir,
+                .plan = digest,
+                .learners = learners,
+                .index = pin.cut.index,
+                .expires_ns = std.Io.Clock.now(.awake, io).nanoseconds + 90 * std.time.ns_per_s,
+            };
+            return pin.cut.index;
+        }
+
+        pub fn copyLearnerCheckpoint(a: std.mem.Allocator, io: std.Io, path: []const u8, donor: Peer.HandoffClient, plan: successor_plan.Plan, index: u64, key: [32]u8) !void {
+            if (comptime !linked_storage) return error.UnsupportedOperation;
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false });
+            defer dir.close(io);
+            const name = std.fs.path.basename(path);
+            const partial = try std.fmt.allocPrint(a, "{s}.partial", .{name});
+            defer a.free(partial);
+            const file = try dir.createFile(io, partial, .{ .read = true });
+            defer file.close(io);
+            defer dir.deleteFile(io, partial) catch {};
+            if (!try donor.downloadLearnerSnapshot(a, io, file, index, try plan.digest()))
+                return error.ApplicationSnapshotUnavailable;
+            const image = try Snapshot.openNativeFile(io, file, key, plan.metadata_incarnation, staged_snapshot_limit);
+            if (image.cut.group != plan.group or image.cut.application != plan.application or image.cut.index != index)
+                return error.InvalidApplicationSnapshot;
+            try donor.context.ensureActive();
+            try file.sync(io);
+            try std.Io.Dir.rename(dir, partial, dir, name, io);
+            try fs.syncDirectoryHandlePortable(io, dir);
+        }
+
         pub fn prepareMountedCompaction(self: *Self, image: []const u8) !*MountedCompaction {
             try self.beginMountedCompaction();
             errdefer self.compaction_active.store(false, .release);
@@ -584,6 +664,8 @@ pub fn Replica(comptime voters: usize) type {
             defer self.peer.mutex.unlock(self.peer.io);
             const ready = try successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
             if (known_seal) |expected| if (!std.meta.eql(expected, ready)) return error.WrongPredecessorHistory;
+            self.peer.learner_snapshot = null;
+            self.genesis.dir.deleteFile(self.peer.io, Peer.learner_snapshot_name) catch {};
             return ready;
         }
 
@@ -966,8 +1048,6 @@ pub fn Replica(comptime voters: usize) type {
                 !std.meta.eql(history.anchor, input.cut) or !std.meta.eql(history.snapshot_base, config.snapshot_base))
                 return error.WrongPredecessorHistory;
             const required = input.compacted_history or history.compacted_through != 0;
-            if (!required and (donor.history_epoch == null or input.retained != null or input.retained_root != null))
-                return null;
             if (input.compacted_history) {
                 const capability = try donor.compactedHistoryEntry(a, input.cut.index);
                 capability.deinit(a);
@@ -981,6 +1061,12 @@ pub fn Replica(comptime voters: usize) type {
                 // No WAL has adopted this package yet. Another donor can
                 // supply a newer checkpoint for the same sealed prefix.
             }
+            if (input.learner_checkpoint) |path| {
+                if (try self.adoptLearnerCheckpoint(path, donor, input, config, peer, history.compacted_through)) |anchor|
+                    return Peer.archiveCompaction(anchor, peer.key);
+            }
+            if (!required and (donor.history_epoch == null or input.retained != null or input.retained_root != null))
+                return null;
             const partial = staged_snapshot_name ++ ".partial";
             const file = try dir.createFile(io, partial, .{ .read = true });
             defer file.close(io);
@@ -1000,6 +1086,35 @@ pub fn Replica(comptime voters: usize) type {
             try std.Io.Dir.rename(dir, partial, dir, staged_snapshot_name, io);
             try fs.syncDirectoryHandlePortable(io, dir);
             return Peer.archiveCompaction(anchor, peer.key);
+        }
+
+        fn adoptLearnerCheckpoint(self: *Self, path: []const u8, donor: Peer.HandoffClient, input: Successor, config: Log.Config, peer: Peer.Config, compacted_through: u64) !?qp.membership.Anchor {
+            if (input.retained != null or input.retained_root != null or input.application_snapshot != null) return null;
+            const io = self.genesis.io;
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            const spool = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false });
+            defer spool.close(io);
+            const name = std.fs.path.basename(path);
+            const file = spool.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer file.close(io);
+            const image = Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit) catch |err| switch (err) {
+                error.InvalidApplicationSnapshot, error.SnapshotTooLarge => return null,
+                else => return err,
+            };
+            const anchor = snapshotAnchor(image.cut, config, input.cut, compacted_through) catch return null;
+            if (!(donor.confirmsSealedPrefix(self.alloc, anchor.index, config.application, anchor.hash) catch |err| switch (err) {
+                error.HandoffUnavailable => false,
+                else => return err,
+            })) return null;
+            try input.context.ensureActive();
+            try std.Io.Dir.rename(spool, name, self.genesis.dir, staged_snapshot_name, io);
+            try fs.syncDirectoryHandlePortable(io, self.genesis.dir);
+            try fs.syncDirectoryHandlePortable(io, spool);
+            std.log.info("QuePaxa successor adopted learner checkpoint group_id={d} index={d}", .{ config.group, anchor.index });
+            return anchor;
         }
 
         fn snapshotAnchor(cut: Snapshot.Cut, config: Log.Config, seal: qp.membership.Anchor, compacted_through: u64) !qp.membership.Anchor {

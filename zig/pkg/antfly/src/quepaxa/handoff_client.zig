@@ -74,7 +74,7 @@ pub fn Client(comptime Log: type) type {
                     400, 403, 404 => return error.HandoffCompactedHistoryUnsupported,
                     else => {},
                 };
-                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk or message == .voter_snapshot_info or message == .voter_snapshot_chunk) switch (response.status) {
+                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk or message == .voter_snapshot_info or message == .voter_snapshot_chunk or message == .learner_snapshot_chunk) switch (response.status) {
                     // An older donor can reject the unknown kind before or
                     // after it tries to authenticate the envelope.
                     400, 403, 404, 413 => return error.HandoffSnapshotUnsupported,
@@ -169,6 +169,20 @@ pub fn Client(comptime Log: type) type {
                 error.HandoffSnapshotUnsupported => false,
                 else => return err,
             };
+        }
+
+        pub fn downloadLearnerSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, plan: [32]u8) !bool {
+            if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
+            var learner = self.*;
+            learner.key = Wire.learnerKey(self.key, plan);
+            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk);
+        }
+
+        pub fn confirmsSealedPrefix(self: *const Self, a: std.mem.Allocator, index: u64, application: u64, prefix: [32]u8) !bool {
+            var received = try self.call(a, index, .sealed_history_prefix);
+            defer received.response.deinit(a);
+            const bound = received.message.history_bound;
+            return bound.application == application and std.meta.eql(bound.incarnation, self.expected_incarnation) and std.meta.eql(bound.hash, prefix);
         }
 
         fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?) !bool {

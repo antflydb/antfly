@@ -35,6 +35,7 @@ pub fn Peer(comptime Log: type) type {
         const Self = @This();
         pub const archive_name = "quepaxa-handoff-archive.v1";
         pub const compaction_snapshot_name = "quepaxa-compaction-snapshot.v1";
+        pub const learner_snapshot_name = "quepaxa-learner-source.v1";
         const archive_partial = archive_name ++ ".partial";
         const Received = struct {
             voter: usize,
@@ -42,6 +43,14 @@ pub fn Peer(comptime Log: type) type {
             message: Wire.Message,
         };
         pub const HandoffClient = @import("handoff_client.zig").Client(Log);
+
+        pub const LearnerSnapshot = struct {
+            dir: std.Io.Dir,
+            plan: [32]u8,
+            learners: [n]u64,
+            index: u64,
+            expires_ns: i96,
+        };
 
         pub const VoterHistoryClient = struct {
             config: Log.Config,
@@ -171,6 +180,7 @@ pub fn Peer(comptime Log: type) type {
         transport: http.RequestExecutor,
         handoff_application: ?*Checkpoint = null,
         handoff_archive_dir: ?std.Io.Dir = null,
+        learner_snapshot: ?LearnerSnapshot = null,
         /// Borrowed from the mounted replica for the life of the peer route.
         voter_snapshot_dir: ?std.Io.Dir = null,
         mutex: std.Io.Mutex = .init,
@@ -201,6 +211,7 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn handle(self: *Self, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
+            if (Wire.learnerReceiver(bytes)) |node| return self.handleLearnerSnapshot(a, bytes, node);
             const receiver = Wire.transferReceiver(bytes);
             var key = if (receiver) |node| self.log.config.handoffKey(self.config.key, node) else self.log.config.peerKey(self.config.key);
             var inherited = false;
@@ -251,6 +262,16 @@ pub fn Peer(comptime Log: type) type {
                             .incarnation = h.incarnation,
                             .snapshot_base = h.snapshot_base,
                             .compacted_through = if (req.slot.index == Wire.handoff_compaction_probe_index) h.compacted_through else 0,
+                        } };
+                    },
+                    .sealed_history_prefix => {
+                        const history = if (inherited) try self.log.inheritedHistory() else try self.log.handoffInfo(a);
+                        if (req.slot.index > history.anchor.index) return error.WrongSlot;
+                        break :blk .{ .history_bound = .{
+                            .index = req.slot.index,
+                            .hash = try self.log.prefixHash(req.slot.index),
+                            .application = history.application,
+                            .incarnation = history.incarnation,
                         } };
                     },
                     .voter_snapshot_info => {
@@ -373,6 +394,26 @@ pub fn Peer(comptime Log: type) type {
                 .correlation = try Wire.tag(bytes),
                 .message = message,
             });
+        }
+
+        fn handleLearnerSnapshot(self: *Self, a: std.mem.Allocator, bytes: []const u8, node: u64) ![]u8 {
+            const transfer = transfer: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                const image = self.learner_snapshot orelse return error.UnknownVoter;
+                if (node == 0 or self.log.sealed != null or std.Io.Clock.now(.awake, self.io).nanoseconds >= image.expires_ns or
+                    std.mem.indexOfScalar(u64, &image.learners, node) == null) return error.UnknownVoter;
+                const key = Wire.learnerKey(self.log.config.handoffKey(self.config.key, node), image.plan);
+                const req = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
+                if (req.message != .learner_snapshot_chunk or req.to != self.log.config.node or
+                    !std.meta.eql(req.slot, try self.log.slot(image.index))) return error.WrongSlot;
+                break :transfer .{
+                    .key = key,
+                    .request = req,
+                    .file = try image.dir.openFile(self.io, learner_snapshot_name, .{ .follow_symlinks = false }),
+                };
+            };
+            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file);
         }
 
         // Called with the peer mutex held, including for archived pieces.

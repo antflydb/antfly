@@ -34,15 +34,16 @@ pub const Client = struct {
         const body = try std.json.Stringify.valueAlloc(a, command, .{});
         const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
         const grant = try authority.sign(a, self.setting_secret, self.setting_issuer, .admin, body, now);
+        const copying = command.action == .prepare_learner or command.action == .copy_learner;
         var response = try auth.executeRequest(a, self.executor, .{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .headers = &.{
                 .{ .name = authority.header_name, .value = grant },
-                .{ .name = "X-Antfly-Timeout-Ms", .value = "5000" },
+                .{ .name = "X-Antfly-Timeout-Ms", .value = if (copying) "30000" else "5000" },
             },
-            .timeout_ms = 5000,
+            .timeout_ms = if (copying) 30_000 else 5_000,
             .max_response_bytes = control.max_request_bytes,
             .body = body,
         }, self.service);
@@ -240,6 +241,8 @@ pub const Reconciler = struct {
         // Each data request is constrained to the exact reserved plan. An
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
+        try precopyLearners(a, group.store, plan, client, path, request);
+        _ = try group.readWorkCut(work);
         const majority = plan.successor.len / 2 + 1;
         var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
         var staged: [receipts.len]bool = @splat(false);
@@ -307,6 +310,31 @@ pub const Reconciler = struct {
         return true;
     }
 };
+
+fn precopyLearners(a: std.mem.Allocator, store: anytype, plan: successor.Plan, client: Client, path: []const u8, command: control.Command) !void {
+    var request = command;
+    var source: ?struct { node: u64, index: u64 } = null;
+    for (plan.successor) |learner| {
+        for (plan.predecessor) |old| {
+            if (std.meta.eql(old, learner)) break;
+        } else {
+            const target = (try endpointFor(a, store, plan.metadata_group, learner, .receiver)) orelse continue;
+            if (source == null) {
+                request.action = .{ .prepare_learner = {} };
+                for (plan.predecessor) |donor| {
+                    const endpoint = (try endpointFor(a, store, plan.metadata_group, donor, .donor)) orelse continue;
+                    const image = (try client.attempt(control.LearnerCheckpoint, a, endpoint, path, request)) orelse continue;
+                    if (image.index == 0) continue;
+                    source = .{ .node = donor.node_id, .index = image.index };
+                    break;
+                }
+            }
+            const image = source orelse return;
+            request.action = .{ .copy_learner = .{ .donor_node = image.node, .index = image.index } };
+            _ = try client.attempt(control.LearnerCheckpoint, a, target, path, request);
+        }
+    }
+}
 
 fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member, role: enum { donor, receiver }) !?[]const u8 {
     const header = (try store.readStore(arena, group, member.store_id, false)) orelse return null;

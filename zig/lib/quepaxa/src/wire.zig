@@ -165,7 +165,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries, compacted_history_range };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries, compacted_history_range, learner_snapshot_chunk, sealed_history_prefix };
         /// Handoff info is independent of the requested slot. This request
         /// index opts into a reply that can report the compaction boundary.
         pub const handoff_compaction_probe_index = 2;
@@ -295,10 +295,12 @@ pub fn Protocol(comptime voters: usize) type {
             voter_history_range: RangeRequest,
             voter_history_entries: VoterHistoryRange,
             compacted_history_range: RangeRequest,
+            learner_snapshot_chunk: SnapshotChunk,
+            sealed_history_prefix,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range, .compacted_history_range => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range, .compacted_history_range, .learner_snapshot_chunk, .sealed_history_prefix => true,
                     else => false,
                 };
             }
@@ -334,7 +336,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .decoder_version => 2,
                 .handoff_snapshot => 4,
                 .handoff_image => |bytes| bytes.len,
-                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
+                .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
                 .handoff_snapshot_piece => |piece| try std.math.add(usize, 48, piece.bytes.len),
                 .lookup_range, .candidate_range, .history_range, .voter_history_range, .compacted_history_range => 5,
                 .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
@@ -387,7 +389,7 @@ pub fn Protocol(comptime voters: usize) type {
                     if (limit == 0) return error.InvalidFrame;
                     try w.writeInt(u32, limit, .little);
                 },
-                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => |chunk| {
                     try chunk.validate();
                     try w.writeInt(u64, chunk.offset, .little);
                     try w.writeInt(u64, chunk.max_total, .little);
@@ -485,9 +487,22 @@ pub fn Protocol(comptime voters: usize) type {
             if (bytes.len < 13) return null;
             const kind = std.enums.fromInt(Kind, bytes[4]) orelse return null;
             return switch (kind) {
-                .handoff_info, .history_lookup, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .compacted_history_range => std.mem.readInt(u64, bytes[5..13], .little),
+                .handoff_info, .history_lookup, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .compacted_history_range, .sealed_history_prefix => std.mem.readInt(u64, bytes[5..13], .little),
                 else => null,
             };
+        }
+
+        /// Select the plan-specific learner key before authenticating the frame.
+        pub fn learnerReceiver(bytes: []const u8) ?u64 {
+            if (bytes.len < 13 or bytes[4] != @backingInt(Kind.learner_snapshot_chunk)) return null;
+            return std.mem.readInt(u64, bytes[5..13], .little);
+        }
+
+        pub fn learnerKey(handoff_key: [32]u8, plan_digest: [32]u8) [32]u8 {
+            var mac = Mac.init(&handoff_key);
+            mac.update("QuePaxa learner checkpoint v1");
+            mac.update(&plan_digest);
+            return mac.finalResult();
         }
 
         pub fn tag(bytes: []const u8) !Tag {
@@ -578,7 +593,7 @@ pub fn Protocol(comptime voters: usize) type {
                     break :blk .{ .handoff_image = package };
                 },
                 .handoff_snapshot_unavailable => .handoff_snapshot_unavailable,
-                .handoff_snapshot_chunk, .voter_snapshot_chunk => blk: {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => blk: {
                     const offset = try r.int(u64);
                     const chunk: SnapshotChunk = .{
                         .offset = offset,
@@ -587,7 +602,12 @@ pub fn Protocol(comptime voters: usize) type {
                         .image_id = if (offset == 0) null else (try r.take(Mac.mac_length)).*,
                     };
                     try chunk.validate();
-                    break :blk if (kind == .handoff_snapshot_chunk) .{ .handoff_snapshot_chunk = chunk } else .{ .voter_snapshot_chunk = chunk };
+                    break :blk switch (kind) {
+                        .handoff_snapshot_chunk => .{ .handoff_snapshot_chunk = chunk },
+                        .voter_snapshot_chunk => .{ .voter_snapshot_chunk = chunk },
+                        .learner_snapshot_chunk => .{ .learner_snapshot_chunk = chunk },
+                        else => unreachable,
+                    };
                 },
                 .handoff_snapshot_piece => blk: {
                     const piece: SnapshotPiece = .{
@@ -601,6 +621,7 @@ pub fn Protocol(comptime voters: usize) type {
                     break :blk .{ .handoff_snapshot_piece = piece };
                 },
                 .history_lookup => .history_lookup,
+                .sealed_history_prefix => .sealed_history_prefix,
                 .history_bound => blk: {
                     const layout = r.bytes.len;
                     if (layout != 48 and layout != 56 and layout != 80 and layout != 88 and layout != 120 and layout != 128)
@@ -651,6 +672,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .decoder_probe, .maintenance_probe => response.message == .decoder_version,
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
+                .sealed_history_prefix => response.message == .history_bound and response.message.history_bound.index == req.slot.index,
                 .voter_snapshot_info => response.message == .handoff_snapshot_unavailable or
                     (response.message == .history_bound and response.message.history_bound.index != 0),
                 .history_lookup => response.message == .history_entry,
@@ -663,7 +685,7 @@ pub fn Protocol(comptime voters: usize) type {
                     response.message.history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
                 .handoff_snapshot => |limit| response.message == .handoff_snapshot_unavailable or
                     (response.message == .handoff_image and response.message.handoff_image.len <= limit),
-                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| switch (response.message) {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => |chunk| switch (response.message) {
                     .handoff_snapshot_unavailable => true,
                     .handoff_snapshot_piece => |piece| piece.offset == chunk.offset and
                         piece.total <= chunk.max_total and piece.bytes.len <= chunk.limit and
@@ -956,6 +978,43 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
 
     response.message.voter_history_entries.bytes = bytes.written()[0 .. bytes.written().len - 1];
     try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, budget, response));
+}
+
+test "learner checkpoints use a plan key and sealed proofs name the exact prefix" {
+    const a = std.testing.allocator;
+    const W = Protocol(3);
+    const handoff_key: [32]u8 = @splat(11);
+    const plan_key = W.learnerKey(handoff_key, @splat(17));
+    const alternate = W.learnerKey(handoff_key, @splat(18));
+    var request: W.Frame = .{
+        .from = 9,
+        .to = 1,
+        .slot = .{ .group = 4, .configuration = 2, .index = 10 },
+        .message = .{ .learner_snapshot_chunk = .{ .offset = 0, .max_total = 1024, .limit = 64 } },
+    };
+    const chunk = try W.encode(a, &plan_key, 4096, request);
+    defer a.free(chunk);
+    try std.testing.expectEqual(request.from, W.learnerReceiver(chunk).?);
+    try std.testing.expectEqual(null, W.transferReceiver(chunk));
+    try std.testing.expectEqualDeep(request, try W.decode(&plan_key, 4096, chunk));
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&alternate, 4096, chunk));
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&handoff_key, 4096, chunk));
+
+    request.message = .sealed_history_prefix;
+    const proof_request = try W.encode(a, &handoff_key, 4096, request);
+    defer a.free(proof_request);
+    try std.testing.expectEqual(request.from, W.transferReceiver(proof_request).?);
+    const tag = try W.tag(proof_request);
+    var proof: W.Frame = .{
+        .from = request.to,
+        .to = request.from,
+        .slot = request.slot,
+        .correlation = tag,
+        .message = .{ .history_bound = .{ .index = 10, .hash = @splat(21), .application = 8 } },
+    };
+    try W.verifyResponse(request, tag, proof);
+    proof.message.history_bound.index = 11;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, tag, proof));
 }
 
 test "snapshot pieces bind the transfer identity offset and advertised limits" {

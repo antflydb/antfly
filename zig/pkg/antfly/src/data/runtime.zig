@@ -30880,15 +30880,23 @@ pub const DataServer = struct {
             const old = retained orelse return error.WrongReplicaRoot;
             return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request), .{});
         }
+        if (command.action == .prepare_learner) {
+            const old = retained orelse return error.WrongReplicaRoot;
+            const index = try old.prepareLearnerCheckpoint(plan, request);
+            return std.json.Stringify.valueAlloc(a, SuccessorControl.LearnerCheckpoint{ .index = index }, .{});
+        }
 
-        const stage = command.action.stage;
-        const ready = try successor.ReadyCut.init(plan, stage.cut);
+        const donor_node = switch (command.action) {
+            .stage => |stage| stage.donor_node,
+            .copy_learner => |copy| copy.donor_node,
+            else => unreachable,
+        };
         const ordinal = for (plan.successor, 1..) |member, index| {
             if (std.meta.eql(member, local_root)) break index;
         } else return error.WrongReplicaRoot;
         if (!local_destination_ready) return error.WrongReplicaPlacement;
         const donor_member = for (plan.predecessor) |member| {
-            if (member.node_id == stage.donor_node) break member;
+            if (member.node_id == donor_node) break member;
         } else return error.WrongReplicaPlacement;
         const donor_store = findSnapshotStore(snapshot.stores, donor_member.store_id) orelse return error.WrongReplicaPlacement;
         if (!donor_member.matchesStore(donor_store) or donor_store.raft_url.len == 0) return error.WrongReplicaRoot;
@@ -30919,6 +30927,23 @@ pub const DataServer = struct {
             .timeout_ms = peer.request_timeout_ms,
             .context = request,
         };
+        const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(tmp, root, group, local_root.node_id);
+        const group_dir = std.fs.path.dirname(layout.root_dir).?;
+        const learner_path = try std.fmt.allocPrint(tmp, "{s}/{s}-learner-{s}.snapshot", .{
+            group_dir,
+            std.fs.path.basename(layout.root_dir),
+            &std.fmt.bytesToHex(command.plan_digest, .lower),
+        });
+        if (command.action == .copy_learner) {
+            if (retained != null) return error.WrongReplicaPlacement;
+            try fs_paths.createDirPathPortable(host.io, group_dir);
+            const index = command.action.copy_learner.index;
+            try Replica.copyLearnerCheckpoint(tmp, host.io, learner_path, donor, plan, index, peer.key);
+            return std.json.Stringify.valueAlloc(a, SuccessorControl.LearnerCheckpoint{ .index = index }, .{});
+        }
+
+        const stage = command.action.stage;
+        const ready = try successor.ReadyCut.init(plan, stage.cut);
         if (stage.compacted_history and retained != null) return error.WrongReplicaPlacement;
         if (retained) |old| {
             const history = try donor.handoffInfo(tmp);
@@ -30937,8 +30962,7 @@ pub const DataServer = struct {
         const table_host = try host.bind(registration.node_id, catalog);
         const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
         const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(tmp, root, group, local_root.node_id);
-        try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
+        try fs_paths.createDirPathPortable(host.io, group_dir);
         var staging_admission = try projection.beginStagedGroup(group);
         defer staging_admission.deinit();
         const staged = try Replica.stageSuccessor(table_host, .{
@@ -30971,6 +30995,7 @@ pub const DataServer = struct {
             .context = request,
             .retained = retained,
             .compacted_history = stage.compacted_history,
+            .learner_checkpoint = if (retained == null) learner_path else null,
         });
         defer staged.deinit();
         return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signer), .{});

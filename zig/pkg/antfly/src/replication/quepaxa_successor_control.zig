@@ -23,6 +23,7 @@ const successor = @import("../metadata/quepaxa_successor_plan.zig");
 
 pub const max_request_bytes = 8192;
 pub const suffix = "/quepaxa-successor";
+pub const LearnerCheckpoint = struct { index: u64 };
 
 pub const Command = struct {
     group: u64,
@@ -32,6 +33,8 @@ pub const Command = struct {
     action: union(enum) {
         seal: void,
         stage: struct { donor_node: u64, cut: successor.ReadyCut.Cut, compacted_history: bool = false },
+        prepare_learner: void,
+        copy_learner: struct { donor_node: u64, index: u64 },
     },
 
     pub fn validate(self: Command, group: u64, table: []const u8) !void {
@@ -40,7 +43,8 @@ pub const Command = struct {
             self.predecessor_epoch == std.math.maxInt(u64) or
             std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidSuccessorControl;
         switch (self.action) {
-            .seal => {},
+            .seal, .prepare_learner => {},
+            .copy_learner => |copy| if (copy.donor_node == 0 or copy.index == 0) return error.InvalidSuccessorControl,
             .stage => |stage| if (stage.donor_node == 0 or stage.cut.index == 0 or
                 std.mem.allEqual(u8, &stage.cut.hash, 0)) return error.InvalidSuccessorControl,
         }
@@ -57,7 +61,7 @@ pub const Result = union(enum) {
             error.InvalidSuccessorControl, error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
             error.WrongReplicaPlacement, error.WrongReplicaRoot, error.WrongSuccessor, error.WrongPredecessorHistory, error.ParentNotSealed, error.ConfigurationSealed, error.ReplicaManifestMismatch, error.ConflictingSuccessorReadiness, error.SuccessorAlreadyActive => 409,
             error.NotFound, error.SuccessorPlanNotApplied => 404,
-            error.HandoffUnavailable, error.HandoffCompactedHistoryUnsupported, error.ApplicationSnapshotRecoveryRequired, error.TableNotMounted, error.ApplyBudgetExhausted, error.IncompleteHandoff, error.MetadataSnapshotUnavailable, error.TransitionDestinationProvisioningBusy, error.ProposalBudgetExhausted, error.SuccessorPlanQuorumUnavailable, error.RaftApplyWriterUnavailable, error.StorageBusy, error.UnsupportedOperation => 503,
+            error.HandoffUnavailable, error.HandoffCompactedHistoryUnsupported, error.HandoffSnapshotUnsupported, error.ApplicationSnapshotUnavailable, error.ApplicationSnapshotRecoveryRequired, error.TableNotMounted, error.ReplicaNotServing, error.ApplyBudgetExhausted, error.IncompleteHandoff, error.MetadataSnapshotUnavailable, error.TransitionDestinationProvisioningBusy, error.ProposalBudgetExhausted, error.SuccessorPlanQuorumUnavailable, error.RaftApplyWriterUnavailable, error.StorageBusy, error.UnsupportedOperation => 503,
             error.Canceled, error.Cancelled => 408,
             error.DeadlineExceeded, error.Timeout => 504,
             error.TableTopologyProtocolUpgradeRequired, error.ApplicationDecoderUnavailable => 426,
