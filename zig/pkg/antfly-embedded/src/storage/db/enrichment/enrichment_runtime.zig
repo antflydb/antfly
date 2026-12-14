@@ -9474,6 +9474,7 @@ const UnsupportedEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -10028,6 +10029,7 @@ const PlatformEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -20383,14 +20385,12 @@ fn recordContextFailure(
 /// Publish captured dependencies inside the caller's guarded batch. A
 /// superseded generation means an input changed after the context read; the
 /// invalidation already re-queued the document, so this output must not land.
-fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence) !void {
+fn planContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence, plan: *context_dependency_store.Plan) !void {
     var txn_reader = context_dependency_store.TxnReader(@TypeOf(batch.*)){ .txn = batch };
-    var plan = context_dependency_store.Plan.init(runtime.alloc);
-    defer plan.deinit();
     const resolution = &dependency.publish.resolution;
     var recipe_hex: [64]u8 = undefined;
     const recipe = if (dependency.producer_recipe) |r| std.fmt.bufPrint(&recipe_hex, "{x}", .{&r}) catch unreachable else "";
-    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), &plan, doc_key, dependency.artifact, .{
+    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), plan, doc_key, dependency.artifact, .{
         .capture = dependency.publish.capture,
         .tuples = dependency.publish.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
@@ -20411,7 +20411,6 @@ fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: 
         error.DependencyGenerationSuperseded => return error.EnrichmentSourceChanged,
         else => return err,
     };
-    try context_dependency_store.applyPlanToTxn(batch, &plan);
 }
 
 /// Publish dependency state for an output reused as is (the rendered
@@ -22452,10 +22451,10 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe, .output_digest = local.outputDigest(&receipt) } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    const published = publishLocalAsset(runtime, writes.items, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe, .output_digest = local.outputDigest(&receipt) } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
+    if (!published) try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
 
     const artifact_name = requestArtifactName(item.request);
     const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, item.request.full_text_index);
@@ -46502,6 +46501,56 @@ fn storePutBatchGuardedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
     }
 }
 
+/// Borrowed only for the duration of the live owner's commit. The primary
+/// and its standby must see the exact same producer output and source image.
+pub const LocalContextAsset = struct {
+    runtime: *EnrichmentRuntime,
+    source: LocalSourceFence,
+    writes: []const KVPair,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *context_dependency_store.Plan) !void {
+        const runtime = self.runtime;
+        try self.validateLease(txn);
+        try validateLocalSourceFence(runtime, txn, self.source);
+        for (self.writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(txn, write.key);
+        const dependency = self.source.dependency.?;
+        try planContextPublishTxn(runtime, txn, self.source.doc_key, dependency, plan);
+        // Registration precedes provider execution and normally suppresses
+        // unchanged subscriptions. The standby never ran that registration.
+        for (dependency.publish.tuples) |tuple| {
+            const key = try context_dependency_store.subscriptionKeyAlloc(runtime.alloc, tuple.spec, tuple.tuple, dependency.artifact, self.source.doc_key);
+            defer runtime.alloc.free(key);
+            try plan.put(key, tuple.residual);
+        }
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, source: LocalSourceFence) !bool {
+    if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
+        const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+        const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        if (dependency.publish.resolution.inherited_rows.len != 0) {
+            const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        try commit(runtime.write_ctx, .{
+            .runtime = runtime,
+            .writes = writes,
+            .source = source,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        return true;
+    };
+    try storePutBatchGuarded(runtime, writes, &.{}, source);
+    return false;
+}
+
 fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, source: ?LocalSourceFence) !void {
     const dependency_locked = if (source) |guard| guard.dependency != null else false;
     if (dependency_locked) runtime.index_manager.lockContextDependencies();
@@ -46518,7 +46567,12 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     errdefer batch.abort();
     try validateRuntimeStoreWriteFenceTxn(runtime, &batch, fence);
     if (source) |guard| try validateLocalSourceFence(runtime, &batch, guard);
-    if (source) |guard| if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+    if (source) |guard| if (guard.dependency) |dependency| {
+        var plan = context_dependency_store.Plan.init(runtime.alloc);
+        defer plan.deinit();
+        try planContextPublishTxn(runtime, &batch, guard.doc_key, dependency, &plan);
+        try context_dependency_store.applyPlanToTxn(&batch, &plan);
+    };
     for (writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, write.key);
     for (deletes) |key| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, key);
     try updateDenseArtifactTargetCountersTxn(runtime, &batch, writes, deletes);

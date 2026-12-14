@@ -2310,7 +2310,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     for node in (cluster.primary, cluster.standby):
         node.extra_runtime_args += ["--auth", "true"]
     # Native auth and enrichment declarations must be provisioned before HA.
-    # Seed the accepted publications, then change the inputs through the WAL.
+    # Capture one publication in the seed and stream the remaining ones.
     cluster.primary.start(standalone_setup=True)
     api = AuthApi(cluster.primary.url + DB_API_ROOT, cluster.primary)
     assert _wait_for_admin_auth(api.auth_url)
@@ -2337,18 +2337,28 @@ def test_standby_promotion_preserves_artifact_source_access(
         "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
     )
     source = {"org": "permitted", "title": "protected title", "layout": 1}
-    documents = ("current", "stale", "denied")
-    api.batch_write(
-        "inputs",
-        {"inserts": {key: source for key in documents}, "sync_level": "write"},
-    )
-    api.batch_write(
-        "outputs",
-        {
-            "inserts": {key: {"source": key, "body": key} for key in documents},
-            "sync_level": "enrichments",
-        },
-    )
+    documents = ("seeded", "current", "stale", "denied")
+
+    def publish(keys, *, replicated):
+        for table, rows in (
+            ("inputs", {key: source for key in keys}),
+            ("outputs", {key: {"source": key, "body": key} for key in keys}),
+        ):
+            payload = {
+                "inserts": rows,
+                "sync_level": "write" if table == "inputs" else "enrichments",
+            }
+            if replicated:
+                result = api.request_raw(
+                    "POST", f"/tables/{table}/batch", json=payload, timeout=60
+                )
+                _wait_for_batch_durability(cluster, result)
+            else:
+                api.batch_write(table, payload)
+        for key in keys:
+            assert _wait_until(
+                lambda: _statement(api, "outputs", key, "brief"), timeout=30
+            )
 
     def projection(client, key):
         return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
@@ -2356,22 +2366,21 @@ def test_standby_promotion_preserves_artifact_source_access(
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
         for key in documents:
-            assert "protected title" in json.dumps(projection(client, key))
+            assert projection(client, key) == accepted[key], key
+            report = client.get(
+                f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+            )
+            assert len(report["versions"]) == 1, report
         _as(client, "filtered", "filtered")
-        assert "protected title" in json.dumps(projection(client, "current"))
+        for key in ("seeded", "current"):
+            assert "protected title" in json.dumps(projection(client, key)), key
         for key in ("stale", "denied"):
             assert projection(client, key) == {"body": key}
         _as(client, "owner_only", "owner_only")
         for key in documents:
             assert projection(client, key) == {"body": key}
 
-    for key in documents:
-        assert _wait_until(lambda: _statement(api, "outputs", key, "brief"), timeout=30)
-    _as(api, "filtered", "filtered")
-    for key in documents:
-        assert "protected title" in json.dumps(projection(api, key))
-    initial_calls = len(echo_generator.inputs)
-    assert initial_calls > 0
+    publish(documents[:1], replicated=False)
     cluster.primary.stop()
     monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
     cluster.configure_table_identity(shard_id=0, table_id=0)
@@ -2390,6 +2399,16 @@ def test_standby_promotion_preserves_artifact_source_access(
         {"slot_name": "standby-a", "generation": generation, **binding},
     )
     _start_captured_standby(cluster, capture, generation, binding)
+    publish(documents[1:], replicated=True)
+    accepted = {key: projection(api, key) for key in documents}
+    _as(api, "filtered", "filtered")
+    for key in documents:
+        assert "protected title" in json.dumps(accepted[key]), key
+        assert projection(api, key) == accepted[key], key
+
+    # Invalidation may schedule fresh work for changed source fingerprints.
+    # Take the provider offline so it cannot recreate missing standby output.
+    echo_generator.stop()
 
     # The selected title and row predicate still match. Only the recorded
     # source image distinguishes the stale output after replay.
@@ -2418,7 +2437,6 @@ def test_standby_promotion_preserves_artifact_source_access(
     promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
     assert _wait_for_admin_auth(promoted.auth_url)
     verify(promoted)
-    assert len(echo_generator.inputs) == initial_calls
 
 
 def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(

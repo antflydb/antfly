@@ -89,6 +89,41 @@ pub const AsyncEffectMirror = struct {
     }
 };
 
+/// Standalone compiled owners publish ordinary batches via the host. Only
+/// generated context assets need a local transactional publisher and outbox.
+/// Validate the native layouts before copying either borrowed callback view.
+pub const ContextAssetReplication = struct {
+    mirror: ?AsyncEffectMirror = null,
+    gate: ?WriteGate = null,
+
+    const native = @import("antfly_runtime_abi").native_abi;
+    const contract = blk: {
+        @setEvalBranchQuota(100_000);
+        var layout = native.TypeContract.of(ContextAssetReplication);
+        layout.layout_id ^= std.math.rotl(u64, native.shallowLayoutId(AsyncEffectMirror), 7) ^
+            std.math.rotl(u64, native.shallowLayoutId(Publisher.VTable), 17) ^
+            std.math.rotl(u64, native.shallowLayoutId(PublishedWriteState.VTable), 29) ^
+            std.math.rotl(u64, native.shallowLayoutId(SharedWriteGate), 41);
+        break :blk layout;
+    };
+
+    pub fn nativeContractBytes() []const u8 {
+        return std.mem.asBytes(&contract);
+    }
+
+    pub fn receiveNative(view: []const u8, layout: []const u8) !ContextAssetReplication {
+        if (view.len == 0 and layout.len == 0) return .{};
+        if (view.len != @sizeOf(ContextAssetReplication) or layout.len != @sizeOf(native.TypeContract)) return error.InvalidAbiVersion;
+        var supplied: native.TypeContract = undefined;
+        @memcpy(std.mem.asBytes(&supplied), layout);
+        if (!supplied.matches(contract)) return error.InvalidAbiVersion;
+        var result: ContextAssetReplication = undefined;
+        @memcpy(std.mem.asBytes(&result), view);
+        if (result.gate) |gate| result.gate = gate.pinned();
+        return result;
+    }
+};
+
 pub const AsyncBatchMirror = AsyncEffectMirror;
 pub const AsyncMetadataMirror = AsyncEffectMirror;
 

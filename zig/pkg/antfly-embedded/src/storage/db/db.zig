@@ -991,6 +991,7 @@ pub const OpenOptions = struct {
     /// Optional publication of committed derived/change-journal effects.
     /// The adapter declares local commit requirements and owns remote policy.
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
+    context_replication: ContextAssetReplication = .{},
     /// Optional publication of committed user batch mutations, using versioned
     /// batch_mutation envelopes for replay. Completion is an adapter callback.
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
@@ -1070,6 +1071,7 @@ pub const MutationBarrier = execution_resources.MutationBarrier;
 
 const deinitOwnedEnrichmentConfig = @import("enrichment_runtime_owner.zig").deinitConfig;
 
+pub const ContextAssetReplication = replication_contract.ContextAssetReplication;
 pub const ReplicationAsyncEffectMirror = execution_resources.ReplicationAsyncEffectMirror;
 
 const ReplicationDeferredCommitGate = execution_resources.ReplicationDeferredCommitGate;
@@ -1322,6 +1324,8 @@ const ProfiledApplyLock = struct {
 const EnrichmentAppendContext = struct {
     alloc: Allocator,
     root_incarnation: u128 = 0,
+    root_generation: u64 = 0,
+    identity_namespace: doc_identity.Namespace = doc_identity.default_namespace,
     read_only: bool = false,
     artifact_publication_dispatcher: ?ArtifactPublicationDispatcher = null,
     clock: platform_clock.Clock = platform_clock.Clock.real(),
@@ -1340,6 +1344,7 @@ const EnrichmentAppendContext = struct {
     async_context: ?*AsyncContext,
     log_mutex: *std.atomic.Mutex,
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
+    context_replication: ContextAssetReplication = .{},
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?ReplicationAsyncMetadataMirror = null,
     replication_write_gate: ?ReplicationWriteGate = null,
@@ -1365,7 +1370,8 @@ const EnrichmentAppendContext = struct {
             .snapshot_replay_admission = self.snapshot_replay_admission,
             .repair_replay_mutex = self.repair_replay_mutex,
             .log_mutex = self.log_mutex,
-            .identity_namespace = doc_identity.default_namespace,
+            .identity_namespace = self.identity_namespace,
+            .root_generation = self.root_generation,
             .artifact_cleanup_maybe = null,
             .executor = self.executor,
             .io = if (self.async_context) |ctx| ctx.io else null,
@@ -4334,7 +4340,7 @@ pub const DB = struct {
     }
     fn outboxRecoveryMayDisarm(ptr: *anyopaque) bool {
         const self: *DB = @ptrCast(@alignCast(ptr));
-        return self.local_execution.replication_async_effect_mirror == null;
+        return self.local_execution.replication_async_effect_mirror == null and self.local_execution.context_replication.mirror == null;
     }
     fn outboxRecoveryNow(_: *anyopaque) u64 {
         return monotonicTimeNs();
@@ -4789,6 +4795,7 @@ pub const DB = struct {
                 .row_policy_authority_issuer = if (policy_secret != null and policy_issuer != null) policy_issuer else null,
                 .initial_child_hidden = .init(opts.initial_child_bootstrap != null),
                 .initial_child_bootstrap = opts.initial_child_bootstrap,
+                .context_replication = opts.context_replication,
                 .replication_async_effect_mirror = opts.replication_async_effect_mirror,
                 .replication_async_batch_mirror = opts.replication_async_batch_mirror,
                 .replication_async_metadata_mirror = opts.replication_async_metadata_mirror,
@@ -6184,7 +6191,7 @@ pub const DB = struct {
         self.stable_address = true;
         // TTL callbacks retain only stable context, never this movable wrapper.
         // The resident probe observes their atomic outbox notification.
-        if (self.local_execution.replication_async_effect_mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
+        if (self.local_execution.replication_async_effect_mirror != null or self.local_execution.context_replication.mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
         self.scheduleDurableReplicationOutboxRecovery();
         self.startArtifactRepairMetadataWorkerIfNeeded();
         self.local_execution.source_checkpoint_owner.store(&self.independent_maintenance, .release);
@@ -6715,6 +6722,8 @@ pub const DB = struct {
         const resources = self.core.batchExecutionResources();
         const context: EnrichmentAppendContext = .{
             .alloc = self.runtime_alloc,
+            .identity_namespace = self.core.identity_namespace,
+            .root_generation = self.core.root_generation,
             .root_incarnation = self.root_incarnation,
             .read_only = openModeRequiresReadOnlyBackends(self.open_mode),
             .clock = runtime_cfg.clock orelse self.backend_runtime.clock(),
@@ -6732,6 +6741,7 @@ pub const DB = struct {
             .executor = self.executor,
             .async_context = self.async_context,
             .log_mutex = resources.log_mutex,
+            .context_replication = self.local_execution.context_replication,
             .replication_async_effect_mirror = self.local_execution.replication_async_effect_mirror,
             .replication_async_batch_mirror = self.local_execution.replication_async_batch_mirror,
             .replication_async_metadata_mirror = self.local_execution.replication_async_metadata_mirror,
@@ -6754,6 +6764,9 @@ pub const DB = struct {
             .commit = commitArtifactUnitTurnFromEnrichment,
         });
         errdefer bundle.deinit(self.runtime_alloc);
+        if (context.replication_async_effect_mirror != null or context.replication_write_gate != null or
+            context.context_replication.mirror != null or context.context_replication.gate != null)
+            bundle.runtime.?.publish_context_asset = publishContextAssetFromEnrichment;
         if (!runtime_cfg.recovery_only) try mergeEnrichmentTerminalFailureEnvelope(resources.store, bundle.runtime.?);
         return bundle;
     }
@@ -71408,6 +71421,44 @@ fn expireGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: GraphT
     return true;
 }
 
+/// The apply and snapshot fences are held by the generated-record writer.
+/// Publish the exact accepted bytes and lineage in the same transaction as
+/// the durable standby outbox. Each replica builds its own source revisions.
+fn commitContextAssetEffect(ctx: *const BatchExecutionContext, publication: enrichment_runtime_mod.LocalContextAsset, sequence: u64, replay: []const u8) !PrimaryReplicationEffect {
+    if (ctx.replication_async_effect_mirror == null) return error.ReplicationPublisherUnavailable;
+    ctx.index_manager.lockContextDependencies();
+    defer ctx.index_manager.unlockContextDependencies();
+    var txn = try ctx.store.beginWriteBatch();
+    errdefer txn.abort();
+    var plan = context_dependency_store.Plan.init(publication.runtime.alloc);
+    defer plan.deinit();
+    try publication.prepare(&txn, &plan);
+    var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty;
+    var deletes: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (publication.writes) |item| try writes.append(a, .{ .key = item.key, .value = item.value });
+    for (plan.puts.items) |item| try writes.append(a, .{ .key = item.key, .value = item.value });
+    try deletes.appendSlice(a, plan.deletes.items);
+    var effect = try PrimaryReplicationEffect.prepare(ctx, writes.items, deletes.items, replay);
+    errdefer effect.deinit(ctx.alloc);
+    var keys: std.ArrayListUnmanaged([]u8) = .empty;
+    var values: std.ArrayListUnmanaged([]u8) = .empty;
+    var retired: std.ArrayListUnmanaged([]u8) = .empty;
+    try appendAssetArtifactSourceIndexMutations(a, &writes, &.{}, &deletes, &keys, &values, &retired);
+    try appendSourceRevisionWritesForEffects(a, sequence, &writes, deletes.items, &.{}, &.{}, &keys, &values);
+    for (deletes.items) |key| txn.delete(key) catch |err| if (err != error.NotFound) return err;
+    for (writes.items) |item| try txn.put(item.key, item.value);
+    try txn.put(effect.key.?, effect.value.?);
+    if (ctx.async_context) |async_ctx| async_ctx.primary_replication_outbox_pending.store(true, .release);
+    try txn.setReplayOpaque(sequence, replay);
+    try publication.validateLease(&txn);
+    try txn.commit();
+    ctx.store.observeExternalReplayCommit(sequence);
+    return effect;
+}
+
 fn appendDerivedBatchRecord(self: *DB, batch: derived_types.DerivedBatch) !u64 {
     var ctx = self.batchContext();
     return try appendDerivedBatchRecordContext(&ctx, batch);
@@ -71450,20 +71501,25 @@ fn requireProducerRequestsOnly(batch: derived_types.DerivedBatch) !void {
 }
 
 fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool, work: ?RequiredProducerDispatch, unit_work: ?RequiredUnitProducerDispatch) !u64 {
+    return appendDerivedBatchWithPublication(ctx, batch, producer, work, unit_work, null);
+}
+
+fn appendDerivedBatchWithPublication(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool, work: ?RequiredProducerDispatch, unit_work: ?RequiredUnitProducerDispatch, asset: ?enrichment_runtime_mod.LocalContextAsset) !u64 {
     if (ctx.async_context) |async_ctx| if (async_ctx.replay_publication) |port| {
         const Request = struct {
             batch: derived_types.DerivedBatch,
             producer: bool,
             work: ?RequiredProducerDispatch,
             unit_work: ?RequiredUnitProducerDispatch,
+            asset: ?enrichment_runtime_mod.LocalContextAsset,
             fn apply(ptr: *anyopaque, live: *anyopaque) anyerror!u64 {
                 const request: *@This() = @ptrCast(@alignCast(ptr));
                 const database: *DB = @ptrCast(@alignCast(live));
                 var current = database.batchContext();
-                return appendDerivedBatchRecordContextWithAdmissions(&current, request.batch, request.producer, request.work, request.unit_work);
+                return appendDerivedBatchWithPublication(&current, request.batch, request.producer, request.work, request.unit_work, request.asset);
             }
         };
-        var request: Request = .{ .batch = batch, .producer = producer, .work = work, .unit_work = unit_work };
+        var request: Request = .{ .batch = batch, .producer = producer, .work = work, .unit_work = unit_work, .asset = asset };
         return port.publish(port.ptr, batch, &.{}, null, &request, Request.apply);
     };
     if (work != null and unit_work != null) return error.InvalidBatchRequest;
@@ -71494,7 +71550,11 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     defer ctx.alloc.free(payload);
     var backlog_admission = try ctx.executor.admitBacklogBytes(@intCast(payload.len));
     defer backlog_admission.cancel();
-    if (work) |required| {
+    var effect: PrimaryReplicationEffect = .{};
+    defer effect.deinit(ctx.alloc);
+    if (asset) |publication| {
+        effect = try commitContextAssetEffect(ctx, publication, sequence, payload);
+    } else if (work) |required| {
         const Guard = struct {
             required: RequiredProducerDispatch,
             sequence: u64,
@@ -71528,7 +71588,9 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     ctx.executor.commitBacklogAdmission(sequence, &backlog_admission);
     var deferred_replication_gates = ReplicationDeferredCommitGates.begin(replicationTransitionMutexFromContext(ctx));
     defer deferred_replication_gates.releaseTransition();
-    deferred_replication_gates.append(try appendReplicationReplayPayloadCommitLockedContext(ctx, payload));
+    // A primary effect already contains this exact replay. Do not send a
+    // second derived record for the same artifact notification.
+    deferred_replication_gates.append(if (asset != null) try effect.appendLocked(ctx) else try appendReplicationReplayPayloadCommitLockedContext(ctx, payload));
     ctx.apply_mutex.unlockExclusive();
     apply_mutex_held = false;
     if (snapshot_replay) |*lease| lease.release();
@@ -71536,6 +71598,7 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     DB.notifyQueryVisibilityTargetAdvancedScopedContext(ctx, sequence, sync_targets);
     releaseReplicationMutationShared(&replication_mutation);
     try deferred_replication_gates.waitForDurabilityAndAuthority(ctx.replication_write_gate);
+    try effect.clear(ctx);
     if (work != null) {
         // Maintenance can append after the last foreground notification. Wake
         // the consumer only after the request and its dispatch marker are
@@ -73017,6 +73080,21 @@ fn requireResolutionSchedulingHintsOnly(batch: derived_types.DerivedBatch) !void
 
 fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool) !u64 {
     const sequence = try appendDerivedBatchRecordContextWithProducerFence(batch_ctx, batch, producer);
+    return finishEnrichmentAppend(ctx, batch_ctx, batch, sequence);
+}
+
+fn publishContextAssetFromEnrichment(ptr: *anyopaque, asset: enrichment_runtime_mod.LocalContextAsset) !void {
+    const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ptr));
+    if (ctx.read_only) return error.ReadOnly;
+    var batch_ctx = ctx.batchContext();
+    if (ctx.context_replication.mirror) |mirror| batch_ctx.replication_async_effect_mirror = mirror;
+    if (ctx.context_replication.gate) |gate| batch_ctx.replication_write_gate = gate;
+    const batch: derived_types.DerivedBatch = .{ .changed_artifact_keys = &.{asset.source.artifact_key} };
+    const sequence = try appendDerivedBatchWithPublication(&batch_ctx, batch, true, null, null, asset);
+    _ = try finishEnrichmentAppend(ctx, &batch_ctx, batch, sequence);
+}
+
+fn finishEnrichmentAppend(ctx: *EnrichmentAppendContext, batch_ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, sequence: u64) !u64 {
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);

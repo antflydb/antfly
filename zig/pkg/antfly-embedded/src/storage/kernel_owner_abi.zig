@@ -90,7 +90,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 148 combines startup publication fencing with replica-local repair controls.
 // Version 150 combines the QuePaxa layouts with encrypted restore and per-generation wrapping keys.
 // Version 151 carries stored write versions in managed range row callbacks.
-pub const abi_version: u32 = 151;
+// Version 152 binds standalone context-asset publication to the host standby journal.
+pub const abi_version: u32 = 152;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1481,6 +1482,8 @@ pub const RuntimeHooksConfig = extern struct {
     /// Context-source dependencies across groups and tables (Raft owners).
     context: ContextHooksConfig = .{},
     artifact_work: ArtifactWorkHooks = .{},
+    context_replication: BorrowedBytes = .{},
+    context_replication_contract: BorrowedBytes = .{},
 };
 
 /// Unspecified legacy callers retain the persisted table policy. Explicit

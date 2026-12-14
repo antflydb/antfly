@@ -1712,6 +1712,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     context_host: ?*@import("context_host.zig").Host = null,
     replication_write_gate: ?replication_contract.WriteGate = null,
     hot_standby_async_mirror: ?replication_contract.AsyncEffectMirror = null,
+    context_replication: ?replication_contract.ContextAssetReplication = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     remote_content_configured: bool = false,
     secret_store: ?*anyopaque = null,
@@ -2371,6 +2372,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) *ProvisionedKernelOwnerSource {
         self.replication_write_gate = gate;
         self.hot_standby_async_mirror = mirror;
+        self.context_replication = if (mirror != null or gate != null) .{ .mirror = mirror, .gate = gate } else null;
         return self;
     }
 
@@ -6965,6 +6967,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             } else .{},
             .promotion_owner_ctx = if (self.promotion_leadership_source != null) self else null,
             .promotion_owner_fn = if (self.promotion_leadership_source != null) promotionOwner else null,
+            .context_replication = if (self.context_replication) |*binding| .fromSlice(std.mem.asBytes(binding)) else .{},
+            .context_replication_contract = if (self.context_replication != null) .fromSlice(replication_contract.ContextAssetReplication.nativeContractBytes()) else .{},
             .context = if (self.context_host != null) .{ .callback_ctx = self, .call_fn = contextCall } else .{},
         };
     }

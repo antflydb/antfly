@@ -5940,13 +5940,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (pending) |entry| {
                 const kind = try durableReplicationOutboxKindFromKey(entry.key);
                 const outbox = try decodeDurableReplicationOutbox(entry.value);
+                var ctx = self.batchContext();
+                if (kind == .primary_effect and ctx.replication_async_effect_mirror == null) {
+                    const binding = S.ownerField(self, "local_execution").*.context_replication;
+                    ctx.replication_async_effect_mirror = binding.mirror;
+                    if (binding.gate) |gate| ctx.replication_write_gate = gate;
+                }
                 const mirror = switch (kind) {
                     .batch, .restore_batch => S.ownerField(self, "local_execution").*.replication_async_batch_mirror,
-                    .replay, .primary_effect => S.ownerField(self, "local_execution").*.replication_async_effect_mirror,
+                    .replay, .primary_effect => ctx.replication_async_effect_mirror,
                     .schema, .row_policy, .metadata_control => S.ownerField(self, "local_execution").*.replication_async_metadata_mirror,
                 } orelse return error.ReplicationPublisherUnavailable;
                 if (kind != .restore_batch and kind != .primary_effect and kind != .row_policy and kind != .metadata_control and !replicationMirrorRequiresDurableOutbox(mirror)) return error.ReplicationPublisherUnavailable;
-                var ctx = self.batchContext();
                 try recoverDurableReplicationOutboxContext(&ctx, mirror, outbox, kind);
                 // The key names this exact mutation, so concurrent publishers cannot
                 // replace the record which this recovery pass is about to remove.

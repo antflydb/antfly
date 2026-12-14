@@ -2675,9 +2675,20 @@ then changed a source field outside the projection and moved a second
 source row outside the reader's filter. After WAL replay, restart and
 fenced promotion, the filtered reader saw only the unchanged artifact.
 An unrestricted reader saw all three. A reader without source access
-still saw the public document bodies. The test covers seeded artifacts
-with subsequent source mutations. Publication of new generated effects
-after seeding requires separate qualification.
+still saw the public document bodies.
+
+With storage kernel ABI 152, standalone owners publish generated
+context assets and their dependency records in the transaction that
+records the pending replication effect. Native tests recovered the
+outbox on reopen and replayed the same effect before and after standby
+restart without duplicating it. The packaged test seeded one artifact
+and replicated three later publications. With the generator offline,
+it changed two source rows, restarted the standby and promoted it under
+a fence. The admin recovered all four original outputs and exactly
+one version each. The filtered reader saw the two unchanged outputs.
+All 19 standby tests passed on encrypted APFS with stripped Debug CLI
+`6879d617492c`, including the hybrid TLS cases. Promotion of graph,
+ranked search and embedding outputs needs separate qualification.
 [Standby authorization](e2e/antfly/test_standby.py)
 
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector

@@ -6351,6 +6351,10 @@ fn storageOwnerOpenImpl(
         .transaction_recovery = if (recovery) |value| value.dbConfig() else .{},
         .resolution_candidate_source = if (runtime_hooks) |value| value.candidateSource() catch |err| return storageOwnerStatusFromError(err) else null,
         .artifact_publication_dispatcher = if (runtime_hooks) |value| value.artifactPublicationDispatcher() else null,
+        .context_replication = @import("antfly_local_sources").storage_db_replication_contract.ContextAssetReplication.receiveNative(
+            runtime_hooks_config.context_replication.slice(),
+            runtime_hooks_config.context_replication_contract.slice(),
+        ) catch return .invalid_abi,
         .entity_sink = if (runtime_hooks) |value| value.entitySink() else null,
         .promotion_owner = if (runtime_hooks) |value| value.promotionOwner() else null,
         // Reconcile the authoritative resolver catalog before autonomous

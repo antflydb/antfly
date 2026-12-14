@@ -13379,6 +13379,100 @@ test "native publication capture observes actual owner and binds ordered replay 
     try replayed_clear.require(clear, a);
 }
 
+test "relational index system standby contextual primary effect replay is idempotent after restart" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const dependency = @import("../../enrichment/context_dependency_store.zig");
+    const journal = @import("../../derived/change_journal.zig");
+    const effects = @import("../../replication_effects.zig");
+    var directory = try TestDirectory.init("context-primary-effect");
+    defer directory.cleanup();
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+    };
+    const asset = try internal.artifactNamedPrefixAlloc(alloc, "doc", "asset", "brief");
+    defer alloc.free(asset);
+    const history = try dependency.historyKeyAlloc(alloc, "doc", "brief", 1);
+    defer alloc.free(history);
+    const output = "accepted output";
+    var digest: dependency.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(output, &digest, .{});
+    const manifest = try dependency.encodeManifestAlloc(alloc, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .output_digest = digest,
+        .inputs = &.{.{ .source = "title", .table_id = "srv:7", .key = "source", .revision = @splat(3), .row_digest = dependency.sourceRowDigest("{\"layout\":1}") }},
+    });
+    defer alloc.free(manifest);
+    const notification = try journal.encodeRecord(alloc, .{ .sequence = 23, .changed_artifact_keys = &.{asset} });
+    defer alloc.free(notification);
+    const writes = [_]docstore.KVPair{ .{ .key = asset, .value = output }, .{ .key = history, .value = manifest } };
+    const payload = try effects.primary_effect.encodeAlloc(alloc, &writes, &.{}, notification);
+    defer alloc.free(payload);
+    const contract = @import("../../replication_contract.zig");
+    const outbox = @import("../../durable_outbox.zig");
+    var source = try TestDirectory.init("context-primary-recovery");
+    defer source.cleanup();
+    const log_path = try std.fmt.allocPrintSentinel(alloc, "{s}/log", .{source.path()}, 0);
+    defer alloc.free(log_path);
+    const slots_path = try std.fmt.allocPrintSentinel(alloc, "{s}/slots", .{source.path()}, 0);
+    defer alloc.free(slots_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/db", .{source.path()});
+    defer alloc.free(path);
+    var log = try primary_mod.Primary.open(alloc, log_path, slots_path, .{ .cluster_id = 1, .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 }, .{});
+    defer log.close();
+    _ = try log.append(.{ .kind = .checkpoint, .payload_codec = .raw, .payload = "" });
+    const binding = contract.ContextAssetReplication{ .mirror = hot_standby_publisher_adapter.bindMirror(&log, .{}) };
+    const view = std.mem.asBytes(&binding);
+    try std.testing.expectError(error.InvalidAbiVersion, contract.ContextAssetReplication.receiveNative(view, "invalid"));
+    var owner_options = options;
+    owner_options.context_replication = try contract.ContextAssetReplication.receiveNative(view, contract.ContextAssetReplication.nativeContractBytes());
+    const from = binding.mirror.?.publisher.nextLsn();
+    const key = try outbox.durableReplicationOutboxKeyAlloc(alloc, .primary_effect, from, 1, payload);
+    defer alloc.free(key);
+    const encoded = try outbox.encodeDurableReplicationOutboxAlloc(alloc, from, payload);
+    defer alloc.free(encoded);
+    // Simulate a crash after local acceptance and before journal append.
+    {
+        var primary = try db_mod.DB.open(alloc, path, options);
+        defer primary.close();
+        try primary.core.store.putBatch(&.{.{ .key = key, .value = encoded }}, &.{});
+    }
+    {
+        var primary = try db_mod.DB.open(alloc, path, owner_options);
+        defer primary.close();
+        try primary.flushDurableReplicationOutboxes();
+        try std.testing.expectEqual(from, log.lastLsn());
+        try std.testing.expectError(error.NotFound, primary.core.store.get(alloc, key));
+    }
+    var entry = (try log.log.entryAt(alloc, from)).?;
+    defer entry.deinit(alloc);
+    const frame = entry.record;
+    try std.testing.expectEqualSlices(u8, payload, frame.payload);
+    const sequence = blk: {
+        var standby = try db_mod.DB.open(alloc, directory.path(), options);
+        defer standby.close();
+        const appended = try replication_ingress.applyDerivedRecord(&standby, frame);
+        try std.testing.expect(appended > 0);
+        try std.testing.expectEqual(@as(u64, 0), try replication_ingress.applyDerivedRecord(&standby, frame));
+        break :blk appended;
+    };
+    var standby = try db_mod.DB.open(alloc, directory.path(), options);
+    defer standby.close();
+    try std.testing.expectEqual(frame.lsn, try standby.replicationAppliedSequence());
+    try std.testing.expectEqual(@as(u64, 0), try replication_ingress.applyDerivedRecord(&standby, frame));
+    try std.testing.expectEqual(sequence, standby.core.store.lastReplaySequence(0));
+    for (writes) |item| {
+        const actual = try standby.core.store.get(alloc, item.key);
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(item.value, actual);
+    }
+}
+
 test "relational index system standby preserves committed context dependency effects" {
     const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
     const store = @import("../../enrichment/context_dependency_store.zig");
