@@ -3834,6 +3834,15 @@ aliases. Buffered results recheck those grants before delivery.
 `HAVING`, aggregate filters and user-defined aggregates are outside
 this managed plaintext path.
 
+Stripped Debug CLI `e9889d44f781` passed the encrypted APFS cluster
+test with 256 distinct 60 KiB protected grouping keys. It returned
+the expected counts and sums before and after leader replacement,
+removed temporary files and denied the query after revocation.
+Pgwire sizes grouped batches from available portal, connection and
+listener memory. Parallel spill reduction accounts for uncompressed
+row width even when the temporary files compress well. The focused
+16 MiB portal test verified spill and the return of all memory credits.
+
 Stripped Debug CLI `d25252ff5fc8` passed the clustered encrypted APFS
 range test with 256 extra protected rows per table. Two independently
 encrypted copies of a value on different shards formed one group.
