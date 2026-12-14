@@ -1700,8 +1700,10 @@ const Fetch = struct {
                 if (request.snapshot == null and self.options.sourced()) {
                     const pinned = try document.string(result, "remote_snapshot");
                     if (result_status != 200 or pinned.len == 0) return error.InvalidIndexResponse;
-                    try @import("catalog.zig").validatePublication(a, self.io, self.options, self.config.endpoint, self.table);
+                    try @import("catalog.zig").validatePublication(a, self.io, self.options, &self.config, self.table);
                 }
+                // A request or a refresh can outlive the lease that admitted the page.
+                if (self.valid_until) |until| if (std.Io.Clock.real.now(self.io).toSeconds() >= until) return error.SourceNotSearchable;
                 page.response = response;
                 transferred = true;
                 break :retry result;

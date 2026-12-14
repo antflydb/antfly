@@ -376,7 +376,8 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
 /// publish syncing before touching content and a new fence after all writes are
 /// visible. This ordering closes the discovery/query race without a cross-table
 /// transaction. Continuations stay on the already validated content snapshot.
-pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zig").Options, endpoint: []const u8, expected: indexed.Table) !void {
+pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zig").Options, config: *const indexed.Config, expected: indexed.Table) !void {
+    const endpoint = config.endpoint;
     // The gateway validates around snapshot acquisition on the server. Fetch requires
     // its publication response fence and pins it for all continuation requests.
     if (!options.sourced() or options.fenced()) return;
@@ -388,16 +389,28 @@ pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zi
     const parsed = try std.json.parseFromSlice(indexed.Config, a, bytes, .{});
     defer parsed.deinit();
     if (!std.mem.eql(u8, endpoint, parsed.value.endpoint)) return error.SourcePublicationChanged;
-    for (parsed.value.tables) |current| {
-        if (!std.mem.eql(u8, current.name, expected.name)) continue;
+    const principals = parsed.value.principals;
+    if (principals.len != config.principals.len) return error.SourceAccessChanged;
+    for (principals, config.principals) |actual, prior| {
+        if (!std.mem.eql(u8, actual, prior)) return error.SourceAccessChanged;
+    }
+    var found: ?indexed.Table = null;
+    for (parsed.value.tables) |candidate| {
+        if (!std.mem.eql(u8, candidate.name, expected.name)) continue;
+        if (found != null) return error.DuplicateSourceID;
+        found = candidate;
+    }
+    if (found) |current| {
         if (!std.mem.eql(u8, current.status orelse "", "searchable")) return error.SourceNotSearchable;
-        if (current.valid_until) |until| if (std.Io.Clock.real.now(io).toSeconds() >= until) return error.SourceNotSearchable;
+        const now = std.Io.Clock.real.now(io).toSeconds();
+        if (current.valid_until) |until| if (now >= until) return error.SourceNotSearchable;
+        if (expected.valid_until) |until| if (now >= until) return error.SourceNotSearchable;
         var binding = expected;
         binding.selected_stream = null; // Request-local selection is not catalog authority.
         // Accept only an extension of an unexpired grant. Compare every other
         // field and keep the original deadline on this search's continuations.
-        if (binding.published_revision != null and binding.valid_until != null and current.valid_until != null and
-            binding.valid_until.? > std.Io.Clock.real.now(io).toSeconds() and current.valid_until.? > binding.valid_until.?)
+        if (binding.published_revision != null and binding.published_revision.?.len > 0 and binding.valid_until != null and current.valid_until != null and
+            current.valid_until.? > binding.valid_until.?)
         {
             binding.valid_until = current.valid_until;
         }
