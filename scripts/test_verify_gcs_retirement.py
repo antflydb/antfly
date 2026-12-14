@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -412,6 +413,39 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan):
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert "conflicting fleet" in result["scopes"][0]["reason"]
+
+
+def test_overlapping_gcs_restores_require_one_digest_per_generation(
+    archive_plan, tmp_path
+):
+    plan, audit, reports, publish, now = archive_plan
+    publish()
+    scope = deepcopy(plan["scopes"][0])
+    plan["scopes"].append(scope)
+    scope.update(id="overlap", inventory="overlap.inventory", report="overlap.json")
+    inventory = json.loads((tmp_path / "inventory.json").read_bytes())
+    other = deepcopy(audit)
+    scope["scope"]["prefix"] = inventory["prefix"] = other["prefix"] = NAME
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = other["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    (tmp_path / scope["report"]).write_text(json.dumps(other))
+    pin = scope["archive_recoveries"][0]
+    restored = deepcopy(reports[0])
+    pin["archive_sha256"] = restored["archive"]["sha256"] = "aa" * 32
+    raw = json.dumps(restored).encode()
+    pin.update(
+        report="overlap-restore.json", report_sha256=hashlib.sha256(raw).hexdigest()
+    )
+    (tmp_path / pin["report"]).write_bytes(raw)
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs", "overlap"]
+    keys = {row["key"]: row for row in result["fleet"]["keys"]}
+    assert keys[OLD]["status"] == evidence.UNVERIFIED
+    assert len(keys["prior"]["dependencies"]) == 2
 
 
 def test_archive_key_only_inventory_is_not_provider_clearance(

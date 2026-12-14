@@ -491,12 +491,32 @@ def raft_binding(copy):
 
 
 def retained_bindings(entry, report, scan):
-    """Compare only identities bound to the same independently pinned bytes."""
+    """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
+    # Overlapping prefixes may audit the same object under different roles.
+    # Bind storage keys to provider versions, never to ciphertext shared by
+    # distinct versions. GCS restore tokens distinguish soft-deleted copies.
+    if "inventory" in entry and entry["audit"] == GCS:
+        for copy in report["copies"]:
+            generation = (GCS, report["bucket"], *gcs_identity(copy)[:3])
+            yield generation, (report["project_number"], copy["kms_key_name"])
+        return
     if "inventory" not in entry or entry["audit"] not in (S3, LOCAL):
         return
     local = entry["audit"] == LOCAL
     for copy in report["copies"]:
+        if not local:
+            version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
+            yield (
+                version,
+                (
+                    report["bucket_owner"],
+                    report["region"],
+                    copy["sha256"],
+                    copy["size_bytes"],
+                    copy["kms_key_arn"],
+                ),
+            )
         fmt = copy.get("format", "afe")
         if local and copy["status"] == "destruction_confirmed":
             continue
@@ -1408,6 +1428,10 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         digest = archive["sha256"]
         scan.envelope_bindings.extend(
             (
+                (
+                    ("gcs_archive", audit["bucket"], *gcs_identity(copy)[:3]),
+                    (digest, archive["size_bytes"]),
+                ),
                 (digest, ("afe", key, ())),
                 (("stream", digest), archive["stream_id"]),
                 (("cipher", digest), archive["cipher"]),

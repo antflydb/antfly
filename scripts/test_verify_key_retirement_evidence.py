@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -773,6 +774,66 @@ def test_version_three_matches_independent_inventories(inventories, capsys):
     assert evidence.main([str(write())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
+
+
+@pytest.mark.parametrize(
+    "provider,change,conflict",
+    [
+        ("s3", {}, False),
+        ("s3", {"sha256": "12" * 32}, True),
+        ("s3", {"size_bytes": 65}, True),
+        ("s3", {"kms_key_arn": "arn:aws:kms:us-west-2:111111111111:key/other"}, True),
+        (
+            "s3",
+            {
+                "version_id": "other",
+                "kms_key_arn": "arn:aws:kms:us-west-2:111111111111:key/other",
+            },
+            False,
+        ),
+        ("gcs", {}, False),
+        (
+            "gcs",
+            {"kms_key_name": "projects/123/locations/us/keyRings/r/cryptoKeys/other"},
+            True,
+        ),
+        (
+            "gcs",
+            {
+                "restore_token": "distinct",
+                "kms_key_name": "projects/123/locations/us/keyRings/r/cryptoKeys/other",
+            },
+            False,
+        ),
+    ],
+)
+def test_overlapping_prefixes_bind_provider_versions(
+    inventories, tmp_path, provider, change, conflict
+):
+    plan, reports, write, now = inventories
+    scope = deepcopy(next(s for s in plan["scopes"] if s["id"] == provider))
+    inventory = json.loads((tmp_path / scope["inventory"]).read_bytes())
+    report = reports["overlap"] = deepcopy(reports[provider])
+    scope.update(id="overlap", report="overlap.json", inventory="overlap.inventory")
+    plan["scopes"].append(scope)
+    prefix = "vault/b" if provider == "s3" else "cold/o"
+    inventory["prefix"] = scope["scope"]["prefix"] = report["prefix"] = prefix
+    report["copies"][0].update(change)
+    for key, value in change.items():
+        if key in inventory["copies"][0]:
+            inventory["copies"][0][key] = value
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    status = evidence.UNVERIFIED if conflict else evidence.CLEAR
+    assert result["status"] == status
+    assert all(row["status"] == status for row in result["fleet"]["keys"])
+    assert result["fleet"]["unverified_scopes"] == (
+        [provider, "overlap"] if conflict else []
+    )
 
 
 @pytest.mark.parametrize(
