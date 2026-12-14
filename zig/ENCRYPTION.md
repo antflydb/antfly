@@ -3556,7 +3556,17 @@ and decryption grant revocation. A fresh repeat delivered all rows in
 10.33 seconds and confirmed that an expired cursor rejects a page read
 before the test attempts to close it.
 
-The same populated encrypted APFS fixture on macOS arm64 was reopened with
+On a fresh encrypted APFS fixture, stripped Debug package `5b8a8c4df92a`
+passed the eight-second pause with 256 rows and 15 MiB of protected values.
+The client then canceled a second scan after receiving its first binary
+row. Pgwire reported SQLSTATE `57014` before all rows were delivered.
+After the administrator revoked the decrypt role, the same connection
+retried the identical query and received `42501` before its first row.
+The public projection still worked, and a new private read succeeded
+after the grant was restored. This checks authorization on a new statement.
+The test cancels the active statement before changing the grant.
+
+The populated 2,304-row encrypted APFS fixture on macOS arm64 was reopened with
 ReleaseFast package `514f09a803d6`, built with `-Dstrip=true`. Two
 successive binary Pgwire scans each verified all 2,304 rows and 135 MiB
 against a point read. The first rows arrived in 0.656 and 0.584 seconds.

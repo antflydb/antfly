@@ -5402,14 +5402,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             # Setup can outlast the Pgwire idle timeout.
             reads = refreshed.enter_context(connect(reader))
             control = refreshed.enter_context(connect(admin))
+            load_query = "SELECT _id, visits, notes FROM range_records WHERE visits < 0"
             with reads.cursor(binary=True) as cursor:
                 seen = set()
                 started = time.monotonic()
                 first_row = None
-                for key, visits, notes in cursor.stream(
-                    "SELECT _id, visits, notes FROM range_records WHERE visits < 0",
-                    binary=True,
-                ):
+                for key, visits, notes in cursor.stream(load_query, binary=True):
                     if first_row is None:
                         first_row = time.monotonic() - started
                         print(f"First protected Pgwire row in {first_row:.3f}s")
@@ -5430,6 +5428,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     f"first row {first_row:.3f}s, total {elapsed:.3f}s, "
                     f"{mib / elapsed:.2f} MiB/s"
                 )
+            # Cancel an active protected scan. The client may already have
+            # buffered rows, but it must receive a cancellation before EOF.
+            # Reuse this session across a grant change to check that the
+            # previous result and its decryption authority are both gone.
+            with reads.cursor(binary=True) as cursor:
+                stream = cursor.stream(load_query, binary=True)
+                assert next(stream)[2] == payload
+                reads.cancel()
+                delivered = 1
+                with pytest.raises(psycopg.errors.QueryCanceled):
+                    for _, _, notes in stream:
+                        assert notes == payload
+                        delivered += 1
+                assert delivered < load_rows
+            control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+            with reads.cursor(binary=True) as cursor:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    next(cursor.stream(load_query, binary=True))
+            assert public_rows() == [("z-upper", 5)]
+            control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+            assert private_rows() == rows
             load_marker = payload[:33]
             time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
             expired_page = retained(
