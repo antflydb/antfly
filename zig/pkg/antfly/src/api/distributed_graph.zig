@@ -2014,11 +2014,17 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
     if (req.graph_queries.len == 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
         return error.UnsupportedQueryRequest;
     // The ranked page and every edge read share one authorized audience.
-    // Only named lists have an unambiguous physical index to fence here.
-    if (req.query != .match_all or req.full_text != null or req.filter_text != null or
-        req.dense != null or req.sparse != null or req.graph_retrievers.len != 0)
+    if (req.query != .match_all or req.dense != null or req.sparse != null or req.graph_retrievers.len != 0)
         return error.UnsupportedQueryRequest;
-    var ranked = false;
+    // The catalog binds default text retrieval and text predicates before
+    // admission. Require that exact physical generation, including for a
+    // filter on a named retrieval. Never guess from another list's fence.
+    if (req.full_text != null or req.filter_text != null or req.exclusion_text != null) {
+        const primary = req.primary_text_index_name orelse return error.UnsupportedQueryRequest;
+        if (req.index_name) |index| if (!std.mem.eql(u8, index, primary)) return error.UnsupportedQueryRequest;
+        _ = try artifactIndexIncarnation(req, primary);
+    }
+    var ranked = req.full_text != null;
     inline for (.{ req.full_text_queries, req.dense_queries, req.sparse_queries }) |queries| {
         for (queries) |list| {
             _ = try artifactIndexIncarnation(req, list.index_name);
@@ -15120,6 +15126,28 @@ test "artifact graph expansion scopes every named traversal before fanout" {
         alloc.free(walks);
     }
     try std.testing.expect(probe.seen[0] and !probe.seen[1]);
+    var primary = ranked;
+    primary.full_text_queries = &.{};
+    primary.full_text = .{ .match = .{ .field = "body", .text = "example" } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    primary.primary_text_index_name = "unfenced";
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    primary.primary_text_index_name = "brief_search";
+    primary.index_name = "canonical";
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    primary.index_name = "brief_search";
+    try requireArtifactTraversal(primary);
+    inline for (.{ "filter_text", "exclusion_text" }) |field| {
+        var predicate = ranked;
+        @field(predicate, field) = primary.full_text;
+        predicate.primary_text_index_name = "unfenced";
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(predicate));
+        predicate.primary_text_index_name = "brief_search";
+        try requireArtifactTraversal(predicate);
+        // A predicate alone cannot supply ranked result identities.
+        predicate.full_text_queries = &.{};
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(predicate));
+    }
     queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.other" } };
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(ranked));
     queries[0].query.start_nodes = .{ .keys = &.{"a"} };

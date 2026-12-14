@@ -1718,7 +1718,8 @@ write while the voter was offline and local reads from all three data
 stores after rejoin. After the retired-issuer rejection and recovery
 checks, all three data voters served all 23 rows. This tests progress
 with individual processes offline. It does not measure uninterrupted
-service or qualify a hosted proxy configuration.
+service or qualify a hosted proxy configuration. Stripped Debug CLI
+`25179adec5a0` repeated both cold and rolling drills.
 
 The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
 and data Raft peers and data-to-metadata control calls. It checks that both
@@ -3139,13 +3140,24 @@ APFS same-table test read before publication. After setup waited for
 both independent publications, all four same-table cases passed.
 Grant changes still take effect without a test wait.
 
-A graph query can accompany named full-text, dense or sparse retrieval.
+A graph query can accompany named full-text, dense or sparse retrieval
+or use the catalog's primary text index. Default text search, text
+filters and exclusions require the physical generation of that primary
+index. A predicate alone cannot supply ranked identities. Same-table
+graph node admission applies the source filter and exclusion, so an
+excluded destination disappears even when its anchor remains ranked.
 The coordinator checks every participating index incarnation before
 fanout. A traversal can start from the same table’s ranked
 `$query_results` page after snapshot validation. Fused traversal
 retrievers pass their authorized identities to expansion and retain
-the audience and index checks. Graph metrics and unnamed retrieval
-inputs remain unsupported for protected combined queries.
+the audience and index checks. Graph metrics and unnamed dense and
+sparse inputs remain unsupported for protected combined queries.
+
+Stripped Debug CLI `25179adec5a0` passed the default text and generated
+graph checks on one and three shards in directories and on encrypted
+APFS. Revoking source access denied traversal through restart. Regrant
+restored access, and a restrictive source row policy denied it again.
+A public manual traversal remained available throughout.
 
 A protected traversal may also reference an earlier operation in the
 same request using `$graph_results.<name>`. The coordinator checks the

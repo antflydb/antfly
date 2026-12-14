@@ -2273,6 +2273,29 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "limit": 10,
     }
     ranked_walk = {**search, **graph}
+    # Leave the primary text index implicit. Its ranked page supplies
+    # the starting identities for a separately protected edge expansion.
+    primary_walk = {
+        "full_text_search": {"field": "body", "match": "document"},
+        "graph_queries": {
+            "walk": {
+                "index": "relations",
+                "traverse": {
+                    "start": {"result_ref": "$query_results", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    filtered_walk = {
+        **primary_walk,
+        "filter_query": {"query": "body:public"},
+    }
+    # The anchor stays ranked, but the exclusion also applies during
+    # graph node admission and must drop the matching destination.
+    excluded_walk = {**filtered_walk, "exclusion_query": {"query": "body:target"}}
     # The ranked index is the only consumer of generated data. Its grant
     # must cover the combined response, including the manual edge read.
     ranked_manual = {**search, **manual_public}
@@ -2373,6 +2396,16 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         results = api.post(query_path, bound_chain)["responses"][0]["graph_results"]
         assert [node["key"] for node in results["forward"]["nodes"]] == ["fact"]
         assert {node["key"] for node in results["back"]["nodes"]} == {"origin"}
+        for query, expected_nodes in (
+            (primary_walk, ["fact"]),
+            (filtered_walk, ["fact"]),
+            (excluded_walk, []),
+        ):
+            seeded = api.post(query_path, query)["responses"][0]
+            assert [hit["_id"] for hit in seeded["hits"]["hits"]] == ["origin"]
+            assert [
+                node["key"] for node in seeded["graph_results"]["walk"]["nodes"]
+            ] == expected_nodes, query
         for query in (ranked_walk, ranked_manual):
             combined = api.post(query_path, query)
             _assert_artifact_highlight(combined, "origin", "brief", "classified")
@@ -2406,6 +2439,9 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             bound_chain,
             search,
             ranked_walk,
+            primary_walk,
+            filtered_walk,
+            excluded_walk,
             ranked_manual,
             count,
             reachable,
