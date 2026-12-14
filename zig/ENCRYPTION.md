@@ -6589,7 +6589,14 @@ downloadable payload and demonstrate a restore independently of the bucket.
 The retirement evidence command binds local, EBS, AWS Backup, S3 and GCS audit
 reports to an independently maintained inventory and audit window. It
 preserves known dependencies when another scope is unverified and
-requires the source-vault audit for restore-access views. The GCS command
+requires the source-vault audit for restore-access views. Local reconciliation
+recomputes key and cipher dependencies from the reported components.
+It agreed with the auditor on 104 simulated copies across 20 formats.
+A physical 32,768-document Lite file inspected with stripped Debug package
+`6cc86649afb0` required AES-256-GCM and cleared ChaCha20-Poly1305.
+Changing the status and matched cipher list without changing the
+authenticated component evidence returned exit 2 in both cases.
+The GCS command
 reconciles live, noncurrent, and soft-deleted generations against the trusted
 inventory. It keeps a scope unverified when Cloud Storage cannot show the
 selected key version or a soft-deleted bucket needs separate recovery.

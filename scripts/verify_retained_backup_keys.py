@@ -32,6 +32,7 @@ from pathlib import Path
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
+RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
     "chacha20_poly1305_runs": "chacha20-poly1305",
@@ -1501,6 +1502,71 @@ def verify_physical_generation(
     }
 
 
+def native_primary_ciphers(primaries, unclassified):
+    ciphers = set()
+    complete = type(unclassified) is int and unclassified == 0
+    for primary in primaries:
+        envelope = primary.get("envelope_cipher")
+        checkpoint = primary.get("checkpoint_ciphers")
+        if envelope in ARCHIVE_CIPHERS:
+            ciphers.add(envelope)
+        else:
+            complete = False
+        if not isinstance(checkpoint, dict):
+            complete = False
+            continue
+        manifest = checkpoint.get("manifest_cipher")
+        if manifest in ARCHIVE_CIPHERS:
+            ciphers.add(manifest)
+        else:
+            complete = False
+        for field, suite in RUN_CIPHERS.items():
+            count = checkpoint.get(field)
+            if type(count) is not int or count < 0:
+                complete = False
+            elif count:
+                ciphers.add(suite)
+        if "projection_ciphers" in primary:
+            projection = primary["projection_ciphers"]
+            if not isinstance(projection, dict) or projection.keys() not in (
+                PROJECTION_CIPHERS.keys(),
+                PROJECTION_CIPHERS.keys() | {"wal_extents", "wal_ciphers"},
+                PROJECTION_CIPHERS.keys()
+                | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
+            ):
+                complete = False
+                continue
+            for field, suite in PROJECTION_CIPHERS.items():
+                count = projection[field]
+                if type(count) is not int or count < 0:
+                    complete = False
+                elif count:
+                    ciphers.add(suite)
+            controls = projection.get("cipher_free_controls", 0)
+            if type(controls) is not int or controls < 0:
+                complete = False
+            if "wal_ciphers" in projection:
+                extents, records = (
+                    projection["wal_extents"],
+                    projection["wal_ciphers"],
+                )
+                if (
+                    type(extents) is not int
+                    or extents < 0
+                    or not isinstance(records, dict)
+                    or records.keys() != WAL_CIPHERS.keys()
+                ):
+                    complete = False
+                    continue
+                for field, suite in WAL_CIPHERS.items():
+                    count = records[field]
+                    if type(count) is not int or count < 0 or (count and not extents):
+                        complete = False
+                    elif count:
+                        ciphers.add(suite)
+    return ciphers, complete
+
+
 def verify_native_primary_archive(copy, args, source, verified_sources):
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
 
@@ -1598,70 +1664,8 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
     cipher_coverage = {}
     if wants_cipher:
         unclassified = inspected.get("native_cipher_unclassified_artifacts")
-        complete = type(unclassified) is int and unclassified == 0
-        for primary in primaries:
-            envelope = primary.get("envelope_cipher")
-            checkpoint = primary.get("checkpoint_ciphers")
-            if envelope in ARCHIVE_CIPHERS:
-                ciphers.add(envelope)
-            else:
-                complete = False
-            if not isinstance(checkpoint, dict):
-                complete = False
-                continue
-            manifest = checkpoint.get("manifest_cipher")
-            if manifest in ARCHIVE_CIPHERS:
-                ciphers.add(manifest)
-            else:
-                complete = False
-            for field, suite in RUN_CIPHERS.items():
-                count = checkpoint.get(field)
-                if type(count) is not int or count < 0:
-                    complete = False
-                elif count:
-                    ciphers.add(suite)
-            if "projection_ciphers" in primary:
-                projection = primary["projection_ciphers"]
-                if not isinstance(projection, dict) or projection.keys() not in (
-                    PROJECTION_CIPHERS.keys(),
-                    PROJECTION_CIPHERS.keys() | {"wal_extents", "wal_ciphers"},
-                    PROJECTION_CIPHERS.keys()
-                    | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
-                ):
-                    complete = False
-                    continue
-                for field, suite in PROJECTION_CIPHERS.items():
-                    count = projection[field]
-                    if type(count) is not int or count < 0:
-                        complete = False
-                    elif count:
-                        ciphers.add(suite)
-                controls = projection.get("cipher_free_controls", 0)
-                if type(controls) is not int or controls < 0:
-                    complete = False
-                if "wal_ciphers" in projection:
-                    extents, records = (
-                        projection["wal_extents"],
-                        projection["wal_ciphers"],
-                    )
-                    if (
-                        type(extents) is not int
-                        or extents < 0
-                        or not isinstance(records, dict)
-                        or records.keys() != WAL_CIPHERS.keys()
-                    ):
-                        complete = False
-                        continue
-                    for field, suite in WAL_CIPHERS.items():
-                        count = records[field]
-                        if (
-                            type(count) is not int
-                            or count < 0
-                            or (count and not extents)
-                        ):
-                            complete = False
-                        elif count:
-                            ciphers.add(suite)
+        suites, complete = native_primary_ciphers(primaries, unclassified)
+        ciphers.update(suites)
         cipher_coverage = {
             "cipher_scope_complete": complete,
             "native_unclassified_artifacts": unclassified,
@@ -2226,7 +2230,7 @@ def main(argv=None):
         "--retiring-archive-cipher",
         dest="retiring_archive_ciphers",
         action="append",
-        choices=(*ARCHIVE_CIPHERS, "chacha20-poly1305"),
+        choices=RETIREMENT_CIPHERS,
         default=[],
         help="authenticated backup payload cipher to retire (repeat for each cipher)",
     )

@@ -32,8 +32,19 @@ from verify_gcs_retirement import (
 )
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
+    MANAGED_PRIMARY_FORMAT,
+    MANIFEST_CIPHERS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_COHORT_ROLES,
+    RAFT_DIRECTORY_FORMATS,
+    RETIREMENT_CIPHERS,
+    RUN_CIPHERS,
+    WAL_CIPHERS,
     current_generations,
     managed_table_inventory,
+    native_primary_ciphers,
+    physical_wrapper_locations,
     recovery_generation,
     unique_fields,
 )
@@ -148,7 +159,9 @@ def read_plan(raw, base):
         ciphers = string_set(entry["retiring_archive_ciphers"])
         if (
             not (keys or ciphers)
-            or ciphers.difference(ARCHIVE_CIPHERS)
+            or ciphers.difference(
+                RETIREMENT_CIPHERS if mode == LOCAL else ARCHIVE_CIPHERS
+            )
             or (ciphers and mode in (EBS, VAULTS, GCS))
             or (mode == GCS and any(not GCS_KMS_KEY.fullmatch(key) for key in keys))
         ):
@@ -160,7 +173,132 @@ def read_plan(raw, base):
     return plan["scopes"], start, end
 
 
-def local_status(report, scope):
+RAFT_WRAPPER_ROLES = {
+    MANAGED_PRIMARY_FORMAT: {"primary_file", "primary_field"},
+    "raft_cohort_snapshot": set(RAFT_COHORT_ROLES),
+    "raft_cohort_selection": {"selection"},
+    "raft_rotation_capture": {"manifest", "projection", "primary"},
+}
+
+
+def local_dependencies(copy, check_ciphers):
+    """Rebuild dependencies from the component evidence, independently of status."""
+    fmt = copy["format"]
+    suites = set()
+    complete = True
+
+    def suite(value, allowed=ARCHIVE_CIPHERS):
+        if check_ciphers:
+            if value not in allowed:
+                raise ValueError("invalid local cipher evidence")
+            suites.add(value)
+
+    def counts(field, names):
+        if not check_ciphers:
+            return
+        values = copy[field]
+        if not isinstance(values, dict) or set(values) != set(names.values()):
+            raise ValueError("incomplete local cipher counts")
+        for name, count in values.items():
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid local cipher count")
+            if count:
+                suites.add(name)
+
+    wrapped = (
+        fmt in RAFT_DIRECTORY_FORMATS
+        or fmt in RAFT_WRAPPER_ROLES
+        or fmt == "native_repository"
+    )
+    if (
+        ("wrappers" in copy) != wrapped
+        or ("wrapping_key_id" in copy) == wrapped
+        or ("tables" in copy) != (fmt == "managed_afe")
+        or ("native_primaries" in copy) != (fmt == NATIVE_PRIMARY_AFE_FORMAT)
+    ):
+        raise ValueError("local wrapper evidence differs from declared format")
+    if wrapped:
+        wrappers = evidence_rows(copy["wrappers"])
+        if not wrappers:
+            raise ValueError("missing retained wrappers")
+        references = [row["wrapping_key_id"] for row in wrappers]
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            expected = physical_wrapper_locations(
+                copy["descriptor"], ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+            actual = {(row["role"], row["path"]) for row in wrappers}
+            if actual != expected or len(actual) != len(wrappers):
+                raise ValueError("incomplete Raft generation evidence")
+        elif fmt == "native_repository":
+            if type(copy["verified_object_count"]) is not int or copy[
+                "verified_object_count"
+            ] != len(wrappers):
+                raise ValueError("incomplete native repository evidence")
+            string_set([row["path"] for row in wrappers])
+            for row in wrappers:
+                suite(row.get("archive_cipher"))
+        else:
+            if string_set([row["role"] for row in wrappers]) != RAFT_WRAPPER_ROLES[fmt]:
+                raise ValueError("incomplete Raft wrapper evidence")
+            for row in wrappers:
+                suite(row.get("cipher"))
+    else:
+        references = [copy["wrapping_key_id"]]
+        if fmt in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
+            suite(copy.get("archive_cipher"))
+            if fmt == "managed_afe":
+                tables = evidence_rows(copy["tables"])
+                managed_table_inventory(
+                    {**copy, "tables": [row["table"] for row in tables]}
+                )
+                for table in tables:
+                    references.extend(
+                        (table["file_wrapping_key_id"], table["field_wrapping_key_id"])
+                    )
+                    suite(table.get("file_cipher"))
+            elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+                primaries = evidence_rows(copy["native_primaries"])
+                groups = [row["group_id"] for row in primaries]
+                if (
+                    not groups
+                    or any(type(group) is not int or group <= 0 for group in groups)
+                    or len(set(groups)) != len(groups)
+                ):
+                    raise ValueError("invalid retained primary groups")
+                references.extend(row["wrapping_key_id"] for row in primaries)
+                if check_ciphers:
+                    inner, complete = native_primary_ciphers(
+                        primaries, copy["native_unclassified_artifacts"]
+                    )
+                    if copy["cipher_scope_complete"] is not complete:
+                        raise ValueError("inconsistent native cipher coverage")
+                    suites.update(inner)
+        elif fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            suite(copy.get("manifest_cipher"))
+            counts("run_cipher_counts", RUN_CIPHERS)
+        elif fmt in ("directory_wal_segment", "directory_index_wal"):
+            counts("wal_cipher_counts", WAL_CIPHERS)
+        elif fmt == "directory_manifest_artifact":
+            counts("manifest_cipher_counts", MANIFEST_CIPHERS)
+        elif fmt in ("directory_index_control", "directory_source_control"):
+            suite(copy.get("control_cipher"), WAL_CIPHERS.values())
+        elif fmt == "directory_index_artifact":
+            suite(copy.get("index_cipher"), RUN_CIPHERS.values())
+        elif fmt != "directory_key":
+            raise ValueError("unknown local artifact format")
+
+    if check_ciphers and fmt in (
+        "directory_key",
+        MANAGED_PRIMARY_FORMAT,
+        *RAFT_DIRECTORY_FORMATS,
+    ):
+        raise ValueError("local artifact cannot establish cipher coverage")
+    if any(not isinstance(key, str) or not key.strip() for key in references):
+        raise ValueError("invalid local wrapping key evidence")
+    return set(references), suites, complete
+
+
+def local_status(report, scope, keys, ciphers):
     for field, expected in (
         ("repository_coverage", scope["repository_roots"]),
         ("directory_envelope_coverage", scope["directory_envelope_roots"]),
@@ -176,13 +314,40 @@ def local_status(report, scope):
     if not isinstance(copies, list) or not copies:
         raise ValueError("local report has no retained copies")
     string_set([copy["ref"] for copy in copies])
-    states = {copy["status"] for copy in copies}
-    dependency_states = {"requires_key", "uses_retiring_archive_cipher"}
-    if states - (
-        dependency_states | {"verified", "verified_other_key", "destruction_confirmed"}
-    ):
-        raise ValueError("local copy status is unverified")
-    return DEPENDENCY if states & dependency_states else CLEAR
+    dependency = False
+    for copy in copies:
+        if copy["status"] == "destruction_confirmed":
+            if (
+                not re.fullmatch("[0-9a-f]{64}", report["destruction_records_sha256"])
+                or not re.fullmatch("[0-9a-f]{64}", copy["destruction_receipt_sha256"])
+                or not isinstance(copy["destruction_receipt"], str)
+                or not copy["destruction_receipt"].strip()
+                or timestamp(copy["destruction_confirmed_at"])
+                > timestamp(report["completed_at"])
+                or copy.keys()
+                & {"wrapping_key_id", "wrappers", "tables", "native_primaries"}
+            ):
+                raise ValueError("invalid destruction evidence")
+            continue
+        references, suites, complete = local_dependencies(copy, bool(ciphers))
+        matched = ciphers & suites
+        if ("matched_archive_ciphers" in copy) != bool(ciphers) or string_set(
+            copy.get("matched_archive_ciphers", [])
+        ) != matched:
+            raise ValueError("local retirement cipher evidence is inconsistent")
+        if keys & references:
+            expected = "requires_key"
+            dependency = True
+        elif matched:
+            expected = "uses_retiring_archive_cipher"
+            dependency = True
+        elif not complete:
+            raise ValueError("incomplete local cipher coverage")
+        else:
+            expected = "verified_other_key" if keys else "verified"
+        if copy["status"] != expected:
+            raise ValueError("local copy status differs from its evidence")
+    return DEPENDENCY if dependency else CLEAR
 
 
 def evidence_rows(rows):
@@ -329,7 +494,7 @@ def match_report(entry, report, start, end, now):
     ):
         raise ValueError("retirement targets differ from plan")
     if mode == LOCAL:
-        status = local_status(report, scope)
+        status = local_status(report, scope, keys, ciphers)
     else:
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")

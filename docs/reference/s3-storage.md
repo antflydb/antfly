@@ -476,7 +476,17 @@ python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN"
 ```
 
 The command verifies the scope, inventory digest, targets and audit
-timestamps for each report. For each managed S3 archive, it checks that
+timestamps for each report. For local copies it recalculates dependencies
+from reported wrapper IDs, cipher suites and component counts. It checks
+Raft wrapper roles and paths, native repository object counts, and
+destruction receipts against the report's completion time. Local scopes
+also accept `chacha20-poly1305` for historical runs and manifest frames.
+Incomplete native cipher coverage can establish a dependency but cannot
+clear a copy. A contradiction between the components and the reported
+status makes the scope unverified. This check requires trusted reports
+and does not authenticate the stored bytes a second time.
+
+For each managed S3 archive, it checks that
 the file and field wrapping keys cover every managed table in the
 inventory exactly once. A restore-access vault requires an owning-vault
 report covering the same target keys. Exit 0 means all

@@ -61,7 +61,14 @@ def retirement(tmp_path):
         evidence.LOCAL,
         dict(repository_roots=[], directory_envelope_roots=roots),
         dict(
-            copies=[dict(ref="generation", status="verified_other_key")],
+            copies=[
+                dict(
+                    ref="generation",
+                    format="directory_key",
+                    wrapping_key_id="current",
+                    status="verified_other_key",
+                )
+            ],
             directory_envelope_coverage=[dict(path=roots[0], status="verified")],
         ),
     )
@@ -232,7 +239,14 @@ def test_missing_report_does_not_hide_other_dependency(retirement):
     _, reports, write, now = retirement
     reports["local"].update(
         status="retirement_dependency",
-        copies=[dict(ref="generation", status="requires_key")],
+        copies=[
+            dict(
+                ref="generation",
+                format="directory_key",
+                wrapping_key_id="old",
+                status="requires_key",
+            )
+        ],
     )
     path = write()
     (path.parent / "s3.json").unlink()
@@ -280,3 +294,152 @@ def test_expired_plan_and_duplicate_scope_are_not_accepted(retirement):
     plan["scopes"].append({**first, "id": "copy", "report": "other.json"})
     with pytest.raises(ValueError, match="duplicate evidence report or scope"):
         evidence.reconcile(write(), lambda: now)
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"format": "directory_key", "wrapping_key_id": "old"},
+        {"format": "afe"},
+        {
+            "format": "afe",
+            "wrapping_key_id": "current",
+            "tables": [
+                {
+                    "table": "omitted",
+                    "file_wrapping_key_id": "current",
+                    "field_wrapping_key_id": "old",
+                }
+            ],
+        },
+        {
+            "format": "managed_afe",
+            "wrapping_key_id": "current",
+            "tables": [
+                {
+                    "table": "records",
+                    "file_wrapping_key_id": "current",
+                    "field_wrapping_key_id": "old",
+                },
+            ],
+        },
+        {
+            "format": "native_primary_afe",
+            "wrapping_key_id": "current",
+            "native_primaries": [{"group_id": 3, "wrapping_key_id": "old"}],
+        },
+        {
+            "format": "native_repository",
+            "verified_object_count": 2,
+            "wrappers": [{"path": "catalog.afe", "wrapping_key_id": "current"}],
+        },
+        {
+            "format": "raft_managed_primary",
+            "wrappers": [
+                {"role": "primary_file", "wrapping_key_id": "current"},
+                {"role": "primary_field", "wrapping_key_id": "old"},
+            ],
+        },
+        {
+            "format": "raft_cohort_snapshot",
+            "wrappers": [
+                {"role": "primary", "wrapping_key_id": "current"},
+            ],
+        },
+        {
+            "format": "raft_ordinary_state",
+            "descriptor": {"group": 1, "snapshots": []},
+            "wrappers": [
+                {
+                    "role": "consensus_wal",
+                    "path": "raft-log/state-wal/directory.key",
+                    "wrapping_key_id": "current",
+                }
+            ],
+        },
+        {"format": "unknown", "wrapping_key_id": "current"},
+    ],
+)
+def test_local_clear_requires_consistent_wrappers(retirement, details):
+    _, reports, write, now = retirement
+    reports["local"]["copies"] = [
+        dict(ref="copy", status="verified_other_key", **details)
+    ]
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+
+
+def test_local_retired_run_cipher_is_recomputed(retirement):
+    plan, reports, write, now = retirement
+    cipher = "chacha20-poly1305"
+    local = reports["local"]
+    local["retiring_archive_ciphers"] = plan["scopes"][0][
+        "retiring_archive_ciphers"
+    ] = [cipher]
+    copy = dict(
+        ref="checkpoint",
+        format="directory_primary_checkpoint",
+        wrapping_key_id="current",
+        manifest_cipher="aes256-gcm",
+        run_cipher_counts={"aes256-gcm": 3, cipher: 1},
+        matched_archive_ciphers=[],
+        status="verified_other_key",
+    )
+    local["copies"] = [copy]
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    copy.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[cipher])
+    local["status"] = "retirement_dependency"
+    assert evidence.reconcile(write(), lambda: now)["status"] == "retirement_dependency"
+    copy["run_cipher_counts"][cipher] = True
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    copy["run_cipher_counts"][cipher] = 0
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    copy.update(status="verified_other_key", matched_archive_ciphers=[])
+    local["status"] = "verified_clear"
+    assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
+
+
+def test_partial_native_cipher_scan_only_establishes_positive_dependency(retirement):
+    plan, reports, write, now = retirement
+    cipher = "xchacha20-poly1305"
+    local = reports["local"]
+    local["retiring_archive_ciphers"] = plan["scopes"][0][
+        "retiring_archive_ciphers"
+    ] = [cipher]
+    copy = dict(
+        ref="primary",
+        format="native_primary_afe",
+        wrapping_key_id="current",
+        archive_cipher="aes256-gcm",
+        native_unclassified_artifacts=1,
+        cipher_scope_complete=False,
+        native_primaries=[
+            dict(group_id=42, wrapping_key_id="current", envelope_cipher=cipher)
+        ],
+        matched_archive_ciphers=[cipher],
+        status="uses_retiring_archive_cipher",
+    )
+    local.update(copies=[copy], status="retirement_dependency")
+    assert evidence.reconcile(write(), lambda: now)["status"] == "retirement_dependency"
+    copy["native_primaries"][0]["envelope_cipher"] = "aes256-gcm"
+    copy.update(matched_archive_ciphers=[], status="verified_other_key")
+    local["status"] = "verified_clear"
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    copy["cipher_scope_complete"] = True
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+
+
+def test_local_destruction_requires_receipt_and_registry(retirement):
+    _, reports, write, now = retirement
+    local = reports["local"]
+    copy = dict(ref="destroyed", format="afe", status="destruction_confirmed")
+    local["copies"] = [copy]
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    local["destruction_records_sha256"] = "ab" * 32
+    copy.update(
+        destruction_receipt="receipt",
+        destruction_receipt_sha256="cd" * 32,
+        destruction_confirmed_at=local["started_at"],
+    )
+    assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
+    copy["wrapping_key_id"] = "old"
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
