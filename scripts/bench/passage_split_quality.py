@@ -339,14 +339,20 @@ def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=Non
     return activations, rows[:count]
 
 
-def compare(pairs, *, mutations=False, probes=None):
+def paired_observations(pairs, mutations, probes, diagnostic):
     if len(pairs) < 2:
         raise ValueError("need multiple insertion orders")
-    result = {}
     baseline = None
-    for seed, (exact, default) in pairs.items():
+    for seed, (exact, candidate) in pairs.items():
         a = receipts(exact, seed, False, mutations=mutations, probes=probes)[1]
-        reused, b = receipts(default, seed, True, mutations=mutations, probes=probes)
+        reused, b = receipts(
+            candidate,
+            seed,
+            True,
+            mutations=mutations,
+            probes=probes,
+            diagnostic=diagnostic,
+        )
         scopes = [x[:3] for x in a]
         if baseline is None:
             baseline = scopes
@@ -356,7 +362,15 @@ def compare(pairs, *, mutations=False, probes=None):
             or len({x[1] for x in scopes}) != 2
         ):
             raise ValueError("unpaired scopes")
+        yield seed, reused, a, b
+
+
+def compare(pairs, *, mutations=False, probes=None, diagnostic=None):
+    result = {}
+    for seed, reused, a, b in paired_observations(pairs, mutations, probes, diagnostic):
         result[seed] = {"reused": reused}
+        if diagnostic:
+            result[seed]["diagnostic"] = diagnostic
         for label, selector in [
             ("questions", lambda x: not x[2]),
             ("held_out_pages", lambda x: x[2]),
@@ -377,9 +391,8 @@ def compare(pairs, *, mutations=False, probes=None):
     return result
 
 
-def clustered_recall(pairs, probes, *, mutations=False, draws=20000):
+def clustered_recall(pairs, probes, *, mutations=False, draws=20000, diagnostic=None):
     """Resample whole question vectors, preserving orders and variant weights."""
-    compare(pairs, mutations=mutations, probes=probes)
     groups = {}
     for i, p in enumerate(probes):
         if p["held_out"]:
@@ -388,11 +401,8 @@ def clustered_recall(pairs, probes, *, mutations=False, draws=20000):
     if len(groups) < 2 or draws < 100:
         raise ValueError("insufficient clusters or draws")
     arms = [
-        [
-            receipts(log, seed, bool(j), mutations=mutations, probes=probes)[1]
-            for j, log in enumerate(logs)
-        ]
-        for seed, logs in pairs.items()
+        (a, b)
+        for _, _, a, b in paired_observations(pairs, mutations, probes, diagnostic)
     ]
     result = {}
     for k, pos in ((10, 3), (100, 4)):
@@ -416,7 +426,7 @@ def clustered_recall(pairs, probes, *, mutations=False, draws=20000):
             questions=len(groups),
             declined=sum(h < 0 for h, _ in clusters),
             exact_pct=scale * sum(totals[0]) / len(probes),
-            default_pct=scale * sum(totals[1]) / len(probes),
+            **{f"{diagnostic or 'default'}_pct": scale * sum(totals[1]) / len(probes)},
             paired_pp_95=[deltas[draws // 40], deltas[draws - 1 - draws // 40]],
         )
     return result
