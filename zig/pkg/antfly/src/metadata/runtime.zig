@@ -148,9 +148,16 @@ const AgentHost = agent_voter.Host(3);
 const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
 const catalog_voter = @import("quepaxa_catalog_host.zig");
 
+const AgentRecoveryAction = union(enum) {
+    stage: []const u8,
+    admit: []const u8,
+};
+
 const CliConfig = struct {
     agent_profile_path: ?[]const u8 = null,
     write_agent_backup_path: ?[]const u8 = null,
+    agent_recovery: ?AgentRecoveryAction = null,
+    agent_recovery_signature: ?[]const u8 = null,
     catalog_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
@@ -1098,6 +1105,12 @@ pub fn runFromIterator(
         secret_store_initialized = true;
     }
 
+    if (cli.agent_recovery) |action| {
+        if (cli.agent_profile_path != null or cli.catalog_profile_path != null) return error.InvalidArguments;
+        return runAgentRecovery(alloc, setup_io.io(), if (secret_store_initialized) &secret_store else null, action, cli.agent_recovery_signature);
+    }
+    if (cli.agent_recovery_signature != null) return error.InvalidArguments;
+
     var loaded_config: ?antfly.common.config.Config = if (cli.config_path) |config_path|
         try antfly.common.config.loadFromPathWithSecretsWithIo(
             alloc,
@@ -1582,6 +1595,60 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
     return key;
 }
 
+fn runAgentRecovery(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    secret_store: ?*antfly.common.secrets.FileStore,
+    action: AgentRecoveryAction,
+    signature_path: ?[]const u8,
+) !void {
+    const backup = @import("agent_backup.zig");
+    const Plan = struct {
+        backup: []const u8,
+        root: []const u8,
+        node: u64,
+        grant: @import("agent_placement_record.zig").Grant,
+    };
+    const path = switch (action) {
+        .stage => |path| path,
+        .admit => |path| path,
+    };
+    if ((action == .admit) != (signature_path != null)) return error.InvalidArguments;
+    const cwd = std.Io.Dir.cwd();
+    const raw = try cwd.readFileAlloc(io, path, alloc, .limited(16 * 1024));
+    defer alloc.free(raw);
+    const parsed = try std.json.parseFromSlice(Plan, alloc, raw, .{});
+    defer parsed.deinit();
+    const plan = parsed.value;
+    const key = try loadQuePaxaPeerKey(alloc, secret_store);
+    var encoded = try backup.MappedBackup.open(io, plan.backup, backup.max_package_bytes);
+    defer encoded.deinit();
+    switch (action) {
+        .stage => {
+            try backup.stageFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node);
+            const challenge = try backup.admissionChallenge(io, plan.root);
+            const hex = std.fmt.bytesToHex(challenge, .lower);
+            try std.Io.File.stdout().writeStreamingAll(io, &(hex ++ "\n".*));
+        },
+        .admit => {
+            const configured = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.agent_recovery.authority_key") orelse
+                return error.MissingAgentRecoveryAuthorityKey;
+            defer alloc.free(configured);
+            var authority: [32]u8 = undefined;
+            const key_hex = std.mem.trim(u8, configured, " \t\r\n");
+            if (key_hex.len != authority.len * 2) return error.InvalidAgentRecoveryAuthorityKey;
+            _ = std.fmt.hexToBytes(&authority, key_hex) catch return error.InvalidAgentRecoveryAuthorityKey;
+            const signature_text = try cwd.readFileAlloc(io, signature_path.?, alloc, .limited(256));
+            defer alloc.free(signature_text);
+            const signature_hex = std.mem.trim(u8, signature_text, " \t\r\n");
+            var signature: [64]u8 = undefined;
+            if (signature_hex.len != signature.len * 2) return error.InvalidAgentRecoverySignature;
+            _ = std.fmt.hexToBytes(&signature, signature_hex) catch return error.InvalidAgentRecoverySignature;
+            try backup.admitFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node, authority, signature);
+        },
+    }
+}
+
 const CatalogOptions = struct {
     profile: catalog_voter.Profile,
     node: u64,
@@ -1810,6 +1877,18 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--write-agent-backup")) {
             if (cfg.write_agent_backup_path != null) return error.InvalidArguments;
             cfg.write_agent_backup_path = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        const stage_agent_recovery = std.mem.eql(u8, arg, "--stage-agent-recovery");
+        if (stage_agent_recovery or std.mem.eql(u8, arg, "--admit-agent-recovery")) {
+            if (cfg.agent_recovery != null) return error.InvalidArguments;
+            const path = args.next() orelse return error.InvalidArguments;
+            cfg.agent_recovery = if (stage_agent_recovery) .{ .stage = path } else .{ .admit = path };
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--agent-recovery-signature")) {
+            if (cfg.agent_recovery_signature != null) return error.InvalidArguments;
+            cfg.agent_recovery_signature = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-catalog")) {
@@ -2323,6 +2402,9 @@ fn printUsage(argv0: []const u8) void {
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
         \\  --write-agent-backup <file>    Write a paired catalog and agent backup after quorum startup
+        \\  --stage-agent-recovery <file>  Rebuild one paired-backup voter from a recovery plan
+        \\  --admit-agent-recovery <file>  Admit the staged voter using a signed fence receipt
+        \\  --agent-recovery-signature <file>  Hex Ed25519 signature for staged admission
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --replica-root-dir <path>      Replica root directory

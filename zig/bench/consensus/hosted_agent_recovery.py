@@ -74,8 +74,13 @@ class MetadataCluster:
         automatic_split_bytes=None,
         write_agent_backup=None,
         recover_agent_backup=None,
+        fresh_agent_root=None,
     ):
-        home = self.root / str(node)
+        home = (
+            self.root / str(node)
+            if fresh_agent_root is None
+            else fresh_agent_root / "runtime"
+        )
         home.mkdir(exist_ok=True)
         command = [
             binary or self.binary,
@@ -136,6 +141,17 @@ class MetadataCluster:
             command.extend([flag, str(path)])
         if write_agent_backup is not None:
             command.extend(["--write-agent-backup", str(write_agent_backup)])
+        if fresh_agent_root is not None:
+            command.extend(
+                (
+                    "--replica-root-dir",
+                    str(fresh_agent_root / "catalog"),
+                    "--replica-catalog-path",
+                    str(fresh_agent_root / "catalog.txt"),
+                    "--snapshot-root-dir",
+                    str(fresh_agent_root / "snapshots"),
+                )
+            )
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
         self.logs[node] = (
@@ -408,7 +424,7 @@ def exercise(binary, root):
             host.mcp_task(node, "tasks/get", {"taskId": retrieval_task["taskId"]})
 
 
-def exercise_paired_backup(binary, root):
+def exercise_paired_backup(binary, root, *, fresh_openssl=None):
     backup = root / "agent-backup.bin"
     with MetadataCluster(binary, root) as host:
         for node in (1, 2, 3):
@@ -455,6 +471,122 @@ def exercise_paired_backup(binary, root):
         new, new_path = host.create_job(3, "committed by the recovered majority")
         for node in (2, 3):
             host.check_read(node, new_path, 200, new)
+
+        if fresh_openssl is not None:
+            for node in (2, 3):
+                host.stop(node)
+            admit_replacements(host, backup, header, fresh_openssl)
+            for node in (2, 3):
+                host.wait_for(node, "agent placement verified")
+                recovered = host.check_read(node, job_path, 200, origin)
+                if recovered["state"] == "cancelled":
+                    raise AssertionError(
+                        "fresh recovery replayed a post-backup cancellation"
+                    )
+                host.check_read(node, new_path, 404)
+            fresh, fresh_path = host.create_job(3, "committed by fresh voters")
+            for node in (2, 3):
+                host.check_read(node, fresh_path, 200, fresh)
+
+
+def admit_replacements(host, backup, header, openssl):
+    # This fixture controls every original voter and stops them before signing.
+    if host.processes:
+        raise AssertionError("an original voter can still serve")
+    signer = host.root / "fencer.pem"
+    subprocess.run(
+        [openssl, "genpkey", "-algorithm", "ED25519", "-out", signer], check=True
+    )
+    public = subprocess.check_output(
+        [openssl, "pkey", "-in", signer, "-pubout", "-outform", "DER"]
+    )
+    spki = bytes.fromhex("302a300506032b6570032100")
+    if len(public) != len(spki) + 32 or not public.startswith(spki):
+        raise AssertionError("expected an Ed25519 public key")
+    env = {
+        **os.environ,
+        **host.credentials,
+        "ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY": public[len(spki) :].hex(),
+    }
+    grant = {
+        "metadata_group": int.from_bytes(header[8:16], "big"),
+        "metadata_incarnation": header[16:48].decode("ascii"),
+        "agent_group": int.from_bytes(header[48:56], "big"),
+        "agent_incarnation": header[56:88].decode("ascii"),
+    }
+    admitted_signature = None
+    for node in (2, 3):
+        fresh = host.root / f"replacement-{node}"
+        plan = host.root / f"recovery-{node}.json"
+        plan.write_text(
+            json.dumps(
+                {
+                    "backup": str(backup),
+                    "root": str(fresh),
+                    "node": node,
+                    "grant": grant,
+                }
+            )
+        )
+        challenge = bytes.fromhex(
+            subprocess.check_output(
+                [host.binary, "--stage-agent-recovery", plan],
+                env=env,
+                text=True,
+                timeout=90,
+            )
+        )
+        challenge_file = fresh / "catalog" / "antfly-agent-backup-stage.v1"
+        if len(challenge) != 80 or challenge_file.read_bytes() != challenge:
+            raise AssertionError("operator challenge differs from staged bytes")
+        if admitted_signature is None:
+            host.start(node, "recover", fresh_agent_root=fresh)
+            status = host.processes[node].wait(timeout=15)
+            log = host.logs[node].read_text(errors="replace")
+            host.stop(node)
+            blocked = (
+                "AgentBackupAwaitingAdmission" in log
+                or "MissingReplicaEnrollment" in log
+            )
+            if status == 0 or not blocked:
+                raise AssertionError(
+                    f"the staged voter started without a receipt: {log}"
+                )
+        signature = subprocess.check_output(
+            [
+                openssl,
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                signer,
+                "-in",
+                challenge_file,
+            ]
+        )
+        receipt = host.root / f"recovery-{node}.sig"
+        command = [
+            host.binary,
+            "--admit-agent-recovery",
+            plan,
+            "--agent-recovery-signature",
+            receipt,
+        ]
+        if admitted_signature is not None:
+            receipt.write_text(admitted_signature.hex() + "\n")
+            rejected = subprocess.run(command, env=env, capture_output=True, timeout=90)
+            if (
+                rejected.returncode == 0
+                or b"InvalidAgentBackupAdmission" not in rejected.stderr
+            ):
+                raise AssertionError(
+                    f"a receipt for another voter was not rejected: {rejected.stderr!r}"
+                )
+        receipt.write_text(signature.hex() + "\n")
+        subprocess.run(command, env=env, check=True, timeout=90)
+        admitted_signature = signature
+    for node in (2, 3):
+        host.start(node, "recover", fresh_agent_root=host.root / f"replacement-{node}")
 
 
 def exercise_rolling(candidate, previous, root):
@@ -538,6 +670,11 @@ if __name__ == "__main__":
         help="also export a paired backup and recover a cold majority from its retained WALs",
     )
     parser.add_argument(
+        "--fresh-backup-openssl",
+        type=Path,
+        help="also recover onto new disks with offline admissions signed by this OpenSSL 3 executable",
+    )
+    parser.add_argument(
         "--previous-binary",
         type=Path,
         help="also exercise a rolling upgrade and cold rollback from this build",
@@ -548,11 +685,19 @@ if __name__ == "__main__":
     print(
         "Production metadata agent provisioning, quorum loss and cold worker handoff passed."
     )
-    if args.paired_backup:
+    if args.paired_backup or args.fresh_backup_openssl:
         with tempfile.TemporaryDirectory() as tmp:
-            exercise_paired_backup(args.binary.resolve(), Path(tmp))
+            exercise_paired_backup(
+                args.binary.resolve(),
+                Path(tmp),
+                fresh_openssl=args.fresh_backup_openssl,
+            )
         print(
             "A cold majority recovered both projections and replayed post-backup writes."
+        )
+    if args.fresh_backup_openssl:
+        print(
+            "Two fresh metadata processes admitted by signed receipts recovered at the backup cut."
         )
     if args.previous_binary:
         with tempfile.TemporaryDirectory() as tmp:

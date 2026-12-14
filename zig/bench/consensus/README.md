@@ -1468,6 +1468,44 @@ The hosted fixture exercises the executable flag and starts a cold majority with
 python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --paired-backup
 ```
 
+### Recover a paired backup onto fresh metadata disks
+
+Use a backup that certifies the same stable voter roster for both groups. Prepare a recovery plan for each replacement voter using the original voter ID and the catalog and agent identities of the deployment being restored. The staging root must be a new directory.
+
+```json
+{
+  "backup": "/backups/agent-backup.bin",
+  "root": "/srv/antfly/recovery-voter-2",
+  "node": 2,
+  "grant": {
+    "metadata_group": 9223372036854775809,
+    "metadata_incarnation": "11111111111111111111111111111111",
+    "agent_group": 901,
+    "agent_incarnation": "22222222222222222222222222222222"
+  }
+}
+```
+
+Supply the backup authentication key through `ANTFLY_QUEPAXA_PEER_KEY` or the `antfly.quepaxa.peer_key` secret. Stage each voter offline.
+
+```sh
+antfly-metadata --stage-agent-recovery recovery-voter-2.json
+```
+
+The command prints a hex challenge and also stores the raw 80-byte challenge at `<root>/catalog/antfly-agent-backup-stage.v1`. After permanently fencing the prior deployment, have the trusted fencing authority sign those raw bytes with Ed25519. Save the signature as 128 hex characters. Configure the trusted authority's 32-byte public key in hex through `ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY` or the `antfly.agent_recovery.authority_key` secret. Admit each voter with its own signed receipt.
+
+```sh
+antfly-metadata --admit-agent-recovery recovery-voter-2.json --agent-recovery-signature recovery-voter-2.sig
+```
+
+Start the admitted voter with its usual cluster endpoints and agent profile in `recover` mode. Set `--replica-root-dir` to `<root>/catalog`, `--replica-catalog-path` to `<root>/catalog.txt`, and `--snapshot-root-dir` to `<root>/snapshots`. Both groups resume at the backup cut. Writes after the cut require the retained-WAL recovery procedure above.
+
+The hosted fixture verifies startup fencing, rejection of a receipt issued for another voter, and recovery of both groups by two admitted voters on fresh disks.
+
+```sh
+python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --fresh-backup-openssl /path/to/openssl3
+```
+
 ### Native synced append
 
 Four ReleaseSafe pairs at each concurrency interleaved the previous executable from the Raft comparison with the native synced-append candidate. The workload and host were the same. Each row reports medians across four trials. [Per-cluster results and binary digests](results/hosted-agents-synced-append-macos-arm64.jsonl)

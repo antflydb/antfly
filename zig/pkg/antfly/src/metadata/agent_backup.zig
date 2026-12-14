@@ -200,30 +200,18 @@ pub const Package = struct {
     };
 
     pub const FileImage = struct {
-        io: std.Io,
-        mapping: std.Io.File.MemoryMap,
+        bytes: MappedBackup,
         package: Package,
 
         pub fn deinit(self: *FileImage) void {
-            const file = self.mapping.file;
-            self.mapping.destroy(self.io);
-            file.close(self.io);
+            self.bytes.deinit();
         }
     };
 
     pub fn openFile(io: std.Io, path: []const u8, expected: Grant, key: [32]u8, limit: u64) !FileImage {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
-        errdefer file.close(io);
-        const size = try file.length(io);
-        if (size > limit) return error.SnapshotTooLarge;
-        if (size <= header_size + tag_size) return error.InvalidAgentBackup;
-        var mapping = try file.createMemoryMap(io, .{
-            .len = std.math.cast(usize, size) orelse return error.SnapshotTooLarge,
-            .protection = .{ .read = true, .write = false },
-            .populate = false,
-        });
-        errdefer mapping.destroy(io);
-        return .{ .io = io, .mapping = mapping, .package = try open(mapping.memory, expected, key, limit) };
+        var bytes = try MappedBackup.open(io, path, limit);
+        errdefer bytes.deinit();
+        return .{ .bytes = bytes, .package = try open(bytes.mapping.memory, expected, key, limit) };
     }
 
     /// Borrows the authenticated bytes. Callers must independently verify
@@ -356,12 +344,38 @@ pub const CatalogRecoveryTarget = struct {
     }
 };
 
-const Wal = @import("../storage/wal_runtime.zig").WAL;
+const wal_runtime = @import("../storage/wal_runtime.zig");
+const Wal = wal_runtime.WAL;
 const JobLog = qp.ReplicaLog(job_voter_count, Wal);
 const placement_store = @import("agent_placement.zig");
 const replica_root = @import("../replication/replica_root.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 pub const AdmissionChallenge = placement_store.StageChallenge;
+
+pub const MappedBackup = struct {
+    io: std.Io,
+    mapping: std.Io.File.MemoryMap,
+
+    pub fn open(io: std.Io, path: []const u8, limit: u64) !MappedBackup {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+        errdefer file.close(io);
+        const size = try file.length(io);
+        if (size > limit) return error.SnapshotTooLarge;
+        if (size <= header_size + tag_size) return error.InvalidAgentBackup;
+        const mapping = try file.createMemoryMap(io, .{
+            .len = std.math.cast(usize, size) orelse return error.SnapshotTooLarge,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        });
+        return .{ .io = io, .mapping = mapping };
+    }
+
+    pub fn deinit(self: *MappedBackup) void {
+        const file = self.mapping.file;
+        self.mapping.destroy(self.io);
+        file.close(self.io);
+    }
+};
 
 fn jobConfig(grant: Grant, members: [job_voter_count]u64, node: u64) JobLog.Config {
     return .{
@@ -394,8 +408,12 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
         !std.meta.eql(placement, expected) or !std.meta.eql(source, expected)) return error.AgentPlacementMismatch;
 
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDir(io, root, .default_dir);
+    try cwd.createDir(io, root, .fromMode(0o700));
     errdefer cwd.deleteTree(io, root) catch {};
+    const stage = try cwd.openDir(io, root, .{ .follow_symlinks = false });
+    defer stage.close(io);
+    const lock = try replica_root.lockReplica(io, stage);
+    defer lock.close(io);
     const catalog_root = try std.fs.path.join(a, &.{ root, "catalog" });
     defer a.free(catalog_root);
     const jobs_root = try std.fs.path.join(a, &.{ root, "catalog.quepaxa-agents" });
@@ -433,7 +451,7 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
 
     const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{jobs_root}, 0);
     defer a.free(wal_path);
-    var job_wal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
+    var job_wal = try Wal.open(wal_path.ptr, wal_runtime.WalOptions{ .backend = .lsm });
     defer job_wal.close();
     var jobs_log = try JobLog.create(a, &job_wal, jobConfig(expected, history.members, node));
     defer jobs_log.deinit();
@@ -538,7 +556,7 @@ pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     try jobs.access(io, "wal", .{});
     const path = try std.fmt.allocPrintSentinel(a, "{s}/catalog.quepaxa-agents/wal", .{root}, 0);
     defer a.free(path);
-    var wal = try Wal.open(path.ptr, .{ .backend = .lsm });
+    var wal = try Wal.open(path.ptr, wal_runtime.WalOptions{ .backend = .lsm });
     defer wal.close();
     const config = jobConfig(expected, history.members, node);
     var log = try JobLog.recover(a, &wal, config);
