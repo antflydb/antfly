@@ -798,6 +798,37 @@ fn signingOnlyDsa(body: []const u8) !bool {
     return true;
 }
 
+// Parse the signing primary of an externally trusted v4 certificate.
+// Check the algorithm, curve OID and point MPI framing together. SQL
+// neither verifies the binding signature nor uses this point as a recipient.
+fn validatePrimary(body: []const u8) !void {
+    if (try signingOnlyDsa(body)) return;
+    const algo = body[5]; // signingOnlyDsa checked the six-byte prefix.
+    if (algo != 19 and algo != 22) {
+        _ = try rsaPublicParts(body);
+        return;
+    }
+    if (body[0] != 4) return error.UnsupportedPgpProfile;
+    var rest = body[6..];
+    const oid_len = (try consume(&rest, 1))[0];
+    const oid = try consume(&rest, oid_len);
+    const curves = [_]struct { algorithm: u8, oid: []const u8, marker: u8, payload_len: usize }{
+        // Legacy OpenPGP Ed25519, then uncompressed NIST P-256, P-384 and P-521.
+        .{ .algorithm = 22, .oid = "\x2b\x06\x01\x04\x01\xda\x47\x0f\x01", .marker = 0x40, .payload_len = 32 },
+        .{ .algorithm = 19, .oid = "\x2a\x86\x48\xce\x3d\x03\x01\x07", .marker = 4, .payload_len = 64 },
+        .{ .algorithm = 19, .oid = "\x2b\x81\x04\x00\x22", .marker = 4, .payload_len = 96 },
+        .{ .algorithm = 19, .oid = "\x2b\x81\x04\x00\x23", .marker = 4, .payload_len = 132 },
+    };
+    for (curves) |curve| {
+        if (algo != curve.algorithm or !std.mem.eql(u8, oid, curve.oid)) continue;
+        const bits = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
+        if (rest.len != 1 + curve.payload_len or rest[0] != curve.marker or
+            bits != rest.len * 8 - @clz(curve.marker)) return error.InvalidPgpMessage;
+        return;
+    }
+    return error.UnsupportedPgpProfile;
+}
+
 fn publicRecipient(key: []const u8, work: *Context) !Recipient {
     var input = key;
     var primary = false;
@@ -814,7 +845,7 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
             6 => {
                 if (primary) return error.InvalidPgpMessage;
                 const body = try publicPacketBody(&input, length, &scratch, .complete, work);
-                if (!try signingOnlyDsa(body)) _ = try rsaPublicParts(body);
+                try validatePrimary(body);
                 primary = true;
             },
             14 => {
@@ -1574,6 +1605,21 @@ test "pgcrypto public sessions require one canonical encryption subkey and bound
     const signing = [_]u8{ 0x99, 1, 176 } ++ dsa;
     const signing_subkey = [_]u8{ 0xb9, 1, 176 } ++ dsa;
     const rsa = try publicRecipient(&cert, &work);
+    const ed = [_]u8{ 0x98, 51, 4, 0, 0, 0, 1, 22, 9, 0x2b, 6, 1, 4, 1, 0xda, 0x47, 15, 1 } ++
+        [_]u8{ 1, 7, 0x40 } ++ @as([32]u8, @splat(1));
+    try std.testing.expectEqual(rsa.id, (try publicRecipient(&(ed ++ subkey), &work)).id);
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&ed, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, validatePrimary(ed[2 .. ed.len - 1]));
+    try std.testing.expectError(error.InvalidPgpMessage, validatePrimary(&(ed[2..].* ++ [_]u8{0})));
+    var invalid_curve = ed;
+    invalid_curve[7] = 19; // mismatched algorithm and curve
+    try std.testing.expectError(error.UnsupportedPgpProfile, publicRecipient(&(invalid_curve ++ subkey), &work));
+    invalid_curve = ed;
+    invalid_curve[19] = 6; // noncanonical point bit length
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(invalid_curve ++ subkey), &work));
+    invalid_curve = ed;
+    invalid_curve[20] = 4; // wrong point marker
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(invalid_curve ++ subkey), &work));
     try std.testing.expectEqual(rsa.id, (try publicRecipient(&(signing ++ subkey), &work)).id);
     try std.testing.expectEqual(rsa.id, (try publicRecipient(&(cert ++ signing_subkey), &work)).id);
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(signing ++ signing_subkey), &work));

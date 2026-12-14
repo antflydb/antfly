@@ -871,14 +871,19 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
 
 def _recipient_keys(primary, width):
     with tempfile.TemporaryDirectory(prefix="afpg-") as home:
-        command = ["gpg", "--homedir", home, "--no-options", "--batch", "--rfc4880"]
+        command = ["gpg", "--homedir", home, "--no-options", "--batch"]
+        if primary in ("DSA", "RSA"):
+            command.append("--rfc4880")
+            primary_spec = f"Key-Type: {primary}\nKey-Length: {width}"
+        else:
+            algorithm = "EDDSA" if primary == "Ed25519" else "ECDSA"
+            primary_spec = f"Key-Type: {algorithm}\nKey-Curve: {primary}"
         try:
             subprocess.run(
                 [*command, "--generate-key"],
                 input=f"""%no-protection
-Key-Type: {primary}
+{primary_spec}
 Key-Usage: sign
-Key-Length: {width}
 Subkey-Type: RSA
 Subkey-Usage: encrypt
 Subkey-Length: {width}
@@ -929,7 +934,18 @@ def _fragment_rsa_subkey(public, width):
 
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("primary,width", [("RSA", 3072), ("RSA", 4096), ("DSA", 3072)])
+@pytest.mark.parametrize(
+    "primary,width",
+    [
+        ("RSA", 3072),
+        ("RSA", 4096),
+        ("DSA", 3072),
+        ("Ed25519", 3072),
+        ("nistp256", 3072),
+        ("nistp384", 3072),
+        ("nistp521", 3072),
+    ],
+)
 def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
     """Use a disposable GnuPG certificate. Only PostgreSQL sees the private key."""
     psycopg = pytest.importorskip("psycopg")
