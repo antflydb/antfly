@@ -1946,11 +1946,39 @@ def assert_native_owner_recovery(
                 == owner_node
             ), pending
             retired_group = int(pending["plan"]["child_ranges"][0]["group_id"])
-        except BaseException:
+        finally:
             stopped.send_signal(signal.SIGCONT)
-            raise
-        stopped.kill()
-        assert stopped.wait(timeout=15) == -signal.SIGKILL
+
+        replica_root = cluster.root / f"data-{owner_node}" / "data" / "replicas"
+        image = replica_root / f"group-{retired_group}" / "table-db"
+        marker = replica_root / "native-initial-fk" / f"{retired_group:016x}.json"
+        deadline = time.monotonic() + 10
+        # Opening the DB means the owner has already read its scoped permit.
+        # Withhold the catalog quorum before the newly written image can
+        # complete publication, then lose that data process.
+        while not image.is_dir():
+            assert time.monotonic() < deadline, image
+            time.sleep(0.001)
+        paused = []
+        try:
+            for voter in cluster.processes.values():
+                if voter.poll() is None:
+                    voter.send_signal(signal.SIGSTOP)
+                    paused.append(voter)
+            assert marker.is_file(), marker
+            # With no catalog quorum, the owner can finish its local image
+            # and flush it while the release remains pending.
+            deadline = time.monotonic() + 8
+            physical_stamp = image / "root_identity.checkpoint"
+            while not physical_stamp.is_file():
+                assert time.monotonic() < deadline, physical_stamp
+                time.sleep(0.025)
+            time.sleep(0.5)
+            stopped.kill()
+            assert stopped.wait(timeout=15) == -signal.SIGKILL
+        finally:
+            for voter in paused:
+                voter.send_signal(signal.SIGCONT)
         start_data(owner_node)
         deadline = time.monotonic() + 45
         while True:
@@ -1960,6 +1988,7 @@ def assert_native_owner_recovery(
             if publication["phase"] == "canceled":
                 assert publication["native_unpublished_cancellation"], publication
                 break
+            assert publication["phase"] != "published", publication
             assert time.monotonic() < deadline, publication
             time.sleep(0.25)
         status, body = read_catalog(
@@ -1976,7 +2005,13 @@ def assert_native_owner_recovery(
         )
         status, outcome = native_sql(gateway, "SELECT id FROM lost_fk")
         assert status != 200 and outcome["code"] == "42P01", (status, outcome)
-        print("Canceled hidden native FK creation after replacing its lost owner.")
+        deadline = time.monotonic() + 45
+        while image.exists() or marker.exists():
+            assert time.monotonic() < deadline, (image, marker)
+            time.sleep(0.25)
+        print(
+            "Canceled hidden native FK creation and reclaimed its cold storage after owner loss."
+        )
 
 
 def assert_grouped_source_publication(cluster, shards):

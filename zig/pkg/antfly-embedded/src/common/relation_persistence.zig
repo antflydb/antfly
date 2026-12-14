@@ -559,4 +559,25 @@ pub const UnpublishedImageInspection = struct {
     bootstrap_scope: ?[32]u8 = null,
     physical_root_incarnation: ?u128 = null,
     image_attempt: ?struct { number: u64, digest: [32]u8 } = null,
+    initial_child: ?struct {
+        plan_id: [16]u8,
+        plan_digest: [32]u8,
+        row_count: u64,
+    } = null,
+
+    pub fn jsonStringify(self: UnpublishedImageInspection, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(UnpublishedImageInspection).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "initial_child")) {
+                if (self.initial_child) |value| {
+                    try writer.objectField("initial_child");
+                    try writer.write(value);
+                }
+            } else {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 };

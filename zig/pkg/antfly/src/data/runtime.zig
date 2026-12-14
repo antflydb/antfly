@@ -6771,6 +6771,8 @@ pub const DataServer = struct {
     // durable progress authority; losing these fields simply repeats a cut.
     native_relation_running: std.atomic.Value(bool) = .init(false),
     native_relation_retry_at_ns: std.atomic.Value(u64) = .init(0),
+    native_initial_fk_cleanup: @import("native_initial_fk_retirement.zig").Cursor = .{},
+    native_initial_fk_cleanup_after_ns: u64 = 0,
     native_relation_ready_after: ?u64 = null,
     native_relation_scan_after: ?u64 = null,
     native_relation_scan_boot: u64 = 0,
@@ -8011,6 +8013,82 @@ pub const DataServer = struct {
         server.native_relation_retry_at_ns.store(server.backgroundMonotonicNs() +| (if (did_work) @as(u64, 25 * std.time.ns_per_ms) else std.time.ns_per_s), .release);
     }
 
+    fn recoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, context: antfly.public_api.operation.RequestContext) !void {
+        const publication = @import("../metadata/fk_generation_publication.zig");
+        const marker = (try self.native_initial_fk_cleanup.next(a, io, self.write_source.replica_root_dir)) orelse return;
+        if (!std.mem.eql(u8, &marker.metadata_incarnation, &boot.identity.metadata_incarnation))
+            return error.InvalidMetadataIncarnation;
+        var authority = context;
+        authority.fk_generation_publication_authority = true;
+        const bytes = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_status = marker.namespace.table_id });
+        defer a.free(bytes);
+        const state = try std.json.parseFromSlice(publication.InitialPublication, a, bytes, .{});
+        defer state.deinit();
+        if (!marker.matches(state.value)) return error.InitialChildPublicationChanged;
+        switch (state.value.phase) {
+            .published => {},
+            .canceled => {
+                if (!state.value.native_unpublished_cancellation) return error.InitialChildPublicationChanged;
+                const native = state.value.plan.child.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+                if (native.owner_node_id != boot.identity.node_id or native.owner_store_id != boot.identity.store_id)
+                    return error.SqlRelationOwnerChanged;
+                const owner = try self.ensureKernelOwnerSource();
+                var exclusion = try owner.snapshotSource().beginPublication(.{
+                    .group_id = marker.group_id,
+                    .table_name = state.value.plan.child.name,
+                    .io = io,
+                    .cancellation = context.cancellation,
+                });
+                defer exclusion.deinit();
+                const Authorization = struct {
+                    server: *DataServer,
+                    alloc: std.mem.Allocator,
+                    marker: @import("native_initial_fk_retirement.zig").Marker,
+                    owner: *antfly.public_api.ProvisionedKernelOwnerSource,
+                    deadline_ns: ?u64,
+                    initialized_root: ?u128,
+
+                    fn verify(raw: *anyopaque) !void {
+                        const check: *@This() = @ptrCast(@alignCast(raw));
+                        const server = check.server;
+                        {
+                            lockAtomic(&server.data_raft_mutex);
+                            defer server.data_raft_mutex.unlock();
+                            if (server.data_raft) |raft| {
+                                if ((raft.host.http_host.host.replicaCatalogContains(check.marker.group_id) orelse return error.ReplicaRetirementCatalogUnavailable) or
+                                    raft.host.http_host.host.hasReplica(check.marker.group_id))
+                                    return error.InitialChildPublicationChanged;
+                            }
+                        }
+                        if (server.quepaxa_shards) |host| switch (host.route(check.marker.group_id)) {
+                            .raft => {},
+                            .mounted, .unavailable => return error.InitialChildPublicationChanged,
+                        };
+                        const observed = try server.write_source.catalog.sqlRelationBinding(check.alloc, .{ .retired_group = check.marker.group_id }, check.deadline_ns);
+                        const retired = observed.native_retired_image orelse return error.InitialChildPublicationChanged;
+                        if (observed.native_group_active or !std.mem.eql(u8, &retired.metadata_incarnation, &check.marker.metadata_incarnation) or
+                            !retired.namespace.eql(check.marker.namespace) or
+                            !std.mem.eql(u8, &retired.descriptor_fingerprint, &check.marker.descriptor_fingerprint))
+                            return error.InitialChildPublicationChanged;
+                        const image = try check.owner.inspectUnpublishedNativeImage(check.alloc, check.marker.group_id, null);
+                        try check.marker.requireColdImage(image, check.initialized_root);
+                    }
+                };
+                var authorization: Authorization = .{
+                    .server = self,
+                    .alloc = a,
+                    .marker = marker,
+                    .owner = owner,
+                    .deadline_ns = context.deadline_ns,
+                    .initialized_root = if (state.value.native_child_binding) |receipt| receipt.binding.physical_root_incarnation else null,
+                };
+                try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
+            },
+            else => return,
+        }
+        try self.native_initial_fk_cleanup.complete(io, marker);
+    }
+
     /// One existing-maintenance-executor slice; never network or disk work on
     /// the Raft progress driver. A single directory entry bounds owner work.
     fn recoverNativeRelationSlice(self: *DataServer, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext) !bool {
@@ -8039,7 +8117,15 @@ pub const DataServer = struct {
         const boot = observation.record.?;
         if (!observation.registration_current or boot.identity.store_id != registration.store_id) return error.SqlRelationOwnerChanged;
         if (boot.phase != .recovering and boot.phase != .ready) return error.SqlRelationRecoveryIncomplete;
-        if (boot.phase == .ready) try source.admitRelationHost(.{ .node_id = registration.node_id, .store_id = registration.store_id, .execution_instance = instance, .generation_instance = instance, .data_generation = 1 }, boot.boot());
+        if (boot.phase == .ready)
+            try source.admitRelationHost(.{ .node_id = registration.node_id, .store_id = registration.store_id, .execution_instance = instance, .generation_instance = instance, .data_generation = 1 }, boot.boot());
+        const now = self.backgroundMonotonicNs();
+        if (now >= self.native_initial_fk_cleanup_after_ns) {
+            self.native_initial_fk_cleanup_after_ns = now +| std.time.ns_per_s;
+            self.recoverNativeInitialFkImage(a, io, boot, context) catch |err| {
+                std.log.warn("native initial FK cleanup deferred store={d} err={s}", .{ registration.store_id, @errorName(err) });
+            };
+        }
         if (boot.phase == .recovering and (self.native_relation_scan_boot != boot.generation or !std.meta.eql(self.native_relation_seen_prefix, boot.recovery_after))) {
             self.native_relation_scan_boot = boot.generation;
             self.native_relation_seen_prefix = boot.recovery_after;
@@ -13790,6 +13876,7 @@ pub const DataServer = struct {
         self.leann_replication_sweep.deinit();
         self.initial_fk_retirement_recovery_cursor.deinit();
         self.initial_fk_retirement_gc_cursor.deinit();
+        self.native_initial_fk_cleanup.deinit();
         if (self.native_query_repository) |repository| {
             if (self.backend_runtime) |runtime| runtime.query_cut_repository = null;
             repository.deinit();
@@ -16396,6 +16483,14 @@ pub const DataServer = struct {
                 const boot = try scoped.requireReady();
                 if (!std.mem.eql(u8, &boot.identity.metadata_incarnation, &decision.metadata_incarnation))
                     return error.SqlRelationOwnerChanged;
+                try @import("native_initial_fk_retirement.zig").persist(scratch, io, self.write_source.replica_root_dir, .{
+                    .group_id = group_id,
+                    .metadata_incarnation = decision.metadata_incarnation,
+                    .namespace = bootstrap.namespace,
+                    .plan_id = bootstrap.plan_id,
+                    .plan_digest = bootstrap.plan_digest,
+                    .descriptor_fingerprint = try native.fingerprint(),
+                });
                 break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, context);
             },
             .release => try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context),

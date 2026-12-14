@@ -173,7 +173,7 @@ pub const RecoveryCursor = struct {
         if (self.dir) |dir| dir.close(self.io.?);
         self.* = .{};
     }
-    fn ensure(self: *@This(), io: std.Io, path: []const u8) !bool {
+    pub fn ensure(self: *@This(), io: std.Io, path: []const u8) !bool {
         if (self.dir) |dir| {
             const current = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => {

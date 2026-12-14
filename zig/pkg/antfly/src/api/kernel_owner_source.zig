@@ -17777,6 +17777,20 @@ test "native initial FK provisions an empty physical owner before signing its bi
         }
     };
     var fixture: Fixture = .{ .expected = scope, .observation = .{ .record = boot, .registration_current = true } };
+    const discovery = @import("../data/native_initial_fk_retirement.zig");
+    const marker: discovery.Marker = .{
+        .group_id = group,
+        .metadata_incarnation = boot.identity.metadata_incarnation,
+        .namespace = bootstrap.namespace,
+        .plan_id = bootstrap.plan_id,
+        .plan_digest = bootstrap.plan_digest,
+        .descriptor_fingerprint = try native.fingerprint(),
+    };
+    try discovery.persist(a, io, root_path, marker);
+    try discovery.persist(a, io, root_path, marker);
+    var conflicting_marker = marker;
+    conflicting_marker.plan_digest[0] ^= 1;
+    try std.testing.expectError(error.InitialChildPublicationChanged, discovery.persist(a, io, root_path, conflicting_marker));
     var before: ?attestation.SignedBinding = null;
     for (0..2) |pass| {
         var source = ProvisionedKernelOwnerSource.init(a, root_path, .{
@@ -17842,6 +17856,39 @@ test "native initial FK provisions an empty physical owner before signing its bi
         const released = try cold.releaseNativeInitialChildAtRoot(a, group, child, descriptor, bootstrap, 1, incarnation, .{});
         try std.testing.expectEqual(try provisioned.digest(), try released.digest());
     }
+
+    // Reopen discovery after provision and replay only the exact authorized
+    // image through the same drain/rename used by the hosted worker.
+    var scan: discovery.Cursor = .{};
+    defer scan.deinit();
+    const recovered = (try scan.next(a, io, root_path)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(marker, recovered);
+    var write = table_writes.ProvisionedTableWriteSource.init(root_path, cold.catalog);
+    defer write.deinit();
+    _ = write.withLocalWriteSource(cold.writeSource());
+    var exclusion = try cold.snapshotSource().beginPublication(.{ .group_id = group, .table_name = table, .io = io });
+    defer exclusion.deinit();
+    const Authorization = struct {
+        source: *ProvisionedKernelOwnerSource,
+        intent: discovery.Marker,
+        root_incarnation: u128,
+
+        fn verify(ptr: *anyopaque) !void {
+            const check: *@This() = @ptrCast(@alignCast(ptr));
+            const image = try check.source.inspectUnpublishedNativeImage(std.testing.allocator, group, null);
+            try check.intent.requireColdImage(image, check.root_incarnation);
+        }
+    };
+    var authorization: Authorization = .{ .source = &cold, .intent = recovered, .root_incarnation = wrong.binding.physical_root_incarnation };
+    const authorize: table_writes.ProvisionedTableWriteSource.QuiescedReplicaAction = .{ .ptr = &authorization, .run = Authorization.verify };
+    try std.testing.expectError(error.InitialChildPublicationChanged, write.retireMarkedNativeFkReplica(a, group, table, authorize));
+    try std.testing.expect((try cold.inspectUnpublishedNativeImage(a, group, null)).primary_present);
+    authorization.root_incarnation = provisioned.binding.physical_root_incarnation;
+    try write.retireMarkedNativeFkReplica(a, group, table, authorize);
+    try std.testing.expect(!(try cold.inspectUnpublishedNativeImage(a, group, null)).root_present);
+    try scan.complete(io, recovered);
+    scan.deinit();
+    try std.testing.expect((try scan.next(a, io, root_path)) == null);
 }
 
 test "SQL relation lifetime native retirement preparation captures only exact initialized image and catalog across cold owner reopen" {

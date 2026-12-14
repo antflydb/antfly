@@ -8894,6 +8894,24 @@ pub const ProvisionedTableWriteSource = struct {
         run: *const fn (*anyopaque) anyerror!void,
     };
 
+    const ReplicaRetirementContinuation = union(enum) {
+        rename: QuiescedReplicaAction,
+        authorize_native_rename: QuiescedReplicaAction,
+    };
+
+    /// Retire a native image discovered through its durable local marker.
+    /// The callback revalidates terminal metadata and the cold image while
+    /// admission is closed, immediately before the ordinary durable rename.
+    pub fn retireMarkedNativeFkReplica(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        authorize: QuiescedReplicaAction,
+    ) !void {
+        try self.executeReplicaRetirementCleanupWithAction(alloc, group_id, table_name, null, .{ .authorize_native_rename = authorize });
+    }
+
     /// The caller holds the exact replica placement/Raft lease. This seam
     /// drains physical owners and caches, then runs the ticket-bound durable
     /// rename while those reservations remain held. It never schedules the
@@ -8906,7 +8924,7 @@ pub const ProvisionedTableWriteSource = struct {
         action: QuiescedReplicaAction,
     ) !void {
         try proof.validate();
-        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, null, proof, action);
+        return self.executeReplicaRetirementCleanupWithAction(alloc, group_id, null, proof, .{ .rename = action });
     }
 
     fn executeReplicaRetirementCleanupWithAction(
@@ -8915,13 +8933,13 @@ pub const ProvisionedTableWriteSource = struct {
         group_id: u64,
         table_name: ?[]const u8,
         initial_fk_proof: ?InitialFkRetirementProof,
-        action: ?QuiescedReplicaAction,
+        continuation: ?ReplicaRetirementContinuation,
     ) !void {
         if (group_id == 0) return error.InvalidArgument;
         // A custom ticket-bound continuation performs its own cold exact
         // proof, may durably cancel hidden AICH, and rechecks canceled state
         // before unlink. Generic retirement still requires prior cancellation.
-        if (action == null) try self.requireInitialChildRetirementProof(alloc, group_id, initial_fk_proof, .physical_cleanup);
+        if (continuation == null) try self.requireInitialChildRetirementProof(alloc, group_id, initial_fk_proof, .physical_cleanup);
         try self.beginReplicaRetirementActivity(group_id, table_name);
         var retirement_active = true;
         errdefer if (retirement_active) self.endReplicaRetirementActivity(group_id);
@@ -8971,9 +8989,25 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         self.invalidateSharedPathCaches(path);
-        const trash_path = if (action) |custom| blk: {
-            try custom.run(custom.ptr);
-            break :blk null;
+        const trash_path = if (continuation) |custom| switch (custom) {
+            .rename => |action| rename: {
+                try action.run(action.ptr);
+                break :rename null;
+            },
+            .authorize_native_rename => |authorize| rename: {
+                try authorize.run(authorize.ptr);
+                const moved = try moveDroppedGroupPathToTrash(alloc, self.replica_root_dir, table_name.?, group_id);
+                errdefer if (moved) |trash| alloc.free(trash);
+                const trash_directory = try droppedTableTrashDirPath(alloc, self.replica_root_dir);
+                defer alloc.free(trash_directory);
+                const io = self.tableActivityIo();
+                // A retry may find the source absent after the previous
+                // rename but before its directory syncs completed.
+                fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?) catch |err| if (err != error.FileNotFound) return err;
+                try fs_paths.syncDirPortable(io, trash_directory);
+                try fs_paths.syncDirPortable(io, self.replica_root_dir);
+                break :rename moved;
+            },
         } else try moveRetiredReplicaPathToTrash(alloc, self.replica_root_dir, group_id);
 
         // The atomic rename is the logical deletion boundary. Release cache
@@ -8983,7 +9017,11 @@ pub const ProvisionedTableWriteSource = struct {
         read_cache_exclusive_active = false;
         self.endReplicaRetirementActivity(group_id);
         retirement_active = false;
-        if (trash_path) |owned_path| try self.deleteDroppedGroupPath(alloc, owned_path);
+        if (trash_path) |owned_path| {
+            try self.deleteDroppedGroupPath(alloc, owned_path);
+        } else if (continuation != null and continuation.? == .authorize_native_rename and self.backend_runtime != null) {
+            self.scheduleDroppedTableRecovery();
+        }
     }
 
     fn recoverReplicaRetirementBatch(
