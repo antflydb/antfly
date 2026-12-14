@@ -14422,6 +14422,11 @@ pub const Node = struct {
                     return err;
                 };
             }
+            const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+                device_lease.?.scopeBulkScratch()
+            else
+                null;
+            defer if (bulk) |scope| scope.end();
             // Keep the existing model lock through CB and workspace-view
             // cleanup. Every retry first unlocks and releases both permits.
             if (execution_mutex) |mutex| try effective.lock(mutex);
@@ -14663,6 +14668,11 @@ pub const Node = struct {
             device_lease = try self.model_manager.acquireRunResourceAmounts(if (gpu) .gpu else .cpu, device_limits, .{ .backend_scratch_bytes = device_bytes, .host_scratch_bytes = additional_host_bytes });
         }
 
+        const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+            device_lease.?.scopeBulkScratch()
+        else
+            null;
+        defer if (bulk) |scope| scope.end();
         if (backend == .pjrt) {
             options.compiled_session = loaded.session;
             // Session.run owns provider admission and its execution lane. Do not
