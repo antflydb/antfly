@@ -209,6 +209,28 @@ pub const Request = struct {
 pub const pq_key_suffix = ":mldsa87";
 pub const native_restore_pq_required_suffix = ":native-restore-mldsa87";
 
+/// Journal coverage is limited to the canonical physical-root address,
+/// its enrolled verifier, and the irreversible native restore marker.
+pub fn recordParent(address: []const u8) ?[]const u8 {
+    const head = "metadata:";
+    const middle = ":store-root-enrollment:";
+    const store_start = head.len + 16 + middle.len;
+    const root_start = store_start + 16 + 1;
+    const end = root_start + 32;
+    if (address.len < end or !std.mem.startsWith(u8, address, head) or
+        !std.mem.eql(u8, address[head.len + 16 .. store_start], middle) or address[root_start - 1] != ':') return null;
+    const suffix = address[end..];
+    if (suffix.len != 0 and !std.mem.eql(u8, suffix, pq_key_suffix) and !std.mem.eql(u8, suffix, native_restore_pq_required_suffix)) return null;
+    for ([_][]const u8{ address[head.len..][0..16], address[store_start..][0..16], address[root_start..end] }) |field| {
+        if (std.mem.allEqual(u8, field, '0')) return null;
+        for (field) |digit| switch (digit) {
+            '0'...'9', 'a'...'f' => {},
+            else => return null,
+        };
+    }
+    return address[0..end];
+}
+
 pub fn pqKey(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:{x:0>32}" ++ pq_key_suffix, .{ group_id, store_id, root });
 }

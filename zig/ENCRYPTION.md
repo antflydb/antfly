@@ -1935,6 +1935,15 @@ previous meanings. Standby replay requires a matching intent for each
 pending approval and rejects removal or replacement of a committed
 minimum. Seed import checks that the declared policies match the records.
 
+Standby seed export and import validate every store-root enrollment
+against the same historical verifier rules as Raft snapshots, including
+roots without a native restore marker. During ordered replay the standby
+retains one root address at a time. A classical root can acquire its first
+ML-DSA verifier. Replacing the enrolled verifier or removing the root
+fails replay. Stripped Debug recovery tests covered a mixed classical
+and hybrid catalog, missing and altered keys, and replacement of both
+the fingerprint and public key.
+
 Hot-standby seed export and import verify each managed table-file
 installation, its retained rotation evidence and each replica cohort
 against the historical enrollment records. These scans include groups
