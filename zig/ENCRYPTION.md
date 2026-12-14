@@ -142,6 +142,14 @@ envelopes and the table primary and change journal envelopes. With the data
 voters stopped, they scanned each replica root for sampled row and index
 values, then verified recovery after restart. The six-case run included
 Raft document split and merge controls and passed in 113.26 seconds.
+On encrypted APFS, stripped Debug CLI `76acb4249e4e` passed indexed
+relational split and merge drills with three Raft data voters. The first
+cold majority updated both ranges with one voter offline. A second cold
+majority containing the lagging voter recovered both updates, verified
+through index lookups and voter-local reads. The drills checked all six
+active table directories and the scratch path on the mounted volume.
+This evidence covers host-volume protection only.
+
 The split and merge drills on stripped Debug CLI `b511c8e54730`
 authenticated the directory keys twice, with all three voters stopped
 before and after the cold recovery query. Each owner retained its store

@@ -4198,6 +4198,18 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
     def audit():
         nonlocal stores
+        if cluster.backend == "raft":
+            # Raft uses host volume protection. Check both active ranges on
+            # every disk, including the voter that missed the replacement.
+            volume = cluster.root.parent
+            assert volume.is_mount()
+            assert cluster.process_env["TMPDIR"] == str(volume)
+            for node in cluster.data_node_ids:
+                replica = cluster.root / f"data-{node}-replicas"
+                for group in topology[1]:
+                    primary = replica / f"group-{group}" / "table-db"
+                    assert primary.stat().st_dev == volume.stat().st_dev
+            return
         observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
         if stores is None:
             stores = observed
@@ -4205,7 +4217,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
             assert observed == stores
 
     count = len(cluster.data_procs)
-    first = (0, 1, 2)
+    first = (0, 1) if cluster.backend == "raft" else (0, 1, 2)
     assert count in (3, 5)
     cluster.assert_processes_alive()
     cluster.restart_cold_majority(metadata=False, voters=first, inspect_stopped=audit)
@@ -4213,17 +4225,18 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         cluster, session, table, version, rows, voters=first
     )
 
-    if count == 5:
-        # Replace indexed keys in both ranges while the last two stores are down.
-        # Reopen just one voter from the committing quorum with both laggards.
+    laggards = tuple(range(len(first), count))
+    if laggards:
+        # Replace indexed keys in both ranges and reopen just one voter
+        # from the committing quorum alongside every lagging voter.
         _batch_cluster_docs_when_writable(
-            cluster, session, table, inserts=changes, offline_data=(3, 4)
+            cluster, session, table, inserts=changes, offline_data=laggards
         )
         expected = rows | changes
         _assert_indexed_relational_rows(
             cluster, session, table, version, expected, voters=first
         )
-        second = (2, 3, 4)
+        second = (first[-1], *laggards)
         cluster.restart_cold_majority(
             metadata=False, voters=second, inspect_stopped=audit
         )
@@ -4232,13 +4245,38 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         )
         _assert_group_local_rows(cluster, topology, changes, voters=second)
 
-    cluster.assert_processes_alive(offline_data=(0, 1) if count == 5 else ())
+    cluster.assert_processes_alive(offline_data=first[:-1] if laggards else ())
     for process in cluster.data_procs:
         if process.poll() is None:
             process.kill()
     for process in cluster.data_procs:
         process.wait(timeout=10)
     audit()
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("transition", ["split", "merge"])
+def test_encrypted_volume_raft_relational_index_cold_majorities(
+    monkeypatch, transition
+):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image(f"raft-{transition}") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend="raft",
+            root_parent=work,
+            automatic_split_bytes=32 * 1024 if transition == "split" else None,
+        )
+        try:
+            if transition == "split":
+                _exercise_relational_split(cluster)
+            else:
+                _exercise_relational_merge(cluster)
+        finally:
+            cluster.stop()
 
 
 @pytest.mark.parametrize(
@@ -4257,7 +4295,10 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 def test_encrypted_quepaxa_relational_split_recovers_index(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    cluster = three_by_three_backup_cluster
+    _exercise_relational_split(three_by_three_backup_cluster)
+
+
+def _exercise_relational_split(cluster):
     table = f"relational_split_{time.time_ns()}"
     schema = _indexed_body_with_payload_schema()
     rows = {
@@ -4321,7 +4362,10 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
 def test_encrypted_quepaxa_relational_merge_recovers_index(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    cluster = three_by_three_backup_cluster
+    _exercise_relational_merge(three_by_three_backup_cluster)
+
+
+def _exercise_relational_merge(cluster):
     table = f"relational_merge_{time.time_ns()}"
     rows = {
         key: {
