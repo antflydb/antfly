@@ -932,8 +932,14 @@ with retries disabled. In both cases a cold metadata majority recovers the exact
 abort receipt and cold data voters preserve the original rows.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
-Stale-authority retries across disjoint voter sets and recovery through
-concurrent placement changes remain release gates.
+The hosted disjoint replacement test reserves a completely fresh compacted
+voter roster, rejects predecessor work tokens on the cold successor, and
+verifies exact retries through a retired API listener. After all predecessor
+processes stop, a late successor catches up from one compacted voter and
+commits a new write that survives a cold restart.
+[Hosted disjoint replacement](../../bench/consensus/README.md#quepaxa-voter-replacement)
+
+Recovery through concurrent placement changes remains a release gate.
 
 The routed writer can coalesce distinct ordinary document mutations on
 default-schema tables with uncustomized full-text indexes, including

@@ -3381,10 +3381,14 @@ def assert_initial_placement(
                 env=environment,
             )
 
-    def cold_open_data_majority(stores, survivors, read_path, expected_count=1):
-        for proc in processes.values():
-            proc.kill()
-            proc.wait(timeout=15)
+    def cold_open_data_majority(
+        stores, survivors, read_path, expected_count=1, *, keep=()
+    ):
+        assert set(keep).isdisjoint(survivors)
+        for voter, proc in processes.items():
+            if voter not in keep:
+                proc.kill()
+                proc.wait(timeout=15)
         for voter in survivors:
             start_data(voter)
         return await_data_restarts(stores, survivors, read_path, expected_count)
@@ -4313,9 +4317,11 @@ def assert_initial_placement(
         )
         automatic_replacement = live_drain or outage_replacement
         bootstrap_compacted = voter_replacement == "bootstrap-compacted"
+        disjoint = voter_replacement == "disjoint-compacted"
         compacted = bootstrap_compacted or voter_replacement in (
             "compacted",
             "repeated-compacted",
+            "disjoint-compacted",
         )
         group = placed[0]["record"]["group_id"]
         predecessor = placed[0]["peer_node_ids"]
@@ -4324,9 +4330,14 @@ def assert_initial_placement(
         fresh_joiner = 104
         quorum = (donor, replacement)
         replacements = {retired: replacement}
-        if bootstrap_compacted:
+        if bootstrap_compacted or disjoint:
             replacements[witness] = fresh_joiner
+        if disjoint:
+            replacements[donor] = 105
+            quorum = (replacement, fresh_joiner)
         successor = [replacements.get(voter, voter) for voter in predecessor]
+        if disjoint:
+            assert set(successor).isdisjoint(predecessor)
         table_id = next(
             row["table_id"] for row in snapshot["ranges"] if row["group_id"] == group
         )
@@ -4466,6 +4477,10 @@ def assert_initial_placement(
             )
 
         stores = register_data_root(replacement)
+        if disjoint:
+            for voter in successor:
+                if voter != replacement:
+                    stores = register_data_root(voter)
         if compacted_drain:
             for sequence in range(16):
                 status, body = json_request(
@@ -4563,7 +4578,7 @@ def assert_initial_placement(
             return token
 
         previous_work = None
-        if split_after_replacement:
+        if split_after_replacement or disjoint:
             deadline = time.monotonic() + 25
             while previous_work is None and time.monotonic() < deadline:
                 for intent in placed:
@@ -4883,7 +4898,20 @@ def assert_initial_placement(
                     current["replica_root_incarnation"]
                     == changed_store["replica_root_incarnation"]
                 )
-            if compacted:
+            if disjoint:
+                receipts = [
+                    control(
+                        voter, {"stage": {**stage["stage"], "compacted_history": True}}
+                    )
+                    for voter in quorum
+                ]
+                for voter in quorum:
+                    assert_compacted_checkpoint(voter)
+                print(
+                    "Staged a compacted quorum on a completely disjoint successor roster",
+                    flush=True,
+                )
+            elif compacted:
                 receipts = [
                     control(donor, stage),
                     control(
@@ -4907,7 +4935,12 @@ def assert_initial_placement(
             else:
                 receipts = [control(voter, stage) for voter in quorum]
             assert [receipt["node_id"] for receipt in receipts] == list(quorum)
-            assert receipts[0] == control(donor, stage)
+            retry_stage = (
+                {"stage": {**stage["stage"], "compacted_history": True}}
+                if disjoint
+                else stage
+            )
+            assert receipts[0] == control(quorum[0], retry_stage)
             assert {
                 intent["record"]["local_node_id"]
                 for intent in catalog_snapshot()["placement_intents"]
@@ -4927,9 +4960,10 @@ def assert_initial_placement(
                 )
             processes[witness].kill()
             processes[witness].wait(timeout=15)
-            if bootstrap_compacted:
-                processes[fresh_joiner].kill()
-                processes[fresh_joiner].wait(timeout=15)
+            if bootstrap_compacted or disjoint:
+                unstaged = next(voter for voter in successor if voter not in quorum)
+                processes[unstaged].kill()
+                processes[unstaged].wait(timeout=15)
             activate_replacement(ready, receipts)
             if voter_replacement == "root-loss":
                 assert (
@@ -5051,7 +5085,9 @@ def assert_initial_placement(
                 flush=True,
             )
         print(
-            "Activated the replacement with a retained and a fresh voter staged",
+            "Activated the disjoint replacement with a fresh quorum staged"
+            if disjoint
+            else "Activated the replacement with a retained and a fresh voter staged",
             flush=True,
         )
 
@@ -5105,7 +5141,9 @@ def assert_initial_placement(
             flush=True,
         )
 
-        restarted = cold_open_data_majority(stores, quorum, read_path)
+        restarted = cold_open_data_majority(
+            stores, quorum, read_path, keep=(donor,) if disjoint else ()
+        )
         fresh = restarted[replacement]["api_url"]
         if compacted_drain:
             for voter in quorum:
@@ -5247,6 +5285,44 @@ def assert_initial_placement(
             )
             assert status == 409 and b"already used" in body, (status, body)
 
+        def epoch_checkpoint(voter):
+            root = cluster.root / f"data-{voter}"
+            paths = [
+                selected_checkpoint_dir(path) / "quepaxa-applied.v1"
+                for path in root.rglob("*-quepaxa-epoch-2")
+                if f"group-{group}" in path.parts and path.is_dir()
+            ]
+            paths = [path for path in paths if path.exists()]
+            assert len(paths) <= 1, paths
+            return paths[0] if paths else None
+
+        def epoch_applied(voter):
+            checkpoint = epoch_checkpoint(voter)
+            return (
+                quepaxa_applied_index(checkpoint, allow_pending=True)
+                if checkpoint
+                else 0
+            )
+
+        def await_epoch_catchup(voter, target, prior_stores):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                assert processes[voter].poll() is None
+                if epoch_applied(voter) >= target:
+                    current_stores = {
+                        store["node_id"]: store
+                        for store in catalog_snapshot()["stores"]
+                    }
+                    if (
+                        current_stores[voter]["reporter_incarnation"]
+                        != prior_stores[voter]["reporter_incarnation"]
+                    ):
+                        return current_stores
+                time.sleep(0.2)
+            raise AssertionError(
+                (voter, target, epoch_applied(voter), logs[voter].read_text()[-6000:])
+            )
+
         assert_original_receipt(fresh)
         status, body = json_request(
             fresh + batch_path,
@@ -5257,12 +5333,14 @@ def assert_initial_placement(
             status,
             body,
         )
+        other_voter = next(voter for voter in quorum if voter != replacement)
         status, body = json_request(
-            restarted[donor]["api_url"] + read_path.replace("/first?", "/after?"), "GET"
+            restarted[other_voter]["api_url"] + read_path.replace("/first?", "/after?"),
+            "GET",
         )
         assert status == 200 and json.loads(body)["count"] == 2, (status, body)
 
-        if split_after_replacement:
+        if split_after_replacement or disjoint:
             # Discover work on the recovered placement through the normal data
             # HTTP servers while the remaining original voter is still offline.
             deadline = time.monotonic() + 20
@@ -5412,6 +5490,91 @@ def assert_initial_placement(
                 "The cold quorum accepted current work authority and rejected the predecessor token",
                 flush=True,
             )
+        if disjoint:
+            assert processes[donor].poll() is None
+            assert all(
+                processes[voter].poll() is not None for voter in (witness, retired)
+            )
+            retired_gateway = stores[donor]["api_url"]
+            assert_original_receipt(retired_gateway)
+            next_headers = {"Idempotency-Key": f"{group}:disjoint-replacement"}
+            increment = increment_cutover_counter("first")
+            status, body = json_request(
+                retired_gateway + batch_path, "POST", increment, headers=next_headers
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+            restarted = cold_open_data_majority(
+                restarted, quorum, read_path, expected_count=2
+            )
+            for voter in quorum:
+                recovered = restarted[voter]["api_url"]
+                assert_original_receipt(recovered)
+                status, body = json_request(
+                    recovered + batch_path, "POST", increment, headers=next_headers
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    status,
+                    body,
+                )
+                assert_mixed_document(recovered, "first", 2, indexed=False, cold=True)
+            print(
+                "The retired gateway forwarded an exact retry and a new write to the disjoint quorum",
+                flush=True,
+            )
+
+            # Start the unstaged voter with one compacted successor as its
+            # only donor. Check its durable cursor before exercising its API.
+            donor_voter, offline_voter = quorum
+            target = epoch_applied(donor_voter)
+            assert target > ready["cut"]["index"]
+            assert epoch_applied(unstaged) == 0
+            assert all(processes[voter].poll() is not None for voter in predecessor)
+            processes[offline_voter].kill()
+            processes[offline_voter].wait(timeout=15)
+            start_data(unstaged)
+            joined = await_epoch_catchup(unstaged, target, restarted)
+            assert_compacted_checkpoint(unstaged)
+            joined_api = joined[unstaged]["api_url"]
+            assert_original_receipt(joined_api)
+            status, body = json_request(
+                joined_api + batch_path, "POST", increment, headers=next_headers
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+            assert_mixed_document(joined_api, "first", 2, indexed=False, cold=True)
+            status, body = json_request(
+                joined_api + batch_path,
+                "POST",
+                {
+                    "inserts": {"after-disjoint-join": {"count": 1}},
+                    "sync_level": "write",
+                },
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+            joined_quorum = (donor_voter, unstaged)
+            joined = cold_open_data_majority(
+                joined, joined_quorum, read_path, expected_count=2
+            )
+            for voter in joined_quorum:
+                assert_mixed_document(
+                    joined[voter]["api_url"],
+                    "after-disjoint-join",
+                    1,
+                    indexed=False,
+                    cold=True,
+                )
+            print(
+                "An unstaged successor caught up from one compacted voter and formed a quorum",
+                flush=True,
+            )
+            return
+
+        if split_after_replacement:
             start_data(witness)
 
             rows = {
@@ -5553,25 +5716,6 @@ def assert_initial_placement(
         if voter_replacement == "coordinator" or automatic_replacement:
             return
 
-        def epoch_checkpoint(voter):
-            root = cluster.root / f"data-{voter}"
-            paths = [
-                selected_checkpoint_dir(path) / "quepaxa-applied.v1"
-                for path in root.rglob("*-quepaxa-epoch-2")
-                if f"group-{group}" in path.parts and path.is_dir()
-            ]
-            paths = [path for path in paths if path.exists()]
-            assert len(paths) <= 1, paths
-            return paths[0] if paths else None
-
-        def epoch_applied(voter):
-            checkpoint = epoch_checkpoint(voter)
-            return (
-                quepaxa_applied_index(checkpoint, allow_pending=True)
-                if checkpoint
-                else 0
-            )
-
         if bootstrap_compacted:
             witness = fresh_joiner
         target = epoch_applied(donor)
@@ -5586,23 +5730,7 @@ def assert_initial_placement(
         processes[donor].kill()
         processes[donor].wait(timeout=15)
         start_data(witness)
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            assert processes[witness].poll() is None
-            if epoch_applied(witness) >= target:
-                current_stores = {
-                    store["node_id"]: store for store in catalog_snapshot()["stores"]
-                }
-                if (
-                    current_stores[witness]["reporter_incarnation"]
-                    != stores[witness]["reporter_incarnation"]
-                ):
-                    break
-            time.sleep(0.2)
-        else:
-            raise AssertionError(
-                "The unstaged voter did not apply the successor's writes"
-            )
+        current_stores = await_epoch_catchup(witness, target, stores)
         if bootstrap_compacted:
             inherited_image = assert_compacted_checkpoint(witness)
             snapshot_receipt_bytes(inherited_image)
@@ -8115,6 +8243,13 @@ if __name__ == "__main__":
         action="store_const",
         const="bootstrap-compacted",
         help="Bootstrap a fresh voter when only a compacted successor remains online",
+    )
+    qualification.add_argument(
+        "--disjoint-compacted-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="disjoint-compacted",
+        help="Replace all voters and verify stale authority and exact retries on a cold successor quorum",
     )
     qualification.add_argument(
         "--repeated-voter-replacement",

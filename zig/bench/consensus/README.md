@@ -1197,6 +1197,15 @@ return their original receipts and the older seal request is rejected.
 A cold majority of the newest data voters must recover the write between
 cutovers, enforce the first write's idempotency key, and accept a new write.
 
+Use `--disjoint-compacted-voter-replacement` to reserve three fresh physical
+roots and activate a compacted successor with no predecessor voters. The
+cold successor verifies current shard work authority and rejects a token
+from the sealed configuration, including when paired with a current
+placement record. The retired listener serves an exact retry and forwards a
+new identified write through the new placement. With the entire predecessor
+offline, an unstaged successor catches up from one compacted voter and joins
+a quorum that commits a new write and recovers it after another cold restart.
+
 Use `--resume-voter-replacement` to stop the metadata processes after
 sealing a reserved cut. The fixture starts the surviving metadata voters
 with `"reconcile_successors": true` in their catalog profiles and waits
