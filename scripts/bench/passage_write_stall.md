@@ -5648,3 +5648,23 @@ and rank one. Every restart recovered all 100 ordered HBC results.
 The child in this binary used default residency in every arm. Subsequent
 fixtures forward the residency option so restart cost can be measured
 with the same policy. Do not use this series to claim a restart benefit.
+
+### Resident digest rows
+
+Subsequent builds of the same opt-in experiment retain 72 bytes per
+eligible row instead of constructing another serialized metadata image.
+For 1,112,064 rows this is 80,068,608 bytes before page rounding and
+lease accounting. Record actual admitted blocks and bytes from
+`source_vector_open_profile`. Do not infer admission from the flag.
+The aggregate and per-catalog budgets still apply. A partial directory
+uses native lookups on unadmitted blocks.
+
+The reader checks full keys, source sequence and revision. It keeps
+the original payload checksum and norm. Hash ties, multiple versions,
+tombstones, noncanonical scales and offsets beyond the 32-bit range
+use the native block path. No files change. Run the two
+`cold mapped vector blocks retain digest metadata` tests for lookup,
+export, old-lease lifetime, payload corruption and budget fallback.
+For timing, repeat the default and resident arms with no writer image,
+compare the first open and child reopen separately and verify both
+roles report four bits.

@@ -6567,16 +6567,10 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
     const allocator = std.heap.page_allocator;
     const bytes = try allocator.alloc(u8, size);
     errdefer allocator.free(bytes);
-    var fixed = std.heap.FixedBufferAllocator.init(bytes);
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.ensureTotalCapacityPrecise(fixed.allocator(), size);
-    try reader.appendMetadata(fixed.allocator(), &buf, size);
-    if (buf.items.len != size) return error.InvalidMetadataSize;
-    const compact = try vector_block.Reader.initWithMetadata(reader.data, bytes, reader.admissionChecksum());
+    const compact = try reader.withDigestMetadata(bytes);
     const owner = try RetainedBlock.init(allocator, .{ .heap = bytes });
     owner.shared.metadata_charge = charge;
     block.shared.directory = owner;
-    block.shared.image = bytes;
     reader.* = compact;
 }
 
@@ -6645,7 +6639,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     // Workers never free mappings through a caller-owned allocator.
     if (admitted and use_metadata) for (blocks, readers) |block, reader| {
         const shared = block.shared;
-        if (reader.compact.len == 0) if (shared.directory) |*dir| {
+        if (reader.compact.len == 0 and reader.residentDigestBytes() == 0) if (shared.directory) |*dir| {
             dir.deinit(shared.alloc);
             shared.directory = null;
             shared.image = &.{};
@@ -6739,6 +6733,43 @@ test "vector block store remaps stale descriptors after cross-view replacement" 
     try std.testing.expectEqualSlices(f32, &.{ 1.0, 2.0 }, try vector.decodeExactInto(&decoded));
 }
 
+test "cold mapped vector blocks retain digest metadata without changing export or version fences" {
+    const a = std.testing.allocator;
+    const seq = @as(u64, 1) << 40;
+    var writer = try vector_block.Writer.init(a, 1, 0, 1, seq + 20);
+    defer writer.deinit();
+    var keys: [9][32]u8 = undefined;
+    for (&keys, 0..) |*key, i| key.* = @splat(@intCast(i));
+    std.mem.sort([32]u8, &keys, {}, struct {
+        fn less(_: void, lhs: [32]u8, rhs: [32]u8) bool {
+            return vector_block.keyHash(&lhs) < vector_block.keyHash(&rhs);
+        }
+    }.less);
+    for (&keys, 0..) |*key, i| {
+        try writer.appendVector(key, seq + i, seq + 9 - i, if (i % 2 == 0) &.{ 2, -3 } else &.{ 1, 2, 3 });
+    }
+    const data = try writer.build();
+    defer a.free(data);
+    const native = try vector_block.Reader.init(data);
+    const rows = try a.alloc(u8, native.digestMetadataSize().?);
+    defer a.free(rows);
+    try std.testing.expectError(error.InvalidMetadataSize, native.withDigestMetadata(rows[1..]));
+    const resident = try native.withDigestMetadata(rows);
+    for (&keys, 0..) |*key, i| {
+        const hash = vector_block.keyHash(key);
+        try std.testing.expectEqual(i, resident.sourceIndex(key, hash).?);
+        try std.testing.expectEqualDeep(try native.locationAt(i), try resident.locateHashed(key, hash, seq + i, seq + 9 - i));
+        try std.testing.expect((try resident.locateHashed(key, hash, seq + i - 1, null)) == .missing);
+    }
+    var original: std.ArrayList(u8) = .empty;
+    defer original.deinit(a);
+    var exported: std.ArrayList(u8) = .empty;
+    defer exported.deinit(a);
+    try native.appendMetadata(a, &original, 4096);
+    try resident.appendMetadata(a, &exported, 4096);
+    try std.testing.expectEqualSlices(u8, original.items, exported.items);
+}
+
 test "cold mapped vector blocks retain digest metadata through an old lease and preserve payload checks" {
     const a = std.testing.allocator;
     const before = metadata_used.load(.acquire);
@@ -6754,11 +6785,21 @@ test "cold mapped vector blocks retain digest metadata through an old lease and 
         defer if (owner) block.deinit(a);
         var budget = std.atomic.Value(usize).init(catalog_limit);
         try retainDigestMetadata(block, &native, &budget);
-        try std.testing.expectEqual(0, native.compact.len);
+        try std.testing.expectEqual(0, native.residentDigestBytes());
         try std.testing.expect((try native.get(&key, 42, 3)) == .vector);
         budget.store(0, .monotonic);
         try retainDigestMetadata(block, &native, &budget);
-        try std.testing.expectEqual(native.digestMetadataSize().?, native.compact.len);
+        try std.testing.expectEqual(72, native.residentDigestBytes());
+        const original = try vector_block.Reader.init(bytes);
+        try std.testing.expectEqualDeep(try original.locationAt(0), try native.locationAt(0));
+        try std.testing.expectEqualDeep(original.sourceIdentityAt(0), native.sourceIdentityAt(0));
+        const hash = original.indexHashAt(0);
+        try std.testing.expectEqual(hash, native.indexHashAt(0));
+        try std.testing.expectEqual(0, native.sourceIndex(&key, hash).?);
+        const other: [32]u8 = @splat(38);
+        try std.testing.expect(native.sourceIndex(&other, hash) == null);
+        try std.testing.expect((try native.locateHashed(&other, hash, 42, null)) == .missing);
+        try std.testing.expectError(error.VectorBlockRevisionMismatch, native.get(&key, 42, 4));
         try std.testing.expectEqual(before + budget.load(.acquire), metadata_used.load(.acquire));
         var lease = block.retain();
         defer lease.deinit(a);
@@ -9552,7 +9593,7 @@ test "retained split matrix native lookup benchmark" {
         var covered: usize = 0;
         var charged: usize = 0;
         for (source.blocks, source.readers) |b, r| {
-            if (r.compact.len == 0) continue;
+            if (r.residentDigestBytes() == 0) continue;
             covered += 1;
             charged += b.shared.directory.?.shared.metadata_charge;
         }
