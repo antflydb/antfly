@@ -1594,7 +1594,11 @@ attempt, the completion request and the recovery read. It relies on
 complete CloudTrail coverage of the drill. Retain the verified events
 alongside the restore evidence. When qualifying a retained version,
 pass `--recovery-version-id "$VERSION"` to verify that the CloudTrail
-GetObject event explicitly requested that version. Take the version and
+GetObject events explicitly requested that version, including range reads
+and retries. Use a fresh key for every drill. The verifier also checks
+failed attempts, multipart starts and completions, and parts from abandoned
+uploads by the same principal. Only the selected upload ID contributes to
+the expected part count. Take the version and
 caller ARN from the pinned S3 recovery check for the deployed IAM role.
 [Native S3 uploader](lib/objectstore/src/s3.zig) · [CloudTrail S3 data events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
@@ -5468,6 +5472,13 @@ predecessor history into local stores under its own wrapping keys. Keep
 the retained quorum's keys available until the new roster can reopen and
 serve from the committed successor cut.
 
+Stripped Debug CLI `446138dab685` passed all four five-voter replacement
+drills on encrypted APFS. After the replacement accepted an indexed write,
+a second cold majority recovered without it. Only one voter belonged to
+both majorities. Direct local reads verified the new row on every returning
+voter. Replaying the original receipt on a previously offline voter preserved
+the update. All 25 envelope identities matched on the full cold roster.
+
 On encrypted APFS, stripped Debug CLI `2b57ce57838f` passed live drain
 and outage replacement on five-voter groups for both document and
 relational tables. Each drill verified 15 envelopes on a cold successor
@@ -7322,6 +7333,13 @@ passed version 4 reconciliation after both document and relational
 QuePaxa rotations. The drills verified cold local reads and six
 replacement envelopes across three voters. The retained primary
 still required the previous key, so both runs blocked retirement.
+Stripped Debug CLI `446138dab685` repeated both drills on encrypted APFS
+with the directory and an independently encrypted native archive in the
+same inventory. Both retained copies blocked retirement of the original
+table key after all six live envelopes moved to the replacement. The
+verifier checks the owner and key for each identical primary envelope
+across standalone copies and archives, even when the outer wrapping
+keys differ.
 The verifier preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation
 recomputes key and cipher dependencies from the reported components.

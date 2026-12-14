@@ -3975,19 +3975,83 @@ def assert_initial_placement(
             )
 
         if verify_encrypted_replacement:
-            # Rejoin both voters that missed the replacement's write and
-            # verify every member under its own physical root identity.
+            (physical_name,) = [
+                quote(row["name"], safe="")
+                for row in view["tables"]
+                if row["table_id"] == plan["table_id"]
+            ]
+            local_path = f"/internal/v1/groups/{group}/tables/{physical_name}/documents/first?read_consistency=stale"
+
+            def verify_successors(voters, endpoints):
+                envelopes = {}
+                for voter in voters:
+                    endpoint = endpoints[voter]["api_url"]
+                    assert_mixed_document(
+                        endpoint, "first", 2, True, cold=True, label=updated["label"]
+                    )
+                    # ReadIndex may route to the overlapping voter. Require
+                    # the new row to be present on this voter's own projection.
+                    deadline = time.monotonic() + 30
+                    while True:
+                        status, body = json_request(
+                            endpoint + local_path,
+                            "GET",
+                            headers={
+                                "X-Antfly-Trusted-Principal": service_token(
+                                    cluster.credentials
+                                )
+                            },
+                        )
+                        if status == 200:
+                            row = json.loads(body)
+                            if all(row.get(k) == v for k, v in updated.items()):
+                                break
+                        assert (
+                            status in (200, 404, 409, 503)
+                            and time.monotonic() < deadline
+                        ), (
+                            voter,
+                            status,
+                            body[:256] if status != 200 else "row mismatch",
+                        )
+                        time.sleep(0.2)
+                    require_recovered_index(group, voter, endpoint, {"first": updated})
+                    envelopes.update(verify_member(voter, 2))
+                return envelopes
+
+            # Exclude the spare that accepted the write. Only one of the
+            # restarted voters participated in its committing majority.
+            rotated = tuple(ids[:3])
+            assert set(rotated).intersection(cold) == {ids[2]}
+            restarted = cold_open_data_majority(
+                restarted, rotated, read_path, expected_count=2
+            )
+            assert processes[spare].poll() is not None
+            caught_up = verify_successors(rotated, restarted)
+            assert len(caught_up) == 5 * len(rotated)
+            for path in recovered.keys() & caught_up.keys():
+                assert recovered[path] == caught_up[path]
+            recovered.update(caught_up)
+            assert len(recovered) == 5 * len(successor)
+
+            # The predecessor receipt must still be idempotent on a laggard.
+            # Replaying it cannot undo the replacement's newer indexed row.
+            status, body = json_request(
+                restarted[rotated[0]]["api_url"] + batch_path,
+                "POST",
+                payload,
+                headers=headers,
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body) == original, (
+                status,
+                body,
+                original,
+            )
             restarted = cold_open_data_majority(
                 restarted, successor, read_path, expected_count=2
             )
-            reopened = {}
-            for voter in successor:
-                endpoint = restarted[voter]["api_url"]
-                assert_mixed_document(
-                    endpoint, "first", 2, True, cold=True, label=updated["label"]
-                )
-                require_recovered_index(group, voter, endpoint, {"first": updated})
-                reopened.update(verify_member(voter, 2))
+            reopened = verify_successors(successor, restarted)
             assert all(reopened[path] == record for path, record in recovered.items())
             store_ids = {entry["store_id"] for entry in reopened.values()}
             assert len(store_ids) == len(reopened) == 5 * len(successor)
@@ -4012,7 +4076,7 @@ def assert_initial_placement(
             )
             print(
                 f"Authenticated {len(reopened)} five-voter successor envelopes and recovered "
-                "the index on a cold quorum and the full cold roster after a replacement write.",
+                "the index on overlapping cold majorities and the full cold roster after a replacement write.",
                 flush=True,
             )
 
