@@ -64,6 +64,180 @@ def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catal
     return prefix + body + b":" + tag.hexdigest().encode()
 
 
+def _migration_config(tmp_path):
+    secret = secrets.token_bytes(32)
+    options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    for provider in ("file_keyring", "field_keyring"):
+        keyring = tmp_path / provider
+        with os.fdopen(os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}, stream)
+        options[provider] = str(keyring)
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "decryptor",
+        },
+    }
+    return secret, options, schema
+
+
+def test_released_plaintext_field_migration(require_native, tmp_path):
+    # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
+    # using lite init and lite batch, then ran lite export on the closed file.
+    source = Path(__file__).with_name("data") / "field-v0.3.10.afb"
+    digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    path = tmp_path / "recovered"
+    secret, options, schema = _migration_config(tmp_path)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        receipt = db.migrate_plaintext_table(
+            "reports", schema, source=str(source), source_sha256=digest, operator_secret=secret
+        )
+        assert receipt["rows"] == 1
+        assert receipt["source_sha256"] == digest
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+        assert table.get(read, "a") == ({"count": 1}, None)
+        assert table.get(decrypt, "a", decrypt=True) == ({"count": 1, "notes": "released-test-value"}, None)
+    assert not list(path.rglob(".antfly-protected-*"))
+    for file in path.rglob("*"):
+        if file.is_file():
+            assert b"released-test-value" not in file.read_bytes()
+
+
+def test_plaintext_column_migration(require_native, tmp_path):
+    source = tmp_path / "columns.aflite"
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    plain = {
+        "version": 1,
+        "storage_mode": "relational",
+        "default_type": "row",
+        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+                    "required": ["visits", "notes"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+    }
+    value = b"binary-private-legacy-\x00\xff"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.set_schema(plain)
+        writer.batch_json({"inserts": {"first": {"visits": 5, "notes": base64.b64encode(value).decode()}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    roles = ["1" * 32, "2" * 32, "3" * 32]
+    schema = {
+        "storage_mode": "protected_relational",
+        **{k: v for k, v in plain.items() if k != "storage_mode"},
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": roles[0],
+            "write_role": roles[1],
+            "decrypt_role": roles[2],
+        },
+    }
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table(
+                "reports",
+                dict(schema, relational_indexes=[]),
+                source=str(source),
+                source_sha256=digest,
+                operator_secret=secret,
+            )
+        assert "reports" not in db.list_tables()
+        receipt = db.migrate_plaintext_table(
+            "reports", schema, source=str(source), source_sha256=digest, operator_secret=secret
+        )
+        assert receipt["rows"] == 1
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        read = _proof(secret, policy, roles[:1], "read", relational=True)
+        decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+        assert table.get(read, "first") == ({"visits": 5}, None)
+        assert table.get(decrypt, "first", decrypt=True) == ({"visits": 5}, value)
+
+
+def test_plaintext_table_migration(require_native, tmp_path):
+    source = tmp_path / "source.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    rows = {f"visit-{i:05}": {"count": i, "notes": f"legacy-private-{i}"} for i in range(4097)}
+    items = list(rows.items())
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        for start in range(0, len(rows), 256):
+            writer.batch_json({"inserts": dict(items[start : start + 256])})
+    named = tmp_path / "named.aflite"
+    with af.create(named, storage=af.Storage.LITE) as writer:
+        writer.create_table("child", {})
+    invalid = tmp_path / "incomplete.aflite"
+    with af.create(invalid, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": dict(items[:256])})
+        writer.batch_json({"inserts": {"zz": {"count": -1}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+
+        def migrate(pin=digest, credential=secret):
+            return db.migrate_plaintext_table(
+                "reports", schema, source=str(source), source_sha256=pin, operator_secret=credential
+            )
+
+        with pytest.raises(af.errors.AntflyError):
+            migrate(credential=secrets.token_bytes(32))
+        with pytest.raises(af.errors.AntflyError):
+            migrate(pin="0" * 64)
+        for rejected in (named, invalid):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table(
+                    "reports",
+                    schema,
+                    source=str(rejected),
+                    source_sha256=hashlib.sha256(rejected.read_bytes()).hexdigest(),
+                    operator_secret=secret,
+                )
+        assert "reports" not in db.list_tables()
+        assert not list((path / "embedded" / "tables").rglob("*.aflite"))
+        receipt = migrate()
+        assert receipt["source_sha256"] == digest
+        assert receipt["rows"] == len(rows)
+        with pytest.raises(af.errors.AntflyError):
+            migrate()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+        for key, value in rows.items():
+            assert table.get(decrypt, key, decrypt=True) == (value, None)
+            if value["count"] % 256 == 0:
+                assert table.get(read, key) == ({"count": value["count"]}, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.get(read, "visit-00000", decrypt=True)
+    for file in path.rglob("*"):
+        if file.is_file():
+            assert b"legacy-private-" not in file.read_bytes()
+
+
 @pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
 @pytest.mark.parametrize("sql_ddl", [False, True], ids=["schema", "sql-ddl"])
 def test_named_protected_tables_with_signed_grants(require_native, tmp_path, relational, sql_ddl):

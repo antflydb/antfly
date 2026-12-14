@@ -381,6 +381,29 @@ class Database:
                 raise ValueError("authorization revisions must be positive uint64 values")
         protected_call(self, "set_protected_table_revisions", auth_revision, catalog_epoch)
 
+    def migrate_plaintext_table(
+        self, name: str, schema: JSONInput, *, source: str, source_sha256: str, operator_secret: bytes
+    ) -> dict[str, Any]:
+        """Import a single-table Lite file or .afb export into a new protected table.
+
+        Supply the trusted SHA-256 hex digest of the closed source file.
+        The source is retained. The returned receipt identifies the installed
+        file, verified row count and source digest.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (receipt,) = protected_call(
+            self,
+            "protected_migrate_plaintext",
+            encode_text(name),
+            operator_secret,
+            encode_json_input(schema),
+            encode_text(source),
+            encode_text(source_sha256),
+            outputs=1,
+        )
+        return decode_json_response(receipt, False)
+
     def protected_table(self, name: str) -> ProtectedTable:
         """Access an enrolled table by name. Each data operation accepts its own signed proof."""
         return ProtectedTable(self, name)

@@ -716,8 +716,14 @@ antfly_error_code antfly_db_set_protected_table_authority(antfly_db *db, antfly_
 antfly_error_code antfly_db_set_protected_table_revisions(antfly_db *db, uint64_t auth_revision, uint64_t catalog_epoch);
 antfly_error_code antfly_db_protected_table_policy(antfly_db *db, antfly_slice table_name, antfly_buffer *out_enrollment);
 /* For documents, JSON carries the complete document and private_bytes is
- * empty. For relational rows, JSON carries public values and private_bytes is
- * the binary column. Release decrypted buffers with antfly_buffer_free_zero. */
+ * empty. For relational rows, JSON carries public values. A policy with
+ * "field" uses raw column bytes. A relational policy with "fields" uses an
+ * AFPC1 frame for private_bytes on put and get. After the five ASCII magic
+ * bytes, a put supplies every enrolled column in policy order. A get with
+ * per-column decrypt roles returns only authorized entries in that order.
+ * Each entry is a one-byte name length, a big-endian uint16 value length,
+ * the ASCII column name, and the value bytes. The frame limit is 65536 bytes.
+ * Release decrypted buffers with antfly_buffer_free_zero. */
 antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice json, antfly_slice private_bytes);
 /* Atomically insert/replace and delete distinct keys in a protected document table.
  * A write carries document JSON including the enrolled field. Deletes have empty values. */
@@ -733,12 +739,25 @@ antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice ta
 /* Reauthenticate a named table's active file and field wrapping keys and
  * report their IDs together with the enrolled file and policy IDs. */
 antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
+/* Compare the writer's managed table catalog with its local file entries. */
+antfly_error_code antfly_db_protected_inventory_files(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
+/* Verify one recorded predecessor. An empty suffix selects the original file. */
+antfly_error_code antfly_db_protected_verify_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix);
+/* Remove an authenticated predecessor if it is idle. Pass the raw 32-byte
+ * envelope digest from the cutover record. A cancelled file rewrap uses
+ * an empty digest and the authenticated reservation fence. The JSON result
+ * is true if the file was removed and false if the path was already absent. */
+antfly_error_code antfly_db_protected_reclaim_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix, antfly_slice envelope_sha256, antfly_buffer *out_removed_json);
 /* Operator-only rotation. request_json specifies scope "file" or "field"
- * and the active key_id in the corresponding mounted keyring. Returns a
- * JSON boolean. A verified, already completed rotation returns false. */
+ * and a staged key_id in the corresponding mounted keyring. Retry a file
+ * rotation with the same key ID, or pass cancel=true before catalog
+ * cutover. Returns a JSON boolean indicating a change. */
 antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
 /* Advance a bounded, restartable managed field data-key replacement. */
 antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
+/* Offline import from a detached single-table Lite file. Requires the operator
+ * secret, a new protected table name and the source SHA-256 in hexadecimal. */
+antfly_error_code antfly_db_protected_migrate_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP

@@ -712,6 +712,16 @@ is a JSON boolean. `true` means the request completed a rotation or
 cancellation. `false` means the wrapping key is already active or there is
 no reservation to cancel. Release the response with `antfly_buffer_free`.
 
+`antfly_db_protected_migrate_plaintext` imports a closed, single-table
+plaintext Lite image or portable `.afb` export into a new protected table
+on a writable directory root. Supply the operator secret, the protected create schema, source
+path and trusted 64-character hexadecimal SHA-256 digest of the file.
+The response contains `rows`, `source_sha256` and `file_id`. Free it with
+`antfly_buffer_free`. The operation holds the exclusive root guard.
+If the result is uncertain, reopen the root and check the table policy
+and key dependencies before retrying. The original file remains intact.
+[Offline field conversion](ENCRYPTION.md#converting-a-plaintext-lite-table)
+
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement
 for one named table on a writable directory root. Supply the operator secret
 and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal

@@ -4037,6 +4037,14 @@ columns appear in the output. An unused protected column unique to one
 side does not require decryption. Nested natural joins and wildcard
 projections outside the direct managed path fail closed.
 
+For direct joins, `*` and `alias.*` expand only public columns.
+A merged `USING` or `NATURAL` key is omitted if either input is
+protected. Explicitly selecting it requires the corresponding decrypt
+grants. A wildcard with no public columns fails instead of widening
+the projection. Stripped Debug CLI `578d9e6c6b56` passed prepared
+Pgwire tests before grant, with grant and after revocation across
+native and protected inputs.
+
 Stripped Debug package `1a06615d2220` passed the clustered range and
 separate-role column tests with prepared natural joins. Cases included
 a self-join, two managed inputs, mixed native and managed inputs, a
@@ -4876,6 +4884,71 @@ Older ordinary table APIs could accept a `managed_encryption` schema annotation 
 
 Current ordinary create, schema replacement and merge-patch paths reject these declarations. A stored native schema containing the reserved declaration fails validation with `InvalidSchemaUpdateRequest`. The object-store owner rejects a managed declaration in either its read or write schema with `InvalidTableSchema` during capability validation. For an affected database, preserve a consistent copy with its historical keys. Use the previous release offline on that copy to read the original rows. Create a fresh protected table in an embedded directory, write the values through its authorized owner, and verify row counts, redacted reads and authorized decryption after a cold reopen. The protected table's catalog policy and key envelopes identify a successful enrollment. Account for historical copies and indexes separately when setting retention or retiring the source.
 
+#### Converting a plaintext Lite table
+
+Use a detached, closed Lite file with its own SHA-256 from a trusted
+inventory. Configure the destination directory’s protected table authority
+and choose a new table name. The operator secret authorizes enrollment.
+Grant readers access to the new physical identity after checking its receipt.
+
+```python
+receipt = db.migrate_plaintext_table(
+    "reports",
+    {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "doctor",
+        },
+    },
+    source="/recovery/closed.aflite",
+    source_sha256=inventory_digest,
+    operator_secret=issuer_secret,
+)
+assert receipt["rows"] == inventory_rows
+table = db.protected_table("reports")
+assert receipt["file_id"] == table.key_dependencies(operator_secret=issuer_secret)["file_id"]
+```
+
+For a v0.3.10 Lite database, use the original release’s `antfly lite export`
+on the offline copy. Keep the plaintext export on an encrypted volume.
+Pass its `.afb` path and digest to the same call. The suffix selects the
+portable reader, which imports up to 16 GiB into an encrypted private
+Lite file under the destination directory. Budget space for this file and
+the new protected table. A current reader cannot open a v7 file directly.
+
+The [native importer](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+accepts schemaless documents with required string fields and matching
+relational schemas with protected blob columns. Public relational indexes
+are rebuilt from the schema. The default full-text index is omitted to
+avoid retaining protected terms. Other search indexes and roots with
+named tables are rejected. The destination receives fresh file and field
+keys. A private candidate receives bounded batches of sealed rows. A
+cold read verifies every key, public value, decrypted field, write version
+and TTL source timestamp before publication. For documents, migration
+also carries forward the stored revision watermark for deleted keys.
+The source digest is checked
+again on the same open descriptor.
+
+The [Python migration tests](../py/packages/embedded/tests/test_protected_tables.py)
+passed with stripped Debug library `9f6b63a61ada`. They checked a single-table
+portable export from the unmodified macOS arm64 v0.3.10 CLI, all 4,097
+documents from a current Lite file, binary relational values and public
+redaction after reopen. A wrong digest, a wrong operator secret, a missing
+private field on the second page, a changed index definition and a source
+with a named child table all failed before publication.
+
+Keep the source offline during conversion. This is a full copy under the
+exclusive directory guard. A failed conversion can consume a table ID.
+If interrupted between file installation and catalog publication, an
+unreferenced encrypted child may remain. Reconcile the directory before
+retiring either key. Reopen and check the name and policy after an
+uncertain result. Preserve the plaintext source and its backups under
+the original access and retention controls until cutover is verified.
+A clustered rolling conversion requires separate orchestration.
+
 #### Rotating a named table’s wrapping keys
 
 Stage the successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. The operation selects that key independently of the keyring's active entry. A row grant cannot authorize this operation.
@@ -5649,6 +5722,13 @@ before passing it to SQL. Antfly parses the supplied key material without
 validating certificate signatures. It rejects secret key packets and
 multiple encryption subkeys. Keep private keys with the recipient.
 Antfly does not implement `pgp_pub_decrypt` or its binary variant.
+
+Both public encryption functions accept fragmented OpenPGP certificate
+packets. Antfly bounds key packet assembly and charges each fragment
+against the statement work budget. PostgreSQL 18.7 decrypted text and
+binary results from stripped Debug CLI `578d9e6c6b56` with RSA-3072,
+RSA-4096 and DSA-3072 signing primaries and RSA encryption subkeys.
+[Pgwire interoperability tests](e2e/antfly/test_pgcrypto.py)
 
 This classical OpenPGP profile provides no post-quantum protection.
 It is independent of table, archive, proof and transport keys.

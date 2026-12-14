@@ -285,6 +285,22 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
     out.* = try api.stringifyJson(changed);
 }
 
+pub fn antfly_db_protected_migrate_plaintext(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, schema: Slice, source: Slice, source_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_migrate_plaintext), .{ .name = "antfly_db_protected_migrate_plaintext" }), .{ ptr, name, operator_secret, schema, source, source_sha256, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), source.bytes(), source_sha256.bytes(), out }, migratePlaintext);
+}
+
+fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, sha256: []const u8, out: *Buffer) !void {
+    if (sha256.len != 64) return error.InvalidArgument;
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, sha256) catch return error.InvalidArgument;
+    const result = try catalog.migratePlaintext(root, name, secret, schema, source, digest);
+    out.* = try api.stringifyJson(.{ .rows = result.rows, .source_sha256 = std.fmt.bytesToHex(result.source_sha256, .lower)[0..], .file_id = std.fmt.bytesToHex(result.enrollment.file_id, .lower)[0..] });
+}
+
 pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rekey_field), .{ .name = "antfly_db_protected_rekey_field" }), .{ ptr, name, operator_secret, request, out_ptr });
@@ -302,7 +318,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

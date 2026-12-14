@@ -336,6 +336,15 @@ const Provision = struct {
     wrappers: ?struct { file: *values.Keyring, field: *values.Keyring } = null,
 };
 
+pub fn ensureTableDirectory(io: std.Io, base: []const u8, path: []const u8) !void {
+    const dir = std.fs.path.dirname(path).?;
+    const embedded = std.fs.path.dirname(dir).?;
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    try fs.syncDirPortable(io, embedded);
+    try fs.syncDirPortable(io, base);
+}
+
 pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) { provision: Provision, open }) !Owner {
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
@@ -351,12 +360,7 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) {
             cfg.field_keys = wrappers.field.provider();
         }
         if (protection.field_rekey) |job| cfg.provision_field_wrapping_key_id = job.field_key_id;
-        const dir = std.fs.path.dirname(path).?;
-        const embedded = std.fs.path.dirname(dir).?;
-        const fs = @import("antfly_runtime_fs").fs_paths;
-        try std.Io.Dir.cwd().createDirPath(io, dir);
-        try fs.syncDirPortable(io, embedded);
-        try fs.syncDirPortable(io, handle.embedded_path.?);
+        try ensureTableDirectory(io, handle.embedded_path.?, path);
         if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.provision(handle.alloc, io, path, cfg, schema) };
         return .{ .document = try values.Table.provision(handle.alloc, io, path, cfg) };
     }

@@ -812,6 +812,228 @@ pub const Table = opaque {
         return createWithSchema(a, io, path, config, null);
     }
 
+    pub const MigrationReceipt = struct {
+        enrollment: EnrollmentReceipt,
+        source_sha256: [32]u8,
+        rows: u64,
+    };
+
+    /// Convert a detached, immutable single-table Lite image. The operator
+    /// supplies its trusted SHA-256 and a reservation for a new file. Nothing
+    /// is installed until the closed candidate passes a full read-only scan.
+    pub fn migratePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !MigrationReceipt {
+        if (config.replica != null or config.enrollment != .reserved or config.enrolled_file_id != null)
+            return error.InvalidProtectedFieldPolicy;
+        // Older released Lite file layouts require the matching writer's
+        // portable export. Import into a disposable encrypted root and scan
+        // only primary values. Never publish or serve its derived indexes.
+        if (std.mem.endsWith(u8, source_path, ".afb")) {
+            const file = try std.Io.Dir.cwd().openFile(io, source_path, .{});
+            defer file.close(io);
+            const stat = try file.stat(io);
+            if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
+            try verifySource(io, file, stat, expected_sha256);
+            try @import("restore_staging.zig").validateLiteRestoreCompanion(a, io, source_path, file, stat);
+            const stage = try StagedFile.init(a, io, std.fs.path.dirname(destination) orelse ".");
+            defer stage.deinit();
+            var source = try db.Connection.createWithOptions(a, stage.path, true, .{
+                .file_key_provider = config.file_keys,
+                .file_cipher = config.file_cipher,
+                .create_default_full_text_index = false,
+            });
+            defer source.close();
+            if (source.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
+            try source.db.importPortableFileIntoUnpublishedEmpty(a, io, file, stat.size, db.embeddedRootIdentity());
+            try source.db.sync(true);
+            return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema);
+        }
+        var source = try db.Connection.open(a, source_path, .query_readonly);
+        defer source.close();
+        const native = source.backend.native_docstore orelse return error.InvalidProtectedFieldPolicy;
+        if (native.file.page_cipher != null) return error.InvalidProtectedFieldPolicy;
+        const file = native.file.file;
+        const stat = try file.stat(io);
+        try verifySource(io, file, stat, expected_sha256);
+        return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema);
+    }
+
+    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !MigrationReceipt {
+        // A root with named tables cannot be flattened into one policy.
+        {
+            var txn = try source.db.core.store.beginReadTxn();
+            defer txn.abort();
+            if (txn.get(@import("embedded_catalog.zig").key)) |_| {
+                return error.InvalidProtectedFieldPolicy;
+            } else |err| if (err != error.NotFound) return err;
+        }
+        const stored_schema = try source.db.getSchemaJson(a);
+        defer if (stored_schema) |bytes| a.free(bytes);
+        if ((schema == null) != (stored_schema == null)) return error.InvalidProtectedColumnPolicy;
+        if (schema) |bytes| {
+            const expected = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+            defer expected.deinit();
+            const existing = try std.json.parseFromSlice(std.json.Value, a, stored_schema.?, .{});
+            defer existing.deinit();
+            if (!source.db.usesRelationalStorage() or !@import("../../api/json_helpers.zig").jsonValuesEqual(expected.value, existing.value))
+                return error.InvalidProtectedColumnPolicy;
+        }
+        // Only public indexes described by the protected schema are rebuilt.
+        // Never transfer a plaintext search index into a protected file.
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        for (try source.db.listIndexes(arena.allocator())) |index| {
+            if (!std.mem.eql(u8, index.name, @import("../../common/full_text_index_defaults.zig").default_full_text_index_name))
+                return error.InvalidProtectedFieldPolicy;
+        }
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const stage = try StagedFile.init(a, io, parent);
+        defer stage.deinit();
+        const receipt: MigrationReceipt = blk: {
+            const writer = try createWithSchema(a, io, stage.path, config, schema);
+            defer writer.close();
+            const installed = try writer.signedEnrollment(config.signing_secret);
+            try config.enrollment.reserved.confirm(installed);
+            const rows = try migrateRows(source, writer.state(), false);
+            if (schema == null) try migrateDocumentFloor(source, writer.state(), false);
+            try writer.state().connection.db.sync(true);
+            break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = rows };
+        };
+        {
+            var confirmed = config;
+            confirmed.enrollment = .{ .confirmed = receipt.enrollment.tag };
+            confirmed.enrolled_file_id = receipt.enrollment.file_id;
+            const reader = try openWithSchema(a, io, stage.path, confirmed, true, schema);
+            defer reader.close();
+            _ = try reader.confirmEnrollment(config.signing_secret);
+            if (try migrateRows(source, reader.state(), true) != receipt.rows) return error.SourceFileChanged;
+            if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
+        }
+        try verifySource(io, file, stat, expected_sha256);
+        try std.Io.Dir.cwd().renamePreserve(stage.path, .cwd(), destination, io);
+        try fs.syncDirPortable(io, parent);
+        return receipt;
+    }
+
+    fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8) !void {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        if (!std.mem.eql(u8, &hash.finalResult(), &expected)) return error.SourceFileChanged;
+    }
+
+    // Deleted rows are absent from scans. Their revisions must still fence
+    // subsequent reinsertion, including for a completely empty image.
+    fn migrateDocumentFloor(source: *db.Connection, target: *State, verify: bool) !void {
+        const key = @import("../ttl.zig").document_version_watermark_key;
+        const original = source.db.core.store.get(target.alloc, key) catch |err| switch (err) {
+            error.NotFound => return,
+            else => return err,
+        };
+        defer target.alloc.free(original);
+        if (original.len != 8) return error.InvalidTimestamp;
+        const store = target.connection.db.core.store;
+        const current = store.get(target.alloc, key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (current) |bytes| {
+            defer target.alloc.free(bytes);
+            if (bytes.len != 8) return error.InvalidTimestamp;
+            if (std.mem.readInt(u64, bytes[0..8], .little) >= std.mem.readInt(u64, original[0..8], .little)) return;
+        }
+        if (verify) return error.SourceFileChanged;
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(key, original);
+        try txn.commit();
+    }
+
+    fn migrateRows(source: *db.Connection, target: *State, verify: bool) !u64 {
+        const a = target.alloc;
+        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        defer pending.deinit();
+        var cursor: [1024]u8 = undefined;
+        var after: []const u8 = "";
+        var rows: u64 = 0;
+        while (true) {
+            const options: db_types.ScanOptions = .{ .resume_from_key = after.len != 0, .limit = 256 };
+            var page = try source.db.scan(a, after, "", options);
+            defer page.deinit(a);
+            if (verify) {
+                var copied = try target.connection.db.scan(a, after, "", options);
+                defer copied.deinit(a);
+                if (page.hashes.len != copied.hashes.len) return error.SourceFileChanged;
+                for (page.hashes, copied.hashes) |want, got| {
+                    if (!std.mem.eql(u8, want.id, got.id)) return error.SourceFileChanged;
+                }
+            }
+            if (page.hashes.len == 0) break;
+            for (page.hashes) |entry| {
+                try checkRow(entry.id);
+                if (std.mem.order(u8, after, entry.id) != .lt) return error.SourceFileChanged;
+                try migrateRow(source, &pending, entry.id, verify);
+                @memcpy(cursor[0..entry.id.len], entry.id);
+                after = cursor[0..entry.id.len];
+                rows += 1;
+            }
+            try pending.flush();
+        }
+        return rows;
+    }
+
+    fn migrateRow(source: *db.Connection, pending: *RekeyBatch, row: []const u8, verify: bool) !void {
+        const target = pending.target;
+        const a = target.alloc;
+        // Relational rows expose the source time by default. Replay also
+        // needs the independent write version from the timestamp sidecar.
+        const options: db_types.LookupOptions = .{ .include_all_fields = true, .include_primary_version = true, .prefer_stored_relational_version = target.schema_bytes != null };
+        var saved = (try source.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+        defer saved.deinit(a);
+        defer std.crypto.secureZero(u8, saved.json);
+        const version = saved.version orelse return error.CorruptInput;
+        const ttl = @import("../ttl.zig");
+        const origin = try ttl.readSourceTimestamp(source.db.core.store, a, row);
+        var parsed = try parseDocument(a, saved.json, max_document, target.config.policy.nested());
+        defer parsed.deinit();
+        const paths = target.config.policy.paths();
+        var fields = try privateDocumentInputs(&parsed.value, paths);
+        defer fields.wipe();
+        var prior: ?std.json.Parsed(std.json.Value) = null;
+        defer if (prior) |*value| value.deinit();
+        if (verify) {
+            var copy = (try target.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+            defer copy.deinit(a);
+            if (copy.version != version or origin != try ttl.readSourceTimestamp(target.connection.db.core.store, a, row)) return error.SourceFileChanged;
+            prior = try parseDocument(a, copy.json, 2 * max_document, target.config.policy.nested());
+        }
+        const scratch = parsed.arena.allocator();
+        for (paths, fields.values[0..fields.count]) |path, field| {
+            // Relational blob JSON carries base64, documents carry UTF-8.
+            var decoded: ?[]u8 = null;
+            defer if (decoded) |bytes| std.crypto.secureZero(u8, bytes);
+            if (target.column_schema != null) {
+                const decoder = std.base64.standard.Decoder;
+                decoded = try scratch.alloc(u8, try decoder.calcSizeForSlice(field.string));
+                try decoder.decode(decoded.?, field.string);
+            }
+            const plain = decoded orelse field.string;
+            if (prior) |*other| {
+                const cell = (locateField(&other.value, path) orelse return error.CorruptInput).value;
+                if (cell.* != .string) return error.CorruptInput;
+                var opened = try target.unseal(a, row, target.fieldContext(path), cell.string);
+                defer opened.deinit(a);
+                if (!std.mem.eql(u8, opened.bytes, plain)) return error.SourceFileChanged;
+                field.* = cell.*;
+            } else {
+                field.* = .{ .string = try target.seal(scratch, row, target.fieldContext(path), plain) };
+            }
+        }
+        if (prior) |other| {
+            if (!@import("../../api/json_helpers.zig").jsonValuesEqual(parsed.value, other.value)) return error.SourceFileChanged;
+            return;
+        }
+        try pending.append(row, try std.json.Stringify.valueAlloc(a, parsed.value, .{}), version, origin);
+    }
+
     /// Retrying a catalog reservation reads the already installed child. Only
     /// a missing path may create a fresh wrapped key and unpublished file.
     pub fn provision(a: A, io: std.Io, path: []const u8, config: Config) !*Table {
@@ -1517,7 +1739,7 @@ pub const Table = opaque {
         const options: @import("../db/types.zig").LookupOptions = .{
             .include_all_fields = true,
             .include_primary_version = true,
-            .prefer_stored_relational_version = source.schema_bytes != null and source.config.replica != null,
+            .prefer_stored_relational_version = source.schema_bytes != null,
         };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
         defer saved.deinit(a);
@@ -3234,6 +3456,109 @@ fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: an
         .ordered_relational_version = true,
         .source_producer = .ordinary,
     });
+}
+
+test "protected Lite plaintext migration verifies every row before installation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "field", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "disk", scratch) };
+    var field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "field", scratch) };
+    const dir = std.fs.path.dirname(disk.path).?;
+    var revision: std.atomic.Value(u64) = .init(7);
+    var epoch: std.atomic.Value(u64) = .init(4);
+    const signing = "11111111111111111111111111111111";
+    const schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"by_visits","keys":[{"column":"visits"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+    ;
+    for ([_]?[]const u8{ null, schema_json }, 0..) |schema, mode| {
+        const path = try std.fmt.allocPrint(scratch, "{s}/plain-{d}.aflite", .{ dir, mode });
+        const dest = try std.fmt.allocPrint(scratch, "{s}/protected-{d}.aflite", .{ dir, mode });
+        const rdr = "11111111111111111111111111111111";
+        const priv = "33333333333333333333333333333333";
+        const policy: Policy = .{ .id = @splat(12), .database = "test", .table = "vitals", .table_id = 8, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = rdr, .write_role = "22222222222222222222222222222222", .decrypt_role = priv };
+        var cfg: Config = .{ .sql_catalog_epoch = if (schema != null) &epoch else null, .policy = policy, .issuer = "hospital", .signing_secret = signing, .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider(), .enrollment = .{ .reserved = try EnrollmentReservation.create(a, io, policy, "hospital", schema, signing) } };
+        const row = if (schema != null) "{\"visits\":3,\"notes\":\"AP8B\"}" else "{\"visits\":3,\"notes\":\"private-migration-canary\"}";
+        const count = 257;
+        {
+            var source = try db.Connection.createWithOptions(a, path, true, .{ .create_default_full_text_index = schema == null });
+            defer source.close();
+            if (schema) |bytes| {
+                try source.db.setSchemaJson(a, bytes);
+                try source.db.ensureRelationalIndexesReady(&.{"by_visits"}, .none, null);
+            }
+            var writes: [count]db_types.BatchWrite = undefined;
+            var versions: std.StringHashMapUnmanaged(u64) = .empty;
+            var timestamps: std.StringHashMapUnmanaged(i128) = .empty;
+            for (&writes, 0..) |*write, i| {
+                const key = try std.fmt.allocPrint(scratch, "row-{d}", .{i});
+                write.* = .{ .key = key, .value = row };
+                try versions.put(scratch, key, 8000 + i);
+                try timestamps.put(scratch, key, 9000 + i);
+            }
+            try source.db.batchInternal(.{ .writes = &writes, .sync_level = .write }, null, .{ .restore_timestamps = &versions, .restore_ttl_sources = &timestamps, .preserve_logical_values = true });
+            if (schema == null) {
+                var txn = try source.db.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                var high: [8]u8 = undefined;
+                std.mem.writeInt(u64, &high, std.math.maxInt(u64) - 7, .little);
+                try txn.put(@import("../ttl.zig").document_version_watermark_key, &high);
+                try txn.commit();
+            }
+            try source.db.sync(true);
+        }
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(64 * 1024 * 1024));
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        try std.testing.expectError(error.SourceFileChanged, Table.migratePlaintext(a, io, path, dest, @splat(0), cfg, schema));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
+        const result = try Table.migratePlaintext(a, io, path, dest, digest, cfg, schema);
+        try std.testing.expectEqual(@as(u64, count), result.rows);
+        try cfg.enrollment.reserved.confirm(result.enrollment);
+        cfg.enrollment = .{ .confirmed = result.enrollment.tag };
+        cfg.enrolled_file_id = result.enrollment.file_id;
+        const alias = @import("../../system_catalog/privileges.zig").role_alias_prefix;
+        const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+        const doctor = try roles.sign(scratch, signing, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv, rdr, priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+        var version: u64 = 0;
+        if (schema) |spec| {
+            const reader = try ColumnTable.open(a, io, dest, cfg, spec, true);
+            defer reader.close();
+            var value = (try reader.getVersioned(a, doctor, "row-256", true, &version)).?;
+            defer value.deinit(a);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 255, 1 }, value.private_value.?.bytes);
+            try std.testing.expectEqual(@as(u64, 9256), version);
+            var saved = (try reader.table().state().connection.db.lookup(a, "row-256", .{ .include_primary_version = true, .prefer_stored_relational_version = true })).?;
+            defer saved.deinit(a);
+            version = saved.version.?;
+            const matches = try reader.publicEqual(doctor, "by_visits", .{ .integer = 3 });
+            defer matches.close();
+            var page = try matches.next(a, doctor, 2);
+            defer page.deinit();
+            try std.testing.expectEqual(@as(usize, 2), page.keys.len);
+        } else {
+            const reader = try Table.open(a, io, dest, cfg, true);
+            defer reader.close();
+            var value = (try reader.getVersioned(a, doctor, "row-256", true, &version)).?;
+            defer value.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, value.bytes, "private-migration-canary") != null);
+            const floor = try reader.state().connection.db.core.store.get(a, @import("../ttl.zig").document_version_watermark_key);
+            defer a.free(floor);
+            try std.testing.expectEqual(@as(u64, std.math.maxInt(u64) - 7), std.mem.readInt(u64, floor[0..8], .little));
+            try std.testing.expectEqual(@as(?i128, 9256), try @import("../ttl.zig").readSourceTimestamp(reader.state().connection.db.core.store, a, "row-256"));
+        }
+        try std.testing.expectEqual(@as(u64, 8256), version);
+    }
 }
 
 test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {

@@ -367,6 +367,45 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     } else try persist(handle);
 }
 
+pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
+    const values = @import("../storage/lite/protected_documents.zig");
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try values.requireOperator(authority.secret, secret);
+    try api.requireEmbeddedCatalogOwnership(handle);
+    try requireDatabase(handle);
+    if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
+    if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name) or
+        source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.InvalidArgument;
+    try loadCatalog(handle);
+    if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name) or handle.pending_enrollments.contains(name))
+        return error.TableAlreadyExists;
+    var arena = std.heap.ArenaAllocator.init(handle.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = handle.embedded_next_table_id;
+    const desc = (try protected.declaration(a, handle, name, id, schema)) orelse return error.InvalidProtectedFieldPolicy;
+    const reservation = try protected.reserve(handle, desc);
+    var cfg = try authority.config(desc);
+    cfg.enrollment = .{ .reserved = reservation.reservation };
+    const base = handle.embedded_path orelse return error.InvalidArgument;
+    const path = try protected.pathAlloc(a, base, .{ .id = id, .name = name, .protection = desc });
+    const io = authority.io.io();
+    try protected.ensureTableDirectory(io, base, path);
+    // Burn the ID before installing the file. Do not leave a pending create
+    // that an ordinary retry could complete by provisioning an empty table.
+    @import("sql_ddl.zig").invalidate(handle);
+    handle.embedded_next_table_id = try std.math.add(u64, id, 1);
+    try persist(handle);
+    const result = try values.Table.migratePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema);
+    var confirmed = desc;
+    confirmed.enrolled_file_id = result.enrollment.file_id;
+    confirmed.enrollment_tag = result.enrollment.tag;
+    const owner = try protected.mountNamed(handle, .{ .id = id, .name = name, .protection = confirmed }, .open);
+    errdefer owner.close();
+    try publishProtected(handle, confirmed, owner, false);
+    return result;
+}
+
 fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
     const reservation = try protected.reserve(handle, description);
     {
@@ -397,10 +436,15 @@ fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
     try reservation.reservation.confirm(receipt);
     confirmed.enrolled_file_id = receipt.file_id;
     confirmed.enrollment_tag = receipt.tag;
+    try publishProtected(handle, confirmed, owner, true);
+}
+
+fn publishProtected(handle: *h.Handle, confirmed: catalog.Protection, owner: protected.Owner, pending_create: bool) !void {
+    const id = confirmed.policy.table_id;
     try handle.protected_authority.?.verifyCatalogEnrollment(confirmed);
     const owned = try confirmed.clone(handle.alloc);
     errdefer owned.deinit();
-    const name = try handle.alloc.dupe(u8, record.name);
+    const name = try handle.alloc.dupe(u8, confirmed.policy.table);
     errdefer handle.alloc.free(name);
     try handle.protected_owners.putNoClobber(handle.alloc, id, owner);
     errdefer _ = handle.protected_owners.remove(id);
@@ -408,6 +452,7 @@ fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
     errdefer _ = handle.protected_records.remove(id);
     try handle.embedded_table_records.putNoClobber(handle.alloc, name, id);
     errdefer _ = handle.embedded_table_records.remove(name);
+    if (!pending_create) return persist(handle);
     const pending = handle.pending_enrollments.fetchRemove(name).?;
     errdefer handle.pending_enrollments.putAssumeCapacity(pending.key, pending.value);
     try persist(handle);
