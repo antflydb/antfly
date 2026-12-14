@@ -1863,8 +1863,10 @@ def assert_public_sql_recovery(
         }
         deadline = time.monotonic() + 25
         while True:
-            resolved = catalog_call(cluster, voter, query, retryable=True)
-            if resolved is not None:
+            # A successful JSON null proves the retired table is absent.
+            # An unavailable read returns the raw 503 body.
+            resolved = catalog_call(cluster, voter, query, expected_status=(200, 503))
+            if not isinstance(resolved, bytes):
                 return resolved
             assert time.monotonic() < deadline, (voter, query)
             time.sleep(0.25)
