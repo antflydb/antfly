@@ -593,6 +593,80 @@ def _schema(parent=None):
     return result
 
 
+@backups._replication_backends(auth_enabled=True)
+def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "initial_fk_parent", "initial_fk_child"
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for name, schema in ((parent, _schema()), (child, child_schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, name, {"num_shards": 3, "schema": schema}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(name), timeout_s=90
+            ), cluster.debug_logs()
+
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:child": {"id": 17}}
+        )
+
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        for index in range(len(cluster.data_procs)):
+            cluster.restart_crashed_node(metadata=False, index=index)
+
+        def child_schema_visible():
+            response = session.get(
+                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            )
+            if response.status_code in (404, 503, 504):
+                return False
+            schema = backups._check_response(response)["schema"]
+            assert schema["foreign_keys"][0]["not_valid"] is True
+            return True
+
+        assert wait_until(child_schema_visible, timeout_s=60), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"8:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"8:new-child": {"id": 17}}
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("0:parent",)
+        )
+
+        def children_absent():
+            for key in ("z:child", "8:new-child"):
+                response = session.get(
+                    f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+                assert response.status_code in (200, 404, 503, 504), response.text
+                if response.status_code != 404:
+                    return False
+            return True
+
+        assert wait_until(children_absent, timeout_s=60), cluster.debug_logs()
+
+
 @pytest.mark.parametrize(
     "owner_link_fault,offline_mode",
     [
