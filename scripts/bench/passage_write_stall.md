@@ -5559,3 +5559,46 @@ payload time, cold broad latency, convergence, close and recovery.
 Do not count late observations as passes. The active reader and cold
 restart checks are unchanged. Offline generation reconstruction remains
 outside replay timing and must be reported separately.
+
+On v0.3.x `395d362615` the arm64 ReleaseFast executable had SHA-256
+`efa093d23e801cd2676efcb6af48d42654fb54e3d51e9b8c485db06021ace20e`.
+The first shared arm finished replay but failed to evict every page
+before restart. Retain that measurement through replay and exclude its
+restart. The series resumed with the second shared arm and second
+control, then ran one additional shared arm for restart coverage.
+
+| Arm in order | Image build s | Replay reads | Replay MB | Split payload s | First broad s | Write p95 ms | Catch-up s | Rank one s | Cold DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 79.17 | 28,657 | 346.87 | 68.70 | 63.85 | 248.8 | 115.20 | 117.08 | 31.98 |
+| Shared | 68.33 | 25,739 | 285.75 | 36.64 | 65.39 | 249.4 | 93.69 | 94.99 | Unverified |
+| Shared | 80.69 | 27,403 | 506.97 | 40.77 | 69.78 | 275.6 | 102.97 | 104.17 | 30.37 |
+| Control | 92.97 | 33,186 | 336.24 | 69.17 | 73.40 | 217.6 | 124.06 | 126.16 | 33.47 |
+| Shared | 80.72 | 20,880 | 238.99 | 37.99 | 51.97 | 229.7 | 79.35 | 79.64 | 31.65 |
+
+All five opened 2,688 compact blocks before dispatch and acknowledged
+16,384 writes. Shared runs attached 2,557 redirect directories and
+redirected 8,161 of 14,677 split vector requests. Controls redirected
+zero. Both result digests matched across all arms, all 100 projected
+hits and tenant checks passed, and the small active DB recorded
+54,174 successful reads with zero errors. All four verified cold
+restarts reproduced the ordered HBC hits. Split payload time overlaps
+the broad probe. Replay reads include concurrent activity. MB is decimal.
+
+Only the additional shared arm met the 90 s deadline. Replay read counts
+and split payload time separated across arms, while first broad latency
+and write p95 overlapped. One shared arm read more bytes than either
+control. This comparison does not establish steady-state writer overhead,
+warm latency or suitability as a default.
+
+The preceding default-storage diagnostic on `2033fc6ed5` measured
+40.83 s and 7,822 reads for 2,816 native source blocks during reopen.
+Inventory, reclamation and directory setup together took under 0.1 s
+with zero reads. With compact metadata the four verified restarts used
+175–177 reads for source blocks. Both arms used compact metadata, so
+that difference cannot be credited to payload redirection.
+
+Subsequent fixtures retry transient page residency before restart with
+1, 4, 16 and 64 ms sleeps, retaining the final mincore requirement.
+They also report `quantized_append_load_ms` separately. Older append
+compute timings included the existing quantized posting lookup and
+clone. These are wall times and can include storage waits.

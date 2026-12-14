@@ -3050,9 +3050,13 @@ const ExperimentalPostingReadState = struct {
         // All slices belong to a single immutable segment. Sort their offsets
         // before the first payload access, after selecting the winning versions.
         std.mem.sortUnstable(PendingDeltaScan, pending, {}, PendingDeltaScan.inFileOrder);
+        // nestedContainerAt borrows from this retained segment. Only its
+        // mapped rows can use the same bounded checksum hints as the base.
+        const mapped = self.retained_segments[index].isMapped();
         for (pending) |item| {
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
+            directory.mapped_checksum_reads = mapped;
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
                 return error.InvalidQuantizedDirectory;
@@ -13305,8 +13309,8 @@ pub const HBCIndex = struct {
         const admission_end = if (profile_open) nowNs() else 0;
         if (restart_trace) |*trace| trace.mark("dense_admission");
         try state.rebuildRowDebt();
-        if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={}", .{
-            segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end),
+        if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={} delta_scans={}", .{
+            segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end), state.delta_scan_blocks.count(),
         });
         // Materialized full values borrow from the recovered byte buffer; the
         // replay frame index itself is no longer needed after activation.
@@ -26773,6 +26777,7 @@ test "immutable posting delta embeds exact centroid replacements" {
     defer reopened.deinit();
     try std.testing.expectError(error.InvalidQuantizedDirectory, reopened.loadDeltaScanBlocks(3, metadata.metric));
     try reopened.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+    try std.testing.expect(!reopened.delta_scan_blocks.getPtr(id).?.directory.mapped_checksum_reads);
     const scan = (try reopened.leafScanViewIfUnmodified(id)).?;
     try std.testing.expectEqualSlices(u64, &members, scan.member_ids);
     try std.testing.expectEqualSlices(f32, &replacement_centroid, scan.centroid);
@@ -28691,6 +28696,7 @@ test "native posting initial acceleration is distinct from later consolidation" 
     const entry = blocks.next() orelse return error.TestUnexpectedResult;
     const leaf_id = entry.key_ptr.*;
     const directory = &entry.value_ptr.directory;
+    try std.testing.expectEqual(root.retained_segments[entry.value_ptr.segment_index].isMapped(), directory.mapped_checksum_reads);
     try std.testing.expect(directory.needsVerificationAt(0));
     try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .delta));
     {
