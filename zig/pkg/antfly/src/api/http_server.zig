@@ -45271,7 +45271,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         tracked_outcome: tracked_storage.Outcome = .applied,
         write_result: enum { applied, version_conflict, lost_reply } = .applied,
 
-        const RangeStatement = enum { public, protected, joined };
+        const RangeStatement = enum { public, protected, joined, protected_join };
 
         fn beginRangeStatement(self: *@This(), statement: RangeStatement, advance_second_range: bool) void {
             self.range_statement = statement;
@@ -45284,7 +45284,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         }
 
         fn expectedMask(self: *const @This()) u4 {
-            return if (self.range_statement == .joined) 15 else 3;
+            return if (self.range_statement == .joined or self.range_statement == .protected_join) 15 else 3;
         }
 
         fn requireConfirmed(self: *const @This()) !void {
@@ -45335,7 +45335,19 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
             try std.testing.expectEqual(self.capture_mask, self.closed_mask);
 
+            request.statement = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes";
+            self.beginRangeStatement(.protected_join, false);
+            try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
             self.route.sql_authority.?.roles = &authorizing_roles;
+            self.beginRangeStatement(.protected_join, false);
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+            }
+
             self.beginRangeStatement(.protected, false);
             request.statement = "SELECT notes AS payload, visits FROM research.records WHERE visits >= 4";
             {
@@ -45474,7 +45486,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             const second = read.expected.group_id != self.route.range.group_id;
             try std.testing.expectEqualStrings(if (second) "73" else "01", read.lookup.key_hex);
             if (read.snapshot_only) try std.testing.expectEqual(@as(?usize, range.Prefix.complete_wire_len), request.max_response_bytes);
-            const decrypt = self.range_statement == null or self.range_statement == .protected;
+            const decrypt = self.range_statement == null or self.range_statement == .protected or self.range_statement == .protected_join;
             if (self.range_statement != null) {
                 try std.testing.expect(read.lower == null and read.upper == null);
             } else {

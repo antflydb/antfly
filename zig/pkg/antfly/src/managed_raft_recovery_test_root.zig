@@ -20,6 +20,7 @@ test {
     _ = @import("metadata/managed_table_file.zig");
     _ = @import("metadata/managed_replica_cohort.zig");
     _ = @import("api/sql/catalog/managed_create.zig");
+    _ = @import("api/http_server.zig");
     _ = @import("api/httpx_handler.zig");
     _ = @import("api/managed_point_client.zig");
     _ = @import("api/managed_range_operations.zig");

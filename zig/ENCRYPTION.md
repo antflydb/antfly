@@ -2777,7 +2777,17 @@ authorization cases on one and three shards, using directories and
 encrypted APFS. Multiple named, incoming and bidirectional traversals
 were checked through grant revocation, restart and regrant.
 
-For protected graph indexes, patterns, shortest paths, graph metrics
+Shortest and k-shortest paths over protected indexes require explicit
+same-table start and target keys. Both prefetch and on-demand reads carry
+the source audience and index incarnation. Incoming paths consult every
+pinned owner because cached reverse routes lack that authorization.
+Cross-table endpoints and result references are unsupported. Stripped
+Debug CLI `59747ce4f1cf` passed incoming shortest-path and outgoing
+k-shortest-path checks on one and three shards, in directories and on
+encrypted APFS. The tests denied reads through revocation and restart
+and recovered the paths after regrant.
+
+For protected graph indexes, patterns, graph metrics
 and combined graph queries with a separate retrieval lane remain
 unsupported. Fused traversal retrievers use a separate execution path.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
@@ -3663,8 +3673,10 @@ the statement before row delivery. Cleanup shares a deadline across the
 open cursors.
 
 Direct equijoins can compare qualified protected columns and return
-qualified public or protected columns. Every protected operand needs its
-table’s decrypt grant, even when the query returns only public IDs.
+qualified public or protected columns. An `ON` clause may combine
+column equalities with `AND`, including nested conjunctions. Every
+protected operand needs its own decrypt grant, even when the query
+returns only public IDs.
 Matching rows can reveal equality. The coordinator therefore retains
 the grants for hidden join keys and rechecks them during delivery.
 For example, the following query needs both tables’ read grants and
@@ -3674,6 +3686,14 @@ both `notes` decrypt grants.
 SELECT r._id, l._id
 FROM range_records r JOIN range_labels l ON r.notes = l.notes
 ```
+
+Stripped Debug CLI `59747ce4f1cf` passed three clustered SQL cases on
+encrypted APFS. A prepared self-join compared two independently protected
+columns and one public column while returning only IDs. Each decrypt
+grant alone was insufficient. A mixed native and managed join compared
+a public score and a protected binary key, then refused the same prepared
+query after revocation. The focused HTTP test confirmed that a missing
+grant stopped capture before the first shard read.
 
 The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
@@ -4524,7 +4544,10 @@ countersignature when the replica's root has an enrolled verifier. Reads
 of hybrid decisions verify the signature against that enrollment, and
 metadata recovery checks the decision against the verifier in the
 snapshot. A recipient that has applied a hybrid cutover retains the exact
-decision across later snapshot installs. Historical decisions signed
+decision across later snapshot installs. Even on a cold restore with no
+previous snapshot, an installation countersigned by ML-DSA-87 requires
+hybrid proofs for every retained cutover, selection and cancellation
+recovery receipt. This includes the previous selection. Historical decisions signed
 before ML-DSA enrollment remain readable. The rotation fence records the
 prepared successor and the retiring owner's exact committed Raft state in
 the sealed selection file. The range fence stops local progress and peer
@@ -5033,12 +5056,19 @@ or damaged checksum and invalid header arrays.
 [PostgreSQL armor functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
 `digest` and `hmac` return `bytea` for text and binary inputs. Their
-supported algorithms are MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512,
+supported algorithms are MD5, RIPEMD-160, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512,
 SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
-HMAC takes a key of the same SQL type as the input.
+HMAC takes a key of the same SQL type as the input. RIPEMD-160 accepts
+the names `ripemd160`, `ripemd-160`, `ripemd` and `rmd160`. OpenPGP
+decryption also accepts existing integrity-protected messages using
+RIPEMD-160 for passphrase derivation. New encrypted messages cannot
+select that digest. Stripped Debug CLI `59747ce4f1cf` matched PostgreSQL
+18.7 for all four aliases on text and binary inputs. It recovered both
+payload types for three S2K modes with and without wrapped session keys,
+and rejected new RIPEMD-160 S2K encryption.
 
 The stripped Debug CLI `bbe06f2fe546` matched PostgreSQL 18.7 over pgwire
-for all 14 algorithms. The same test covers `pgp_key_id(bytea)` for old
+for the original 14 algorithms. The same test covers `pgp_key_id(bytea)` for old
 and new packet headers and symmetric messages, and prepared and lateral
 queries against `pgp_armor_headers(text)`. Header extraction preserves
 duplicate names and their order. It reads metadata even if the payload

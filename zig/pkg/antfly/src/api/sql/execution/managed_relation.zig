@@ -63,8 +63,9 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
         .join => |join| {
             if (join.keys != .none or join.membership != null or join.demand != null or join.single_row) return false;
             const on = join.condition orelse return false;
-            return on.* == .binary and on.binary.op == .eq and on.binary.left.* == .column and on.binary.right.* == .column and
-                directJoin(join.left, depth - 1) and directJoin(join.right, depth - 1);
+            if (!directJoin(join.left, depth - 1) or !directJoin(join.right, depth - 1)) return false;
+            visitEqualities(on, 32, null) catch return false;
+            return true;
         },
         else => return false,
     }
@@ -86,17 +87,41 @@ fn projectsFrom(source: *const local.sql_ast.Relation, target: domain.Target, fi
 
 const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_fields);
 
-/// Even an equality returning only public IDs reveals information about
-/// both keys. Retain each operand in the scan policy so grant revocation,
-/// cursor restrictions and spill encryption also apply to hidden keys.
+const JoinSelection = struct {
+    source: *const local.sql_ast.Relation,
+    target: domain.Target,
+    names: []const []const u8,
+    selected: *PrivateColumns,
+};
+
+/// Use the same grammar for admission and grant selection. Every equality
+/// contributes both operands, even if no key is projected into the result.
+fn visitEqualities(on: *const local.sql_ast.Scalar, depth: usize, selection: ?JoinSelection) !void {
+    if (depth == 0 or on.* != .binary) return error.UnsupportedSqlExecution;
+    const term = on.binary;
+    if (term.op == .@"and") {
+        try visitEqualities(term.left, depth - 1, selection);
+        return visitEqualities(term.right, depth - 1, selection);
+    }
+    if (term.op != .eq or term.left.* != .column or term.right.* != .column)
+        return error.UnsupportedSqlExecution;
+
+    const policy = selection orelse return;
+    for ([_][]const u8{ term.left.column, term.right.column }) |field| {
+        const ordinal = columnOrdinal(policy.names, unqualified(field)) orelse continue;
+        if (std.mem.indexOfScalar(u8, field, 0) == null) return error.Forbidden;
+        if (projectsFrom(policy.source, policy.target, field)) policy.selected.set(ordinal);
+    }
+}
+
 fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
     if (source.* != .join) return;
-    const on = source.join.condition.?.binary;
-    for ([_][]const u8{ on.left.column, on.right.column }) |field| {
-        const ordinal = columnOrdinal(protected_names, unqualified(field)) orelse continue;
-        if (std.mem.indexOfScalar(u8, field, 0) == null) return error.Forbidden;
-        if (projectsFrom(source, target, field)) selected.set(ordinal);
-    }
+    try visitEqualities(source.join.condition.?, 32, .{
+        .source = source,
+        .target = target,
+        .names = protected_names,
+        .selected = selected,
+    });
     try selectJoinKeys(source.join.left, target, protected_names, selected);
     try selectJoinKeys(source.join.right, target, protected_names, selected);
 }
