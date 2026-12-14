@@ -1090,6 +1090,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     wrong_target.root_incarnation += 1;
     forged.successor = &.{ roots[0], roots[1], wrong_target };
     try std.testing.expectError(error.SuccessorPlanNotApplied, mounted.reserveSuccessor(forged));
+    try std.testing.expectError(error.PrefixChanged, mounted.reserveRepairAt(try mounted.readCut(), forged));
     const response = try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, .{ .reserve_quepaxa_successor = plan });
     const digest = (try std.json.parseFromSliceLeaky(struct { digest: [32]u8 }, tmp, response, .{})).digest;
     const pending = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
@@ -1331,6 +1332,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(next_cut, (try restored.quepaxaSuccessorActiveCut(group, shard, 2)).?);
     try std.testing.expectEqualStrings("null", try restored.quepaxaReplicaAdmissionJson(tmp, group, successor_query));
     try std.testing.expectEqualStrings(latest_admission, try restored.quepaxaReplicaAdmissionJson(tmp, group, retained_query));
+    try std.testing.expectError(error.PrefixChanged, survivor.reserveRepairAt(try survivor.readCut(), conflict));
 }
 
 test "QuePaxa HTTP online merge routes use current shard owners and retain donor replica endpoints" {

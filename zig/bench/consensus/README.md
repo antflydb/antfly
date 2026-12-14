@@ -1183,10 +1183,15 @@ recovery, the new voter replays sampled receipts across the prefix, rejects
 changed payloads for those keys, and both voters read the exact counter.
 
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
-The retiring voter must publish the sealed archive and durable application
-snapshot before reclaiming its WAL. The next quorum must recover the original
-receipt and commit a new write after restart. The third metadata voter remains
-offline throughout the second replacement and its cold recovery.
+Two catalog voters concurrently submit competing plans for the second
+cutover while the original response to an identified increment remains
+unread. Exactly one plan is reserved. The retiring voter publishes the
+sealed archive and application snapshot before reclaiming its WAL. After
+cold restart, both successor voters return the same receipt for the
+interrupted write, preserve its single effect, and reject a changed payload
+under that key. The losing plan still conflicts after activation. The third
+metadata voter remains offline throughout the second replacement and its
+cold recovery.
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through

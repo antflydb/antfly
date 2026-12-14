@@ -331,7 +331,13 @@ pub fn Group(comptime Peer: type) type {
         /// The planner's caller supplies its ownership-checked catalog cut.
         /// A changed drain, registration, or worker invalidates that cut.
         pub fn reserveRepairAt(self: *Self, cut: ReadCut, plan: successor.Plan) !void {
-            try self.commitSuccessorAt(cut, plan, try plan.digest());
+            self.commitSuccessorAt(cut, plan, try plan.digest()) catch |err| switch (err) {
+                // The projection can reject a stale candidate, or retain
+                // a concurrent explicit reservation. Restart the repair
+                // scan from a new work cut and pick up the durable plan.
+                error.SuccessorPlanNotApplied, error.ConflictingSuccessorPlan => return error.PrefixChanged,
+                else => return err,
+            };
         }
 
         pub fn requestReallocation(self: *Self, requested_at_ms: u64) !void {

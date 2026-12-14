@@ -12,6 +12,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -23,10 +24,10 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster
 
@@ -1439,7 +1440,10 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
         time.sleep(0.1)
     if retryable and status == 503:
         return None
-    assert status == expected_status, (voter, status, body)
+    expected = (
+        (expected_status,) if isinstance(expected_status, int) else expected_status
+    )
+    assert status in expected, (voter, status, body)
     return json.loads(body) if status == 200 else body
 
 
@@ -5815,18 +5819,108 @@ def assert_initial_placement(
                 second_replacement if voter == retiring else voter
                 for voter in successor
             ]
+            retry_key = "increment-during-second-placement"
+            retry_batch = increment_cutover_counter(retry_key)
+            retry_headers = {"Idempotency-Key": f"{group}:{retry_key}"}
+            if compacted:
+                status, body = json_request(
+                    stores[retiring]["api_url"] + batch_path,
+                    "POST",
+                    {"inserts": {retry_key: {"count": 0}}, "sync_level": "write"},
+                )
+                assert status == 201 and json.loads(body)["inserted"] == 1, (
+                    status,
+                    body,
+                )
             second_plan = plan | {
                 "predecessor_epoch": 2,
                 "predecessor": [physical_root(voter) for voter in successor],
                 "successor": [physical_root(voter) for voter in second_successor],
             }
             second_plan = catalog_repair_plan(retiring, second_plan)
-            second_approval = catalog_call(
-                cluster, node, {"reserve_quepaxa_successor": second_plan}
+            losing_plan = None
+            if compacted:
+                spare = 105
+                stores = register_data_root(spare)
+                alternative = second_plan | {
+                    "successor": [
+                        physical_root(spare)
+                        if voter == second_replacement
+                        else physical_root(voter)
+                        for voter in second_successor
+                    ],
+                }
+            pending = (
+                closing(
+                    http.client.HTTPConnection(
+                        urlsplit(stores[retiring]["api_url"]).netloc, timeout=15
+                    )
+                )
+                if compacted
+                else nullcontext()
             )
-            second_ready = control(
-                witness, {"seal": {}}, epoch=2, approval=second_approval
-            )
+            with pending as connection:
+                if connection is not None:
+                    # Send the entire request without reading its response.
+                    # A separate voter proves it applied before we seal the
+                    # reserved cut and discard the original connection.
+                    connection.request(
+                        "POST",
+                        batch_path,
+                        body=json.dumps(retry_batch).encode(),
+                        headers={"Content-Type": "application/json", **retry_headers},
+                    )
+                    contenders = (second_plan, alternative)
+                    start_race = Barrier(len(contenders))
+
+                    def reserve(voter, candidate):
+                        start_race.wait(timeout=15)
+                        return catalog_call(
+                            cluster,
+                            voter,
+                            {"reserve_quepaxa_successor": candidate},
+                            expected_status=(200, 409),
+                        )
+
+                    assert len(metadata_quorum) == len(contenders)
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        results = [
+                            pool.submit(reserve, voter, candidate)
+                            for voter, candidate in zip(metadata_quorum, contenders)
+                        ]
+                        replies = [result.result() for result in results]
+                    winners = [
+                        i for i, reply in enumerate(replies) if isinstance(reply, dict)
+                    ]
+                    assert len(winners) == 1, replies
+                    (winner,) = winners
+                    assert replies[1 - winner] == b"ConflictingSuccessorPlan", replies
+                    second_approval = replies[winner]
+                    second_plan = contenders[winner]
+                    losing_plan = contenders[1 - winner]
+                    second_successor = [
+                        member["node_id"] for member in second_plan["successor"]
+                    ]
+                    (second_replacement,) = set(second_successor) - set(successor)
+
+                    readable, _, _ = select.select([connection.sock], [], [], 15)
+                    assert readable, (
+                        "The unread write response never reached the socket"
+                    )
+                    assert_mixed_document(
+                        stores[witness]["api_url"],
+                        retry_key,
+                        1,
+                        indexed=False,
+                        cold=True,
+                    )
+                else:
+                    second_approval = catalog_call(
+                        cluster, node, {"reserve_quepaxa_successor": second_plan}
+                    )
+                second_ready = control(
+                    witness, {"seal": {}}, epoch=2, approval=second_approval
+                )
             assert second_ready["cut"]["index"] > ready["cut"]["index"]
             second_stage = {
                 "stage": {"donor_node": witness, "cut": second_ready["cut"]}
@@ -5938,6 +6032,16 @@ def assert_initial_placement(
                 == second_ready
             )
             assert_roster(second_successor)
+            if losing_plan is not None:
+                assert (
+                    catalog_call(
+                        cluster,
+                        node,
+                        {"reserve_quepaxa_successor": losing_plan},
+                        expected_status=409,
+                    )
+                    == b"ConflictingSuccessorPlan"
+                )
 
             control(witness, {"seal": {}}, expected_status=409)
 
@@ -5951,6 +6055,31 @@ def assert_initial_placement(
             assert status == 200 and json.loads(body)["count"] == 3, (status, body)
             writer = latest[second_replacement]["api_url"]
             assert_original_receipt(writer)
+            if compacted:
+                replayed_receipts = []
+                for voter in second_quorum:
+                    api = latest[voter]["api_url"]
+                    status, body = json_request(
+                        api + batch_path, "POST", retry_batch, headers=retry_headers
+                    )
+                    assert status == 201 and json.loads(body)["transformed"] == 1, (
+                        status,
+                        body,
+                    )
+                    replayed_receipts.append(json.loads(body))
+                    assert_mixed_document(api, retry_key, 1, indexed=False, cold=True)
+                assert replayed_receipts[0] == replayed_receipts[1], replayed_receipts
+                status, body = json_request(
+                    writer + batch_path,
+                    "POST",
+                    {"deletes": [retry_key], "sync_level": "write"},
+                    headers=retry_headers,
+                )
+                assert status == 409 and b"already used" in body, (status, body)
+                print(
+                    "One competing reservation won and its cold quorum recovered the write with the lost reply",
+                    flush=True,
+                )
             status, body = json_request(
                 writer + batch_path,
                 "POST",

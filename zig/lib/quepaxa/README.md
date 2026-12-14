@@ -775,9 +775,11 @@ issuing its certificate. The receiver rebinds artifacts from a certified
 transfer to its own graph generation and checks the postimage against the
 donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
-using the adopted proof. Enabled DAG cohorts still require a handoff for
-their shared cycle and visibility state, and active graph catalogs remain
-outside online merge admission.
+using the adopted proof. The shared Raft and QuePaxa merge test moves an
+active graph index and verifies a graph write made while snapshot transfer
+is paused, then checks another write after cutover. Enabled DAG cohorts
+still require a handoff for their shared cycle and visibility state.
+[Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
@@ -939,7 +941,15 @@ processes stop, a late successor catches up from one compacted voter and
 commits a new write that survives a cold restart.
 [Hosted disjoint replacement](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
-Recovery through concurrent placement changes remains a release gate.
+The repeated compacted replacement fixture races two catalog reservations for
+one predecessor epoch during an identified write. It verifies that the losing
+reservation remains rejected and that the cold successor can recover the
+unread reply without repeating the effect. The background repair worker
+restarts its scan on a fresh catalog cut when a concurrent reservation or
+placement change invalidates its candidate.
+[Competing replacement scenarios](../../bench/consensus/README.md#quepaxa-voter-replacement)
+
+Recovery under sustained placement churn remains a release gate.
 
 The routed writer can coalesce distinct ordinary document mutations on
 default-schema tables with uncustomized full-text indexes, including
