@@ -18735,6 +18735,7 @@ pub const ApiHttpServer = struct {
             // occur after admission. Only a typed pre-decision error can
             // establish that the write has not reached a decision.
             error.Timeout,
+            error.DeadlineExceeded,
             error.ClientShuttingDown,
             => {
                 std.log.warn("public table batch outcome unknown table={s} err={s}", .{ table_name, @errorName(err) });
@@ -51483,7 +51484,13 @@ test "api http server routes table batches through the batch commit hook" {
     try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
     try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);
 
-    const unknown_causes = [_]anyerror{ error.Timeout, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    const unknown_causes = [_]anyerror{
+        error.Timeout,
+        error.DeadlineExceeded,
+        error.ClientShuttingDown,
+        error.RaftBatchWriteOutcomeUnknown,
+        error.RaftBatchWritePartialOutcome,
+    };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;

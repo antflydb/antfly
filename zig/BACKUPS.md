@@ -1132,6 +1132,9 @@ and 868.96 seconds with 24 and 48 retries, respectively. The third
 shard stopped at offset 400 before snapshot capture when the server
 returned a JSON deadline response with HTTP 500. The benchmark now
 treats that specific response as ambiguous and retries the same identity.
+The public batch route now maps an unqualified deadline from the commit
+hook to HTTP 409 and omits `Retry-After`. A caller can reconcile a
+durable write identity without treating the deadline as an abort.
 A 36-document drill discarded one committed response at the client and
 presented that deadline response to the retry loop. A second coordinator
 returned the committed result for the unchanged request. Both archive
