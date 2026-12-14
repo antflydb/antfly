@@ -4750,7 +4750,7 @@ pub const DB = struct {
                 const policy_schema_pinned = core_owner.table_catalog.row_policy_phase != .disabled and
                     !try schema_mod.schemasEqual(alloc, core_owner.schema orelse return error.RowPolicyCatalogChanged, opts.schema_before_index_load.?.runtime_schema);
                 break :protected policy_schema_pinned or
-                    try rangeTransferPinsOwnerCatalog(&read, core_owner.identity_namespace) or
+                    try topologyPinsOwnerCatalog(&read, core_owner.identity_namespace) or
                     try @import("relational/indexes/owner_job.zig").protectsOwnerCatalog(&read, core_owner.identity_namespace) or
                     try @import("relational/schema_change/nullability_job.zig").protectedOwnerCatalog(alloc, &read, core_owner.identity_namespace) != null;
             } else false;
@@ -12030,10 +12030,13 @@ pub const DB = struct {
     /// validation or index job. Exact predecessor reads may use the durable runtime;
     /// installation remains unpublished until coordinated release. Historical
     /// descriptors only force deferral, never grant serving/mutation authority.
-    fn rangeTransferPinsOwnerCatalog(read: anytype, namespace: doc_identity.Namespace) !bool {
+    fn topologyPinsOwnerCatalog(read: anytype, namespace: doc_identity.Namespace) !bool {
         const fence = (try @import("relational/integrity/topology.zig").current(read)) orelse return false;
         return switch (fence.role) {
-            .split_source, .split_destination, .merge_source, .merge_destination => blk: {
+            // A backup can reopen its capture owner after the replicated
+            // freeze. Replaying a descriptor here can rewrite a released
+            // catalog before sealing it, which the topology guard rejects.
+            .backup_snapshot, .split_source, .split_destination, .merge_source, .merge_destination => blk: {
                 if (!fence.namespace.eql(namespace)) return error.IdentityNamespaceMismatch;
                 break :blk true;
             },
@@ -12110,8 +12113,8 @@ pub const DB = struct {
             } else if (resident.indexes != null) return error.PrivateIndexRootRecoveryRequired;
             return .readable;
         }
-        if (try rangeTransferPinsOwnerCatalog(&read, self.core.identity_namespace)) {
-            // A cold range participant must load the durable schema even if
+        if (try topologyPinsOwnerCatalog(&read, self.core.identity_namespace)) {
+            // A frozen participant must load the durable schema even if
             // the current descriptor would otherwise refresh its catalog.
             // The ordered transition owns the fence and its release.
             if (schema_json.len == 0) return .deferred;

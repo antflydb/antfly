@@ -6450,6 +6450,24 @@ versions differed, atomic multi-shard writes before and after the
 upgrade, every replica's rows and a six-process cold restart.
 This does not qualify uninterrupted mixed-version multi-shard commits.
 
+A backup that reopens a frozen participant must seal the durable
+catalog at the backup cut. Replaying a newer descriptor during open
+can conflict with the backup fence on a released store. The owner
+now defers that update until the fence is released. The stripped Debug
+restore owner suite passed 48 tests including reopen with a newer
+descriptor, reads through the old schema, sealing and subsequent release.
+
+Stripped Debug CLI `a04e95225264` passed four metadata-first
+[rolling transfers](e2e/antfly/test_backup_restore.py) from v0.3.10
+plaintext Raft on encrypted APFS. Each three-shard document or indexed
+relational source restarted all six processes, then exported the upgraded
+store as an encrypted portable backup. After restoring to encrypted
+Raft or QuePaxa, the test remounted the volume and checked each of
+three data replicas. All 30 source rows survived, including one untouched
+released row per shard. Six rejected keys remained absent and a new
+destination write survived. The checks covered 30 distinct Raft store
+identities or 39 QuePaxa identities including nine consensus WALs.
+
 All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
 transfers to encrypted Raft passed initially. Both portable relational
 restores timed out, one in each key configuration, and passed on separate

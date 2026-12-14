@@ -6839,11 +6839,28 @@ def test_released_plaintext_raft_rolling_upgrade(
     released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     assert not os.path.samefile(released, current)
-    with encrypted_image("raft-rolling") as work, requests.Session() as session:
+    with encrypted_image("raft-rolling") as work:
         monkeypatch.setenv("TMPDIR", str(work))
+        with _rolled_plaintext_raft(
+            work,
+            released,
+            current,
+            "rolling_fixture",
+            storage_mode,
+            roll_order,
+            shard_count,
+        ) as (cluster, _, _):
+            cluster.assert_processes_alive()
+
+
+@contextmanager
+def _rolled_plaintext_raft(
+    work, released, current, table, storage_mode, roll_order, shard_count
+):
+    """Keep the verified plaintext source alive for an optional encrypted transfer."""
+    with requests.Session() as session:
         cluster = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
         try:
-            table = "rolling_fixture"
             definition = {"num_shards": shard_count}
             if storage_mode == "relational":
                 definition["schema"] = _indexed_body_schema()
@@ -6878,7 +6895,8 @@ def test_released_plaintext_raft_rolling_upgrade(
                         result[key] = {"body": "indexed_" + secrets.token_hex(24)}
                 return result
 
-            before = rows("before")
+            # Keep one untouched row per shard alongside the overwritten row.
+            before = rows("before", "unchanged")
             _seed_cluster_docs_when_writable(cluster, session, table, before)
             primaries = list(cluster.root.rglob("table-db"))
             assert len(primaries) == 3 * shard_count
@@ -6886,6 +6904,7 @@ def test_released_plaintext_raft_rolling_upgrade(
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
             retained = before.copy()
+            rejected_rows = {}
             roles = [(True, cluster.metadata_procs), (False, cluster.data_procs)]
             if roll_order == "data-first":
                 roles.reverse()
@@ -6958,6 +6977,7 @@ def test_released_plaintext_raft_rolling_upgrade(
                         # Assert definitive rejection through the new voter
                         # before issuing independent writes to each shard.
                         denied = rows(f"denied-{step}")
+                        rejected_rows.update(denied)
                         base = f"{cluster.data_api_urls[index]}/tables/{table}"
                         rejected = session.post(
                             f"{base}/batch",
@@ -7000,7 +7020,9 @@ def test_released_plaintext_raft_rolling_upgrade(
             retained.update(changed)
 
             def verify_roll():
-                _assert_group_local_rows(cluster, original, retained)
+                _assert_group_local_rows(
+                    cluster, original, {**retained, **dict.fromkeys(rejected_rows)}
+                )
                 if storage_mode == "relational":
                     version = _check_response(
                         session.get(
@@ -7024,13 +7046,58 @@ def test_released_plaintext_raft_rolling_upgrade(
             assert wait_until(lambda: topology() == original, timeout_s=90), (
                 cluster.debug_logs()
             )
+            # Local reads can succeed while groups are still electing leaders. A
+            # portable export pins a live cohort on every shard. Require a fresh
+            # read-index barrier in each group before handing the roots to backup.
+            _assert_group_local_rows(
+                cluster, original, changed, consistency="read_index"
+            )
             verify_roll()
             assert all(
                 path.is_dir() and not (path / "directory.key").exists()
                 for path in primaries
             )
+            yield cluster, retained, rejected_rows
+        except pytest.fail.Exception as exc:
+            exc.add_note(cluster.debug_logs())
+            raise
         finally:
             cluster.stop()
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
+    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
+def test_released_plaintext_raft_rolling_encrypted_transfer(
+    monkeypatch, storage_mode, target_backend
+):
+    """Export the actual post-upgrade roots, including the mixed-version writes."""
+    from encrypted_volumes import encrypted_disk
+
+    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    assert not os.path.samefile(released, current)
+    monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
+    with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            "raft",
+            target_backend,
+            "encrypted-portable",
+            False,
+            storage_mode,
+            volume_offline,
+            raft_recipient=target_backend == "raft",
+            protect_apply=target_backend == "raft",
+            evolve_index=storage_mode == "document",
+            released_raft_binary=released,
+            roll_order="metadata-first",
+        )
 
 
 @e2e_resource("antfly_process")
@@ -7170,6 +7237,7 @@ def _cross_backend_table_recovery(
     protect_apply=False,
     evolve_index=False,
     released_raft_binary=None,
+    roll_order=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -7199,7 +7267,6 @@ def _cross_backend_table_recovery(
             path = keyring(work / f"{setting}.json", "migration")
             monkeypatch.setenv(setting, str(path))
         monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
-        return Path(os.environ["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
 
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
@@ -7235,18 +7302,36 @@ def _cross_backend_table_recovery(
     with requests.Session() as session:
         if source_encrypted:
             configure_quepaxa()
-        source = ThreeByThreeBackupCluster(
-            released_raft_binary or binary, backend=source_backend, root_parent=work
-        )
-        try:
-            _create_cluster_table_when_admitted(source, session, table, definition)
-            assert wait_until(
-                lambda: source.fully_replicated_topology(
-                    table, shard_count=shard_count
-                ),
-                timeout_s=90,
-            ), source.debug_logs()
-            _seed_cluster_docs_when_writable(source, session, table, documents)
+        with ExitStack() as sources:
+            rejected_rows = {}
+            if roll_order:
+                assert source_backend == "raft" and released_raft_binary is not None
+                source, documents, rejected_rows = sources.enter_context(
+                    _rolled_plaintext_raft(
+                        work,
+                        released_raft_binary,
+                        binary,
+                        table,
+                        storage_mode,
+                        roll_order,
+                        shard_count,
+                    )
+                )
+            else:
+                source = ThreeByThreeBackupCluster(
+                    released_raft_binary or binary,
+                    backend=source_backend,
+                    root_parent=work,
+                )
+                sources.callback(source.stop)
+                _create_cluster_table_when_admitted(source, session, table, definition)
+                assert wait_until(
+                    lambda: source.fully_replicated_topology(
+                        table, shard_count=shard_count
+                    ),
+                    timeout_s=90,
+                ), source.debug_logs()
+                _seed_cluster_docs_when_writable(source, session, table, documents)
             source_primaries = list(source.root.rglob("table-db"))
             assert len(source_primaries) == 3 * shard_count, source.debug_logs()
             assert all(
@@ -7319,12 +7404,10 @@ def _cross_backend_table_recovery(
                     )
                 )
                 assert backup["status"] == "completed", backup
-        finally:
-            source.stop()
         assert not source.root.exists()
 
         if target_backend == "quepaxa":
-            target_primary_keyring = configure_quepaxa()
+            configure_quepaxa()
         else:
             for setting in keyrings:
                 if setting in os.environ:
@@ -7503,13 +7586,23 @@ def _cross_backend_table_recovery(
             if encrypted_export:
                 shutil.rmtree(backup_dir)
             values = [
-                row["body"].encode() for row in (*documents.values(), later_document)
+                row["body"].encode()
+                for row in (
+                    *documents.values(),
+                    *rejected_rows.values(),
+                    later_document,
+                )
             ]
             markers = values + [base64.b64encode(value) for value in values]
+            if target_backend == "quepaxa":
+                # Verify consensus WAL and apply keys as well as the table
+                # stores before trusting the recovered cluster.
+                stores = _assert_quepaxa_table_protection(target, topology[1], markers)
+                assert len(stores) == 3 * (1 + 4 * shard_count)
             store_ids = set()
             for node in range(4, 7):
                 replica = target.root / f"data-{node}-replicas"
-                if target_backend == "quepaxa" or raft_recipient:
+                if raft_recipient:
                     identity = (replica / "root_identity.checkpoint").read_bytes()
                     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                 if protect_apply:
@@ -7527,7 +7620,9 @@ def _cross_backend_table_recovery(
                     if target_backend == "raft":
                         assert work.is_mount()
                         assert primary.stat().st_dev == work.stat().st_dev
-                    if target_backend == "quepaxa" or raft_recipient:
+                    if raft_recipient or target_backend == "quepaxa":
+                        assert list((primary / "wal").glob("*.log")), primary
+                    if raft_recipient:
                         for store, owner in _table_directory_stores(
                             replica, group, identity, target_backend
                         ):
@@ -7539,9 +7634,8 @@ def _cross_backend_table_recovery(
                                 "migration",
                             )
                             store_ids.add(receipt["store_id"])
-                        assert list((primary / "wal").glob("*.log")), primary
                         _assert_markers_absent(primary, markers)
-            if target_backend == "quepaxa" or raft_recipient:
+            if raft_recipient:
                 expected = 2 * 3 * shard_count
                 if protect_apply:
                     expected += 3 * (1 + shard_count)
@@ -7582,7 +7676,13 @@ def _cross_backend_table_recovery(
 
             if plaintext_migration:
                 _assert_group_local_rows(
-                    target, topology, {**documents, "new": later_document}
+                    target,
+                    topology,
+                    {
+                        **documents,
+                        **dict.fromkeys(rejected_rows),
+                        "new": later_document,
+                    },
                 )
             if post_restore_index is not None:
                 for base in target.data_api_urls:
