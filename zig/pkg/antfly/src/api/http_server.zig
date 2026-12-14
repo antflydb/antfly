@@ -45340,6 +45340,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)",
                 "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC",
                 "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC",
+                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes",
                 "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id",
             }, 0..) |statement, index| {
                 request.statement = statement;
@@ -45358,6 +45359,20 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             }
 
             self.beginRangeStatement(.protected_join, false);
+            request.statement = "SELECT count(*) FROM research.records l JOIN research.records r ON l.notes = r.notes";
+            self.route.sql_authority.?.roles = initial_roles;
+            try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+            self.route.sql_authority.?.roles = &authorizing_roles;
+            self.beginRangeStatement(.protected_join, false);
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(i64, 2), (try result.cell(alloc, 0, 0)).value.integer);
+            }
+
+            self.beginRangeStatement(.protected_join, false);
             request.statement = "SELECT DISTINCT ON (notes) l._id FROM research.records l JOIN research.records r ON l._id = r._id";
             try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
             try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
@@ -45373,6 +45388,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             }
 
             for ([_][]const u8{
+                "SELECT count(*), sum(visits) FROM research.records WHERE visits > 0 GROUP BY notes",
+                "SELECT notes, count(*) FROM research.records GROUP BY notes",
+                "SELECT count(*) FROM research.records GROUP BY notes",
+                "SELECT count(notes) FROM research.records GROUP BY visits",
+                "SELECT sum(visits) AS notes FROM research.records GROUP BY notes",
                 "SELECT DISTINCT notes FROM research.records ORDER BY 1",
                 "SELECT DISTINCT ON (notes) visits FROM research.records",
                 "SELECT DISTINCT ON (notes) visits FROM research.records ORDER BY notes, visits DESC",
@@ -45391,12 +45411,15 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqual(@as(usize, 2), result.rowCount());
             }
 
-            // A prepared DISTINCT ON can decline pull execution. The
+            // A blocking plan can decline pull execution. The
             // buffered result must recheck the omitted partition key at
             // delivery even when the only output is a public integer.
-            {
+            for ([_][]const u8{
+                "SELECT DISTINCT ON (notes) visits FROM research.records WHERE visits > 0 ORDER BY notes, visits DESC",
+                "SELECT count(*) FROM research.records GROUP BY notes",
+            }) |statement| {
                 var buffered = request;
-                buffered.statement = "SELECT DISTINCT ON (notes) visits FROM research.records WHERE visits > 0 ORDER BY notes, visits DESC";
+                buffered.statement = statement;
                 buffered.capture_cursor_authority = .require_select;
                 buffered.retained_result_allocator = alloc;
                 self.beginRangeStatement(.protected, false);
@@ -45603,6 +45626,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                             try std.testing.expectEqualStrings("visits", condition.column);
                             try std.testing.expectEqual(.integer, std.meta.activeTag(condition.value));
                             matches = matches and switch (condition.op) {
+                                .gt => visits > condition.value.integer,
                                 .gte => visits >= condition.value.integer,
                                 .ne => visits != condition.value.integer,
                                 else => return error.TestUnexpectedResult,

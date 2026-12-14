@@ -4086,7 +4086,7 @@ const Job = struct {
             // produces only a completion tag. No protected rows are retained.
             native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         }
-        // Materialized joins and DISTINCT reads recheck each grant before
+        // Materialized joins, aggregates and DISTINCT reads recheck each grant before
         // delivering a page, including on resumed portals.
         if (self.request.session_id == null and self.request.capture_cursor_authority != .none)
             managed_relation.configureMaterializedRead(&native_adapter, compiled.statement);

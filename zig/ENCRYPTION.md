@@ -3806,12 +3806,31 @@ The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
 release. Residual predicates must use public columns. Protected joins
-exclude held cursors, expressions and grouping.
+exclude held cursors and arbitrary expressions.
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Qualify input columns in joins. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output
 alias takes precedence over a same-named input column. An encrypted
 column’s ciphertext is never an equality key.
+
+Managed reads and equijoins can group by direct columns and use
+`count(*)` or a built-in `count`, `sum`, `min`, `max` or `avg` on a
+single column of a supported SQL type. A protected grouping key or
+aggregate argument requires its own decrypt grant even when the result
+contains only counts. Group keys resolve input names before output
+aliases. Buffered results recheck those grants before delivery.
+`HAVING`, aggregate filters and user-defined aggregates are outside
+this managed plaintext path.
+
+Stripped Debug CLI `d25252ff5fc8` passed the clustered encrypted APFS
+range test with 256 extra protected rows per table. Two independently
+encrypted copies of a value on different shards formed one group.
+The test checked grouped counts and sums, `count(DISTINCT notes)` and
+a count over a protected equijoin before and after leader replacement.
+Removing the decrypt grant blocked each prepared statement.
+A concurrent default-size run timed out waiting for the native side
+of a mixed-storage join after the election. The isolated rerun passed
+with the same 30-second deadline. The timeout remains unexplained.
 
 Managed reads and joins support `DISTINCT` on direct projections and
 `DISTINCT ON` with direct columns, output aliases or output positions.

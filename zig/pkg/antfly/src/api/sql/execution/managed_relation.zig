@@ -33,6 +33,7 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
     if (configureJoinedRead(root, statement)) return;
     const projections = plaintextProjections(statement);
     root.managed_plaintext_projections = projections;
+    root.managed_group_keys = if (projections.len != 0) statement.select.group_by else &.{};
     root.managed_distinct_keys = if (projections.len != 0) statement.select.distinct else null;
     root.managed_plaintext_order = if (projections.len != 0) statement.select.order_by else &.{};
     root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
@@ -42,17 +43,17 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
-    if (statement == .select and statement.select.distinct != null) {
+    if (statement == .select and (statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
         configurePlaintextRead(root, statement);
     } else {
         _ = configureJoinedRead(root, statement);
     }
 }
 
-// DISTINCT groups only the selected output slots. DISTINCT ON also
-// consumes input keys, which must be authorized before window lowering.
-fn directDistinct(select: local.sql_ast.Select) bool {
-    for (select.distinct orelse return true) |key| switch (key.*) {
+// GROUP BY and DISTINCT ON can consume hidden input keys. Admit direct
+// references and positions only, before aggregate and window lowering.
+fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
+    for (keys) |key| switch (key.*) {
         .column => {},
         .literal => |value| if (value != .integer) return false,
         else => return false,
@@ -60,11 +61,34 @@ fn directDistinct(select: local.sql_ast.Select) bool {
     return true;
 }
 
-/// Direct streaming scans do not need disk. DISTINCT, ordering and joins
+// Admit only built-in aggregates with no hidden filter, ordering, window
+// or subquery inputs. Their argument is resolved against the input schema.
+fn directAggregate(node: *const local.sql_ast.Scalar) bool {
+    if (node.* != .call) return false;
+    const call = node.call;
+    if (call.operator or call.aggregate != null or call.filter != null or call.window != null or
+        call.subquery != null or call.within_group != null) return false;
+    if (call.star) return !call.distinct and call.args.len == 0 and std.mem.eql(u8, call.name, "count");
+    if (call.args.len != 1 or call.args[0].* != .column) return false;
+    for ([_][]const u8{ "count", "sum", "min", "max", "avg" }) |name| {
+        if (std.mem.eql(u8, call.name, name)) return true;
+    }
+    return false;
+}
+
+fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
+    for (columns) |column| if (column.expression) |expr| {
+        if (directAggregate(expr)) return true;
+    };
+    return false;
+}
+
+/// Direct streaming scans do not need disk. Grouping, DISTINCT, ordering and joins
 /// may spill through the runtime's authenticated managed-page path.
 pub fn requiresInMemoryRead(root: *const Adapter) bool {
     return root.managed_plaintext_projections.len != 0 and root.managed_join == null and
-        root.managed_plaintext_order.len == 0 and root.managed_distinct_keys == null;
+        root.managed_plaintext_order.len == 0 and root.managed_distinct_keys == null and
+        root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
 }
 
 fn directOrder(orders: []const local.sql_ast.Order) bool {
@@ -78,19 +102,24 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     if (statement != .select) return false;
     const select = statement.select;
     const source = select.source orelse return false;
-    if (source.* != .join or select.ctes.len != 0 or !directDistinct(select) or
+    if (source.* != .join or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
-        select.locking != null or select.columns.len == 0 or !directJoin(source, 32)) return false;
+        !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
+        select.locking != null or (select.columns.len == 0 and !select.count_all) or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
-        if (column.wildcard or column.expression != null) return false;
+        if (column.wildcard) return false;
+        if (column.expression) |expr| {
+            if (!directAggregate(expr)) return false;
+            continue;
+        }
         // A USING output names the merged key. Both underlying columns
         // already participate in the same grant checks as hidden keys.
         if (std.mem.indexOfScalar(u8, column.field, 0) == null and
             (source.join.keys != .using or columnOrdinal(source.join.keys.using, column.field) == null)) return false;
     }
     root.managed_join = source;
+    root.managed_group_keys = select.group_by;
     root.managed_distinct_keys = select.distinct;
     root.managed_plaintext_order = select.order_by;
     root.managed_plaintext_projections = select.columns;
@@ -196,6 +225,12 @@ fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []c
     for (root.managed_plaintext_projections) |projection| {
         if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
     }
+    return selectInputKey(root, target, names, field, selected);
+}
+
+// GROUP BY and aggregate arguments resolve input names before output
+// aliases. A public projection alias must never mask a protected input.
+fn selectInputKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
     const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
     if (root.managed_join) |source| {
         if (std.mem.indexOfScalar(u8, field, 0) == null) {
@@ -212,13 +247,16 @@ fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []c
 fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
     if (statement != .select) return &.{};
     const select = statement.select;
-    if (select.table == null or select.source != null or select.ctes.len != 0 or !directDistinct(select) or
+    if (select.table == null or select.source != null or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
+        select.count_all or !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
         select.locking != null) return &.{};
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return &.{};
     for (select.columns) |column| {
-        if (column.field.len == 0 or column.wildcard or column.expression != null) return &.{};
+        if (column.wildcard) return &.{};
+        if (column.expression) |expr| {
+            if (!directAggregate(expr)) return &.{};
+        } else if (column.field.len == 0) return &.{};
     }
     return select.columns;
 }
@@ -565,11 +603,19 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     var selected: PrivateColumns = .empty;
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
+        if (projection.expression) |expr| {
+            if (!directAggregate(expr)) return error.Forbidden;
+            if (!expr.call.star) try selectInputKey(root, target, protected_names, expr.call.args[0].column, &selected);
+            continue;
+        }
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
         selected.set(ordinal);
     };
     if (action == .read) {
+        for (root.managed_group_keys) |key| {
+            if (key.* == .column) try selectInputKey(root, target, protected_names, key.column, &selected);
+        }
         for (root.managed_distinct_keys orelse &.{}) |key| {
             if (key.* == .column) try selectReadKey(root, target, protected_names, key.column, &selected);
         }

@@ -1660,7 +1660,7 @@ const Parser = struct {
             },
             else => return err,
         };
-        if (self.pos < self.tokens.len and self.tokens[self.pos].kind != .semicolon and !self.tokens[self.pos].isKeyword(.order) and !self.tokens[self.pos].isKeyword(.limit) and !self.tokens[self.pos].isKeyword(.offset) and !self.tokens[self.pos].isKeyword(.fetch) and !self.tokens[self.pos].isKeyword(.returning) and !self.tokens[self.pos].isKeyword(.@"for")) {
+        if (self.pos < self.tokens.len and self.tokens[self.pos].kind != .semicolon and !self.tokens[self.pos].isKeyword(.group) and !self.tokens[self.pos].isKeyword(.order) and !self.tokens[self.pos].isKeyword(.limit) and !self.tokens[self.pos].isKeyword(.offset) and !self.tokens[self.pos].isKeyword(.fetch) and !self.tokens[self.pos].isKeyword(.returning) and !self.tokens[self.pos].isKeyword(.@"for")) {
             self.pos = start;
             const expression = try self.scalar(0, 0);
             try self.checkScalarDepth(expression, 0);
@@ -6621,6 +6621,18 @@ test "compiler bounds resources and validates parameters and numbers" {
         try std.testing.expect(exact.statement.select.columns[0].expression.?.literal == .numeric);
     }
     try std.testing.expectError(error.DuplicateSqlAssignment, compile(std.testing.allocator, "UPDATE t SET x=1,X=2", .{}));
+}
+
+test "compiler preserves simple WHERE filters before GROUP BY" {
+    var simple = try compile(std.testing.allocator, "SELECT count(*) FROM t WHERE visits > 0 AND active IS NOT NULL GROUP BY notes", .{});
+    defer simple.deinit();
+    const query = simple.statement.select;
+    try std.testing.expect(query.predicate.?.* == .conjunction);
+    try std.testing.expectEqualStrings("visits", query.predicate.?.conjunction.left.comparison.field);
+    try std.testing.expectEqualStrings("notes", query.group_by[0].column);
+    var complex = try compile(std.testing.allocator, "SELECT count(*) FROM t WHERE visits + 1 > 0 GROUP BY notes", .{});
+    defer complex.deinit();
+    try std.testing.expect(complex.statement.select.predicate.?.* == .scalar);
 }
 
 test "compiler DDL literal defaults and count" {

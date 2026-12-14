@@ -5413,6 +5413,38 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def count_matches():
+            return reads.execute(
+                "SELECT count(*) FROM range_records r "
+                "JOIN range_labels l ON r.notes = l.notes",
+                prepare=True,
+            ).fetchone()
+
+        def grouped_visits():
+            return sorted(
+                reads.execute(
+                    "SELECT count(*), sum(visits) FROM range_labels "
+                    "WHERE visits > 0 GROUP BY notes",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def grouped_join():
+            return sorted(
+                reads.execute(
+                    "SELECT count(l.notes), sum(l.visits) "
+                    + joined
+                    + " GROUP BY l.notes",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def distinct_count():
+            return reads.execute(
+                "SELECT count(DISTINCT notes) FROM range_labels WHERE visits > 0",
+                prepare=True,
+            ).fetchone()
+
         def check_distinct():
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 ambiguous_key()
@@ -5420,6 +5452,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 [(label_marker,), (rows[0][2],), (b"public-code",)]
             )
             assert distinct_visits() == [(9,), (15,), (42,)]
+            assert count_matches() == (len(expected_matches),)
+            assert grouped_visits() == [(1, 9), (1, 15), (2, 55)]
+            assert grouped_join() == [(1, 13), (1, 15)]
+            assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
 
         def matched_ids():
@@ -5461,6 +5497,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             distinct_values,
             distinct_visits,
             distinct_joined,
+            count_matches,
+            grouped_visits,
+            grouped_join,
+            distinct_count,
             ambiguous_key,
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -5511,6 +5551,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             distinct_values,
             distinct_visits,
             distinct_joined,
+            count_matches,
+            grouped_visits,
+            grouped_join,
+            distinct_count,
             ambiguous_key,
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
