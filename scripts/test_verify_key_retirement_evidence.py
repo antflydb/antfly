@@ -2067,3 +2067,260 @@ def test_s3_stream_identity_required_for_retirement(inventories, value):
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["s3"]
+
+
+@pytest.fixture
+def backup_plan(voter_plan, tmp_path):
+    plan, reports, voters, _, write, now = voter_plan
+    local = reports["local"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    digest = "ce" * 32
+    # A byte-identical retained copy still has its own recovery path.
+    for ref in ("daily", "offline"):
+        document["copies"].append(
+            {"ref": ref, "format": "afe", "path": f"{ref}.afe", "sha256": digest}
+        )
+        local["copies"].append(
+            {
+                "ref": ref,
+                "format": "afe",
+                "expected_sha256": digest,
+                "object_id": "ef" * 16,
+                "wrapping_key_id": "new",
+                "status": "verified_other_key",
+            }
+        )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = local["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for voter in voters:
+        voter["inventory_sha256"] = local["inventory_sha256"]
+    s3 = reports["s3"]
+    remote = s3["copies"][0]
+    copies = [
+        {
+            "scope_id": name,
+            "inventory_sha256": reports[name]["inventory_sha256"],
+            "source": source,
+            "sha256": sha,
+            "recovered_at": reports[name]["completed_at"],
+            "restored": True,
+            "cold_reopen": True,
+            "data_verified": True,
+        }
+        for name, source, sha in (
+            ("local", {"ref": "daily"}, digest),
+            ("local", {"ref": "offline"}, digest),
+            (
+                "s3",
+                {
+                    "object_key": remote["object_key"],
+                    "version_id": remote["version_id"],
+                    "recovery_role_id": s3["recovery_role_id"],
+                },
+                remote["sha256"],
+            ),
+        )
+    ]
+    report = {"version": 1, "recovery_identity": "operator", "copies": copies}
+    path = tmp_path / "backup-recovery.json"
+    plan.update(
+        version=5, backup_recovery={"path": path.name, "recovery_identity": "operator"}
+    )
+
+    def publish():
+        path.write_text(json.dumps(report))
+        plan["backup_recovery"]["sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        return write()
+
+    return plan, reports, voters, report, path, publish, now
+
+
+def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
+    backup_plan, capsys
+):
+    plan, reports, voters, report, _, publish, _ = backup_plan
+    report["copies"].reverse()
+    assert evidence.main([str(publish())]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["backup_recovery"] == {
+        "status": "verified",
+        "copy_count": 3,
+        "sha256": plan["backup_recovery"]["sha256"],
+    }
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    reports["local"]["status"] = evidence.DEPENDENCY
+    assert evidence.main([str(publish())]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["backup_recovery"]["status"] == "verified"
+    voters.pop()
+    assert evidence.main([str(publish())]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["backup_recovery"]["status"] == "verified"
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(version=True),
+        lambda r: r.update(recovery_identity="writer"),
+        lambda r: r["copies"].pop(),
+        lambda r: r["copies"].pop(0),
+        lambda r: r["copies"][0].update(source={"ref": "offline"}),
+        lambda r: r["copies"][0].update(source={"ref": "generation"}),
+        lambda r: r["copies"][0].update(scope_id="s3"),
+        lambda r: r["copies"][1].update(inventory_sha256="ab" * 32),
+        lambda r: r["copies"][1].update(sha256="ab" * 32),
+        lambda r: r["copies"][2]["source"].update(version_id="latest"),
+        lambda r: r["copies"][2]["source"].update(object_key="vault/other"),
+        lambda r: r["copies"][2]["source"].update(recovery_role_id="writer"),
+        lambda r: r["copies"][2].update(restored=1),
+        lambda r: r["copies"][1].update(cold_reopen=False),
+        lambda r: r["copies"][0].pop("data_verified"),
+        lambda r: r["copies"][0].update(recovered_at="2001-01-01T00:00:00Z"),
+        lambda r: r["copies"][0].update(recovered_at="2999-01-01T00:00:00Z"),
+    ],
+)
+def test_backup_recovery_gap_blocks_every_key_and_preserves_findings(
+    backup_plan, change
+):
+    _, reports, _, report, _, publish, now = backup_plan
+    change(report)
+    reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    reports["local"]["status"] = evidence.DEPENDENCY
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert any(
+        d["ref"] == "generation"
+        for row in result["fleet"]["keys"]
+        for d in row["dependencies"]
+    )
+
+
+def test_backup_report_is_pinned_and_rechecked(backup_plan, monkeypatch):
+    _, _, _, _, path, publish, now = backup_plan
+    plan = publish()
+    path.write_bytes(path.read_bytes() + b" ")
+    assert evidence.reconcile(plan, lambda: now)["status"] == evidence.UNVERIFIED
+    original = evidence.match_backup_recovery
+
+    def change_report(*args):
+        result = original(*args)
+        path.write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, "match_backup_recovery", change_report)
+    with pytest.raises(ValueError, match="evidence changed"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p.pop("voter_recovery"),
+        lambda p: p.pop("backup_recovery"),
+        lambda p: p["backup_recovery"].update(recovery_identity=" "),
+        lambda p: p["backup_recovery"].update(sha256="ab" * 31),
+        lambda p: p.update(version=4),
+    ],
+)
+def test_backup_plan_requires_independent_pins(backup_plan, change):
+    _, _, _, _, _, publish, now = backup_plan
+    path = publish()
+    plan = json.loads(path.read_bytes())
+    change(plan)
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError):
+        evidence.reconcile(path, lambda: now)
+
+
+def test_missing_s3_audit_cannot_reduce_required_recoveries(backup_plan):
+    _, reports, _, report, _, publish, now = backup_plan
+    reports["s3"]["copies"].clear()
+    report["copies"].pop()
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+
+
+def test_no_backups_is_not_a_recovery_drill(voter_plan):
+    plan, _, _, path, publish, now = voter_plan
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] == "local"]
+    plan["fleet_retiring_keys"] = plan["scopes"][0]["retiring_keys"]
+    backup = path.with_name("empty.json")
+    backup.write_text(
+        json.dumps({"version": 1, "recovery_identity": "operator", "copies": []})
+    )
+    plan.update(
+        version=5,
+        backup_recovery={
+            "path": backup.name,
+            "sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),
+            "recovery_identity": "operator",
+        },
+    )
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "fmt", ["aflite", "managed_afe", "native_primary_afe", "native_repository"]
+)
+def test_backup_receipt_required_for_each_local_payload_format(fmt):
+    # Exercise the receipt join independently of each format's inventory parser.
+    now = datetime.now(UTC).replace(microsecond=0)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = {"audit": evidence.LOCAL, "inventory_sha256": "ef" * 32}
+    artifact = {
+        "ref": "saved",
+        "format": fmt,
+        "expected_sha256": "01" * 32,
+        "status": "verified_other_key",
+    }
+    report = {
+        "completed_at": stamp,
+        "copies": [
+            artifact,
+            {**artifact, "ref": "expired", "status": "destruction_confirmed"},
+        ],
+    }
+    receipt = {
+        "scope_id": "local",
+        "source": {"ref": "saved"},
+        "inventory_sha256": entry["inventory_sha256"],
+        "sha256": artifact["expected_sha256"],
+        "recovered_at": stamp,
+        "restored": True,
+        "cold_reopen": True,
+        "data_verified": True,
+    }
+
+    def check():
+        raw = json.dumps(
+            {"version": 1, "recovery_identity": "operator", "copies": [receipt]}
+        ).encode()
+        pin = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "recovery_identity": "operator",
+        }
+        return evidence.match_backup_recovery(
+            pin, raw, {"local": (entry, report, None)}, now
+        )
+
+    assert check() == {"status": "verified", "copy_count": 1}
+    receipt["source"]["ref"] = "expired"
+    with pytest.raises(ValueError, match="unexpected or duplicate"):
+        check()

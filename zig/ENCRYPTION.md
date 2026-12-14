@@ -7682,7 +7682,7 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-For fleet retirement use a version 3 or 4 plan with independent inventory files
+For fleet retirement use a version 3, 4 or 5 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
@@ -7692,7 +7692,7 @@ and reported archive and table ciphers must agree. The verifier compares
 stream IDs and reported ciphers for shared native repository blobs across
 different manifests and independently audited archive copies. Rerun older
 S3 audits that lack the authenticated stream ID in `object_id` before
-using them in version 3 or 4 plans. Local native primary archives must
+using them in version 3 through 5 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
 ID and wrapping key. Conflicting evidence blocks clearance across the fleet
 while preserving reported dependencies. S3 storage keys can differ
@@ -7722,6 +7722,24 @@ inventory and still blocked the table key. Both drills passed again
 with stripped Debug CLI `248ef94e5279` on encrypted APFS after enabling
 stream ID reconciliation. The S3 tests used simulated AWS transfers
 and the packaged CLI to authenticate downloaded archives.
+
+Version 5 also requires an independently pinned recovery report for each
+retained local backup and S3 archive version. It checks the source,
+inventory digest, content digest, recovery identity and time of restore,
+cold reopen and data verification. The verifier consumes trusted operator
+observations. Provider recovery still needs deployment evidence.
+[Recovery report format](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+
+On encrypted APFS, stripped Debug CLI `ac6659a51c14` passed the document
+and relational QuePaxa rotation drills. With all six live envelopes
+verified, an empty backup report blocked every key. Each drill restored
+the retained native archive to a separate cluster, removed the drill
+copy and staging repository, removed the historical key from the target
+primary keyring and restarted all three data voters. Direct local reads
+verified the restored row on each voter. Version 5 then cleared the old
+transport key while retaining both dependencies on the old table key.
+The S3 version and recovery role comparisons used simulated evidence.
+
 A clear result applies only
 to the inventoried copies and cannot cover unreported cloud versions.
 The verifier preserves known dependencies when another scope is unverified and

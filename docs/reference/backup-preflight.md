@@ -453,7 +453,7 @@ primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
 The retention auditor also records the SHA-256 digest of the primary
-checkpoint's embedded `directory.key`. Refresh older version 3 or 4
+checkpoint's embedded `directory.key`. Refresh older version 3 through 5
 reports that include primary checkpoints before evaluating retirement.
 The fleet verifier compares matching envelopes across live stores,
 checkpoints and retained archives. Conflicting owners, store IDs or

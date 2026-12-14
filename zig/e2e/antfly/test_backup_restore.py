@@ -5418,13 +5418,111 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores,
                     next_primary_ring,
                     restored_group,
+                    recover_archive=partial(
+                        _recover_retained_native,
+                        binary,
+                        monkeypatch,
+                        tmp_path,
+                        replacement,
+                        primary_ring,
+                        table,
+                        row,
+                    ),
                 )
     finally:
         cluster.stop()
 
 
+def _recover_retained_native(
+    binary, monkeypatch, work, transport, historical, table, row, archived
+):
+    """Restore the audited AFE into a fresh cluster, then remove the source keys."""
+    from test_encrypted_volume_recovery import recovery_cli
+
+    setting = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
+    ring = work / "drill-primary.json"
+    active = {"id": "quepaxa-drill", "key": secrets.token_hex(32)}
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(
+            {
+                "active": active["id"],
+                "keys": [active, *json.loads(historical.read_text())["keys"]],
+            }
+        )
+    )
+    with monkeypatch.context() as env:
+        env.setenv(setting, str(ring))
+        env.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        target = ThreeByThreeBackupCluster(binary, backend="quepaxa", root_parent=work)
+    try:
+        archive = target.root / "drill.afe"
+        shutil.copyfile(archived["path"], archive)
+        with archive.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        assert digest == archived["sha256"]
+        repository = target.root / "drill-repository"
+        repository.mkdir()
+        owner = wait_until(
+            target.quepaxa_metadata_work_owner_once,
+            ready_when=lambda i: i is not None,
+            timeout_s=45,
+        )
+        assert owner is not None, target.debug_logs()
+        restored = recovery_cli(binary)(
+            target.root,
+            "--output",
+            "json",
+            "restore",
+            "--input",
+            archive,
+            "--keyring",
+            transport,
+            "--table",
+            table,
+            "--connection",
+            BACKUP_CONNECTION,
+            "--location",
+            _file_location(repository),
+            "--url",
+            target.metadata_admin_urls[owner],
+            "--wait",
+            "--wait-timeout",
+            "120",
+            timeout=150,
+        )
+        assert json.loads(restored.stdout)["phase"] == "succeeded", restored.stdout
+        assert wait_until(lambda: target.refresh_table_identity(table), timeout_s=30)
+        topology = wait_until(
+            lambda: target.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, target.debug_logs()
+        _assert_group_local_rows(target, topology, {"retained": row})
+
+        def remove_sources():
+            archive.unlink()
+            shutil.rmtree(repository)
+            ring.write_text(json.dumps({"active": active["id"], "keys": [active]}))
+
+        target.restart_cold_majority(
+            metadata=False, voters=(0, 1, 2), inspect_stopped=remove_sources
+        )
+        _assert_group_local_rows(target, topology, {"retained": row})
+        return {
+            "source": {"ref": archived["ref"]},
+            "sha256": digest,
+            "restored": True,
+            "cold_reopen": True,
+            "data_verified": True,
+            "recovered_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    finally:
+        target.stop()
+
+
 def _check_voter_retirement(
-    cluster, inventory, copies, report, roots, stores, ring, group
+    cluster, inventory, copies, report, roots, stores, ring, group, *, recover_archive
 ):
     # Act as the operator after verifying a cold quorum and direct local reads.
     # Independently re-open each live envelope with only the replacement key.
@@ -5433,12 +5531,12 @@ def _check_voter_retirement(
     roster, recovered = [], []
     utc = "%Y-%m-%dT%H:%M:%SZ"
     for voter in cluster.data_node_ids:
-        member = dict(
-            cluster=cluster.catalog_incarnation,
-            voter=str(voter),
-            rollout=str(group),
-            scope_id="tables",
-        )
+        member = {
+            "cluster": cluster.catalog_incarnation,
+            "voter": str(voter),
+            "rollout": str(group),
+            "scope_id": "tables",
+        }
         roster.append(
             dict(
                 **member,
@@ -5453,11 +5551,11 @@ def _check_voter_retirement(
             receipt = _verify_directory_key(
                 cluster.cli_binary, path, owner, ring, "table-next"
             )
-            opened[ref] = dict(
-                store_id=receipt["store_id"],
-                envelope_sha256=receipt["sha256"],
-                wrapping_key_id=receipt["wrapping_key_id"],
-            )
+            opened[ref] = {
+                "store_id": receipt["store_id"],
+                "envelope_sha256": receipt["sha256"],
+                "wrapping_key_id": receipt["wrapping_key_id"],
+            }
         recovered.append(
             dict(
                 **member,
@@ -5473,58 +5571,92 @@ def _check_voter_retirement(
     audit = directory / "local-report.json"
     audit.write_text(json.dumps(report))
     recovery = directory / "cold-recovery.json"
-    recovery.write_text(json.dumps(dict(version=1, voters=recovered)))
-    scope = dict(
-        id="tables",
-        audit="retained-backup-keys",
-        scope=dict(
-            repository_roots=[], directory_envelope_roots=[str(root) for root in roots]
-        ),
-        inventory=inventory.name,
-        inventory_sha256=digest,
-        report=audit.name,
-        retiring_keys=["table-original", "inspection"],
-        retiring_archive_ciphers=[],
-    )
+    recovery.write_text(json.dumps({"version": 1, "voters": recovered}))
+    scope = {
+        "id": "tables",
+        "audit": "retained-backup-keys",
+        "scope": {
+            "repository_roots": [],
+            "directory_envelope_roots": [str(root) for root in roots],
+        },
+        "inventory": inventory.name,
+        "inventory_sha256": digest,
+        "report": audit.name,
+        "retiring_keys": ["table-original", "inspection"],
+        "retiring_archive_ciphers": [],
+    }
     plan = directory / "retirement-plan.json"
-    plan.write_text(
-        json.dumps(
-            dict(
-                version=4,
-                not_before=report["started_at"],
-                valid_until=(datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),
-                scopes=[scope],
-                fleet_retiring_keys=["table-original", "inspection"],
-                voter_recovery=dict(
-                    roster=roster,
-                    path=recovery.name,
-                    sha256=hashlib.sha256(recovery.read_bytes()).hexdigest(),
-                ),
+    settings = {
+        "version": 4,
+        "not_before": report["started_at"],
+        "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),
+        "scopes": [scope],
+        "fleet_retiring_keys": ["table-original", "inspection"],
+        "voter_recovery": {
+            "roster": roster,
+            "path": recovery.name,
+            "sha256": hashlib.sha256(recovery.read_bytes()).hexdigest(),
+        },
+    }
+
+    def check(expected_exit):
+        plan.write_text(json.dumps(settings))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
+                plan,
+            ],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode == expected_exit, (result.stdout, result.stderr)
+        fleet = json.loads(result.stdout)["fleet"]
+        assert fleet["voter_recovery"]["status"] == "verified", fleet
+        assert fleet["voter_recovery"]["store_count"] == 6
+        decisions = {item["key"]: item for item in fleet["keys"]}
+        assert decisions["inspection"]["dependencies"] == []
+        assert [
+            item["ref"] for item in decisions["table-original"]["dependencies"]
+        ] == [
+            "retained-primary",
+            "retained-native:1",
+        ]
+        if expected_exit == 1:
+            assert decisions["inspection"]["status"] == "verified_clear", fleet
+            assert decisions["table-original"]["status"] == "retirement_dependency", (
+                fleet
+            )
+        else:
+            assert all(item["status"] == "unverified" for item in fleet["keys"]), fleet
+        return fleet
+
+    check(1)
+    settings["version"] = 5
+    receipt_path = directory / "backup-recovery.json"
+    identity = "quepaxa-drill"
+
+    def publish(receipts):
+        receipt_path.write_text(
+            json.dumps(
+                {"version": 1, "recovery_identity": identity, "copies": receipts}
             )
         )
-    )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
-            plan,
-        ],
-        capture_output=True,
-        timeout=30,
-    )
-    assert result.returncode == 1, (result.stdout, result.stderr)
-    fleet = json.loads(result.stdout)["fleet"]
-    assert fleet["voter_recovery"]["status"] == "verified", fleet
-    assert fleet["voter_recovery"]["store_count"] == 6
-    decisions = {item["key"]: item for item in fleet["keys"]}
-    assert decisions["inspection"]["status"] == "verified_clear", fleet
-    assert decisions["inspection"]["dependencies"] == []
-    assert decisions["table-original"]["status"] == "retirement_dependency", fleet
-    assert [item["ref"] for item in decisions["table-original"]["dependencies"]] == [
-        "retained-primary",
-        "retained-native:1",
-    ]
+        settings["backup_recovery"] = {
+            "path": receipt_path.name,
+            "recovery_identity": identity,
+            "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+        }
+
+    publish([])
+    assert check(2)["backup_recovery"]["status"] == "unverified"
+    (archived,) = [entry for entry in copies if entry["format"] == "native_primary_afe"]
+    receipt = recover_archive(archived)
+    publish([dict(scope_id=scope["id"], inventory_sha256=digest, **receipt)])
+    verified = check(1)["backup_recovery"]
+    assert verified["status"] == "verified" and verified["copy_count"] == 1
 
 
 @both_replication_backends

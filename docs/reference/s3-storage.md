@@ -517,13 +517,13 @@ ID, wrapping key and reported cipher. For managed archives this includes
 each table's reported file cipher. The verifier compares the cipher for
 each role in a standalone Raft artifact as well.
 
-Version 3 and 4 plans require local and S3 archive reports to include
+Version 3 through 5 plans require local and S3 archive reports to include
 the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
 
-For a version 3 or 4 local scope with destroyed copies, include
+For a version 3, 4 or 5 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -581,6 +581,70 @@ mismatched keys make the result unverified. A retained dependency still
 blocks retirement after every voter recovers. The verifier relies on
 the operator for actual recovery and the plan owner for roster completeness.
 It cannot independently discover voters omitted from both inputs.
+
+Use **version 5** when retiring keys for a fleet with live directory
+stores and retained local backups or S3 archives. Keep all version 4
+fields and add this top-level field to the trusted plan.
+
+```json
+{
+  "backup_recovery": {
+    "path": "backup-recovery.json",
+    "sha256": "<SHA-256 of the exact recovery report bytes>",
+    "recovery_identity": "tenant-a-recovery"
+  }
+}
+```
+
+After the corresponding inventory audit, restore each retained backup
+into an isolated target using the designated recovery identity. Restart
+the target from its restored storage and read known data. Record success
+only after checking the data against an independent expectation. Pin the
+completed report separately from the voter report. Its path is relative
+to the plan. A report for one local backup looks like this.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-recovery",
+  "copies": [
+    {
+      "scope_id": "data-local",
+      "inventory_sha256": "<SHA-256 of the local inventory>",
+      "source": {"ref": "retained-native:1"},
+      "sha256": "<SHA-256 of the retained archive>",
+      "recovered_at": "2026-12-14T13:40:00Z",
+      "restored": true,
+      "cold_reopen": true,
+      "data_verified": true
+    }
+  ]
+}
+```
+
+For S3, replace `source` with an object containing the exact `object_key`,
+`version_id` and `recovery_role_id` from the audited scope and version.
+Use the digest of the downloaded archive. For local copies, supply the
+inventory reference and digest for every retained `afe`, `managed_afe`,
+`native_primary_afe`, `aflite` and `native_repository` entry. One repository
+receipt covers a full restore from the named manifest and uses the
+manifest digest. Include separate observations for byte-identical
+copies. Exclude confirmed destructions. The verifier derives the required
+set from the audited inventories and rejects an empty set, duplicates,
+omissions, extra receipts and times outside the interval from audit
+completion through verification within the plan window.
+
+Inspect `fleet.backup_recovery` alongside `fleet.voter_recovery`. A missing
+or inconsistent recovery result makes all key decisions unverified.
+A successful restore that used an old key still leaves the dependency
+in force. Keep the key until every dependent copy has been replaced or
+retired and the inventories and recovery evidence have been refreshed.
+
+The verifier trusts the operator to attest the identity, restore and
+read checks. It does not contact the provider. GCS generations, EBS,
+AWS Backup, Raft generations and individual directory artifacts remain
+in the dependency audit and require separate recovery drills. Version 5
+does not require individual restore receipts for those resources.
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans
