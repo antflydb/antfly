@@ -1112,3 +1112,152 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             else:
                 assert table.get(proof, str(i), decrypt=True) == ({"patient": {"visits": i, "notes": str(i)}}, None)
         table.delete(token("write", roles[1:2]), "1")
+
+
+def test_document_rekey_with_independent_grants_and_retained_archives(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    count = int(os.environ.get("ANTFLY_DOCUMENT_REKEY_ROWS", "129"))
+    note_bytes = int(os.environ.get("ANTFLY_DOCUMENT_REKEY_NOTE_BYTES", "4096"))
+    assert note_bytes > 0
+    assert count > 128
+    source = tmp_path / "source"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    prior, current = tmp_path / "prior.afe", tmp_path / "current.afe"
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    keys = {
+        scope: {stage: {"id": f"{scope}-{stage}", "key": secrets.token_hex(32)} for stage in ("old", "new", "final")}
+        for scope in ("file", "field")
+    }
+
+    def deploy(file, field):
+        for scope, versions in (("file", file), ("field", field)):
+            ring = tmp_path / f"{scope}.json"
+            with os.fdopen(os.open(ring, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as stream:
+                json.dump(
+                    {"active": keys[scope][versions[0]]["id"], "keys": [keys[scope][v] for v in versions]}, stream
+                )
+            options[scope + "_keyring"] = str(ring)
+
+    def document(i):
+        return {"patient": {"visits": i, "notes": f"note-{i}-" + "n" * note_bytes, "diagnosis": f"condition-{i}"}}
+
+    def proof(*roles):
+        return _proof(secret, policy, list(roles), "read", relational=False)
+
+    def check_grants(table, i):
+        key = str(i)
+        assert table.get(proof("reader"), key) == ({"patient": {"visits": i}}, None)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(proof("reader"), key, decrypt=True)
+        for allowed, omitted in (("notes", "diagnosis"), ("diagnosis", "notes")):
+            expected = document(i)
+            del expected["patient"][omitted]
+            assert table.get(proof("reader", allowed), key, decrypt=True) == (expected, None)
+
+    deploy(["old", "new"], ["old", "new", "final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table(
+            "reports",
+            {
+                "storage_mode": "protected_document",
+                "managed_encryption": {
+                    "fields": ["patient.notes", "patient.diagnosis"],
+                    "read_role": "reader",
+                    "write_role": "writer",
+                    "decrypt_roles": ["notes", "diagnosis"],
+                },
+            },
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for top in range(count, 0, -128):
+            batch = [(str(i), document(i)) for i in reversed(range(max(0, top - 128), top))]
+            table.batch(_proof(secret, policy, ["writer"], "write", relational=False), batch)
+        before = table.key_dependencies(operator_secret=secret)
+        versions = [table.get_versioned(proof("reader"), str(i))[1] for i in range(count)]
+        db.backup_to_file(prior, keyring=archive_key, tables=["reports"])
+
+    # Commit a page in a separate process. Only the request and the on-disk
+    # cursor are available when the operator resumes the same rotation.
+    request = dict(
+        operation_id=secrets.token_hex(16),
+        expected_file_id=before["file_id"],
+        file_key_id="file-new",
+        field_key_id="field-new",
+        max_rows=128,
+    )
+    worker = """
+import json, sys
+import antfly_embedded as af
+path, options, secret, request = json.load(sys.stdin)
+secret = bytes.fromhex(secret)
+with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    print(json.dumps(db.protected_table("reports").rekey_field(**request, operator_secret=secret)))
+"""
+    first = subprocess.run(
+        [sys.executable, "-c", worker],
+        input=json.dumps([str(source), options, secret.hex(), request]),
+        env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert first.returncode == 0, first.stderr
+    progress = json.loads(first.stdout)
+    assert progress["rows_copied"] == 128 and not progress["complete"]
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        check_grants(table, 0)
+        check_grants(table, count - 1)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("field", "field-final", operator_secret=secret)
+        while not progress["complete"]:
+            copied = progress["rows_copied"]
+            progress = table.rekey_field(**request, operator_secret=secret)
+            assert copied <= progress["rows_copied"] <= min(count, copied + 128)
+            assert progress["complete"] or progress["rows_copied"] > copied
+        assert progress["rows_copied"] == count and progress["file_id"] != before["file_id"]
+        assert table.rewrap_key("field", "field-final", operator_secret=secret)
+        after = table.key_dependencies(operator_secret=secret)
+        assert after == {
+            **before,
+            "file_id": progress["file_id"],
+            "file_wrapping_key_id": "file-new",
+            "field_wrapping_key_id": "field-final",
+        }
+        db.backup_to_file(current, keyring=archive_key, tables=["reports"])
+    shutil.rmtree(source)
+
+    for archive, expected, file, field, wrong in (
+        (prior, before, "old", "old", "final"),
+        (current, after, "new", "final", "new"),
+    ):
+        restored = tmp_path / archive.stem
+        # A correct archive and file key alone must not publish any rows.
+        deploy([file], [wrong])
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            with pytest.raises(af.errors.AntflyError):
+                db.import_encrypted_file(archive, keyring=archive_key)
+            assert "reports" not in db.list_tables()
+        deploy([file], [field])
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            db.import_encrypted_file(archive, keyring=archive_key)
+        archive.unlink()
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            assert table.key_dependencies(operator_secret=secret) == expected
+            for i in (0, 127, 128, count - 1):
+                check_grants(table, i)
+            for i, version in enumerate(versions):
+                assert table.get_versioned(proof("reader", "notes", "diagnosis"), str(i), decrypt=True) == (
+                    document(i),
+                    version,
+                )

@@ -10204,6 +10204,13 @@ pub const NativeFile = struct {
     }
 
     fn checkpointRedoLogWithDurabilityImpl(self: *NativeFile, durable: bool) anyerror!void {
+        // installCommitForFold can already have written the mixed commit's
+        // external pages. Keep their IDs private until all roots are staged.
+        // An intermediate flush would otherwise count a later record's root
+        // as a continuation before retainRecord acquires its actual edge.
+        var installed_pages = self.redo_fold_retain_pending;
+        self.redo_fold_retain_pending = null;
+        defer if (installed_pages) |pages| self.allocator.free(pages);
         if (comptime builtin.is_test) if (self.test_fail_checkpoint_redo_log) |err| {
             self.test_fail_checkpoint_redo_log = null;
             return err;
@@ -10581,6 +10588,18 @@ pub const NativeFile = struct {
         // already left it in on the non-empty path before this change,
         // whether or not anything was ever appended, so the still-armed
         // `errdefer` stays harmless either way.
+        // The final flush consumes both lists. Also release them if preparing
+        // the combined list or publishing the checkpoint fails.
+        self.redo_fold_retain_pending = installed_pages;
+        installed_pages = null;
+        defer if (self.redo_fold_retain_pending) |pending| {
+            self.allocator.free(pending);
+            self.redo_fold_retain_pending = null;
+        };
+        defer if (self.redo_fold_retire_pending) |retiring| {
+            self.allocator.free(retiring);
+            self.redo_fold_retire_pending = null;
+        };
         const retiring_owned = try retiring_chains.toOwnedSlice(self.allocator);
         if (retiring_owned.len != 0) {
             self.redo_fold_retire_pending = retiring_owned;
@@ -10614,23 +10633,6 @@ pub const NativeFile = struct {
                 self.redo_fold_retain_pending = pending;
             }
         }
-        // Builds the real pages above, then (via `flushTransactionWrites`,
-        // `commitTransactionWithDurability`, `publishCheckpoint`, all
-        // running their ordinary non-redo behavior because `checkpointing`
-        // is true) syncs them and writes a real, physical checkpoint slot.
-        // `flushTransactionWrites` itself consumes and frees
-        // `self.redo_fold_retain_pending`/`self.redo_fold_retire_pending`
-        // (see those fields' own doc comments); this only cleans up if
-        // something above returned an error before `flushTransactionWrites`
-        // ever ran.
-        errdefer if (self.redo_fold_retain_pending) |pending| {
-            self.allocator.free(pending);
-            self.redo_fold_retain_pending = null;
-        };
-        errdefer if (self.redo_fold_retire_pending) |retiring| {
-            self.allocator.free(retiring);
-            self.redo_fold_retire_pending = null;
-        };
         // perf/lwa-reclaim-reconcile: this fold's own real commit goes
         // through `flushTransactionWrites`'s `!diverting` branch, which
         // (same as any ordinary bare/non-diverting commit) calls
@@ -42719,6 +42721,39 @@ fn expectMixedBatchCommitSurvivesCheckAndReopen(name: []const u8, log_capacity: 
         defer a.free(value);
         try std.testing.expectEqualSlices(u8, mutation.value, value);
     }
+}
+
+test "lite redo log mixed commit retains an external value once across a private fold flush" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "mixed-fold-value.aflite");
+    defer a.free(path);
+
+    const external: [6000]u8 = @splat('v');
+    {
+        var file = try NativeFile.createWithRedoLog(a, std.testing.io, path, .{ .indexed_reclamation = true }, 8 * 1024);
+        defer file.close();
+        try file.beginTransaction();
+        // During the nested fold this metadata batch flushes before the
+        // document batch. The latter must acquire the value root itself.
+        try file.putCatalogRecord("metadata", "first");
+        try file.flushTransactionWrites();
+        try file.putDocument("external", &external);
+        for (1..TransactionWrites.max_keys) |i| {
+            var buf: [32]u8 = undefined;
+            try file.putDocument(try std.fmt.bufPrint(&buf, "inline-{d}", .{i}), "small");
+        }
+        try file.flushTransactionWrites();
+        try std.testing.expect(file.redo.?.overLargeTransactionThreshold());
+        try file.putCatalogRecord("physical", "last");
+        try file.commitTransaction();
+        try std.testing.expect((try file.check()).valid);
+    }
+    var reopened = try NativeFile.openWithIo(a, std.testing.io, path, .{});
+    defer reopened.close();
+    try std.testing.expect((try reopened.check()).valid);
+    try expectRedoDocument(&reopened, "external", &external);
 }
 
 test "lite redo log mixed solo-and-bulk commit survives a log-full nested fold" {
