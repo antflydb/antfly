@@ -3457,6 +3457,10 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
     key_id = json.loads(keyring.read_text())["active"]
     projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
     projection_key_id = json.loads(projection_keyring.read_text())["active"]
+    journal_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"])
+    journal_key_id = json.loads(journal_keyring.read_text())["active"]
+    incarnation = cluster.catalog_incarnation.encode().hex()
+    applications = {}
     # Keep the owner binding so a restart cannot silently swap two stores.
     stores = {}
 
@@ -3493,7 +3497,23 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
                         assert stream.read(5) == b"AFSR\x01", segment
             journal = root / f"group-{group}" / f"node-{node}" / "wal"
             assert (journal / "wal.protection").is_file()
-            assert (journal / "directory.key").is_file()
+            # These drills keep the original membership at epoch one. Bind
+            # the WAL to that roster and require the same routed application
+            # on every voter, including any that were offline for the write.
+            cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
+            assert len(cursor) == 92 and cursor[:4] == b"QPC2", journal
+            assert int.from_bytes(cursor[4:12], "little") == group, journal
+            application = int.from_bytes(cursor[12:20], "little")
+            assert (
+                application
+                and applications.setdefault(group, application) == application
+            )
+            verify_store(
+                journal,
+                f"quepaxa-wal/{incarnation}/{application}/{group}/1/{node}",
+                journal_keyring,
+                journal_key_id,
+            )
             projection = root / "data-apply-groups" / f"group-{group}"
             verify_store(
                 projection,
@@ -4094,9 +4114,18 @@ def _indexed_body_with_payload_schema():
 
 
 def _assert_indexed_relational_rows(
-    cluster, session, table, schema_version, rows, *, fields=("body", "payload")
+    cluster,
+    session,
+    table,
+    schema_version,
+    rows,
+    *,
+    fields=("body", "payload"),
+    voters=None,
 ):
-    for api_url in cluster.data_api_urls:
+    for index, api_url in enumerate(cluster.data_api_urls):
+        if voters is not None and index not in voters:
+            continue
 
         def indexed_rows_match():
             try:
@@ -4129,37 +4158,82 @@ def _assert_indexed_relational_rows(
         )
 
 
-def _audit_cold_index_transition(cluster, groups, rows):
-    # Stop writers before examining retained generations and scratch files.
+def _verify_cold_index_transition(cluster, session, table, version, topology, rows):
+    keys = (min(rows), max(rows))
+    changes = {
+        key: {
+            "body": "indexed_" + secrets.token_hex(24),
+            "payload": "replacement_" + secrets.token_hex(24),
+        }
+        for key in keys
+    }
+    markers = []
+    for sample in (
+        rows if len(rows) <= 4 else {key: rows[key] for key in keys},
+        changes,
+    ):
+        for row in sample.values():
+            for value in row.values():
+                prefix = value.encode()[:48]
+                markers.extend((prefix, base64.b64encode(prefix)))
+
+    stores = None
+
+    def audit():
+        nonlocal stores
+        observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
+        if stores is None:
+            stores = observed
+        else:
+            assert observed == stores
+
+    count = len(cluster.data_procs)
+    first = (0, 1, 2)
+    assert count in (3, 5)
+    cluster.assert_processes_alive()
+    cluster.restart_cold_majority(metadata=False, voters=first, inspect_stopped=audit)
+    _assert_indexed_relational_rows(
+        cluster, session, table, version, rows, voters=first
+    )
+
+    if count == 5:
+        # Replace indexed keys in both ranges while the last two stores are down.
+        # Reopen just one voter from the committing quorum with both laggards.
+        _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=changes, offline_data=(3, 4)
+        )
+        expected = rows | changes
+        _assert_indexed_relational_rows(
+            cluster, session, table, version, expected, voters=first
+        )
+        second = (2, 3, 4)
+        cluster.restart_cold_majority(
+            metadata=False, voters=second, inspect_stopped=audit
+        )
+        _assert_indexed_relational_rows(
+            cluster, session, table, version, expected, voters=second
+        )
+        _assert_group_local_rows(cluster, topology, changes, voters=second)
+
+    cluster.assert_processes_alive(offline_data=(0, 1) if count == 5 else ())
     for process in cluster.data_procs:
-        assert process.poll() is None, cluster.debug_logs()
-        process.kill()
+        if process.poll() is None:
+            process.kill()
     for process in cluster.data_procs:
         process.wait(timeout=10)
-    markers = []
-    sampled_keys = rows if len(rows) <= 4 else (min(rows), max(rows))
-    for key in sampled_keys:
-        for value in rows[key].values():
-            prefix = value.encode()[:48]
-            markers.extend((prefix, base64.b64encode(prefix)))
-    return _assert_quepaxa_table_protection(cluster, groups, markers)
+    audit()
 
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param(
-            {
-                "backend": "quepaxa",
-                "automatic_split_bytes": 32 * 1024,
-                "protect_quepaxa_replica": True,
-            },
-            id="quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
+        _quepaxa_backend(
+            automatic_split_bytes=32 * 1024,
+            protect_quepaxa_replica=True,
+            data_voters=n,
+            test_id="quepaxa" if n == 3 else "quepaxa-five",
         )
+        for n in (3, 5)
     ],
     indirect=True,
 )
@@ -4178,7 +4252,7 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
     }
 
     with requests.Session() as session:
-        _create_cluster_table_when_admitted(
+        _create_full_roster_table(
             cluster, session, table, {"num_shards": 1, "schema": schema}
         )
         initial = wait_until(
@@ -4210,25 +4284,20 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
         assert split is not None, cluster.debug_logs()
         assert split[0] == initial[0] and initial[1] < split[1]
 
-        before = _audit_cold_index_transition(cluster, split[1], rows)
-        for index in range(len(cluster.data_procs)):
-            cluster.restart_crashed_node(metadata=False, index=index)
-
-        _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
-        assert _audit_cold_index_transition(cluster, split[1], rows) == before
+        _verify_cold_index_transition(
+            cluster, session, table, schema_version, split, rows
+        )
 
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param(
-            {"backend": "quepaxa", "protect_quepaxa_replica": True},
-            id="quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
+        _quepaxa_backend(
+            protect_quepaxa_replica=True,
+            data_voters=n,
+            test_id="quepaxa" if n == 3 else "quepaxa-five",
         )
+        for n in (3, 5)
     ],
     indirect=True,
 )
@@ -4263,11 +4332,9 @@ def test_encrypted_quepaxa_relational_merge_recovers_index(
         ]
         _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
 
-        before = _audit_cold_index_transition(cluster, merged[1], rows)
-        for index in range(len(cluster.data_procs)):
-            cluster.restart_crashed_node(metadata=False, index=index)
-        _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
-        assert _audit_cold_index_transition(cluster, merged[1], rows) == before
+        _verify_cold_index_transition(
+            cluster, session, table, schema_version, merged, rows
+        )
 
 
 @pytest.mark.skipif(

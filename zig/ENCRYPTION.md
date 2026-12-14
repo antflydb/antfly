@@ -159,6 +159,18 @@ split, a second cold majority recovered updates and deletions with just
 one voter in common with the committing majority. Direct local reads
 checked the updated rows on both formerly lagging voters. These tests
 use different majorities of the same membership.
+On encrypted APFS, stripped Debug CLI `c50c411ebe38` passed the
+three- and five-voter relational split and merge drills. In both
+five-voter cases, the first cold majority replaced indexed values in
+both ranges. A second cold majority with one voter in common returned
+the complete expected index results. Direct local reads verified both
+updated rows on the two returning voters. The stopped-store checks
+authenticated nine envelopes per voter for two groups, including the
+consensus journals, and compared store identities across restarts.
+The journal check binds the key to the configured incarnation, group,
+epoch and voter, and checks that the application in the applied cursor
+agrees across replicas. The five-voter full-text merge, document split
+and cluster restore also passed with this check enabled.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.
