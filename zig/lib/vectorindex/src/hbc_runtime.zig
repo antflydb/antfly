@@ -312,6 +312,7 @@ pub const WriteProfile = struct {
     matrix_external_load_ns: u64 = 0,
     quantized_leaf_vector_load_ns: u64 = 0,
     quantized_internal_child_load_ns: u64 = 0,
+    quantized_append_load_ns: u64 = 0,
     quantized_compute_ns: u64 = 0,
     quantized_store_ns: u64 = 0,
     quantized_encode_ns: u64 = 0,
